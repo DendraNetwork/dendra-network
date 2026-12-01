@@ -1,0 +1,39 @@
+{
+ "decision": "Owner decision of 2026-10-30: pay every day an identity was paid nothing for the missing signed capacity report alone, since the notice was never posted; this amendment covers days 20 and 21",
+ "id": 3,
+ "reason": "Kit v0.2.2 resent the signed capacity report only through a crontab line that it never started nor checked, and the identities were not told; each identity proves its kit by a deposit of that day",
+ "rows": [
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 20,
+   "kit_proof": {
+    "job_id": "job1793197009375",
+    "kit_version": 3
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 3800000
+  },
+  {
+   "address": "dendra160ny9pufxns5a474n8769y9adnxazlrgjjcr7v",
+   "day": 21,
+   "kit_proof": {
+    "job_id": "job1793308351051",
+    "kit_version": 3
+   },
+   "miner_id": "dm10840s3a3m2rlc0dx58g4wr",
+   "udndr": 4000000
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 21,
+   "kit_proof": {
+    "job_id": "job1793288550337",
+    "kit_version": 3
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 3700000
+  }
+ ],
+ "schema": 1,
+ "set_apart": []
+}

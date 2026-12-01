@@ -1,0 +1,30 @@
+# The Go relay image (G77): dendra-relay alone, one static binary, on an empty base: no shell, no Python, no package
+# manager. Built off the host and pinned by digest (`dendra_host.sh image relay`), it runs on the mainnet host under
+# dendra/ops/hote/mainnet-host/compose/relay.yml. The testnet stack keeps its Python relay (docker/Dockerfile.services)
+# until its own switch; nothing that image reads changes here.
+# Build context = repository root:
+#   docker build -f docker/Dockerfile.relay-go -t <registry>/dendra-relay:<version> .
+#
+# The base is named by the digest of its multi-platform index, the same one docker/Dockerfile.miner-go pins, and the
+# compiler is the one the `toolchain` directive of chain/go.mod names: nothing is downloaded at build time. To move
+# the base, read the new index digest with
+#   docker buildx imagetools inspect <image>:<tag>
+# and replace the tag and the digest together.
+
+FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+
+ENV GOTOOLCHAIN=go1.26.11
+WORKDIR /chain
+COPY chain/ /chain/
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dendra-relay ./cmd/dendra-relay
+
+FROM scratch
+COPY --from=build /out/dendra-relay /usr/local/bin/dendra-relay
+# The uid of the relay on the mainnet host (dendra_host.sh RELAY_UID), apart from the node's, the bot's, the
+# validator's and the gate's. Its store is the host's /srv/dendra/relay/store, owned by this uid, mounted at
+# DENDRA_RELAY_STORE: the relay refuses to start when that directory is not writable (main.go::run, bootStore).
+USER 10005:10005
+ENV DENDRA_RELAY_STORE=/data/relay-store
+EXPOSE 8645
+ENTRYPOINT ["/usr/local/bin/dendra-relay"]
+CMD ["8645"]

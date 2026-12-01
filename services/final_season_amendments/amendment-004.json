@@ -1,0 +1,211 @@
+{
+ "decision": "Owner decision of 2026-11-12: pay every day from 22 to the season's last day an identity was paid nothing for the missing signed capacity report alone; days 22 to 24 are proven by relay deposits recovered from the 2026-11-09 copy of the season volumes; days 26 and 27 are paid pro rata at the day's rate",
+ "id": 4,
+ "reason": "Kit v0.2.2 resent the signed capacity report only through a crontab line that it never started nor checked, and the identities were not told; each identity proves its kit by a deposit of that day",
+ "rows": [
+  {
+   "address": "dendra133yrjhmq2ddcjphj6hlns8nfav9zpc9cx8u8rx",
+   "day": 24,
+   "kit_proof": {
+    "job_id": "job1793592977122",
+    "kit_version": 3
+   },
+   "miner_id": "dm10f53ywnnhkvzmp466dspcf",
+   "udndr": 528000
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 24,
+   "kit_proof": {
+    "job_id": "job1793597054309",
+    "kit_version": 3
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 1400000
+  },
+  {
+   "address": "dendra133yrjhmq2ddcjphj6hlns8nfav9zpc9cx8u8rx",
+   "day": 25,
+   "kit_proof": {
+    "job_id": "job1793672050214",
+    "kit_version": 3
+   },
+   "miner_id": "dm10f53ywnnhkvzmp466dspcf",
+   "udndr": 76800
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 25,
+   "kit_proof": {
+    "job_id": "job1793635823285",
+    "kit_version": 3
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 2400000
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 26,
+   "kit_proof": {
+    "job_id": "job1793718065608",
+    "kit_version": 3
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 111659
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 27,
+   "kit_proof": {
+    "job_id": "job1793828741841",
+    "kit_version": 4
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 1190098
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 28,
+   "kit_proof": {
+    "job_id": "job1793964117883",
+    "kit_version": 4
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 2800000
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 29,
+   "kit_proof": {
+    "job_id": "job1793978404664",
+    "kit_version": 4
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 4900000
+  },
+  {
+   "address": "dendra1nyc30ej93qwmz8ysmmqexx5we9hk2sly4n8lyp",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794089966949",
+    "kit_version": 4
+   },
+   "miner_id": "dm14459akfhllw8qwmg5576kl",
+   "udndr": 320000
+  },
+  {
+   "address": "dendra18xaqqetez5fuv5cqyk0jsjwnzr6ulwu85hm9zm",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794092149133",
+    "kit_version": 4
+   },
+   "miner_id": "dm1aj8aal8fygfs9qvr54j8qx",
+   "udndr": 220000
+  },
+  {
+   "address": "dendra17ga4tzjegscwjhscwr0hut7wga0vep79m9jcdu",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794092362640",
+    "kit_version": 4
+   },
+   "miner_id": "dm1e4aqeecsjlzuqzc0n5te89",
+   "udndr": 620000
+  },
+  {
+   "address": "dendra16j5855u6wmy2rwna4z2f07mp5d6d2tgf6wzz3g",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794093097939",
+    "kit_version": 4
+   },
+   "miner_id": "dm1ev4cumspxgsy659l25sgev",
+   "udndr": 820000
+  },
+  {
+   "address": "dendra1f9pf37tkhf3mn9fsqv64tfefrmx426vhfdmvpn",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794092306321",
+    "kit_version": 4
+   },
+   "miner_id": "dm1gtvysu8zct9h350wklclmz",
+   "udndr": 620000
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794077467819",
+    "kit_version": 4
+   },
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 2584000
+  },
+  {
+   "address": "dendra156msnrzz59gzd7g8fuhv8s37wedt9rg83dwn9v",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794089838161",
+    "kit_version": 4
+   },
+   "miner_id": "dm1jza424yjnyp0f5k93lmtts",
+   "udndr": 520000
+  },
+  {
+   "address": "dendra174x7tml0qf66lr66sxvdk5yge0lzh7yp7zm9v7",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794092122767",
+    "kit_version": 4
+   },
+   "miner_id": "dm1lud45g0muuf5cm3altrn00",
+   "udndr": 520000
+  },
+  {
+   "address": "dendra150k00vxs96mgytap0wp4vl9lunw4dkf8zlsy76",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794093174437",
+    "kit_version": 4
+   },
+   "miner_id": "dm1nyr7wt9ycvvt38k6cwd7h2",
+   "udndr": 220000
+  },
+  {
+   "address": "dendra1078m22v0dlz8yzjessjzmanx82vrkp7lq2zd2m",
+   "day": 30,
+   "kit_proof": {
+    "job_id": "job1794090408946",
+    "kit_version": 4
+   },
+   "miner_id": "dm1z0nemyezpvu2wjp06yk4pv",
+   "udndr": 720000
+  }
+ ],
+ "schema": 1,
+ "set_apart": [
+  {
+   "address": "dendra160ny9pufxns5a474n8769y9adnxazlrgjjcr7v",
+   "day": 22,
+   "miner_id": "dm10840s3a3m2rlc0dx58g4wr",
+   "udndr": 1276800,
+   "why": "no work_answer job of the day whose relay deposit declares kit_version 3 or above"
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 22,
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 4400000,
+   "why": "no work_answer job of the day whose relay deposit declares kit_version 3 or above"
+  },
+  {
+   "address": "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0",
+   "day": 23,
+   "miner_id": "dm1gug0yxdpgdwnffwcq4unu9",
+   "udndr": 2200000,
+   "why": "no work_answer job of the day whose relay deposit declares kit_version 3 or above"
+  }
+ ]
+}

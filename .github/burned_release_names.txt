@@ -1,0 +1,11 @@
+# Burned release names. A name listed here is never used for a release again.
+# The release script refuses it as a tag, skips it when it derives a number (the patch number plus one until a free name),
+# and the release workflow's verify job refuses a tag that carries it. A file that is missing, empty or has an
+# entry of another shape is a refusal: a list that cannot be read is not an empty list.
+#
+# One entry per line: an exact name vX.Y.Z, or a whole line vX.Y.* . A line starting with # is a comment.
+#
+# v0.1.*: the line of the first testnet. Its tags were deleted when that testnet was retired, and they had
+# pointed at other trees. A clone that kept one of them keeps it after `git fetch`, without any message, so
+# a new release under such a name would never reach that clone. These names are never reused.
+v0.1.*

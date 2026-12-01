@@ -1,0 +1,27 @@
+syntax = "proto3";
+package dendra.modelregistry.v1;
+
+import "amino/amino.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/modelregistry/types";
+
+// Params defines the parameters for the module.
+message Params {
+  option (amino.name) = "dendra/x/modelregistry/Params";
+  option (gogoproto.equal) = true;
+
+  // Field 1 was `audit_judge_model`. The judge of a job is now the judge model in force at the job's
+  // anchor height, read from the registry's schedule (`keeper/is_active.go::CurrentOfKind`).
+  reserved 1;
+  reserved "audit_judge_model";
+
+  // min_announce_blocks: a model registered at height h activates at `activate_height >= h +
+  // min_announce_blocks`, so every operator can download and check it before any job uses it. 0 is
+  // refused by `types/params.go::Params.Validate`.
+  uint64 min_announce_blocks = 2;
+
+  // min_transition_blocks: a model retired at height h stays active until `sunset_height >= max(h,
+  // activate_height) + min_transition_blocks`. 0 is refused by `types/params.go::Params.Validate`.
+  uint64 min_transition_blocks = 3;
+}

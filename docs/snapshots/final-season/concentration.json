@@ -1,0 +1,13 @@
+{
+ "addresses": 63,
+ "computed_with": "the_proof.py::nakamoto on paid_udndr; shares are floor(sum * 10000 / total)",
+ "nakamoto": 11,
+ "nakamoto_over_bps": 5000,
+ "source": "season-list.json",
+ "source_sha256": "0fe73a2643873df6784be09d2e053464150a810461fdf57ab068730a36661f19",
+ "top_100_share_bps": 10000,
+ "top_10_share_bps": 4829,
+ "top_1_share_bps": 1414,
+ "total_paid_udndr": 2357667689,
+ "unit": "payout addresses"
+}

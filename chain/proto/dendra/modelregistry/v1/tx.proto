@@ -1,0 +1,118 @@
+syntax = "proto3";
+package dendra.modelregistry.v1;
+
+import "amino/amino.proto";
+import "cosmos/msg/v1/msg.proto";
+import "cosmos_proto/cosmos.proto";
+import "dendra/modelregistry/v1/model.proto";
+import "dendra/modelregistry/v1/params.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/modelregistry/types";
+
+// Msg defines the Msg service.
+service Msg {
+  option (cosmos.msg.v1.service) = true;
+
+  // UpdateParams defines a (governance) operation for updating the module
+  // parameters. The authority defaults to the x/gov module account.
+  rpc UpdateParams(MsgUpdateParams) returns (MsgUpdateParamsResponse);
+
+  // RegisterModel admits a new model, active from its announced activation height (governance).
+  rpc RegisterModel(MsgRegisterModel) returns (MsgRegisterModelResponse);
+
+  // DeregisterModel schedules the end of a model at a height after the transition delay (governance).
+  rpc DeregisterModel(MsgDeregisterModel) returns (MsgDeregisterModelResponse);
+
+  // CancelSunset removes a scheduled end that is not reached yet (governance).
+  rpc CancelSunset(MsgCancelSunset) returns (MsgCancelSunsetResponse);
+
+  // RevokeModel stops a model at once, jobs in flight included; it cannot be undone (governance).
+  rpc RevokeModel(MsgRevokeModel) returns (MsgRevokeModelResponse);
+
+  // SetModelPrice changes the three prices of a text or image model for the jobs opened after it (governance).
+  rpc SetModelPrice(MsgSetModelPrice) returns (MsgSetModelPriceResponse);
+}
+
+// MsgUpdateParams is the Msg/UpdateParams request type.
+message MsgUpdateParams {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/modelregistry/MsgUpdateParams";
+
+  // authority is the address that controls the module (defaults to x/gov unless overwritten).
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+
+  // params defines the module parameters to update.
+  //
+  // Note: All parameters must be supplied.
+  Params params = 2 [
+    (gogoproto.nullable) = false,
+    (amino.dont_omitempty) = true
+  ];
+}
+
+// MsgUpdateParamsResponse defines the response structure for executing a
+// MsgUpdateParams message.
+message MsgUpdateParamsResponse {}
+
+// MsgRegisterModel admits a model under a new id. The authority is the governance account.
+message MsgRegisterModel {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/modelregistry/MsgRegisterModel";
+
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  Model model = 2 [(gogoproto.nullable) = false];
+}
+
+message MsgRegisterModelResponse {}
+
+// MsgDeregisterModel schedules the end of a model. The authority is the governance account.
+message MsgDeregisterModel {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/modelregistry/MsgDeregisterModel";
+
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string id = 2;
+  // sunset_height: first height at which the model is no longer active.
+  int64 sunset_height = 3;
+}
+
+message MsgDeregisterModelResponse {}
+
+// MsgCancelSunset removes the scheduled end of a model. The authority is the governance account.
+message MsgCancelSunset {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/modelregistry/MsgCancelSunset";
+
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string id = 2;
+}
+
+message MsgCancelSunsetResponse {}
+
+// MsgRevokeModel revokes a model at the current height. The authority is the governance account.
+message MsgRevokeModel {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/modelregistry/MsgRevokeModel";
+
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string id = 2;
+  string reason = 3;
+}
+
+message MsgRevokeModelResponse {}
+
+// MsgSetModelPrice sets the minimum job fee and the two prices per million tokens of a text or image model,
+// all three at once. The authority is the governance account.
+message MsgSetModelPrice {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/modelregistry/MsgSetModelPrice";
+
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string id = 2;
+  uint64 min_job_fee_udndr = 3;
+  uint64 price_out_per_mtok_udndr = 4;
+  uint64 price_in_per_mtok_udndr = 5;
+}
+
+message MsgSetModelPriceResponse {}

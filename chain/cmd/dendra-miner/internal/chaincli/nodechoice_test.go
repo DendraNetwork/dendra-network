@@ -1,0 +1,211 @@
+package chaincli
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+const benchChain = "dendra-mainnet-1"
+
+var benchNow = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+// statusDoc is a /status answer of the RPC, in its JSON-RPC envelope: network, height, block time, catching_up
+// (written as given, so that a case can omit it or give it another type).
+func statusDoc(network, height string, at time.Time, catching string) []byte {
+	sync := fmt.Sprintf(`"latest_block_height":%q,"latest_block_time":%q`, height, at.Format(time.RFC3339Nano))
+	if catching != "" {
+		sync += `,"catching_up":` + catching
+	}
+	return []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":%q},"sync_info":{%s}}}`, network, sync))
+}
+
+func TestLocalReady(t *testing.T) {
+	fresh := benchNow.Add(-6 * time.Second)
+	cases := []struct {
+		name string
+		doc  []byte
+		ok   bool
+	}{
+		{"synced", statusDoc(benchChain, "1200", fresh, "false"), true},
+		{"synced, without the envelope", []byte(`{"node_info":{"network":"` + benchChain + `"},"sync_info":{"latest_block_height":"9","latest_block_time":"` +
+			fresh.Format(time.RFC3339Nano) + `","catching_up":false}}`), true},
+		{"catching up", statusDoc(benchChain, "1200", fresh, "true"), false},
+		{"no catching_up flag", statusDoc(benchChain, "1200", fresh, ""), false},
+		{"catching_up as a string", statusDoc(benchChain, "1200", fresh, `"false"`), false},
+		{"another network", statusDoc("dendra-testnet", "1200", fresh, "false"), false},
+		{"no network", statusDoc("", "1200", fresh, "false"), false},
+		{"no block yet", statusDoc(benchChain, "0", fresh, "false"), false},
+		{"a height that is not a number", statusDoc(benchChain, "-3", fresh, "false"), false},
+		{"a stalled node", statusDoc(benchChain, "1200", benchNow.Add(-NodeMaxLag-time.Second), "false"), false},
+		// Review A F6: a clock of this machine behind the chain's would hide a stalled node; a small skew is no reason.
+		{"a block ten days ahead", statusDoc(benchChain, "1200", benchNow.Add(240*time.Hour), "false"), false},
+		{"a block just past the bound ahead", statusDoc(benchChain, "1200", benchNow.Add(NodeMaxLag+time.Second), "false"), false},
+		{"a block thirty seconds ahead", statusDoc(benchChain, "1200", benchNow.Add(30*time.Second), "false"), true},
+		{"no block time", []byte(`{"result":{"node_info":{"network":"` + benchChain + `"},"sync_info":{"latest_block_height":"9","catching_up":false}}}`), false},
+		{"not JSON", []byte("<html>"), false},
+		{"no sync_info", []byte(`{"result":{"node_info":{"network":"` + benchChain + `"}}}`), false},
+	}
+	for _, c := range cases {
+		why := LocalReady(c.doc, benchChain, benchNow, NodeMaxLag)
+		if (why == "") != c.ok {
+			t.Errorf("%s: %q, want usable %v", c.name, why, c.ok)
+		}
+	}
+}
+
+// fakeLocal is a node of this machine whose answer a test sets, and counts the readings.
+type fakeLocal struct {
+	doc   []byte
+	err   error
+	reads int
+}
+
+func (f *fakeLocal) status(string) ([]byte, error) { f.reads++; return f.doc, f.err }
+
+func TestNodeChoiceFollowsTheLocalNode(t *testing.T) {
+	now := benchNow
+	local := &fakeLocal{doc: statusDoc(benchChain, "50", now, "true")}
+	var lines []string
+	n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://api.example/rpc", ChainID: benchChain,
+		Status: local.status, Now: func() time.Time { return now }, Log: func(l string) { lines = append(lines, l) }}
+
+	if got := n.Node(); got != n.Remote || local.reads != 1 {
+		t.Fatalf("syncing: %s after %d readings", got, local.reads)
+	}
+	// Within the period the answer is kept: no second reading.
+	now = now.Add(NodeCheckEvery - time.Second)
+	local.doc = statusDoc(benchChain, "60", now, "false")
+	if got := n.Node(); got != n.Remote || local.reads != 1 {
+		t.Fatalf("read again within the period: %s, %d readings", got, local.reads)
+	}
+	// Past the period the synced node is taken.
+	now = now.Add(time.Second)
+	if got := n.Node(); got != n.Local || local.reads != 2 {
+		t.Fatalf("synced: %s after %d readings", got, local.reads)
+	}
+	// It stops answering: back to the network's node at the next reading.
+	now = now.Add(NodeCheckEvery)
+	local.err, local.doc = errors.New("connection refused"), nil
+	if got := n.Node(); got != n.Remote {
+		t.Fatalf("unreachable: %s", got)
+	}
+	// It answers again but its newest block is old: still the network's node, and no new line.
+	now = now.Add(NodeCheckEvery)
+	local.err, local.doc = nil, statusDoc(benchChain, "70", now.Add(-time.Hour), "false")
+	if got := n.Node(); got != n.Remote {
+		t.Fatalf("stalled: %s", got)
+	}
+	// A clock set back reads again at once.
+	now = now.Add(-time.Hour)
+	local.doc = statusDoc(benchChain, "71", now, "false")
+	reads := local.reads
+	if got := n.Node(); got != n.Local || local.reads != reads+1 {
+		t.Fatalf("clock set back: %s, %d readings", got, local.reads-reads)
+	}
+	if len(lines) != 4 || !strings.Contains(lines[0], "network's node") || !strings.Contains(lines[0], "catching up") ||
+		!strings.Contains(lines[1], "this machine's node") || !strings.Contains(lines[2], "connection refused") ||
+		!strings.Contains(lines[3], "synced") {
+		t.Fatalf("lines: %q", lines)
+	}
+}
+
+// A call made while a reading runs is not held by it: it takes the last answer (the network's node before the first).
+func TestNodeChoiceDoesNotWaitForAReading(t *testing.T) {
+	release, entered := make(chan struct{}), make(chan struct{})
+	n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://api.example/rpc", ChainID: benchChain,
+		Status: func(string) ([]byte, error) {
+			close(entered)
+			<-release
+			return statusDoc(benchChain, "9", time.Now(), "false"), nil
+		}}
+	done := make(chan string)
+	go func() { done <- n.Node() }()
+	<-entered
+	if got := n.Node(); got != n.Remote {
+		t.Fatalf("a call during the first reading went to %s", got)
+	}
+	close(release)
+	if got := <-done; got != n.Local {
+		t.Fatalf("the reading answered %s", got)
+	}
+}
+
+// Every call of Command that names the network's node goes to the chosen one; another node, none, or a value after
+// "--" is left as it is.
+func TestCommandRoutesTheNetworksNode(t *testing.T) {
+	fake(t, `printf '%s ' "$@"`)
+	remote, local := "https://api.example/rpc", "tcp://127.0.0.1:26657"
+	synced := &fakeLocal{doc: statusDoc(benchChain, "9", time.Now(), "false")}
+	t.Cleanup(func() { Choose(nil) })
+
+	run := func(args ...string) string {
+		out, _, err := Command("", args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	if got := run("status", "--node", remote); got != "status --node "+remote {
+		t.Fatalf("without a choice: %q", got)
+	}
+	Choose(&NodeChoice{Local: local, Remote: remote, ChainID: benchChain, Status: synced.status})
+	for _, c := range []struct{ args, want string }{
+		{"status --node " + remote, "status --node " + local},
+		{"query tx H --node=" + remote, "query tx H --node=" + local},
+		{"status --node https://other.example/rpc", "status --node https://other.example/rpc"},
+		{"status", "status"},
+		{"query jobs get-miner --node " + remote + " -- --node " + remote, "query jobs get-miner --node " + local + " -- --node " + remote},
+	} {
+		args := strings.Fields(c.args)
+		if got := run(args...); got != c.want {
+			t.Errorf("%q went as %q, want %q", c.args, got, c.want)
+		}
+		if strings.Join(args, " ") != c.args {
+			t.Errorf("the caller's arguments were changed: %q", args)
+		}
+	}
+	c := &Chain{Node: remote}
+	if _, err := c.Read("status"); err == nil {
+		t.Fatal("the fake answer is not JSON: Read should refuse it")
+	}
+	if synced.reads != 1 {
+		t.Fatalf("%d readings of the local node within one period", synced.reads)
+	}
+	Choose(nil)
+	if got := run("status", "--node", remote); got != "status --node "+remote {
+		t.Fatalf("after the choice was removed: %q", got)
+	}
+}
+
+func TestLocalStatusReadsTheRPC(t *testing.T) {
+	doc := statusDoc(benchChain, "9", benchNow, "false")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/status" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(doc)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	for _, local := range []string{"tcp://" + host, "http://" + host} {
+		if b, err := LocalStatus(local); err != nil || string(b) != string(doc) {
+			t.Fatalf("%s: %q %v", local, b, err)
+		}
+	}
+	for _, bad := range []string{"https://" + host, "tcp://192.0.2.1:26657", "unix:///tmp/x"} {
+		if _, err := LocalStatus(bad); err == nil {
+			t.Fatalf("read %s", bad)
+		}
+	}
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer gone.Close()
+	if _, err := LocalStatus("tcp://" + strings.TrimPrefix(gone.URL, "http://")); err == nil {
+		t.Fatal("a 503 was read as a status")
+	}
+}

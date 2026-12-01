@@ -1,0 +1,762 @@
+syntax = "proto3";
+
+package dendra.jobs.v1;
+
+import "amino/amino.proto";
+import "cosmos/msg/v1/msg.proto";
+import "cosmos_proto/cosmos.proto";
+import "dendra/jobs/v1/params.proto";
+import "dendra/jobs/v1/verdict.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/jobs/types";
+
+// Msg defines the Msg service.
+service Msg {
+  option (cosmos.msg.v1.service) = true;
+
+  // UpdateParams defines a (governance) operation for updating the module
+  // parameters. The authority defaults to the x/gov module account.
+  rpc UpdateParams(MsgUpdateParams) returns (MsgUpdateParamsResponse);
+
+  // CreateMiner defines the CreateMiner RPC.
+  rpc CreateMiner(MsgCreateMiner) returns (MsgCreateMinerResponse);
+
+  // UpdateMiner defines the UpdateMiner RPC.
+  rpc UpdateMiner(MsgUpdateMiner) returns (MsgUpdateMinerResponse);
+
+  // DeleteMiner defines the DeleteMiner RPC.
+  rpc DeleteMiner(MsgDeleteMiner) returns (MsgDeleteMinerResponse);
+
+  // CreateJob defines the CreateJob RPC.
+  rpc CreateJob(MsgCreateJob) returns (MsgCreateJobResponse);
+
+  // UpdateJob defines the UpdateJob RPC.
+  rpc UpdateJob(MsgUpdateJob) returns (MsgUpdateJobResponse);
+
+  // DeleteJob defines the DeleteJob RPC.
+  rpc DeleteJob(MsgDeleteJob) returns (MsgDeleteJobResponse);
+
+  // CreatePools defines the CreatePools RPC.
+  rpc CreatePools(MsgCreatePools) returns (MsgCreatePoolsResponse);
+
+  // UpdatePools defines the UpdatePools RPC.
+  rpc UpdatePools(MsgUpdatePools) returns (MsgUpdatePoolsResponse);
+
+  // DeletePools defines the DeletePools RPC.
+  rpc DeletePools(MsgDeletePools) returns (MsgDeletePoolsResponse);
+
+  // SettleJob was removed at consensus epoch 15. It settled a job on the
+  // signer's word alone and had been authority-gated since epoch 14; the production stack never
+  // called it. chain/app/params_inert_test.go records the name so that it does not come back.
+
+  // SlashMiner defines the SlashMiner RPC.
+  rpc SlashMiner(MsgSlashMiner) returns (MsgSlashMinerResponse);
+
+  // ClaimSubsidy defines the ClaimSubsidy RPC.
+  rpc ClaimSubsidy(MsgClaimSubsidy) returns (MsgClaimSubsidyResponse);
+
+  // ReportDivergence defines the ReportDivergence RPC.
+  rpc ReportDivergence(MsgReportDivergence) returns (MsgReportDivergenceResponse);
+
+  // RewardTraining defines the RewardTraining RPC.
+  rpc RewardTraining(MsgRewardTraining) returns (MsgRewardTrainingResponse);
+
+  // PayReal defines the PayReal RPC.
+  rpc PayReal(MsgPayReal) returns (MsgPayRealResponse);
+
+  // CreateCommit defines the CreateCommit RPC.
+  rpc CreateCommit(MsgCreateCommit) returns (MsgCreateCommitResponse);
+
+  // UpdateCommit defines the UpdateCommit RPC.
+  rpc UpdateCommit(MsgUpdateCommit) returns (MsgUpdateCommitResponse);
+
+  // DeleteCommit defines the DeleteCommit RPC.
+  rpc DeleteCommit(MsgDeleteCommit) returns (MsgDeleteCommitResponse);
+
+  // FinalizeJob defines the FinalizeJob RPC.
+  rpc FinalizeJob(MsgFinalizeJob) returns (MsgFinalizeJobResponse);
+
+  // SettlePay defines the SettlePay RPC.
+  rpc SettlePay(MsgSettlePay) returns (MsgSettlePayResponse);
+
+  // OpenJob defines the OpenJob RPC.
+  rpc OpenJob(MsgOpenJob) returns (MsgOpenJobResponse);
+
+  // Payout defines the Payout RPC.
+  rpc Payout(MsgPayout) returns (MsgPayoutResponse);
+
+  // VerifySemantic defines the VerifySemantic RPC.
+  rpc VerifySemantic(MsgVerifySemantic) returns (MsgVerifySemanticResponse);
+
+  // CreateBeacon defines the CreateBeacon RPC.
+  rpc CreateBeacon(MsgCreateBeacon) returns (MsgCreateBeaconResponse);
+
+  // UpdateBeacon defines the UpdateBeacon RPC.
+  rpc UpdateBeacon(MsgUpdateBeacon) returns (MsgUpdateBeaconResponse);
+
+  // DeleteBeacon defines the DeleteBeacon RPC.
+  rpc DeleteBeacon(MsgDeleteBeacon) returns (MsgDeleteBeaconResponse);
+
+  // SettleSemantic defines the SettleSemantic RPC.
+  rpc SettleSemantic(MsgSettleSemantic) returns (MsgSettleSemanticResponse);
+
+  // ProveAvailability answers the current availability challenge on behalf of a miner.
+  rpc ProveAvailability(MsgProveAvailability) returns (MsgProveAvailabilityResponse);
+  // SubmitVrfBeacon sets a job's committee seed from a verifiable VRF proof.
+  rpc SubmitVrfBeacon(MsgSubmitVrfBeacon) returns (MsgSubmitVrfBeaconResponse);
+  // RotateMinerKeys replaces a miner's anchored encryption and VRF keys without a delete followed by
+  // a create, so demand history and stake survive the rotation.
+  rpc RotateMinerKeys(MsgRotateMinerKeys) returns (MsgRotateMinerKeysResponse);
+  // RegisterValidatorVrfKey anchors a validator's VRF public key used to verify its vote extensions.
+  rpc RegisterValidatorVrfKey(MsgRegisterValidatorVrfKey) returns (MsgRegisterValidatorVrfKeyResponse);
+  // DisputeVerdict contests the verdict of a settled job. Permissionless, backed by a bond, and it
+  // opens a re-adjudication.
+  rpc DisputeVerdict(MsgDisputeVerdict) returns (MsgDisputeVerdictResponse);
+  // ResolveDispute closes a dispute under an authority gate: it refunds and rewards the disputer, or
+  // slashes the bond. Superseded by AdjudicateDispute wherever the trustless path is available.
+  rpc ResolveDispute(MsgResolveDispute) returns (MsgResolveDisputeResponse);
+  // AdjudicateDispute closes a dispute without governance: the chain reads the re-commits of a fresh
+  // committee and decides by stake majority. No trusted party is involved in the outcome.
+  rpc AdjudicateDispute(MsgAdjudicateDispute) returns (MsgAdjudicateDisputeResponse);
+  // DeclareJudge records, per miner, whether it runs a judge and wants jury seats.
+  // Since epoch 15 the audit and re-adjudication juries are drawn among declared judges only.
+  rpc DeclareJudge(MsgDeclareJudge) returns (MsgDeclareJudgeResponse);
+  // SealVerdict posts a seat's commitment during the commit phase of a sealed jury (epoch 16).
+  rpc SealVerdict(MsgSealVerdict) returns (MsgSealVerdictResponse);
+  // RevealVerdict opens a seat's commitment during the reveal phase of a sealed jury (epoch 16).
+  rpc RevealVerdict(MsgRevealVerdict) returns (MsgRevealVerdictResponse);
+  // PostJudgeWeights posts the judges' weight list of one period, signed by judge_weights_signer.
+  rpc PostJudgeWeights(MsgPostJudgeWeights) returns (MsgPostJudgeWeightsResponse);
+  // PostTrapRoot publishes the root of one period's traps ahead of the period.
+  rpc PostTrapRoot(MsgPostTrapRoot) returns (MsgPostTrapRootResponse);
+
+  // SetServedModels replaces the list of models a miner serves; signed by the miner's operator.
+  rpc SetServedModels(MsgSetServedModels) returns (MsgSetServedModelsResponse);
+  // Epoch 16, the stake. AddStake and UnbondStake are signed by the miner's creator; the unbonded
+  // amount waits `stake.unbonding_seconds` in the queue, slashable for earlier faults.
+  rpc AddStake(MsgAddStake) returns (MsgAddStakeResponse);
+  rpc UnbondStake(MsgUnbondStake) returns (MsgUnbondStakeResponse);
+  // AttestCards and RevokeCards are signed by `card_proof.attestor` only.
+  rpc AttestCards(MsgAttestCards) returns (MsgAttestCardsResponse);
+  rpc RevokeCards(MsgRevokeCards) returns (MsgRevokeCardsResponse);
+  // DeclareUnserved declares that no member of a job's work committee answered within
+  // `job_early_expiry_blocks` of the first block it could (G16). Anyone may send it. The end blocker of the
+  // same block judges it, after every transaction of the block, and returns the whole fee to the client
+  // when still nobody of the committee has committed.
+  rpc DeclareUnserved(MsgDeclareUnserved) returns (MsgDeclareUnservedResponse);
+}
+
+// MsgAddStake moves `amount` udndr from the creator to the module and adds it to the miner's stake.
+message MsgAddStake {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  uint64 amount = 3;
+}
+
+// MsgAddStakeResponse is the response of MsgAddStake.
+message MsgAddStakeResponse {
+  uint64 stake = 1;
+}
+
+// MsgUnbondStake lowers the miner's stake at once and queues `amount` for its creator.
+message MsgUnbondStake {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  uint64 amount = 3;
+}
+
+// MsgUnbondStakeResponse is the response of MsgUnbondStake.
+message MsgUnbondStakeResponse {
+  uint64 stake = 1;
+  int64 completion_time = 2; // unix seconds, block time
+}
+
+// CardClass is the class the registry gives a proven card.
+enum CardClass {
+  CARD_CLASS_UNSPECIFIED = 0;
+  CARD_CLASS_STOCK = 1;
+  CARD_CLASS_MODIFIED = 2;
+  CARD_CLASS_UNKNOWN = 3;
+}
+
+// CardAttestation says that `address` holds one proven card. No card token travels: the registry
+// keeps the fingerprint and the rule of one card per live identity to itself.
+message CardAttestation {
+  string address = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  CardClass class = 2;
+  int64 expires_at = 3;         // unix seconds, block time
+  uint64 attestation_epoch = 4; // a later attestation of the same address replaces it only if higher
+}
+
+// MsgAttestCards records card attestations; signed by `card_proof.attestor`.
+message MsgAttestCards {
+  option (cosmos.msg.v1.signer) = "attestor";
+  string attestor = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  repeated CardAttestation attestations = 2 [(gogoproto.nullable) = false];
+}
+
+// MsgAttestCardsResponse is the response of MsgAttestCards.
+message MsgAttestCardsResponse {
+  uint64 recorded = 1; // entries written; a replay or an older epoch writes nothing
+}
+
+// MsgRevokeCards removes the attestation of each address at once; signed by `card_proof.attestor`.
+message MsgRevokeCards {
+  option (cosmos.msg.v1.signer) = "attestor";
+  string attestor = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  repeated string addresses = 2 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+}
+
+// MsgRevokeCardsResponse is the response of MsgRevokeCards.
+message MsgRevokeCardsResponse {
+  uint64 revoked = 1;
+}
+
+// MsgDeclareUnserved declares that nobody served job `job_id`. The chain decides: it refuses unless
+// `job_early_expiry_blocks` is above 0, the job is open with a fee, its work committee has been able to
+// answer for at least that many blocks, no member of it has committed, and no declaration of the job is
+// waiting for its judgement. An accepted declaration is judged at the end of the block: an answer of a
+// member later in the same block is service, and nothing is refunded. The fee goes back to the job's
+// client, never to the sender, so the message needs no permission.
+message MsgDeclareUnserved {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgDeclareUnservedResponse is the response of MsgDeclareUnserved. The refund, if any, is the
+// `job_expired_refunded` event of the end blocker, with `source` = "early".
+message MsgDeclareUnservedResponse {
+  reserved 1;
+  reserved "refunded";
+  int64 judged_at_height = 2; // the height whose end blocker judges the declaration
+}
+
+// MsgUpdateParams is the Msg/UpdateParams request type.
+message MsgUpdateParams {
+  option (cosmos.msg.v1.signer) = "authority";
+  option (amino.name) = "dendra/x/jobs/MsgUpdateParams";
+
+  // authority is the address that controls the module (defaults to x/gov unless overwritten).
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+
+  // params defines the module parameters to update.
+
+  // Note: All parameters must be supplied.
+  Params params = 2 [
+    (gogoproto.nullable) = false,
+    (amino.dont_omitempty) = true
+  ];
+}
+
+// MsgUpdateParamsResponse defines the response structure for executing a
+// MsgUpdateParams message.
+message MsgUpdateParamsResponse {}
+
+// MsgDisputeVerdict contests the verdict of a settled job. Anyone may send it; the bond configured
+// in params.dispute_bond is escrowed from the sender and is what makes the challenge non-free.
+message MsgDisputeVerdict {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgDisputeVerdictResponse is the response of MsgDisputeVerdict.
+message MsgDisputeVerdictResponse {}
+
+// MsgResolveDispute resolves an open dispute behind an authority gate (governance). It is the
+// fallback path; the trustless path is MsgAdjudicateDispute, which needs no privileged signer.
+// upheld = true means the dispute is valid and the original verdict is overturned.
+message MsgResolveDispute {
+  option (cosmos.msg.v1.signer) = "authority";
+  string authority = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  bool upheld = 3;
+}
+
+// MsgResolveDisputeResponse is the response of MsgResolveDispute.
+message MsgResolveDisputeResponse {}
+
+// MsgAdjudicateDispute closes a dispute permissionlessly. The chain reads the re-commits of a fresh
+// committee (stored under the key "<job>__redo__<miner>", drawn from registered miners outside the
+// original committee) and decides by majority of the fresh stake. Weighting by stake rather than
+// by head is what stops a Sybil from outvoting the honest re-commits; excluding the original
+// committee is what stops the accused from sitting on its own retrial.
+//
+// Anyone may send it once the dispute window has elapsed.
+message MsgAdjudicateDispute {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgAdjudicateDisputeResponse is the response of MsgAdjudicateDispute.
+message MsgAdjudicateDisputeResponse {}
+
+// MsgCreateMiner defines the MsgCreateMiner message.
+message MsgCreateMiner {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  string operator = 3;
+  string region = 4;
+  uint64 stake = 5;
+  string enc_pubkey = 6; // X25519 public key (hex) anchored at registration; clients encrypt to it.
+  string vrf_pubkey = 7; // Ed25519 VRF public key (hex) anchored at registration; ECVRF proofs verify against it.
+  string payout_address = 8; // Account the miner is paid to; empty means the operator.
+  // served_models: the registered models the miner serves (`keeper/served_models.go::servedList`).
+  repeated string served_models = 80;
+}
+
+// MsgCreateMinerResponse defines the MsgCreateMinerResponse message.
+message MsgCreateMinerResponse {}
+
+// MsgUpdateMiner defines the MsgUpdateMiner message.
+message MsgUpdateMiner {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  string operator = 3;
+  string region = 4;
+  uint64 stake = 5;
+  string payout_address = 6; // empty keeps the declared payout address
+}
+
+// MsgUpdateMinerResponse defines the MsgUpdateMinerResponse message.
+message MsgUpdateMinerResponse {}
+
+// MsgDeleteMiner defines the MsgDeleteMiner message.
+message MsgDeleteMiner {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+}
+
+// MsgDeleteMinerResponse defines the MsgDeleteMinerResponse message.
+message MsgDeleteMinerResponse {}
+
+// MsgCreateJob defines the MsgCreateJob message.
+message MsgCreateJob {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string client = 3;
+  string miner_id = 4;
+  uint64 fee = 5;
+  string state = 6;
+}
+
+// MsgCreateJobResponse defines the MsgCreateJobResponse message.
+message MsgCreateJobResponse {}
+
+// MsgUpdateJob defines the MsgUpdateJob message.
+message MsgUpdateJob {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string client = 3;
+  string miner_id = 4;
+  uint64 fee = 5;
+  string state = 6;
+}
+
+// MsgUpdateJobResponse defines the MsgUpdateJobResponse message.
+message MsgUpdateJobResponse {}
+
+// MsgDeleteJob defines the MsgDeleteJob message.
+message MsgDeleteJob {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgDeleteJobResponse defines the MsgDeleteJobResponse message.
+message MsgDeleteJobResponse {}
+
+// MsgCreatePools defines the MsgCreatePools message.
+message MsgCreatePools {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  uint64 miner_paid = 3;
+  uint64 validators = 4;
+  uint64 team = 5;
+  uint64 treasury = 6;
+}
+
+// MsgCreatePoolsResponse defines the MsgCreatePoolsResponse message.
+message MsgCreatePoolsResponse {}
+
+// MsgUpdatePools defines the MsgUpdatePools message.
+message MsgUpdatePools {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  uint64 miner_paid = 3;
+  uint64 validators = 4;
+  uint64 team = 5;
+  uint64 treasury = 6;
+}
+
+// MsgUpdatePoolsResponse defines the MsgUpdatePoolsResponse message.
+message MsgUpdatePoolsResponse {}
+
+// MsgDeletePools defines the MsgDeletePools message.
+message MsgDeletePools {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+}
+
+// MsgDeletePoolsResponse defines the MsgDeletePoolsResponse message.
+message MsgDeletePoolsResponse {}
+
+// MsgDeclareJudge is signed by the miner's operator, like MsgCreateCommit. `judge = true` enters
+// the jury pool (or re-enters it: the declaration height is rewritten and the missed-draw counter
+// reset); `judge = false` leaves it and forgets the judge state, as exit and
+// eviction do. Nothing bonds the declaration: the cost of a seat is still an identity.
+message MsgDeclareJudge {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  bool judge = 3;
+}
+
+// MsgDeclareJudgeResponse is the response of MsgDeclareJudge.
+message MsgDeclareJudgeResponse {}
+
+// MsgSealVerdict is signed by the operator of a seated miner. `seal` is
+// hex(sha256("dendra/verdict-seal/v1|" + chain_id + "|" + job_id + "|" + miner_id + "|" + jury + "|"
+// + round + "|" + vote + "|" + salt)), integers in canonical decimal, salt as 64 lowercase hex
+// characters (types/verdict_seal.go::SealOf). One seal per seat, never replaced.
+message MsgSealVerdict {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string miner_id = 3;
+  JuryKind jury = 4;
+  uint64 round = 5;
+  string seal = 6;
+}
+
+// MsgSealVerdictResponse is the response of MsgSealVerdict.
+message MsgSealVerdictResponse {}
+
+// MsgRevealVerdict opens a seal: the vote and the salt it was computed with.
+message MsgRevealVerdict {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string miner_id = 3;
+  JuryKind jury = 4;
+  uint64 round = 5;
+  VerdictVote vote = 6;
+  string salt = 7;
+}
+
+// MsgRevealVerdictResponse is the response of MsgRevealVerdict.
+message MsgRevealVerdictResponse {}
+
+// MsgPostJudgeWeights is the weight list of one period. Periods only go up: a list is written once
+// and never replaced, and the last one posted is the one the pay reads.
+message MsgPostJudgeWeights {
+  option (cosmos.msg.v1.signer) = "signer";
+  string signer = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  uint64 period = 2;
+  repeated JudgeWeight entries = 3 [(gogoproto.nullable) = false];
+}
+
+// MsgPostJudgeWeightsResponse is the response of MsgPostJudgeWeights.
+message MsgPostJudgeWeightsResponse {}
+
+// MsgPostTrapRoot publishes hex(sha256) of one period's traps, once, so that every weight can be
+// recomputed after the traps are published. No consensus decision reads it.
+message MsgPostTrapRoot {
+  option (cosmos.msg.v1.signer) = "signer";
+  string signer = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  uint64 period = 2;
+  string root = 3;
+}
+
+// MsgPostTrapRootResponse is the response of MsgPostTrapRoot.
+message MsgPostTrapRootResponse {}
+
+// MsgSlashMiner defines the MsgSlashMiner message.
+message MsgSlashMiner {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+}
+
+// MsgSlashMinerResponse defines the MsgSlashMinerResponse message.
+message MsgSlashMinerResponse {}
+
+// MsgClaimSubsidy defines the MsgClaimSubsidy message.
+message MsgClaimSubsidy {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+}
+
+// MsgClaimSubsidyResponse defines the MsgClaimSubsidyResponse message.
+message MsgClaimSubsidyResponse {}
+
+// MsgReportDivergence defines the MsgReportDivergence message.
+message MsgReportDivergence {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string miner_commit = 3;
+  string correct_commit = 4;
+}
+
+// MsgReportDivergenceResponse defines the MsgReportDivergenceResponse message.
+message MsgReportDivergenceResponse {}
+
+// MsgRewardTraining defines the MsgRewardTraining message.
+message MsgRewardTraining {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  uint64 units = 3;
+}
+
+// MsgRewardTrainingResponse defines the MsgRewardTrainingResponse message.
+message MsgRewardTrainingResponse {}
+
+// MsgPayReal defines the MsgPayReal message.
+message MsgPayReal {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string recipient = 2;
+  uint64 amount = 3;
+}
+
+// MsgPayRealResponse defines the MsgPayRealResponse message.
+message MsgPayRealResponse {}
+
+// MsgCreateCommit defines the MsgCreateCommit message.
+message MsgCreateCommit {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string prompt_commit = 3;
+  string result_commit = 4;
+  string kind = 5;
+  string model_id = 6; // Model served.
+  string weights_hash = 7; // Hash of the weights served, checked against the model registry.
+  // kit_version: the kit number the operator runs, refused below the kit floor in force
+  // (`keeper/kit_floor.go::kitFloorAt`); a commit without the field reads 0.
+  uint64 kit_version = 80;
+  // config_hash: the digest of the compute configuration served (`x/modelregistry/types/model.go::ComputeConfig.Digest`).
+  // While the registry is enforced it is required and must equal the digest of the model checked
+  // (`keeper/job_models.go::commitModelAllowed`); otherwise it is ignored.
+  string config_hash = 81;
+  // Epoch 16, the answer hash (F15, fields 90 to 99).
+  // answer_hash: `x/jobs/types/answer_hash.go::AnswerHash` of the answer the miner commits to. Required on a
+  // primary commit `<jobId>__<minerId>`, exactly 64 lowercase hex digits; refused on any other commit key
+  // (`keeper/msg_server_commit.go::commitAnswerHashAllowed`). Stored in the commit.
+  string answer_hash = 90;
+}
+
+// MsgCreateCommitResponse defines the MsgCreateCommitResponse message.
+message MsgCreateCommitResponse {}
+
+// MsgUpdateCommit defines the MsgUpdateCommit message.
+message MsgUpdateCommit {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string prompt_commit = 3;
+  string result_commit = 4;
+  string kind = 5;
+}
+
+// MsgUpdateCommitResponse defines the MsgUpdateCommitResponse message.
+message MsgUpdateCommitResponse {}
+
+// MsgDeleteCommit defines the MsgDeleteCommit message.
+message MsgDeleteCommit {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgDeleteCommitResponse defines the MsgDeleteCommitResponse message.
+message MsgDeleteCommitResponse {}
+
+// MsgFinalizeJob defines the MsgFinalizeJob message.
+message MsgFinalizeJob {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgFinalizeJobResponse defines the MsgFinalizeJobResponse message.
+message MsgFinalizeJobResponse {}
+
+// MsgSettlePay defines the MsgSettlePay message.
+message MsgSettlePay {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  uint64 amount = 3;
+}
+
+// MsgSettlePayResponse defines the MsgSettlePayResponse message.
+message MsgSettlePayResponse {}
+
+// MsgOpenJob defines the MsgOpenJob message.
+message MsgOpenJob {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  uint64 fee = 3;
+  // model_id: the registered text or image model the job runs on. Required when
+  // `enforce_model_registry` is on, refused when it is off (`keeper/job_models.go::jobModelsAt`).
+  string model_id = 80;
+  // sponsored: the payer gives the question away (a gateway's free tier pays for someone else's question). A
+  // sponsored job earns its miner no demand right at settlement (`keeper/msg_server_settle_semantic.go::settleOptimistic`):
+  // the payer is not the asker, so its fee proves no demand for the miner. The flag can only take a right away.
+  bool sponsored = 90;
+}
+
+// MsgOpenJobResponse defines the MsgOpenJobResponse message.
+message MsgOpenJobResponse {}
+
+// MsgPayout defines the MsgPayout message.
+message MsgPayout {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  uint64 amount = 3;
+}
+
+// MsgPayoutResponse defines the MsgPayoutResponse message.
+message MsgPayoutResponse {}
+
+// MsgVerifySemantic defines the MsgVerifySemantic message.
+message MsgVerifySemantic {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  uint64 threshold_bps = 3;
+}
+
+// MsgVerifySemanticResponse defines the MsgVerifySemanticResponse message.
+message MsgVerifySemanticResponse {}
+
+// MsgCreateBeacon defines the MsgCreateBeacon message.
+message MsgCreateBeacon {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string seed = 3;
+}
+
+// MsgCreateBeaconResponse defines the MsgCreateBeaconResponse message.
+message MsgCreateBeaconResponse {}
+
+// MsgUpdateBeacon defines the MsgUpdateBeacon message.
+message MsgUpdateBeacon {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string seed = 3;
+}
+
+// MsgUpdateBeaconResponse defines the MsgUpdateBeaconResponse message.
+message MsgUpdateBeaconResponse {}
+
+// MsgDeleteBeacon defines the MsgDeleteBeacon message.
+message MsgDeleteBeacon {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+}
+
+// MsgDeleteBeaconResponse defines the MsgDeleteBeaconResponse message.
+message MsgDeleteBeaconResponse {}
+
+// MsgSettleSemantic defines the MsgSettleSemantic message.
+message MsgSettleSemantic {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  uint64 reward = 3;
+  uint64 threshold_bps = 4;
+}
+
+// MsgSettleSemanticResponse defines the MsgSettleSemanticResponse message.
+message MsgSettleSemanticResponse {}
+
+// MsgProveAvailability is how a miner proves it is available: it answers the challenge of the
+// current epoch, which is the app hash of the epoch boundary block. Because that hash is not known
+// before the boundary, an answer cannot be precomputed ahead of the challenge. Signed by the
+// miner's operator.
+message MsgProveAvailability {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  string challenge = 3;
+  string vrf_proof = 4; // ECVRF proof over the challenge (hex, 80 bytes). Required when the miner has a vrf_pubkey.
+  // Kit version the client runs, the integer of docker/KIT_VERSION (since epoch 15). Declared
+  // and signed by the operator, never proven: the target is the honest kit that is behind. Refused
+  // below params.min_kit_version when that parameter is above 0; a proof without the field reads 0.
+  uint64 kit_version = 5;
+}
+
+// MsgProveAvailabilityResponse defines the MsgProveAvailabilityResponse message.
+message MsgProveAvailabilityResponse {}
+
+// MsgSubmitVrfBeacon sets the verifiable VRF seed of a job, sent by the beacon authority.
+message MsgSubmitVrfBeacon {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string job_id = 2;
+  string vrf_proof = 3; // ECVRF proof (hex, 80 bytes) over job_id, verified against params.vrf_beacon_pubkey.
+}
+
+// MsgSubmitVrfBeaconResponse is the response of MsgSubmitVrfBeacon.
+message MsgSubmitVrfBeaconResponse {}
+
+// MsgRotateMinerKeys rotates a miner's anchored keys, sent by its operator.
+message MsgRotateMinerKeys {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  string new_enc_pubkey = 3; // Empty leaves the current key unchanged.
+  string new_vrf_pubkey = 4; // Empty leaves the current key unchanged.
+}
+
+// MsgRotateMinerKeysResponse is the response of MsgRotateMinerKeys.
+message MsgRotateMinerKeysResponse {}
+
+// MsgRegisterValidatorVrfKey anchors a validator's Ed25519 VRF public key on-chain, signed by its
+// operator account. Consensus uses that key to verify the validator's VRF vote extensions, which in
+// turn feed the decentralized committee seed.
+//
+// Self-authorizing: a signer anchors its own key, and a key registered under any other account is
+// never consulted. This stays dormant until vote extensions are enabled at a height.
+message MsgRegisterValidatorVrfKey {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string vrf_pubkey = 2; // Ed25519 VRF public key (hex, 32 bytes).
+  // Proof of possession: a VRF proof (hex, 80 bytes) over "dendra/vrf-pop/<creator>". Binding the
+  // proof to the signer's own address stops a validator from registering a key it does not hold,
+  // which would let it disown the vote extensions produced under that key.
+  string vrf_pop = 3;
+}
+// MsgRegisterValidatorVrfKeyResponse is the response of MsgRegisterValidatorVrfKey.
+message MsgRegisterValidatorVrfKeyResponse {}
+
+// MsgSetServedModels replaces the list of the registered models `miner_id` serves. The operator signs
+// it, like the commits and the presence proofs; the chain dates each model added to the list.
+message MsgSetServedModels {
+  option (cosmos.msg.v1.signer) = "creator";
+  string creator = 1 [(cosmos_proto.scalar) = "cosmos.AddressString"];
+  string miner_id = 2;
+  repeated string model_ids = 3;
+}
+
+message MsgSetServedModelsResponse {}

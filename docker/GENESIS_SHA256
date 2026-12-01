@@ -1,0 +1,34 @@
+dendra-testnet=4d69201ea92fe89fa50ac905c5fd99a856444614ab92e09925ad993a390e6aee
+dendra=0efb67784cea7e7e4de511ddaa6a451930c6e68d10322c11858793684d2e6686
+# Genesis pin: one line per network, `<chain_id>=<sha256 of the genesis.json that network serves>`,
+# lowercase hex, nothing else on the line; every other line is commentary and starts with `#`. A chain id
+# pinned twice makes the file malformed. The one reader and writer of this format is
+# deploy/networks/genesis_pin.sh; the chain id a run reads is the one deploy/networks/<network>.conf
+# declares for the network it joins, never the first line. The lines stay above
+# this commentary, the testnet's first, so that a reader of an older tree, which read line 1, keeps reading it.
+#
+# Why this file exists. deploy/join.sh downloads the genesis at GENESIS_URL and compares it with
+# GENESIS_SHA256, but both come from the same network-info.txt, served by the same host over plain
+# HTTP, and so does CHAIN_ID. Whoever can serve a forged genesis can serve the matching hash beside it.
+# This file is the second source: it reaches an operator through the repository they cloned, not
+# through the host that serves the genesis. Two hosts, one operator.
+#
+# What it protects, and what it does not. It stops a forged genesis: a joiner running this tree refuses
+# any served genesis other than the one named here for its network, whatever network-info says beside it,
+# including its CHAIN_ID line, which unlocks nothing (a CHAIN_ID other than the declared one is refused). It
+# does not protect against a compromised operator (who holds both hosts), a compromised repository host, or
+# the other lines of network-info (trust point, RPC endpoint, seeds), which no second source covers.
+#
+# Read by deploy/join.sh (its genesis check): equal -> reported; different -> refused; no line for the
+# network's chain id -> refused; missing or malformed -> refused as well, since every published path runs
+# from a clone that carries this file. The one named opt-out is DENDRA_ALLOW_UNVERIFIED_GENESIS=1, for a
+# network the operator already trusts. The operator's own checks (community/ann_gate.sh,
+# dendra/onchain-staging/dendra_genesis_epingle_garde.py) re-read the line of the chain the genesis host
+# declares against what it serves; a stale pin shows up there, not in this file.
+#
+# It changes with every new genesis. A relaunch produces a new genesis and a new hash; the launcher
+# rewrites the line of its chain (deploy/launch/launch_public.sh, step 8c) and keeps the others, and that
+# line must then be committed and republished together with the genesis, or every joiner of that network
+# is refused a legitimate network (the refusal names this cause first). It is keyed on chain_id, not on
+# the consensus epoch: the epoch describes the state machine, this hash describes one instance of a
+# chain, and a fresh genesis at an unchanged epoch is possible.

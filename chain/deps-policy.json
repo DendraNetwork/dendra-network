@@ -1,0 +1,41 @@
+{
+  "min_age_days": 30,
+  "modules": [
+    {"path": "github.com/cosmos/cosmos-sdk", "line": "minor"},
+    {"path": "github.com/cometbft/cometbft", "line": "minor", "skip_lines": [
+      {"line": "v1.0", "reason": "line left by its maintainers: no release since v1.0.1 (2025-02-03), SDK v0.54.4 and v0.55.0 require v0.39.4 and v0.40.0"}
+    ]},
+    {"path": "github.com/cosmos/ibc-go/v11", "line": "major"},
+    {"path": "toolchain", "line": "minor", "skip_lines": [
+      {"line": "go1.27", "reason": "no pilot release is built on it: SDK v0.54.4 declares go 1.26.5 and its CI builds with the go.mod version"}
+    ]}
+  ],
+  "companions": [
+    "github.com/cometbft/cometbft",
+    "github.com/cometbft/cometbft-db",
+    "github.com/cosmos/cosmos-db",
+    "github.com/cosmos/cosmos-proto",
+    "github.com/cosmos/cosmos-sdk",
+    "github.com/cosmos/cosmos-sdk/store/v2",
+    "github.com/cosmos/gogoproto",
+    "cosmossdk.io/api",
+    "cosmossdk.io/client/v2",
+    "cosmossdk.io/collections",
+    "cosmossdk.io/core",
+    "cosmossdk.io/depinject",
+    "cosmossdk.io/errors",
+    "cosmossdk.io/log",
+    "cosmossdk.io/log/v2",
+    "cosmossdk.io/math",
+    "cosmossdk.io/schema",
+    "cosmossdk.io/store",
+    "cosmossdk.io/tools/confix"
+  ],
+  "untagged": [
+    {"module": "google.golang.org/genproto/googleapis/api", "reason": "the proxy's version list is empty: the module is published only as pseudo-versions"}
+  ],
+  "deny": [],
+  "allow": [
+    {"module": "toolchain", "version": "v1.26.11", "reason": "security fix to net/http MaxBytesReader (GO-2026-6859), go.dev/doc/devel/release, released 2026-11-02"}
+  ]
+}

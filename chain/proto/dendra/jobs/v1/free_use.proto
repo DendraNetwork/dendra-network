@@ -1,0 +1,12 @@
+syntax = "proto3";
+package dendra.jobs.v1;
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/jobs/types";
+
+// FreeUse counts the fee-free work messages admitted at one height (`keeper/free_work.go::FreeWork`).
+// A count read at another height is zero: the record is overwritten at the next use, so the state stays
+// bounded by the number of miners. It is not exported in the genesis.
+message FreeUse {
+  uint64 height = 1;
+  uint64 count = 2;
+}

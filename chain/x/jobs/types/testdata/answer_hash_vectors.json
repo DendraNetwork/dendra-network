@@ -1,0 +1,210 @@
+{
+  "description": "Public vectors of the answer hash (x/jobs/types/answer_hash.go::AnswerHash): SHA-256, in lowercase hex, of six parts each preceded by its length as 8 big-endian bytes: \"dendra/answer-hash/v1\", job_id, miner_id, weights_hash, salt, answer. Strings are UTF-8; answer_hex is the answer's bytes. When sk_hex is present, salt is the prompt salt of that reveal key: SHA-256 in lowercase hex of sk || \"dendra-prompt-commit-v1\" || job_id (cmd/dendra-miner/internal/reveal/seal.go::PromptSalt).",
+  "domain": "dendra/answer-hash/v1",
+  "vectors": [
+    {
+      "name": "empty-answer",
+      "note": "an empty answer, no weights_hash",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "b24704d0fa1763cf80d595c5ceef3be2b182d3f727435a6321556b6ce8cdeccb"
+    },
+    {
+      "name": "ascii-with-weights",
+      "note": "an ASCII answer, the commit names a weights_hash",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "536576656e2074696d65732065696768742069732035362e",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "415129791ea5fb305e9e50c72f8df7b2f5961e473cdc90a598b8cbcaaf4e6cd0"
+    },
+    {
+      "name": "ascii-without-weights",
+      "note": "the same answer and commit, without a weights_hash",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "536576656e2074696d65732065696768742069732035362e",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "1a3ad6413d94816a26acc412525374262c149535f24010f15d4f409a77159940"
+    },
+    {
+      "name": "utf8-non-ascii",
+      "note": "two-, three- and four-byte UTF-8 sequences",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "4c6520636166c3a920636fc3bb7465203320e282ac2e20e69db1e4baac20f09f8c8d",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "9f8b0a1a7b0ceaf8902e6b471cafeb32a30af4b426c932e801e5b462b59a4a60"
+    },
+    {
+      "name": "crlf",
+      "note": "CRLF line ends are hashed as they are, never normalized",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "6c696e65206f6e650d0a6c696e652074776f0d0a",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "df36311dc3b1bf7e25c360167dad354ee5b70925bbd3a7636f745c84738070fe"
+    },
+    {
+      "name": "lf",
+      "note": "the same lines with LF ends",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "6c696e65206f6e650a6c696e652074776f0a",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "957448019500249c4380f61e5bca249faafa1f8ed93617ff82c66fb5c256b2c7"
+    },
+    {
+      "name": "trailing-space",
+      "note": "a trailing space is part of the answer",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "353620",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "d31d0f350479907e55c5c9e37f2a72703a89288851b9ebd675e2af5aafc83c25"
+    },
+    {
+      "name": "no-trailing-space",
+      "note": "the same answer without it",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "3536",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "bc315ab5cf32206aa1d8c650de772f9226dc4bcffe4233c54bdb48808f7a1d97"
+    },
+    {
+      "name": "controls",
+      "note": "NUL, tab and U+2028, which the sealed reveal escapes in JSON",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "6100620963e280a864efbbbf",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "a60455e32946a645597b110957bae5d16e3d17a734196b93a9b4f79d5e0873c3"
+    },
+    {
+      "name": "long-answer",
+      "note": "an answer of 300 bytes: its length takes two bytes of the prefix",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1bob",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "66fc5305a302d60db49e0c10f4983489ebd2fb75afb1d6d2e2647efd9ab6e6d0",
+      "answer_hex": "787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878",
+      "sk_hex": "da95a3d72897929344176419954c76b595d6393a7455b151535496c3dc55e60e",
+      "answer_hash": "106b3e16c01a1ec8e0c97bb4fa149ead545adfadf820b308d90a21ea683d1f11"
+    },
+    {
+      "name": "boundary-miner-weights-a",
+      "note": "miner dm1m with weights 1abc: without length prefixes the stream equals the next case",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1m",
+      "weights_hash": "1abc",
+      "salt": "66fc5305a302d60db49e0c10f4983489ebd2fb75afb1d6d2e2647efd9ab6e6d0",
+      "answer_hex": "3536",
+      "sk_hex": "da95a3d72897929344176419954c76b595d6393a7455b151535496c3dc55e60e",
+      "answer_hash": "d77574b5d4315da90fd036510ca9374aa58170ee9d5260601d3ea55546da78e9"
+    },
+    {
+      "name": "boundary-miner-weights-b",
+      "note": "miner dm1m1 with weights abc: the same unprefixed stream, another hash",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1m1",
+      "weights_hash": "abc",
+      "salt": "66fc5305a302d60db49e0c10f4983489ebd2fb75afb1d6d2e2647efd9ab6e6d0",
+      "answer_hex": "3536",
+      "sk_hex": "da95a3d72897929344176419954c76b595d6393a7455b151535496c3dc55e60e",
+      "answer_hash": "53240f7c6c7d344b6906f5a80a1ab0489366e835702e5a782a61e07b045a3273"
+    },
+    {
+      "name": "boundary-salt-answer-a",
+      "note": "salt s, answer ab: without length prefixes the stream equals the next case",
+      "job_id": "j1",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "s",
+      "answer_hex": "6162",
+      "answer_hash": "da11e1e0b2167ea76b56d3ae0915fe289233132963f4d39b001dc2c6ba0ba60e"
+    },
+    {
+      "name": "boundary-salt-answer-b",
+      "note": "salt sa, answer b: the same unprefixed stream, another hash",
+      "job_id": "j1",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "sa",
+      "answer_hex": "62",
+      "answer_hash": "cd7589e12354744dd51c8e5b4b9e70d2e42622eb211ecd967ca2f204aa9b2dd1"
+    },
+    {
+      "name": "boundary-job-miner-a",
+      "note": "job j, miner ob: without length prefixes the stream equals the next case",
+      "job_id": "j",
+      "miner_id": "ob",
+      "weights_hash": "",
+      "salt": "s",
+      "answer_hex": "3536",
+      "answer_hash": "30c8f0d024ec44dec7bea09323dd4b70783e95e489130a5b2a6555b3aed7396d"
+    },
+    {
+      "name": "boundary-job-miner-b",
+      "note": "job jo, miner b: the same unprefixed stream, another hash",
+      "job_id": "jo",
+      "miner_id": "b",
+      "weights_hash": "",
+      "salt": "s",
+      "answer_hex": "3536",
+      "answer_hash": "3171c7bdccd8bad25117d5ee66ff17c86af22a4461070c933179e1c06b7df4af"
+    },
+    {
+      "name": "not-utf8",
+      "note": "bytes that are not UTF-8: the function hashes any bytes; the miner never produces them (its engine decodes JSON)",
+      "job_id": "j1",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "s",
+      "answer_hex": "fffe41",
+      "answer_hash": "a8a281351f6d7303d57bc52a528b10b9941b22d19bcda1ce0d56509d55528819"
+    },
+    {
+      "name": "nfc-e-acute",
+      "note": "U+00E9, the composed normal form; the same text as nfd-e-acute, a different hash: nothing normalises",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "436166c3a92069732034206c6574746572732e",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "464b2b1098b656ad17de9a7306a77ef4876524d651cb62cba92ac24d3949b3c3"
+    },
+    {
+      "name": "nfd-e-acute",
+      "note": "e then U+0301, the decomposed normal form; the same text as nfc-e-acute, a different hash",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+      "salt": "628e31bd3999d1015c4044d4dd9f8f9e9c99585619e7cdbf8dec48e93ba58530",
+      "answer_hex": "43616665cc812069732034206c6574746572732e",
+      "sk_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "answer_hash": "25faeed990948c58d602564549c7d7705a69f06c5f74a5a34752c47206dbdf18"
+    }
+  ]
+}

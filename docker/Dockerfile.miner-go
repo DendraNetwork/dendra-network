@@ -1,0 +1,68 @@
+# The Go miner image (G73): dendra-miner and the dendrad it signs and queries through, on a distroless base with no
+# shell, no Python and no pip. It stands apart from docker/Dockerfile.miner, which stays the image of the testnet kit
+# and of the operator's Python roles until the switch; nothing that image's kit reads changes here.
+# Build context = repository root:
+#   docker build --build-arg VERSION="$(git describe --tags --match 'v[0-9]*' --always)" --build-arg COMMIT="$(git rev-parse HEAD)" -f docker/Dockerfile.miner-go .
+#
+# Hermetic in what it takes from outside the tree, as docker/Dockerfile.miner is: each base is named by the digest of
+# its multi-platform index (linux/amd64 and linux/arm64), and the compiler is the one chain/go.mod names. To move a
+# base, read the new index digest with
+#   docker buildx imagetools inspect <image>:<tag>
+# and replace the tag and the digest together.
+
+FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+
+# The compiler pinned by the `toolchain` directive of chain/go.mod, already in the base above: nothing is
+# downloaded (the reason is written out in docker/Dockerfile.miner).
+ENV GOTOOLCHAIN=go1.26.11
+ARG VERSION=dev
+ARG COMMIT=unknown
+
+WORKDIR /chain
+COPY chain/ /chain/
+
+# dendrad is built exactly as docker/Dockerfile.miner and the release workflow build it (-trimpath, -buildvcs=false,
+# CGO_ENABLED=0, the same version stamps), so its SHA-256 can be checked against the release's.
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X github.com/cosmos/cosmos-sdk/version.Name=dendra -X github.com/cosmos/cosmos-sdk/version.AppName=dendrad -X github.com/cosmos/cosmos-sdk/version.Version=${VERSION} -X github.com/cosmos/cosmos-sdk/version.Commit=${COMMIT}" -o /out/bin/dendrad ./cmd/dendrad
+# dendra-miner carries the VRF in process: dendra-vrf is no longer an image binary.
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/bin/dendra-miner ./cmd/dendra-miner
+
+# The data directories belong to the image's user (65532, distroless's nonroot), so that a named volume Docker
+# creates over one of them starts owned by that user: the keys (internal/identity/open.go::DefaultKeyDir), the
+# state document (internal/status/status.go::DefaultPath), the hardware detail (internal/hwsend/hwsend.go::DetailDirDefault)
+# and the settings file (internal/config/config.go::DefaultPath). The keys directory is the owner's alone. The two
+# models directories are where the engine-volumes service of the mainnet kit mounts the engines' model volumes first,
+# so that they start owned by 65532, the user the engines run as (volumes_cli.go::volumesCLI, G76).
+RUN mkdir -p /out/data/keys /out/data/state /out/data/hw /out/data/config /out/data/models/engine /out/data/models/judge && chmod 0700 /out/data/keys && chown -R 65532:65532 /out/data
+
+# The signatures of the network files (G102), <name>.conf.sig, made by the release key (internal/config/config.go::LoadNetwork
+# refuses a network file without one). A COPY of a pattern that matches nothing fails the build, and a file is signed
+# only once its network is declared: they are gathered here, where a shell can find none, and copied as a directory.
+COPY deploy/networks/ /networks-src/
+RUN mkdir -p /out/networks && for f in /networks-src/*.conf.sig; do if [ -f "$f" ]; then install -m 0444 "$f" /out/networks/; fi; done
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/bin/dendrad /usr/local/bin/dendrad
+COPY --from=build /out/bin/dendra-miner /usr/local/bin/dendra-miner
+COPY --from=build --chown=65532:65532 /out/data /data
+# The gates this image was built for, read by internal/kit/kit.go::VersionFile and by dendra-updater; copying them
+# also makes the image change whenever a gate moves.
+COPY docker/KIT_VERSION docker/CONSENSUS_EPOCH /app/built-for/
+# The network declarations, one file per network, where `dendra-miner run` reads them (internal/config/config.go::NetworkDir,
+# /app/networks): root-owned and read-only for the image's user 65532, like the rest of /app, the tree the kit updater
+# verifies. Each is read only with its signature beside it, verified with the signers file beside the directory
+# (internal/config/config.go::SignersFile, /app/RELEASE_SIGNERS, docker/RELEASE_SIGNERS), outside /app/networks so
+# that a directory mounted over it cannot bring its own key.
+COPY --chown=0:0 --chmod=0444 deploy/networks/*.conf /app/networks/
+COPY --from=build --chown=0:0 /out/networks/ /app/networks/
+COPY --chown=0:0 --chmod=0444 docker/RELEASE_SIGNERS /app/RELEASE_SIGNERS
+# dendrad writes its client configuration under HOME at every call, and the compose mounts the root read-only:
+# HOME is /tmp, a tmpfs there. The keyring is the one run reads (run_verb.go::runCLI, <keydir>/cosmos), named here too
+# so that every verb a host reader execs in the container (keys list, status) reads the same keys.
+ENV HOME=/tmp DENDRA_KEYRING_DIR=/data/keys/cosmos
+USER nonroot
+# The healthcheck is the state document's own verdict (`status --health`: 0 healthy, 1 not), a display only: Docker
+# restarts nothing on it. The start period covers a first start, when the registration runs before the loop does.
+HEALTHCHECK --interval=60s --timeout=20s --start-period=15m --retries=3 CMD ["/usr/local/bin/dendra-miner", "status", "--health"]
+ENTRYPOINT ["/usr/local/bin/dendra-miner"]
+CMD ["run"]

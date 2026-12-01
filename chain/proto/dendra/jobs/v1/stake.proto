@@ -1,0 +1,56 @@
+syntax = "proto3";
+package dendra.jobs.v1;
+
+import "dendra/jobs/v1/tx.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/jobs/types";
+
+// UnbondingEntry is stake a miner withdrew, held by the module until `completion_time` and then sent
+// to `recipient`. Until then it is slashable for a fault whose height is at or below
+// `creation_height` (keeper/slash_miner.go::slashMiner).
+message UnbondingEntry {
+  uint64 seq = 1;
+  string miner_id = 2;
+  uint64 amount = 3;
+  int64 creation_height = 4;
+  int64 completion_time = 5; // unix seconds, block time
+  string recipient = 6;
+  // held marks the part of a job pay the open phase holds back (keeper/held_pay.go): `recipient` is the
+  // miner's payee, no ordinary slash reaches the entry, a cheating sanction takes it whole, and at
+  // `completion_time` it goes to the stake while open_phase.held_pay_to_stake is set.
+  bool held = 7;
+}
+
+// StakeLow is the smallest own stake a miner held since `since_height`, the start of the presence
+// window still open (keeper/presence_source.go).
+message StakeLow {
+  int64 since_height = 1;
+  uint64 low = 2;
+}
+
+// PresenceCount is the availability challenges a miner passed in one presence window (R169): `window` is
+// the height the window opened at, the emission epoch it counts for, and a count of an earlier window
+// counts for nothing.
+message PresenceCount {
+  uint64 window = 1;
+  uint64 passed = 2;
+}
+
+// AddressCard is the card attestation of one address.
+message AddressCard {
+  CardClass class = 1;
+  int64 expires_at = 2; // unix seconds, block time
+  uint64 attestation_epoch = 3;
+}
+
+// AddressCardEntry is one attestation in the genesis.
+message AddressCardEntry {
+  string address = 1;
+  AddressCard card = 2;
+}
+
+// RegistrationWindow counts the identities registered in the window that started at `start_time`.
+message RegistrationWindow {
+  int64 start_time = 1; // unix seconds, block time
+  uint64 count = 2;
+}

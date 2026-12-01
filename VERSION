@@ -1,0 +1,8 @@
+# Dendra: what this tree is. Generated at publication; do not edit by hand.
+# kit_version     : the operator surface. A mismatch is a warning, never a refusal.
+# consensus_epoch : the state machine. A mismatch is a fork; join.sh refuses.
+# source_commit   : last commit that touched published content, not the internal HEAD.
+kit_version=4
+consensus_epoch=16
+source_commit=24884af21b48a0bf7349853dd17f1e7bd0b367c5
+published_at=2026-12-01T10:27:12Z
