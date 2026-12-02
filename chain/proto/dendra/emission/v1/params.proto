@@ -1,0 +1,129 @@
+syntax = "proto3";
+package dendra.emission.v1;
+
+import "amino/amino.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/emission/types";
+
+// Params defines the parameters for the module.
+message Params {
+  option (amino.name) = "dendra/x/emission/Params";
+  option (gogoproto.equal) = true;
+
+  // Share of the remaining Reserve released once per epoch (decaying curve); 2200 = 22%.
+  // The rate is per epoch, never per year: an epoch lasts epoch_blocks blocks, and the wall-clock
+  // length of a block is not fixed by the consensus. Any per-year figure is a projection over an
+  // assumed block interval, not a property of this parameter.
+  uint64 reserve_release_bps = 1;
+  uint64 work_split_bps = 2;      // 5000 = 50% of the release
+  uint64 avail_split_bps = 3;     // 2000 = 20%; security takes the remainder (about 30%)
+  uint64 work_gate_bps = 4;       // 15000 = 1.5x non-recoverable demand
+  uint64 epoch_blocks = 5;        // blocks between two releases (0 selects the default)
+
+  // Which model runs at each epoch. Fields 1 to 4 apply only to the reserve split model, presence
+  // only to the presence model; epoch_blocks applies to both.
+  EmissionModel model = 6;
+  // Nullable on purpose: an absent message writes no byte, so params of the reserve split model
+  // encode exactly as they did at consensus epoch 15. The presence model requires it.
+  PresenceParams presence = 7;
+
+  // The project's accounts: the pockets of the genesis and the operator accounts of the project's
+  // validators. They earn no presence, they alone vote when governance counts the project only, and
+  // the validator gate lets them bond while it keeps the others out.
+  repeated string project_addresses = 8;
+
+  // Nullable for the reason given at presence: absent, each reads as every switch off.
+  GovernanceParams governance = 9;
+  ValidatorGateParams validator_gate = 10;
+}
+
+// GovernanceParams governs how x/gov counts votes.
+message GovernanceParams {
+  option (gogoproto.equal) = true;
+
+  // When set, only votes cast by project_addresses count, each with the tokens of its own delegations
+  // to bonded validators, and no validator votes for its delegators. Unset, x/gov counts as the SDK
+  // does.
+  bool project_only_tally = 1;
+}
+
+// ValidatorGateParams governs who may bond, checked by staking hooks on every increase of a
+// delegation and on every validator created. A decrease (an unbonding) is never refused, and neither
+// is a slash: either may move the shares this gate bounds without a transaction. A redelegation is a
+// decrease on one side and an increase on the other, and the increase is checked; so is the
+// cancellation of an unbonding, which bonds again.
+message ValidatorGateParams {
+  option (gogoproto.equal) = true;
+
+  bool enabled = 1;
+  // A delegation by an account outside the project to a validator other than its own.
+  bool public_delegation_open = 2;
+  // A validator whose operator is outside the project, and its own delegation.
+  bool external_validators_open = 3;
+  // External validators together hold strictly less than this share of the stake, in basis points
+  // (3333 keeps them under a third).
+  uint64 external_max_bps = 4;
+}
+
+// EmissionModel selects the epoch computation. The zero value is the model of consensus epoch 15,
+// so a state written before this field existed keeps computing exactly as it did.
+enum EmissionModel {
+  // Releases reserve_release_bps of the Reserve per epoch and splits it into work, availability and
+  // security (keeper/emission.go::EpochRelease).
+  EMISSION_MODEL_RESERVE_SPLIT = 0;
+  // Pays presence per role from the Reserve under a single outflow cap (keeper/presence.go).
+  EMISSION_MODEL_PRESENCE = 1;
+}
+
+// PresenceParams governs the presence model. Every rate is counted per epoch or per year of epochs,
+// never per unit of wall-clock time: a year is period_epochs x periods_per_year epochs, and how long
+// an epoch lasts depends on epoch_blocks and on a block interval the consensus does not fix. Each
+// mechanism has its own switch; a switch that is absent reads false, and the mechanism is off.
+message PresenceParams {
+  option (gogoproto.equal) = true;
+
+  // GPU presence: gpu_rate_per_epoch udndr per epoch for gpu_stake_cap udndr of own stake, scaled
+  // linearly below the cap, at a decay factor of one.
+  bool gpu_enabled = 1;
+  uint64 gpu_rate_per_epoch = 2;
+  uint64 gpu_stake_cap = 3;
+
+  // Validator and delegator presence: a straight line on bonded stake, with no cap per account.
+  bool delegator_enabled = 4;
+  uint64 delegator_rate_bps_per_year = 5;
+
+  // Decay of every presence rate, once per period of period_epochs epochs.
+  bool decay_enabled = 6;
+  uint64 period_epochs = 7;
+  uint64 periods_per_year = 8;
+  uint64 decay_bps = 9;
+  // Lowest decay factor, in millionths of the launch rates; 0 sets no floor.
+  uint64 floor_ppm = 10;
+
+  // Brake: when the outflow of the trailing year exceeds brake_threshold_bps of the Reserve, the decay
+  // that closes the period is brake_decay_bps instead of decay_bps.
+  bool brake_enabled = 11;
+  uint64 brake_threshold_bps = 12;
+  uint64 brake_decay_bps = 13;
+
+  // The single outflow cap: an epoch pays at most outflow_cap_bps_per_year of the Reserve divided by
+  // the epochs of a year, and shares it pro rata when more is owed. It has no switch: 0 pays nothing.
+  uint64 outflow_cap_bps_per_year = 14;
+
+  // Field 15 held the project's accounts before they moved to Params.project_addresses.
+  reserved 15;
+  // The project pockets earn no presence (Params.project_addresses). Their staking rewards are
+  // withdrawn to the emission module account, and the sweep moves any balance the counters do not
+  // claim into the Reserve.
+  bool sweep_enabled = 16;
+
+  // Judges (consensus epoch 16). The judges' fees that x/jobs sends here at each job's finality wait
+  // in JudgeFees and are paid per seat at each presence epoch (keeper/judge_pay.go); the switch is
+  // x/jobs `judge_pay_mode`. judge_complement_bps adds, from the Reserve, that share of the fees paid,
+  // times the decay factor, under the single outflow cap: 20000 is the launch value (twice the fees).
+  uint64 judge_complement_bps = 17;
+  // The most the judges are paid in one epoch, fees and complement together, in udndr. It has no
+  // switch: 0 pays nothing.
+  uint64 judge_pay_cap_per_epoch = 18;
+}

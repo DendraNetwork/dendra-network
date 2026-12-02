@@ -1,0 +1,933 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// The chat-completions API and its errors. Routes, status codes, bodies and the order of the
+// checks follow the prototype's handler: a failed job is an error status, decided before the
+// streaming branch sends its headers, because a failure returned as a successful completion
+// would make no client raise or retry.
+
+type chatMessage struct {
+	role       *string
+	rawContent json.RawMessage
+	isObject   bool
+}
+
+// contentText flattens one message's content: a string as it is, a list of segments joined
+// with spaces (a segment without text contributes nothing), anything else as empty.
+func (m *chatMessage) contentText() string {
+	if len(m.rawContent) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(m.rawContent, &s) == nil {
+		return s
+	}
+	var segs []json.RawMessage
+	if json.Unmarshal(m.rawContent, &segs) == nil {
+		var parts []string
+		for _, raw := range segs {
+			var seg map[string]any
+			if json.Unmarshal(raw, &seg) != nil || seg == nil {
+				continue
+			}
+			t := ""
+			if value, present := seg["text"]; present {
+				var valid bool
+				t, valid = value.(string)
+				if !valid {
+					panic(http.ErrAbortHandler)
+				}
+			}
+			parts = append(parts, t)
+		}
+		return strings.Join(parts, " ")
+	}
+	var value any
+	json.Unmarshal(m.rawContent, &value)
+	if pythonTruthy(value) {
+		panic(http.ErrAbortHandler)
+	}
+	return ""
+}
+
+// capLen is the length the prompt cap counts for this message: the text itself, or the raw
+// bytes of a structured content.
+func (m *chatMessage) capLen() int {
+	if !m.isObject {
+		return 0
+	}
+	if len(m.rawContent) == 0 {
+		return 0
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(m.rawContent))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
+		return 0
+	}
+	if text, ok := value.(string); ok {
+		return runeLen(text)
+	}
+	return pythonReprLen(value)
+}
+
+// The Python prompt guard counts str(content), including structured segment notation.
+func pythonReprLen(value any) int {
+	switch item := value.(type) {
+	case nil:
+		return 4
+	case bool:
+		if item {
+			return 4
+		}
+		return 5
+	case string:
+		quote := '\''
+		if strings.Contains(item, "'") && !strings.Contains(item, `"`) {
+			quote = '"'
+		}
+		n := 2
+		for _, r := range item {
+			switch {
+			case r == quote || r == '\\' || r == '\n' || r == '\r' || r == '\t':
+				n += 2
+			case r == ' ' || unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
+				n++
+			case r <= 255:
+				n += 4
+			case r <= 65535:
+				n += 6
+			default:
+				n += 10
+			}
+		}
+		return n
+	case json.Number:
+		text := string(item)
+		if text == "-0" {
+			return 1
+		}
+		if strings.ContainsAny(text, ".eE") {
+			if number, err := strconv.ParseFloat(text, 64); err == nil {
+				text = strconv.FormatFloat(number, 'g', -1, 64)
+				if !strings.ContainsAny(text, ".eE") {
+					text += ".0"
+				}
+			}
+		}
+		return len(text)
+	case []any:
+		n := 2
+		for index, part := range item {
+			if index > 0 {
+				n += 2
+			}
+			n += pythonReprLen(part)
+		}
+		return n
+	case map[string]any:
+		n := 2
+		for key, part := range item {
+			n += pythonReprLen(key) + 2 + pythonReprLen(part) + 2
+		}
+		if len(item) > 0 {
+			n -= 2
+		}
+		return n
+	}
+	return 0
+}
+
+func (g *gateway) authorized(r *http.Request) bool {
+	if g.cfg.apiKey == "" {
+		return true // no key: local development mode
+	}
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")),
+		[]byte("Bearer "+g.cfg.apiKey)) == 1
+}
+
+// bodyReadTimeout bounds the reading of a request body, once its headers are in.
+var bodyReadTimeout = 15 * time.Second // a variable for the benches alone
+
+// guardBody puts a request that carries a body under bodyReadTimeout from its first byte, and has
+// any answer sent before that body is read whole close the connection: net/http would otherwise
+// discard the unread body before it writes the header, with no deadline (net/http server.go,
+// response.WriteHeader: the discard is skipped only when Connection: close is set), and a client
+// that never ends its body would get no answer and hold the connection (security review R6).
+// bodyRead lifts both once the body is in.
+func guardBody(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength == 0 {
+		return
+	}
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+}
+
+// bodyDone runs when the handler returns: a body not read whole is not read further. net/http
+// reads up to 256 KiB of what is left after the handler (net/http transfer.go, body.Close), and
+// would wait for it until the deadline.
+func bodyDone(w http.ResponseWriter) {
+	if w.Header().Get("Connection") == "close" {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	}
+}
+
+// bodyRead is called once a body is read whole: the connection may stay open, and the answer that
+// follows, which may stream for long, is under no read deadline.
+func bodyRead(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	w.Header().Del("Connection")
+}
+
+// clientIP is the socket address, unless the proxy is trusted: behind one trusted hop the
+// only X-Forwarded-For entry the client cannot forge is the last one, the one the proxy
+// appended. The first entry is whatever the client sent, and trusting it would let anyone
+// bypass the per-device quotas.
+func (g *gateway) clientIP(r *http.Request) string {
+	// With DENDRA_TRUSTED_PROXY the header is read only from that peer: any other peer that
+	// reaches the port is counted at its own socket address.
+	trusted := g.cfg.trustProxy
+	if trusted && g.cfg.trustedProxy != nil {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		peer := net.ParseIP(host)
+		trusted = err == nil && peer != nil && g.cfg.trustedProxy.Contains(peer)
+	}
+	if trusted {
+		// Every line of the header, in order: a proxy that adds its own line after the client's
+		// appends the last entry too (security review S2a).
+		xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		if strings.TrimSpace(xff) != "" {
+			parts := strings.Split(xff, ",")
+			last := strings.TrimSpace(parts[len(parts)-1])
+			if last != "" {
+				return last
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// acct keys the per-device quota: the hash of the key plus the IP, so that one greedy client
+// cannot exhaust the whole per-device allowance for everyone sharing the key.
+func (g *gateway) acct(r *http.Request) string {
+	ip := g.clientIP(r)
+	if g.cfg.apiKey != "" {
+		sum := sha256.Sum256([]byte(g.cfg.apiKey))
+		return "acct:" + hex.EncodeToString(sum[:])[:12] + "|" + ip
+	}
+	return ip
+}
+
+// isJSONBody is true when the media type of a Content-Type value is application/json;
+// parameters such as charset are accepted. A missing header is a refusal: a browser sends
+// text/plain, form or multipart bodies from any page without a preflight, and only
+// application/json forces one.
+func isJSONBody(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+	media := strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
+	return strings.EqualFold(media, "application/json")
+}
+
+func (g *gateway) writeJSON(w http.ResponseWriter, code int, obj any) {
+	b, err := json.Marshal(obj)
+	if err != nil {
+		b = []byte(`{"error": "internal"}`)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if g.cfg.corsOrigin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", g.cfg.corsOrigin)
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+	w.WriteHeader(code)
+	_, _ = w.Write(b)
+}
+
+func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	guardBody(w, r)
+	defer bodyDone(w)
+	if (r.Method == "GET" || r.Method == "POST") && g.handleFree(w, r, p) {
+		return
+	}
+	switch r.Method {
+	case "OPTIONS":
+		if g.cfg.corsOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", g.cfg.corsOrigin)
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Dendra-Trial")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		}
+		w.WriteHeader(204)
+	case "GET":
+		g.handleGet(w, r, p)
+	case "POST":
+		g.handlePost(w, r, p)
+	default:
+		unsupportedMethod(w, r)
+	}
+}
+
+func (g *gateway) handleGet(w http.ResponseWriter, r *http.Request, p string) {
+	if p == "/" || p == "/health" || p == "/v1" { // public health, no secret in it
+		g.writeJSON(w, 200, map[string]any{"status": "ok", "service": "dendra-gateway", "relay": g.cfg.relay})
+		return
+	}
+	// The models are public with the free budget: the page reads them before it holds a token,
+	// and they carry nothing the chain does not publish.
+	isModels := p == "/v1/models" || p == "/models"
+	if !g.authorized(r) && !(isModels && g.cfg.freeBudget) {
+		g.writeJSON(w, 401, map[string]any{"error": "unauthorized"})
+		return
+	}
+	if isModels {
+		// Registry not enforced: the gateway's own alias. Enforced: the work models in force, the
+		// only ids the chain takes; a list that cannot be read is a 503, never an invented one.
+		ids := []string{modelID}
+		listed := false // the ids are the registry's: its fields can be read with them
+		if lister, ok := g.jobs.(modelLister); ok {
+			read, enforced, err := lister.advertisedModels()
+			if err != nil {
+				g.writeJSON(w, 503, map[string]any{"error": map[string]any{
+					"message": "[Dendra] the models of this chain could not be read (please retry).",
+					"type":    "upstream_unavailable",
+					"code":    "models_unavailable",
+					"param":   nil,
+				}})
+				return
+			}
+			if enforced {
+				ids = read
+				listed = true
+			}
+		}
+		entries := make([]modelEntry, 0, len(ids))
+		infos := map[string]modelInfo{}
+		if listed {
+			infos = g.modelInfos(ids)
+		}
+		for _, id := range ids {
+			entry := modelEntry{
+				ID: id, Object: "model", Created: 0, OwnedBy: "dendra",
+				MaxPromptChars: g.cfg.maxPromptChars, MaxMessages: g.cfg.maxMessages,
+				MaxOutputTokens: g.outputLimit(),
+			}
+			if info, ok := infos[id]; ok {
+				g.priceEntry(&entry, info)
+			}
+			entries = append(entries, entry)
+		}
+		g.writeJSON(w, 200, modelsResponse{Object: "list", Data: entries})
+		return
+	}
+	g.writeJSON(w, 404, map[string]any{"error": "not found"})
+}
+
+type modelEntry struct {
+	ContextTokens   any    `json:"context_tokens"`
+	MaxPromptChars  int    `json:"max_prompt_chars"`
+	MaxMessages     int    `json:"max_messages"`
+	MaxOutputTokens int64  `json:"max_output_tokens"`
+	ID              string `json:"id"`
+	Object          string `json:"object"`
+	Created         int64  `json:"created"`
+	OwnedBy         string `json:"owned_by"`
+
+	// What the registry says of the model (pricing.go::modelInfo), when the chain enforces it.
+	Kind                 string `json:"kind,omitempty"`
+	ParamCount           int64  `json:"param_count,omitempty"`
+	License              string `json:"license,omitempty"`
+	MinJobFeeUdndr       *int64 `json:"min_job_fee_udndr,omitempty"`
+	PriceInPerMtokUdndr  *int64 `json:"price_in_per_mtok_udndr,omitempty"`
+	PriceOutPerMtokUdndr *int64 `json:"price_out_per_mtok_udndr,omitempty"`
+	// With the free budget: whether a free question may run on it, and the escrow of a full one.
+	Free                 *bool  `json:"free,omitempty"`
+	FreeQuestionMaxUdndr *int64 `json:"free_question_max_udndr,omitempty"`
+}
+
+// modelInfos is what the registry says of the listed models, read with the list (same cache);
+// empty when the engine cannot say.
+func (g *gateway) modelInfos(ids []string) map[string]modelInfo {
+	out := map[string]modelInfo{}
+	engine, ok := g.jobs.(pricedRunner)
+	if !ok {
+		return out
+	}
+	infos, err := engine.workModelInfo()
+	if err != nil {
+		return out
+	}
+	for _, info := range infos {
+		out[info.id] = info
+	}
+	return out
+}
+
+// priceEntry adds the registry's fields to one entry, and, with the free budget, whether a full
+// free question on it fits the cap of one question.
+func (g *gateway) priceEntry(e *modelEntry, info modelInfo) {
+	e.Kind, e.ParamCount, e.License = info.kind, info.paramCount, info.license
+	if info.priced {
+		minFee, in, out := info.minFee, info.priceIn, info.priceOut
+		e.MinJobFeeUdndr, e.PriceInPerMtokUdndr, e.PriceOutPerMtokUdndr = &minFee, &in, &out
+	}
+	if !g.cfg.freeBudget {
+		return
+	}
+	free := false
+	full := int64(g.cfg.maxPromptChars) / 4
+	if fee, ok := questionFee(max64(1, full), g.cfg.outAllow, info); ok {
+		e.FreeQuestionMaxUdndr = &fee
+		free = fee <= g.cfg.freeMaxFee
+	}
+	e.Free = &free
+}
+
+type modelsResponse struct {
+	Object string       `json:"object"`
+	Data   []modelEntry `json:"data"`
+}
+
+type completionResp struct {
+	ID      string             `json:"id"`
+	Object  string             `json:"object"`
+	Created int64              `json:"created"`
+	Model   string             `json:"model"`
+	Choices []completionChoice `json:"choices"`
+	Usage   usage              `json:"usage"`
+	// The non-secret verifiability block, added only when the job completed and the
+	// exposition is on: a strict client ignores a field it does not know.
+	Dendra *dendraMeta `json:"dendra,omitempty"`
+}
+
+func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
+	if p != "/v1/chat/completions" && p != "/chat/completions" {
+		g.writeJSON(w, 404, map[string]any{"error": "not found"})
+		return
+	}
+	// With the free budget every question carries a trial token, as the bearer (a client of the
+	// API, G94) or beside the operator's key (X-Dendra-Trial, the page behind the proxy).
+	var trialID string
+	if g.cfg.freeBudget {
+		id, ok := g.trial.check(trialToken(r))
+		if !ok {
+			g.freeError(w, 401, "trial_token_required",
+				"[Free tier] a valid trial token is required: ask one at /v1/free/challenge, then /v1/free/token.")
+			return
+		}
+		trialID = id
+	} else if !g.authorized(r) { // Bearer
+		g.writeJSON(w, 401, map[string]any{"error": "unauthorized"})
+		return
+	}
+	// Checked before the body is read: the media type is the one thing that forces a browser
+	// preflight, so this is the second bound after the proxy's own origin check.
+	if !isJSONBody(r.Header.Get("Content-Type")) {
+		g.writeJSON(w, 415, map[string]any{"error": "unsupported media type: send Content-Type: application/json"})
+		return
+	}
+	// The body cap, bounded on both sides: Content-Length comes from the client, and an upper
+	// bound alone would let a negative value through.
+	n := 0
+	if cl := r.Header.Get("Content-Length"); cl != "" {
+		if v, err := strconv.Atoi(cl); err == nil {
+			n = v
+		}
+	}
+	if n < 0 || int64(n) > g.cfg.maxBody {
+		g.writeJSON(w, 413, map[string]any{"error": "payload too large"})
+		return
+	}
+	// The body grows with what arrives, never allocated from Content-Length, and has its own
+	// deadline: a client that sends all but its last byte holds neither the memory nor the
+	// request (security review S3). The long answer that follows is not under it.
+	var body []byte
+	if n > 0 {
+		// The slots are held per address bucket, per /48 and per token: a token is not tied to an
+		// address, so one token from many buckets held every slot (security review R1).
+		var slotKeys []string
+		var slotCaps []int
+		if trialID != "" {
+			bucket, net48 := addressBucket(g.clientIP(r))
+			slotKeys, slotCaps = []string{"b:" + bucket, "t:" + trialID}, []int{g.cfg.freeMaxInflightIP, g.cfg.freeMaxInflightIP}
+			if net48 != "" {
+				slotKeys, slotCaps = append(slotKeys, "n:"+net48), append(slotCaps, 2*g.cfg.freeMaxInflightIP)
+			}
+			if !g.bodies.take(slotKeys, slotCaps, 4*g.cfg.freeMaxInflight) {
+				g.freeError(w, 503, "free_busy", "[Free tier] too many questions are being sent from here now (please retry).")
+				return
+			}
+		}
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+		got, err := io.ReadAll(io.LimitReader(r.Body, int64(n)))
+		if trialID != "" {
+			g.bodies.give(slotKeys) // held for the read alone
+		}
+		if err != nil {
+			// Cut by the deadline or by the client: the deadline and Connection: close stay
+			// (guardBody), so the 400 is sent and the connection closed.
+			g.writeJSON(w, 400, map[string]any{"error": "invalid json"})
+			return
+		}
+		bodyRead(w)
+		body = got
+	}
+	if len(body) == 0 {
+		body = []byte("{}")
+	}
+	var req map[string]json.RawMessage
+	if !json.Valid(body) {
+		g.writeJSON(w, 400, map[string]any{"error": "invalid json"})
+		return
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req == nil {
+		g.writeJSON(w, 400, map[string]any{"error": "request must be a JSON object"})
+		return
+	}
+	refused := []string{}
+	for _, key := range []string{"response_format", "tool_choice", "tools"} {
+		if _, ok := req[key]; ok {
+			refused = append(refused, key)
+		}
+	}
+	if len(refused) > 0 {
+		g.writeJSON(w, 400, map[string]any{"error": "unsupported parameters: " + strings.Join(refused, ", ")})
+		return
+	}
+	limit := g.outputLimit()
+	clamped := false
+	if raw, present := req["max_tokens"]; present {
+		// Keep JSON integer syntax distinct from bool, decimal and exponent forms.
+		var number json.Number
+		if json.Unmarshal(raw, &number) != nil || !reDigits.MatchString(string(raw)) || string(raw) == "0" {
+			g.writeJSON(w, 400, map[string]any{"error": "max_tokens must be a positive integer"})
+			return
+		}
+		requested, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil || requested > limit {
+			clamped = true
+		} else {
+			limit = requested
+		}
+	}
+	msgs, msgsOK := parseMessages(req["messages"])
+	if !msgsOK || len(msgs) > g.cfg.maxMessages {
+		g.writeJSON(w, 400, map[string]any{"error": "too many messages"})
+		return
+	}
+	total := 0
+	for _, m := range msgs {
+		total += m.capLen()
+	}
+	if total > g.cfg.maxPromptChars { // a giant prompt means an inflated escrow
+		g.writeJSON(w, 413, map[string]any{"error": "prompt too long"})
+		return
+	}
+	for _, m := range msgs {
+		if !m.isObject {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	if g.filter != nil { // the illegal-content floor, before any escrow, on the cleartext
+		flat := messagesToPrompt(msgs)
+		v := g.filter.screen(flat)
+		if v.blocked {
+			g.filter.logRefusal(g.acct(r), v, flat) // the hash of the text, never the text
+			g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content"})
+			return
+		}
+	}
+	var streamValue any
+	json.Unmarshal(req["stream"], &streamValue)
+	stream := pythonTruthy(streamValue)
+	// The model the caller asked for: a registry-enforcing chain judges it, any other chain ignores it.
+	// A value that is not a string names no model.
+	var model string
+	if raw, present := req["model"]; present && json.Unmarshal(raw, &model) != nil {
+		model = ""
+	}
+	var answer string
+	var out outcome
+	if g.cfg.freeBudget {
+		bucket, _ := addressBucket(g.clientIP(r))
+		answer, out = g.runFree(msgs, model, bucket, trialID, limit)
+	} else if _, present := req["max_tokens"]; present {
+		copyGateway := *g
+		copyConfig := *g.cfg
+		copyConfig.outAllow, copyConfig.paidOutAllow = limit, limit
+		copyGateway.cfg = &copyConfig
+		if jobs, ok := g.jobs.(*networkJobs); ok {
+			copyJobs := *jobs
+			copyJobs.cfg = &copyConfig
+			copyGateway.jobs = &copyJobs
+		}
+		answer, out = copyGateway.runDendra(msgs, model, g.clientIP(r), g.acct(r))
+	} else {
+		answer, out = g.run(msgs, model, g.clientIP(r), g.acct(r))
+	}
+	if g.filter != nil && out.fail == nil { // the output screen: an illegal answer despite a benign prompt
+		ov := g.filter.screenOutput(answer)
+		if ov.blocked {
+			g.filter.logRefusal(g.acct(r), ov, answer)
+			g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content", "dendra": g.outputRefusalMeta(out.res)})
+			return
+		}
+	}
+	// The failure status is decided here, the last point where a status can be chosen: the
+	// streaming branch below sends its 200 with its headers. The check covers both branches.
+	if out.fail != nil {
+		typ := "upstream_unavailable"
+		switch out.fail.http {
+		case 429:
+			typ = "insufficient_quota"
+		case 400:
+			typ = "invalid_request_error"
+		}
+		g.writeJSON(w, out.fail.http, map[string]any{"error": map[string]any{
+			"message": answer,
+			"type":    typ,
+			"code":    out.fail.code,
+			"param":   nil,
+		}})
+		return
+	}
+
+	cid := "chatcmpl-" + randHex(12)
+	created := time.Now().Unix()
+	var inTok, outTok int64
+	if out.res != nil {
+		inTok, outTok = out.res.InTok, out.res.OutTok
+	}
+	dmeta := g.contractMeta(req, out.res, stream, limit, clamped)
+	finish := "stop"
+	if out.res != nil && out.res.Truncated {
+		finish = "length"
+	}
+	if !stream {
+		resp := completionResp{
+			ID: cid, Object: "chat.completion", Created: created, Model: g.servedModel(model),
+			Choices: []completionChoice{{
+				Index: 0, FinishReason: finish,
+				Message: choiceMessage{Role: "assistant", Content: answer},
+			}},
+			Usage: usage{PromptTokens: inTok, CompletionTokens: outTok, TotalTokens: inTok + outTok},
+		}
+		if dmeta != nil {
+			resp.Dendra = dmeta
+		}
+		g.writeJSON(w, 200, resp)
+		return
+	}
+	g.streamAnswer(w, cid, created, g.servedModel(model), answer, inTok, outTok, dmeta)
+}
+
+// servedModel is the model a completion names: the caller's model when the chain enforces its
+// registry (then the job was opened with --model-id and that model), the gateway's alias
+// otherwise, since a chain without a registry runs no model the caller can name.
+func (g *gateway) servedModel(model string) string {
+	engine, ok := g.jobs.(pricedRunner)
+	if !ok || model == "" || model == modelID {
+		return modelID
+	}
+	if enforced, err := engine.registryEnforced(); err == nil && enforced {
+		return model
+	}
+	return modelID
+}
+
+// parseMessages decodes the raw messages field. Absent is empty; a present null or a value
+// that is no list is a refusal (ok=false), the same 400 the prototype answers; a member that
+// is no object carries nothing at all.
+func parseMessages(raw json.RawMessage) ([]chatMessage, bool) {
+	if len(raw) == 0 {
+		return nil, true
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, false
+	}
+	var list []json.RawMessage
+	if json.Unmarshal(raw, &list) != nil {
+		return nil, false
+	}
+	out := make([]chatMessage, 0, len(list))
+	for _, item := range list {
+		var m chatMessage
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(item, &obj) == nil && obj != nil {
+			m.isObject = true
+			if r, has := obj["role"]; has {
+				var s string
+				if json.Unmarshal(r, &s) == nil {
+					m.role = &s
+				}
+			}
+			m.rawContent = obj["content"]
+		}
+		out = append(out, m)
+	}
+	return out, true
+}
+
+type choiceMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type completionChoice struct {
+	Index        int           `json:"index"`
+	FinishReason string        `json:"finish_reason"`
+	Message      choiceMessage `json:"message"`
+}
+
+type usage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	TotalTokens      int64 `json:"total_tokens"`
+}
+
+type verifyInfo struct {
+	ProofEndpoint string `json:"proof_endpoint"`
+	Query         string `json:"query"`
+}
+
+// dendraMeta is the non-secret verifiability block: job id, committee, beacon and fees are
+// already on chain, and the plaintext and the session keys never appear. audit_state is the
+// documented constant: the sampled audit lands after settlement; follow it on the Proof feed
+// with the job id.
+type dendraMeta struct {
+	ContractOnly     bool           `json:"-"`
+	Truncated        bool           `json:"truncated"`
+	IgnoredParams    []string       `json:"ignored_params"`
+	MaxTokensClamped bool           `json:"max_tokens_clamped"`
+	ServedAs         map[string]any `json:"served_as"`
+	Notice           string         `json:"notice,omitempty"`
+	JobID            string         `json:"job_id"`
+	MinerID          *string        `json:"miner_id"`
+	Committee        []string       `json:"committee"`
+	Beacon           string         `json:"beacon"`
+	Settled          *bool          `json:"settled"`
+	AuditState       string         `json:"audit_state"`
+	CostUdndr        *int64         `json:"cost_udndr"`
+	EscrowUdndr      *int64         `json:"escrow_udndr"`
+	GasUdndr         *int64         `json:"gas_udndr,omitempty"`
+	Verify           verifyInfo     `json:"verify"`
+}
+
+// dendraMeta extracts the block from a completed job, nil when the job did not complete
+// (there is no job id to verify) or when the block is switched off.
+func (g *gateway) dendraMeta(r *jobResult) *dendraMeta {
+	if !g.cfg.exposeMeta || r == nil || r.JID == "" {
+		return nil
+	}
+	comm := r.Committee
+	if comm == nil {
+		comm = []string{}
+	}
+	var minerID *string
+	if len(comm) == 1 { // k=1 optimistic: the primary; otherwise see committee
+		minerID = &comm[0]
+	}
+	// Whether the chain accepted the settlement, read from the settlement's own answer. Three
+	// states, never two: an answer that does not say is nil, neither true nor false.
+	var settled *bool
+	if r.Settle != nil && !r.Settle.Unknown {
+		s := r.Settle.Settled
+		settled = &s
+	}
+	return &dendraMeta{
+		JobID:       r.JID,
+		MinerID:     minerID,
+		Committee:   comm,
+		Beacon:      r.Beacon,
+		Settled:     settled,
+		AuditState:  "pending",
+		CostUdndr:   r.FeeActual,
+		EscrowUdndr: r.FeeEscrow,
+		GasUdndr:    r.GasUdndr,
+		Verify: verifyInfo{
+			ProofEndpoint: g.cfg.proofURL,
+			Query:         fmt.Sprintf("dendrad query jobs get-job %s", r.JID),
+		},
+	}
+}
+
+type chunkDelta struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
+type sseChoice struct {
+	Index        int        `json:"index"`
+	Delta        chunkDelta `json:"delta"`
+	FinishReason *string    `json:"finish_reason"`
+}
+
+type sseChunk struct {
+	ID      string      `json:"id"`
+	Object  string      `json:"object"`
+	Created int64       `json:"created"`
+	Model   string      `json:"model"`
+	Choices []sseChoice `json:"choices"`
+}
+
+type sseTail struct {
+	ID      string      `json:"id"`
+	Object  string      `json:"object"`
+	Created int64       `json:"created"`
+	Model   string      `json:"model"`
+	Choices []any       `json:"choices"`
+	Usage   usage       `json:"usage"`
+	Dendra  *dendraMeta `json:"dendra"`
+}
+
+// streamAnswer replays Unicode slices without altering whitespace.
+func (g *gateway) streamAnswer(w http.ResponseWriter, cid string, created int64, served, answer string, inTok, outTok int64, dmeta *dendraMeta) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	if g.cfg.corsOrigin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", g.cfg.corsOrigin)
+	}
+	w.WriteHeader(200)
+	flusher, _ := w.(http.Flusher)
+	write := func(obj any) {
+		b, err := json.Marshal(obj)
+		if err != nil {
+			return
+		}
+		_, _ = w.Write(append(append([]byte("data: "), b...), '\n', '\n'))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	send := func(delta chunkDelta, finish *string) {
+		write(sseChunk{
+			ID: cid, Object: "chat.completion.chunk", Created: created, Model: served,
+			Choices: []sseChoice{{Index: 0, Delta: delta, FinishReason: finish}},
+		})
+	}
+	stop := "stop"
+	send(chunkDelta{Role: "assistant"}, nil)
+	runes := []rune(answer)
+	for start := 0; start < len(runes); start += 64 {
+		end := start + 64
+		if end > len(runes) {
+			end = len(runes)
+		}
+		send(chunkDelta{Content: string(runes[start:end])}, nil)
+	}
+	if dmeta != nil && dmeta.Truncated {
+		stop = "length"
+	}
+	send(chunkDelta{}, &stop)
+	if dmeta != nil {
+		write(sseTail{
+			ID: cid, Object: "chat.completion.chunk", Created: created, Model: served,
+			Choices: []any{},
+			Usage:   usage{PromptTokens: inTok, CompletionTokens: outTok, TotalTokens: inTok + outTok},
+			Dendra:  dmeta,
+		})
+	}
+	_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func pythonTruthy(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return x != ""
+	case []any:
+		return len(x) != 0
+	case map[string]any:
+		return len(x) != 0
+	}
+	return true
+}
+
+func (g *gateway) outputLimit() int64 {
+	if g.cfg.freeTier {
+		return g.cfg.outAllow
+	}
+	return g.cfg.paidOutAllow
+}
+
+func (g *gateway) contractMeta(req map[string]json.RawMessage, result *jobResult, stream bool, limit int64, clamped bool) *dendraMeta {
+	meta := g.dendraMeta(result)
+	if meta == nil {
+		meta = &dendraMeta{ContractOnly: true}
+	}
+	ignored := []string{}
+	for key := range req {
+		if key != "messages" && key != "stream" && key != "max_tokens" {
+			ignored = append(ignored, key)
+		}
+	}
+	sort.Strings(ignored)
+	truncated := result != nil && result.Truncated
+	mode := "none"
+	if stream {
+		mode = "replayed"
+	}
+	meta.Truncated, meta.IgnoredParams, meta.MaxTokensClamped = truncated, ignored, clamped
+	meta.ServedAs = map[string]any{"output_ceiling": limit, "truncated": truncated, "ignored_params": ignored, "stream": mode}
+	if truncated {
+		meta.Notice = "Output length limit reported by the client; answer returned unchanged."
+	}
+	return meta
+}
+
+func (m dendraMeta) MarshalJSON() ([]byte, error) {
+	type plain dendraMeta
+	if !m.ContractOnly {
+		return json.Marshal(plain(m))
+	}
+	doc := map[string]any{"truncated": m.Truncated, "ignored_params": m.IgnoredParams,
+		"max_tokens_clamped": m.MaxTokensClamped, "served_as": m.ServedAs}
+	if m.Notice != "" {
+		doc["notice"] = m.Notice
+	}
+	return json.Marshal(doc)
+}
+
+func (g *gateway) outputRefusalMeta(result *jobResult) map[string]any {
+	var settled *bool
+	if result != nil && result.Settle != nil && !result.Settle.Unknown {
+		value := result.Settle.Settled
+		settled = &value
+	}
+	payer, quota := "gateway_account", "not_applicable"
+	if g.cfg.freeTier {
+		payer, quota = "subsidy", "charged"
+	}
+	return map[string]any{"payment": map[string]any{"settled": settled, "refund_issued": false, "payer": payer},
+		"quota": quota, "notice": "Output withheld after accounting. The gateway issues no refund. " +
+			"Settlement true confirms acceptance; false records an unpaid job at its latest read; " +
+			"null leaves payment unconfirmed. Free-tier usage stays charged."}
+}

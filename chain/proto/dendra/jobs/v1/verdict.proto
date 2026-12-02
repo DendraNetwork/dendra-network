@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package dendra.jobs.v1;
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/jobs/types";
+
+// Sealed jury verdicts (consensus epoch 16).
+//
+// A verdict written in the open is public the moment it lands, so a juror that has not judged can copy
+// the majority and be counted as present. A sealed vote is posted in two steps: a commitment during
+// the commit phase, then the vote and its salt during the reveal phase. Nobody sees a vote before
+// every commitment is closed.
+
+// JuryKind names the jury a seat belongs to. The zero value is refused by every handler: a vote that
+// does not say which jury it belongs to is not a vote.
+enum JuryKind {
+  JURY_KIND_UNSPECIFIED = 0;
+  // The audit jury of an optimistic job, anchored under `<jobId>`.
+  JURY_KIND_AUDIT = 1;
+  // The re-adjudication jury of a disputed job, anchored under `<jobId>__redo`.
+  JURY_KIND_REDO = 2;
+}
+
+// VerdictVote is the content of a revealed vote. The zero value is refused.
+enum VerdictVote {
+  VERDICT_VOTE_UNSPECIFIED = 0;
+  // The answer is wrong: counted as an "invalid" verdict.
+  VERDICT_VOTE_INVALID = 1;
+  // The answer is right: counted as a "valid" verdict.
+  VERDICT_VOTE_VALID = 2;
+  // The judge could not judge for a reason that is not the answer (memory, an ambiguous question,
+  // several right answers). The seat answered and is not billed; it does not vote.
+  VERDICT_VOTE_ABSTAIN = 3;
+  // The answer itself prevents judging (off topic, a coherent divergence). The seat answered and
+  // is not billed; it does not vote, and it blocks the unwind payment of the primary.
+  VERDICT_VOTE_ABSTAIN_ANSWER = 4;
+}
+
+// VerdictSeal is the commitment of one seat: hex(sha256) of the vote and a 32-byte salt
+// (types/verdict_seal.go::SealOf). `round` is the round in which the seat was drawn.
+message VerdictSeal {
+  string jury_key = 1;
+  string miner_id = 2;
+  uint64 round = 3;
+  string seal = 4;
+  // chain_id is the chain id the seal was made under, which the reveal opens it with: the same jury
+  // survives an export and an import under a new chain id. Never empty.
+  string chain_id = 5;
+}
+
+// VerdictReveal is the vote a seat revealed, checked against its seal.
+message VerdictReveal {
+  string jury_key = 1;
+  string miner_id = 2;
+  uint64 round = 3;
+  VerdictVote vote = 4;
+}
+
+// VerdictRound is the phase clock of one sealed jury. Commitments are accepted up to and including
+// `commit_end`, reveals after it and up to and including `reveal_end`. Absolute heights live in the
+// store only; genesis carries the blocks remaining (VerdictRoundEntry).
+message VerdictRound {
+  string jury_key = 1;
+  uint64 round = 2;
+  int64 commit_end = 3;
+  int64 reveal_end = 4;
+  // The rules of the jury, copied from the params at its anchor so that a vote of governance never
+  // changes an audit under way: the number of rounds it may run and the length of each phase.
+  uint64 max_rounds = 5;
+  uint64 commit_blocks = 6;
+  uint64 reveal_blocks = 7;
+  // Seats removed by a replacement round, never drawn again on this jury.
+  repeated string retired = 8;
+}
+
+// JudgeWeight is one judge's weight in a posted list, 0 to 10000.
+message JudgeWeight {
+  string miner_id = 1;
+  uint64 weight_bps = 2;
+}
+
+// JudgeWeightEntry is one weight of one period, as genesis carries it.
+message JudgeWeightEntry {
+  uint64 period = 1;
+  string miner_id = 2;
+  uint64 weight_bps = 3;
+}
+
+// TrapRootEntry is the root of the traps of one period: hex(sha256), 64 lowercase characters.
+message TrapRootEntry {
+  uint64 period = 1;
+  string root = 2;
+}
+
+// VerdictRoundEntry is a VerdictRound as genesis carries it: the time left in each phase, re-anchored
+// on the import height, for the reason PendingEntry gives.
+message VerdictRoundEntry {
+  string jury_key = 1;
+  uint64 round = 2;
+  int64 commit_blocks_remaining = 3;
+  int64 reveal_blocks_remaining = 4;
+  uint64 max_rounds = 5;
+  uint64 commit_blocks = 6;
+  uint64 reveal_blocks = 7;
+  repeated string retired = 8;
+}

@@ -1,0 +1,779 @@
+package main
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math/big"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// Waiting for the answer, settling, and the pricing of a job. Two entry points, the two the
+// gateway's pricing modes name: a flat rate (quick) and pricing by real work in two phases,
+// a maximal escrow then the tokens actually produced (quickMetered).
+//
+// Content travels only encrypted: the prompt is sealed to the committee's on-chain keys and
+// deposited at the relay, the answers are opened with the session keys of the job. The chain
+// only ever sees metadata and a hash.
+
+const (
+	commitWait      = 180 // seconds of commit wait before the last settlement attempt
+	settleThreshBps = 7000
+	openJobTimeout  = 45 // seconds the assigned-committee poll may wait for the seed reveal
+)
+
+// Unknown keeps an unread confirmation separate from a readable unpaid job.
+type settleOut struct {
+	Settled bool
+	Unknown bool
+	Reason  string
+}
+
+// jobResult is everything one completed (or refused) job carries back to the gateway. The
+// zero values are the fields the flat rate leaves out; the response builder reads it with
+// that in mind.
+type jobResult struct {
+	BeforeEscrow bool
+	Err          string // the submit refused; the message is for the operator, never the client
+	JID          string
+	Committee    []string
+	Results      map[string]*string // mid -> the opened answer, nil when none came back
+	Answer       *string            // nil when no answer came back
+	Settle       *settleOut
+	Beacon       string
+	InTok        int64
+	OutTok       int64
+	Truncated    bool
+	RepInTok     int64 // miner self-declared: telemetry, never the money
+	RepOutTok    int64
+	FeeEscrow    *int64 // the flat rate leaves both fees out; the client reads them as unknown
+	FeeActual    *int64
+	GasUdndr     *int64 // the fees of the free question's transactions, as read (runFree)
+}
+
+// jobRunner is the client engine the gateway calls, as an interface so a test can replace it
+// the way the prototype's bench replaces the two entry points.
+type jobRunner interface {
+	quick(prompt string, fee, reward int64, client, model string, timeoutS int) (*jobResult, error)
+	quickMetered(prompt string, base, perToken, outAllow int64, client, model string, timeoutS int) (*jobResult, error)
+}
+
+// modelLister is what GET /v1/models asks of the job engine, when it can answer: the work models
+// the chain accepts and whether its registry is enforced. An engine that cannot (a test stub)
+// leaves the gateway announcing its own alias.
+type modelLister interface {
+	advertisedModels() (ids []string, enforced bool, err error)
+}
+
+func (n *networkJobs) advertisedModels() ([]string, bool, error) {
+	return n.chain.advertisedModels()
+}
+
+// submitError is a refusal of the submission itself: the job did not open, or the prompt was
+// never sealed. It reads back as the draft's {"error": ...} return, and the gateway answers
+// it as a failed job, never as a crash.
+type submitError struct{ msg string }
+
+func (e *submitError) Error() string { return e.msg }
+
+type beforeEscrowError struct{ error }
+
+// submission is a job that opened: its id, the committee, the session keys (kept to open the
+// answers), and the members the sealed prompt never reached.
+type submission struct {
+	jid         string
+	committee   []string
+	keys        map[string][]byte
+	beacon      string
+	undelivered []string
+}
+
+// networkJobs is the real engine: it speaks to the chain and to the relay.
+type networkJobs struct {
+	cfg    *config
+	chain  *chainClient
+	relay  *relayClient
+	signer *relaySigner
+	logf   func(string, ...any)
+}
+
+func runeLen(s string) int { return utf8.RuneCountInString(s) }
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// submitJob opens a job (escrow), reads the committee the chain drew, seals the prompt to
+// each member's on-chain key and deposits it at the relay. The authoritative encryption key
+// is the one anchored on chain, signed by the miner's own key: the one announced at the relay
+// is substitutable, and sealing to it would be a prompt MITM.
+func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, k int, maxOut int64, meter ...*txMeter) (*submission, error) {
+	jid := fmt.Sprintf("job%d", time.Now().UnixMilli())
+	if len(meter) > 0 && meter[0] != nil {
+		// Two free questions may open in the same millisecond; the id of a metered job carries a
+		// random suffix so that the second is never refused in the block as a duplicate.
+		jid += "x" + randHex(4)
+	}
+	if !reJID.MatchString(jid) || strings.Contains(jid, "__") {
+		return nil, &submitError{"invalid jid (alphanumeric/underscore, no '__')"}
+	}
+	var m *txMeter
+	if len(meter) > 0 {
+		m = meter[0]
+	}
+	if err := n.chain.openJobMetered(jid, fee, client, model, m); err != nil {
+		// openJob already states the refusal as the chain or the node wrote it.
+		var before *beforeEscrowError
+		if errors.As(err, &before) {
+			return nil, err
+		}
+		return nil, &submitError{err.Error()}
+	}
+	comm, err := n.chain.assignedCommittee(jid, k, openJobTimeout, 2*time.Second)
+	if err != nil {
+		var before *beforeEscrowError
+		if errors.As(err, &before) {
+			return nil, err
+		}
+		return nil, &submitError{err.Error()}
+	}
+	// The keys are read now, never remembered: an operator replaces a leaked key, and a prompt
+	// sealed to the key it replaced is one its miner cannot open.
+	var onchainPub map[string]string
+	miners, ok := n.chain.registeredMiners()
+	if ok {
+		onchainPub = map[string]string{}
+		for _, m := range miners {
+			onchainPub[m.id] = m.encPubkey
+		}
+	} else {
+		onchainPub = map[string]string{}
+		for _, mid := range comm {
+			pub, ok := n.chain.anchoredEncPubkey(mid)
+			if !ok {
+				return nil, &submitError{fmt.Sprintf("neither the miner registry nor the record of committee member %s "+
+					"could be read: its on-chain encryption key is unknown -> the prompt was not sealed (job %s is open "+
+					"on chain, its fee escrowed)", mid, jid)}
+			}
+			onchainPub[mid] = pub
+		}
+		n.logf("job %s: the miner registry could not be read -> each committee member's key was read from its own on-chain record", jid)
+	}
+	beacon := n.chain.getBeacon(jid)
+	keys := map[string][]byte{}
+	var undelivered []string
+	for _, mid := range comm {
+		cpub := onchainPub[mid]
+		var pubHex string
+		if cpub != "" {
+			if rp := n.relay.get("pub", mid, 10); rp != nil {
+				if relayPub := strField(rp, "pub"); relayPub != "" && relayPub != cpub {
+					n.logf("WARNING: relay pubkey != on-chain pubkey for %s -> relay ignored (anti-MITM)", mid)
+				}
+			}
+			pubHex = cpub
+		} else if n.cfg.requireOnchainPub {
+			return nil, &submitError{fmt.Sprintf("miner %s has no on-chain anchored pubkey (strict mode) -> refused", mid)}
+		} else {
+			rp := n.relay.get("pub", mid, 10)
+			if rp == nil {
+				return nil, &submitError{fmt.Sprintf("public key of miner %s not found (neither on-chain nor at the relay)", mid)}
+			}
+			n.logf("WARNING: %s has no on-chain pubkey -> falling back to the relay pubkey (unauthenticated)", mid)
+			pubHex = strField(rp, "pub")
+		}
+		pub, err := hex.DecodeString(pubHex)
+		if err != nil {
+			return nil, fmt.Errorf("the anchored key of %s is not hex: %w", mid, err)
+		}
+		sub, key, err := sealPrompt(jid, pub, prompt)
+		if err != nil {
+			return nil, err
+		}
+		keys[mid] = key
+		// The fee is already escrowed when this runs; this deposit is what hands the sealed
+		// prompt to the miner. "exists" counts as delivered: the store is write-once, so a
+		// retry after a lost response answers 409 while the sealed prompt sits there readable.
+		st := "refused"
+		for attempt := 0; attempt < 3; attempt++ {
+			st = n.relay.putStatus("req", jid+"__"+mid, map[string]any{
+				"client_eph_pk": hex.EncodeToString(sub.clientEphPK),
+				"nonce":         hex.EncodeToString(sub.sealedPrompt.nonce),
+				"ct":            hex.EncodeToString(sub.sealedPrompt.ct),
+				"max_out":       maxOut,
+			}, mid, 0, n.signer)
+			if st == "ok" || st == "exists" {
+				break
+			}
+		}
+		if st != "ok" && st != "exists" {
+			undelivered = append(undelivered, mid)
+			n.logf("the relay refused the sealed request for %s on job %s: this miner has not been handed the prompt "+
+				"and cannot answer. The fee is already escrowed on chain.", mid, jid)
+		}
+	}
+	// The keys come back even when a deposit failed: whatever did reach a miner can still be
+	// decrypted, and dropping the keys would make a partially delivered job unreadable on top
+	// of being partial.
+	if len(undelivered) > 0 {
+		n.logf("job %s: %d/%d committee member(s) were never handed the prompt -> %s",
+			jid, len(undelivered), len(comm), strings.Join(undelivered, ", "))
+	}
+	return &submission{jid: jid, committee: comm, keys: keys, beacon: beacon, undelivered: undelivered}, nil
+}
+
+// jobResults opens the answers available at the relay. A missing or undecryptable answer is
+// nil: the poll decides on what is really there.
+func (n *networkJobs) jobResults(sub *submission) map[string]*string {
+	out := map[string]*string{}
+	for _, mid := range sub.committee {
+		out[mid] = nil
+		r := n.relay.get("res", sub.jid+"__"+mid, 1)
+		if r == nil {
+			continue
+		}
+		nonce, errNonce := hex.DecodeString(strField(r, "nonce"))
+		ct, errCt := hex.DecodeString(strField(r, "ct"))
+		if errNonce != nil || errCt != nil {
+			continue
+		}
+		text, err := openResult(sub.jid, sub.keys[mid], sealed{nonce: nonce, ct: ct})
+		if err != nil {
+			continue
+		}
+		out[mid] = &text
+	}
+	return out
+}
+
+// waitResults polls until every member's answer is in, or the deadline passes. A committee
+// member that never answers is a fact the caller reads in the result, never an error.
+func (n *networkJobs) waitResults(sub *submission, timeoutS int) map[string]*string {
+	deadline := time.Now().Add(time.Duration(timeoutS) * time.Second)
+	results := map[string]*string{}
+	if timeoutS <= 0 {
+		return results
+	}
+	for {
+		results = n.jobResults(sub)
+		all := true
+		for _, mid := range sub.committee {
+			if results[mid] == nil {
+				all = false
+				break
+			}
+		}
+		if all || !time.Now().Before(deadline) {
+			return results
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// canonicalAnswer is the answer given by the most members that answered at all. A tie goes
+// to the answer that arrived first, as the count of the prototype does.
+func canonicalAnswer(committee []string, results map[string]*string) *string {
+	counts := map[string]int{}
+	var order []string
+	for _, mid := range committee {
+		v := results[mid]
+		if v == nil || *v == "" {
+			continue
+		}
+		if _, seen := counts[*v]; !seen {
+			order = append(order, *v)
+		}
+		counts[*v]++
+	}
+	best, bestN := "", 0
+	for _, v := range order {
+		if counts[v] > bestN {
+			best, bestN = v, counts[v]
+		}
+	}
+	if bestN == 0 {
+		return nil
+	}
+	return &best
+}
+
+// jobTokens reads the tokens the miners reported to the relay, committee median. Telemetry
+// only: the money is billed on what the client can verify, and the miner's figures travel
+// outside the encryption, so a malicious committee could inflate them up to the escrow cap.
+func (n *networkJobs) jobTokens(jid string, committee []string) (int64, int64) {
+	var ins, outs []int64
+	for _, mid := range committee {
+		r := n.relay.get("res", jid+"__"+mid, 1)
+		if r == nil {
+			continue
+		}
+		in, okIn := intField(r, "in_tok")
+		out, okOut := intField(r, "out_tok")
+		if okIn && okOut {
+			ins = append(ins, in)
+			outs = append(outs, out)
+		}
+	}
+	return median(ins), median(outs)
+}
+
+func median(a []int64) int64 {
+	if len(a) == 0 {
+		return 0
+	}
+	s := append([]int64{}, a...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	return s[len(s)/2]
+}
+
+// settleWhenReady waits until the required commits are anchored, then settles, retrying while
+// the deadline holds. The threshold is mode-aware: in optimistic mode only the primary
+// commits, so a threshold set on the full committee would expire on every job for nothing.
+func (c *chainClient) settleWhenReady(jid string, reward int64, committee []string, client string) (*settleOut, error) {
+	return c.settleWhenReadyMetered(jid, reward, committee, client, nil, 0)
+}
+
+// settleWhenReadyMetered is settleWhenReady that records its broadcasts in the meter and sends
+// at most maxTries settlements (0 is no bound): every settlement included in a block pays its
+// fee, whether it settled or not, and the free budget reserves the gas of a bounded number.
+func (c *chainClient) settleWhenReadyMetered(jid string, reward int64, committee []string, client string, meter *txMeter, maxTries int) (*settleOut, error) {
+	need := len(committee)
+	if c.verificationMode() == 1 {
+		need = 1
+	}
+	tries := 0
+	last := &settleOut{Reason: "no settlement was sent: the bound of attempts is zero"}
+	deadline := time.Now().Add(commitWait * time.Second)
+	for time.Now().Before(deadline) {
+		if maxTries > 0 && tries >= maxTries {
+			return last, nil
+		}
+		anchored := 0
+		for _, mid := range committee {
+			if c.commitAnchored(jid + "__" + mid) {
+				anchored++
+			}
+		}
+		if anchored >= need {
+			tries++
+			s, err := c.settleMetered(jid, reward, client, settleThreshBps, meter)
+			if err != nil {
+				return nil, err
+			}
+			if s.Settled {
+				return s, nil
+			}
+			last = s
+		}
+		time.Sleep(3 * time.Second)
+	}
+	if maxTries > 0 && tries >= maxTries {
+		return last, nil
+	}
+	// The commit may have arrived at the very end: one last attempt.
+	return c.settleMetered(jid, reward, client, settleThreshBps, meter)
+}
+
+func (n *networkJobs) quick(prompt string, fee, reward int64, client, model string, timeoutS int) (*jobResult, error) {
+	mode := n.chain.verificationMode()
+	if mode < 0 {
+		return nil, &beforeEscrowError{errors.New("verification mode could not be read")}
+	}
+	k := n.chain.submitCommitteeK()
+	sub, err := n.submitJob(prompt, fee, client, model, k, n.cfg.outputLimit())
+	if err != nil {
+		return submitRefused(err)
+	}
+	results := n.waitResults(sub, timeoutS)
+	s, err := n.chain.settleWhenReady(sub.jid, reward, sub.committee, client)
+	if err != nil {
+		return nil, err
+	}
+	return &jobResult{
+		JID: sub.jid, Committee: sub.committee, Results: results,
+		Answer: canonicalAnswer(sub.committee, results), Settle: s, Beacon: sub.beacon,
+	}, nil
+}
+
+// quickMetered prices by real work, in two phases: escrow the maximum
+// (base + price/token x (input tokens + capped output)), then settle on the tokens actually
+// produced. The miner is paid per token actually generated; the escrow covers the maximum.
+func (n *networkJobs) quickMetered(prompt string, base, perToken, outAllow int64, client, model string, timeoutS int) (*jobResult, error) {
+	mode := n.chain.verificationMode()
+	if mode < 0 {
+		return nil, &beforeEscrowError{errors.New("verification mode could not be read")}
+	}
+	k := n.chain.submitCommitteeK()
+	inTok := max64(1, int64(runeLen(prompt))/4) // about four characters per token
+	feeMax := base + perToken*(inTok+outAllow)  // escrowed upper bound
+	sub, err := n.submitJob(prompt, feeMax, client, model, k, outAllow)
+	if err != nil {
+		return submitRefused(err)
+	}
+	results := n.waitResults(sub, timeoutS)
+	answer := canonicalAnswer(sub.committee, results)
+	repIn, repOut := n.jobTokens(sub.jid, sub.committee)
+	// Bill on what the client can verify: it sent the prompt and opened the response.
+	inTok = max64(1, int64(runeLen(prompt))/4)
+	billOut := int64(1)
+	if answer != nil {
+		billOut = max64(1, int64(runeLen(*answer))/4)
+	}
+	truncated := billOut >= outAllow // a client-verifiable proxy for the cap being reached
+	outTok := min64(outAllow, billOut)
+	actualFee := min64(base+perToken*(inTok+outTok), feeMax) // never above the escrow
+	reward := max64(1, actualFee/int64(k))
+	s, err := n.chain.settleWhenReady(sub.jid, reward, sub.committee, client)
+	if err != nil {
+		return nil, err
+	}
+	// The chain ignores the reward argument in both modes: SettleSemantic shares the whole
+	// escrow less the burn among the winners (msg_server_settle_semantic.go, `per :=
+	// distributable / uint64(nWin)`, only the remainder of the division going back), and
+	// settleOptimistic pays it whole. The cost is the escrow, never reward x k.
+	feeActual := feeMax
+	feeEscrow := feeMax
+	return &jobResult{
+		JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
+		Beacon: sub.beacon, InTok: inTok, OutTok: outTok, Truncated: truncated,
+		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual,
+	}, nil
+}
+
+// freeSettleTries bounds the settlements one free question sends (settleWhenReadyMetered).
+const freeSettleTries = 3
+
+// quickPriced runs one free question at a fixed escrow, the registry price of the question
+// (pricing.go::questionFee), and records every broadcast in the meter. The chain pays the whole
+// escrow whatever the reward argument, in both modes (SettleSemantic, settleOptimistic), so the
+// cost reported is the escrow.
+func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, model string, timeoutS int, meter *txMeter) (*jobResult, error) {
+	mode := n.chain.verificationMode()
+	if mode < 0 {
+		return nil, &beforeEscrowError{errors.New("verification mode could not be read")}
+	}
+	k := n.chain.submitCommitteeK()
+	sub, err := n.submitJob(prompt, fee, client, model, k, outAllow, meter)
+	if err != nil {
+		return submitRefused(err)
+	}
+	results := n.waitResults(sub, timeoutS)
+	answer := canonicalAnswer(sub.committee, results)
+	repIn, repOut := n.jobTokens(sub.jid, sub.committee)
+	inTok := promptTokens(prompt)
+	billOut := int64(1)
+	if answer != nil {
+		billOut = max64(1, int64(runeLen(*answer))/4)
+	}
+	truncated := billOut >= outAllow
+	outTok := min64(outAllow, billOut)
+	reward := max64(1, fee/int64(max(1, len(sub.committee))))
+	s, err := n.chain.settleWhenReadyMetered(sub.jid, reward, sub.committee, client, meter, freeSettleTries)
+	if err != nil {
+		return nil, err
+	}
+	// The cost is the escrow in both modes, as in quickMetered: the chain shares it whole
+	// whatever the reward argument.
+	feeActual := fee
+	feeEscrow := fee
+	return &jobResult{
+		JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
+		Beacon: sub.beacon, InTok: inTok, OutTok: outTok, Truncated: truncated,
+		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual,
+	}, nil
+}
+
+// submitRefused sorts a submission failure: a refusal is a failed job (the draft's
+// {"error": ...} return), anything else is an exception the gateway reports as an upstream
+// error.
+func submitRefused(err error) (*jobResult, error) {
+	var se *submitError
+	if errors.As(err, &se) {
+		return &jobResult{Err: se.msg}, nil
+	}
+	return nil, err
+}
+
+// errTypeName names the kind of a failure for the error meta, the way the prototype carries
+// the exception class name: the kind of the failure, never its message.
+func errTypeName(err error) string {
+	if err == nil {
+		return ""
+	}
+	return reflect.TypeOf(err).String()
+}
+
+// outcome is what runDendra hands the response builder: the answer text, the failure marker
+// when the job failed, and the client result a success reads its metadata from.
+type outcome struct {
+	fail    *failureMark
+	res     *jobResult
+	errName string
+}
+
+type failureMark struct {
+	http int
+	code string
+}
+
+// runDendra routes one chat request through the network: the free tier reserves its quota
+// before the job, the pricing mode picks the engine, and every failing path writes the
+// failure marker that decides the status. A failure returned as a successful completion
+// would make no client raise or retry, so the marker is written, never inferred from an
+// absent field.
+func (g *gateway) runDendra(msgs []chatMessage, model, ip, acct string) (string, outcome) {
+	prompt := messagesToPrompt(msgs)
+	outAllow := g.cfg.outAllow
+	if !g.cfg.freeTier {
+		outAllow = g.cfg.paidOutAllow
+	}
+	key := acct
+	if key == "" {
+		key = ip
+	}
+	est := max64(1, int64(runeLen(prompt))/4) + outAllow // a high estimate: what the escrow covers
+	client := g.cfg.paidClient
+	if g.cfg.freeTier {
+		ok, why := g.quota.reserve(key, est, g.cfg.dynPricing)
+		if !ok && why == quotaUnsaved {
+			return "[Free tier] the gateway could not record the quota, so it serves no free request now (please retry later).",
+				outcome{fail: &failureMark{http: 503, code: "quota_unavailable"}}
+		}
+		if !ok {
+			return "[Free tier] " + why + ". Try again tomorrow (or switch to paid mode).",
+				outcome{fail: &failureMark{http: 429, code: "quota_exhausted"}}
+		}
+		client = g.cfg.subsidyClient // the Reserve pays the miners instead of the user
+	}
+	var (
+		r   *jobResult
+		err error
+	)
+	if g.cfg.dynPricing {
+		r, err = g.jobs.quickMetered(prompt, g.cfg.baseFee, g.cfg.perToken, outAllow, client, model, g.cfg.timeout)
+	} else {
+		r, err = g.jobs.quick(prompt, g.cfg.fee, g.cfg.reward, client, model, g.cfg.timeout)
+	}
+	if err != nil {
+		var before *beforeEscrowError
+		if g.cfg.freeTier && errors.As(err, &before) {
+			g.quota.settle(key, est, 0, g.cfg.dynPricing)
+		}
+		// The caller's own model, refused before any escrow: it is the caller's to fix, so it is
+		// told what to name instead of being sent to retry.
+		if refused, ok := modelRefusal(err); ok {
+			return "[Dendra] " + refused.msg,
+				outcome{fail: &failureMark{http: 400, code: "model_not_accepted"}, errName: errTypeName(err)}
+		}
+		// No raw error reaches the client.
+		return "[Dendra] the network could not process the request (please retry).",
+			outcome{fail: &failureMark{http: 502, code: "upstream_error"}, errName: errTypeName(err)}
+	}
+	if r == nil || r.Err != "" {
+		if g.cfg.freeTier && r != nil && r.BeforeEscrow {
+			g.quota.settle(key, est, 0, g.cfg.dynPricing)
+		}
+		return "[Dendra] the network could not process the request (please retry).",
+			outcome{fail: &failureMark{http: 502, code: "no_result"}, res: r}
+	}
+	if r.Answer == nil || *r.Answer == "" {
+		// The escrow may still be held, so its quota remains reserved.
+
+		return "[Dendra] no committee response within the deadline (please retry).",
+			outcome{fail: &failureMark{http: 504, code: "no_committee_response"}, res: r}
+	}
+	answer := *r.Answer
+	toks := r.InTok + r.OutTok
+	if toks <= 0 { // flat rate: estimate from the prompt and the response
+		toks = max64(1, int64(runeLen(prompt))/4) + max64(1, int64(runeLen(answer))/4)
+	}
+	if g.cfg.freeTier {
+		g.quota.settle(key, est, toks, g.cfg.dynPricing) // the real consumption replaces the estimate
+	}
+	return answer, outcome{res: r}
+}
+
+// pricedRunner is what the free budget asks of the job engine, beyond jobRunner: the registry,
+// the prices of its models, the balance of the key that pays, and a question at a fixed escrow.
+// An engine without it (a test stub of jobRunner alone) serves no free question.
+type pricedRunner interface {
+	registryEnforced() (bool, error)
+	workModelInfo() ([]modelInfo, error)
+	balanceUdndr(addr string) (int64, error)
+	quickPriced(prompt string, fee, outAllow int64, client, model string, timeoutS int, meter *txMeter) (*jobResult, error)
+}
+
+func (n *networkJobs) registryEnforced() (bool, error)         { return n.chain.registryEnforced() }
+func (n *networkJobs) workModelInfo() ([]modelInfo, error)     { return n.chain.workModelInfo() }
+func (n *networkJobs) balanceUdndr(addr string) (int64, error) { return n.chain.balanceUdndr(addr) }
+
+// freePrice is the escrow of a free question on the model, or the refusal of the model. Under an
+// enforced registry the price is the registry's (pricing.go::questionFee); without a registry (a
+// development chain) it is the per-token formula of quickMetered.
+func (g *gateway) freePrice(engine pricedRunner, model string, inTok, outAllow int64) (int64, *failureMark, string) {
+	enforced, err := engine.registryEnforced()
+	if err != nil {
+		return 0, &failureMark{http: 503, code: "models_unavailable"}, "[Dendra] the models of this chain could not be read (please retry)."
+	}
+	var fee int64
+	if enforced {
+		infos, err := engine.workModelInfo()
+		if model == "" || model == modelID {
+			msg := needModelMessage
+			if err == nil {
+				msg += acceptedSuffix(infoIDs(infos))
+			}
+			return 0, &failureMark{http: 400, code: "model_not_accepted"}, "[Dendra] " + msg
+		}
+		if err != nil {
+			return 0, &failureMark{http: 503, code: "models_unavailable"}, "[Dendra] the models of this chain could not be read (please retry)."
+		}
+		var found *modelInfo
+		for i := range infos {
+			if infos[i].id == model {
+				found = &infos[i]
+			}
+		}
+		if found == nil {
+			return 0, &failureMark{http: 400, code: "model_not_accepted"}, "[Dendra] " + notAcceptedMessage(model, infoIDs(infos))
+		}
+		var ok bool
+		if fee, ok = questionFee(inTok, outAllow, *found); !ok {
+			return 0, &failureMark{http: 400, code: "model_not_free"}, "[Free tier] this model has no price the free tier can pay: choose another model."
+		}
+	} else {
+		total := new(big.Int).Mul(big.NewInt(g.cfg.perToken), big.NewInt(inTok+outAllow))
+		total.Add(total, big.NewInt(g.cfg.baseFee))
+		if !total.IsInt64() || total.Int64() <= 0 {
+			return 0, &failureMark{http: 400, code: "model_not_free"}, "[Free tier] the price of this question cannot be computed."
+		}
+		fee = total.Int64()
+	}
+	if fee <= 0 || fee > g.cfg.freeMaxFee {
+		return 0, &failureMark{http: 400, code: "model_not_free"},
+			"[Free tier] a question on this model costs more than the free tier pays for one: choose another model."
+	}
+	return fee, nil, ""
+}
+
+func infoIDs(infos []modelInfo) []string {
+	ids := make([]string, 0, len(infos))
+	for _, m := range infos {
+		ids = append(ids, m.id)
+	}
+	return ids
+}
+
+// runFree serves one free question on the budget: priced from the registry, admitted by the
+// ledger before anything is broadcast, run with a meter, and settled in the ledger on what the
+// broadcasts proved (ledger.go::questionSpend). bucket is the client's address bucket, tokenID
+// the trial token's id: the paid tokens are debited from both.
+func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, outAllow int64) (string, outcome) {
+	engine, ok := g.jobs.(pricedRunner)
+	if !ok || g.gwAddr == "" {
+		return "[Free tier] the free tier is not available now.", outcome{fail: &failureMark{http: 503, code: "free_budget_empty"}}
+	}
+	prompt := messagesToPrompt(msgs)
+	inTok := promptTokens(prompt)
+	fee, fail, msg := g.freePrice(engine, model, inTok, outAllow)
+	if fail != nil {
+		return msg, outcome{fail: fail}
+	}
+	reservation := new(big.Int).Mul(big.NewInt(g.cfg.gasReserve), big.NewInt(1+freeSettleTries))
+	reservation.Add(reservation, big.NewInt(fee))
+	if !reservation.IsInt64() {
+		return "[Free tier] the price of this question cannot be computed.", outcome{fail: &failureMark{http: 400, code: "model_not_free"}}
+	}
+	ask := questionAsk{
+		id:      "q" + randHex(8),
+		buckets: []string{"ip:" + bucket, "tok:" + tokenID},
+		tokens:  inTok + outAllow,
+		udndr:   reservation.Int64(),
+	}
+	lim := freeLimits{maxInflight: g.cfg.freeMaxInflight, maxInflightIP: g.cfg.freeMaxInflightIP}
+	if fail, msg := g.quota.admit(ask, lim, func() (int64, error) { return engine.balanceUdndr(g.gwAddr) }); fail != nil {
+		return msg, outcome{fail: fail}
+	}
+	meter := &txMeter{}
+	r, err := engine.quickPriced(prompt, fee, outAllow, g.cfg.subsidyClient, model, g.cfg.timeout, meter)
+	recs := meter.records()
+	spent, paid := questionSpend(recs, fee, g.cfg.gasReserve, ask.udndr)
+	g.quota.release(ask, spent, !paid)
+	var gas int64
+	for _, rec := range recs {
+		if rec.fee > g.cfg.gasReserve {
+			g.logf("ledger: the %s of question %s paid a fee of %d udndr, above DENDRA_GAS_RESERVE_UDNDR (%d): raise the reserve",
+				rec.sub, ask.id, rec.fee, g.cfg.gasReserve)
+		}
+		if rec.class == txIncludedOK || rec.class == txIncludedFailed {
+			if rec.fee >= 0 {
+				gas = satAdd(gas, rec.fee)
+			} else {
+				gas = satAdd(gas, g.cfg.gasReserve)
+			}
+		}
+		if rec.class == txUnknown {
+			g.logf("ledger: the %s of question %s has no known outcome (tx %s): its reservation of %d udndr is spent; read it back with `dendrad query tx`",
+				rec.sub, ask.id, rec.hash, ask.udndr)
+		}
+	}
+	if err != nil {
+		if refused, ok := modelRefusal(err); ok {
+			return "[Dendra] " + refused.msg,
+				outcome{fail: &failureMark{http: 400, code: "model_not_accepted"}, errName: errTypeName(err)}
+		}
+		return "[Dendra] the network could not process the request (please retry).",
+			outcome{fail: &failureMark{http: 502, code: "upstream_error"}, errName: errTypeName(err)}
+	}
+	if r != nil {
+		r.GasUdndr = &gas
+	}
+	if r == nil || r.Err != "" {
+		return "[Dendra] the network could not process the request (please retry).",
+			outcome{fail: &failureMark{http: 502, code: "no_result"}, res: r}
+	}
+	if r.Answer == nil || *r.Answer == "" {
+		return "[Dendra] no committee response within the deadline (please retry).",
+			outcome{fail: &failureMark{http: 504, code: "no_committee_response"}, res: r}
+	}
+	return *r.Answer, outcome{res: r}
+}
+
+// messagesToPrompt flattens the message list into the single prompt the miner infers.
+func messagesToPrompt(msgs []chatMessage) string {
+	var parts []string
+	for _, m := range msgs {
+		role := "user"
+		if m.role != nil {
+			role = *m.role
+		}
+		content := m.contentText()
+		if content == "" {
+			continue
+		}
+		switch role {
+		case "system":
+			parts = append(parts, content)
+		case "assistant":
+			parts = append(parts, "Assistant: "+content)
+		default:
+			parts = append(parts, "User: "+content)
+		}
+	}
+	parts = append(parts, "Assistant:")
+	return strings.Join(parts, "\n")
+}

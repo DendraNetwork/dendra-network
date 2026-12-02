@@ -1,0 +1,20 @@
+# The NVIDIA card for the engine of the mainnet miner, on top of docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml ...
+# deploy/mainnet-miner/install.sh adds this file to every compose call of the project when, and only when, the host
+# has a card and Docker can hand it to a container (it runs `docker run --gpus all` in the engine's own image before it
+# writes anything); a kit run again by kit_update.sh decides it again. Nothing here is edited by hand.
+#
+# It is a file apart, never part of docker-compose.yml: a reservation of the nvidia driver makes `docker compose up`
+# fail with "could not select device driver" on a machine without the toolkit, so it is asked for only where the card
+# was seen to work. It is not named docker-compose.override.yml, which compose would read on its own.
+#
+# The card goes to the engine. The judge's engine (ollama-cpu) never gets it: it runs on the CPU by design and hides
+# the card (CUDA_VISIBLE_DEVICES in docker-compose.yml). The miner's serve guard refuses a model that runs entirely on
+# the CPU (chain/cmd/dendra-miner/internal/selftest/guard.go), so without this file the engine serves nothing.
+# count: all gives the engine every card of the machine; one miner identity per card is not part of this kit.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: ["gpu"] }]

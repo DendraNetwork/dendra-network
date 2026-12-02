@@ -1,0 +1,107 @@
+{
+  "description": "Public vectors of the embedding hash (x/jobs/types/embedding_hash.go::EmbeddingHash): SHA-256, in lowercase hex, of six parts each preceded by its length as 8 big-endian bytes: \"dendra/embedding-hash/v1\", job_id, miner_id, weights_hash, salt, embedding. Strings are UTF-8; embedding is the canonical text of the vector, its decimal integers joined by \",\". When sk_hex is present, salt is the prompt salt of that reveal key (cmd/dendra-miner/internal/reveal/seal.go::PromptSalt).",
+  "domain": "dendra/embedding-hash/v1",
+  "vectors": [
+    {
+      "name": "empty-embedding",
+      "note": "an empty embedding, no weights_hash",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "",
+      "embedding_hash": "2f82ff1552a6902893a1a90f842a440e60c64d833b238d6461526fc216054c6c"
+    },
+    {
+      "name": "one-component",
+      "note": "one component",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "7",
+      "embedding_hash": "8eac3cdfd627afd7d36a34c729d6a64e72a6486c3e6803d8802db932e6c13ab8"
+    },
+    {
+      "name": "negative-components",
+      "note": "signed components",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "12,-3,7",
+      "embedding_hash": "00ec009f4a846197d8c1fffaadc224634230602c3aa9aee8ec966aeedfd41d3c"
+    },
+    {
+      "name": "with-weights",
+      "note": "the commit names its weights",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "12,-3,7",
+      "embedding_hash": "364a9ecf4f69b550ea9cb962378ad24d842dc3469eb26a5f4f0cd60081b6cb23"
+    },
+    {
+      "name": "other-miner",
+      "note": "same embedding, another miner",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1bob",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "12,-3,7",
+      "embedding_hash": "a3cfec1cf093e2cb418d5ff97999bd1a82d84273e0fd1ef7c45483636b8f72a6"
+    },
+    {
+      "name": "other-job",
+      "note": "same embedding, another job",
+      "job_id": "job1763700000001",
+      "miner_id": "dm1alice",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "12,-3,7",
+      "embedding_hash": "bbd7d72b453f4b5c3a46fca03d832f2893229728eaf530f7074473c2f1594b6a"
+    },
+    {
+      "name": "other-salt",
+      "note": "same embedding, another salt",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "embedding": "12,-3,7",
+      "embedding_hash": "b3e46af8b01b234dd186f27588104545a99effd905cbd91d4eab8c5236a28857"
+    },
+    {
+      "name": "prompt-salt",
+      "note": "the salt is the prompt salt of sk_hex",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "b8c34c1d5049f76bc6548c7e6da5393dc2abf41011857b49ed84242f64cca75e",
+      "embedding": "12,-3,7",
+      "sk_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "embedding_hash": "0194b7b1b84cf89d294285f46e1a5fcb78d419aa813704a46084c84c2a9f2768"
+    },
+    {
+      "name": "full-dimension",
+      "note": "384 components within the magnitude bound",
+      "job_id": "job1763700000000",
+      "miner_id": "dm1alice",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "-196536,526465,991589,-177114,812538,-1026449,845729,40877,616412,739208,-845820,825109,-789703,576304,669273,839966,917157,-743269,54712,189945,-354328,-911063,430362,213722,-600946,977520,-288305,-890823,71358,-108154,-343263,-818249,309444,-641329,595924,846301,-607094,-201928,635372,228390,-984669,-976524,500660,-42279,-440402,-637793,1002818,654089,-115726,-486884,491993,-225063,-1006653,-85396,693611,1003526,213363,-741423,-107291,-731763,900964,81709,-590497,-626349,-86040,217443,-192945,424375,10723,-65609,-371826,-531312,-41679,-501449,-953931,24589,277999,611658,1040216,-524096,-1013845,-935627,-351170,637705,-487091,155361,198158,-660897,512181,901016,-957492,854285,728068,561414,-438421,329173,-821472,-194002,-536663,-241326,894057,-244586,-685733,-588418,-424847,-687070,-731721,-96748,532225,-303013,158665,-727238,-503212,-1011246,-35064,881131,-779366,194155,185045,176308,-588047,-361685,871247,26404,-605402,-535399,951030,-73447,760238,-936819,607818,602125,660808,612434,-413959,-182715,260904,462976,861702,386978,539241,-790115,355930,-107583,-71525,360608,-521623,125337,578126,-86532,214679,-114300,-709974,-998401,-651903,-884924,215266,734437,-97470,-341100,-978492,-655019,308927,-244736,-23599,-544534,-111099,-852160,-993258,-723100,219970,120426,-846809,-189439,-971592,477422,498934,-32771,918636,-776516,-505416,-224832,398622,-306191,316119,843840,-130232,-941514,-136346,-644675,-987883,104554,-812013,-784516,-213027,97956,-687323,528773,-64982,259872,-371831,725009,431003,-982116,-520672,-833832,1042702,691685,-454244,621570,-485095,-827853,-716252,761874,-528291,-479450,672075,173155,435194,-893802,-975016,-75416,278308,229374,951493,-872027,-316022,-629368,-298452,-953777,499519,576895,-301870,825372,333062,308198,455053,963585,-683571,644442,-766649,-121307,-566457,786877,-634876,979295,1020392,-1433,930177,1009487,11163,579639,-849649,-579506,862330,-570263,863578,-755699,-515527,-277497,-640667,419905,-30306,289232,-820932,823,593032,1018647,4225,-151660,953549,-917527,-757350,952511,311660,-1036940,260299,933195,458955,-469985,113668,564263,-278532,8242,540361,-458287,-883878,-455733,375438,815267,63672,-64448,832289,-341895,-269493,166924,-537551,433877,-993686,822369,818430,527175,421419,362041,523202,-1007425,402702,787411,-286066,-277641,-114805,-386302,354413,-416095,-526120,-268410,532430,608172,-960348,-748212,378551,456675,571689,-663698,312713,778446,933702,-621160,617811,1044619,-375005,-937993,-992890,926937,-174513,-1037286,-404335,-1009780,629354,-1000649,-605412,817185,-545548,-845798,-493682,50898,307586,341123,-162579,1039693,684299,-845334,-662358,512867,826571,-632113,854744,187816,-126441,-376102,259288,-542083,36303,-133884,-676067,-313316,958694,-442501,738297,-498953,-37398,656305,266576,-899286,-552091,607284,-46845,-179777,117098,491525,-977621,-433804,364552,1021306",
+      "embedding_hash": "1aba12acefce7dc1d6e881edc57f67a9b8f98532213262ce631958f8630a598d"
+    },
+    {
+      "name": "cut-ambiguity",
+      "note": "with-weights cut elsewhere: the job takes the first byte of the miner",
+      "job_id": "job1763700000000d",
+      "miner_id": "m1alice",
+      "weights_hash": "0c03a94d01ca19df3ca30e79127ec2afad61c5ea1289f58c53c4835cdf36194b",
+      "salt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "embedding": "12,-3,7",
+      "embedding_hash": "df6da9e6895b6ae1fe30632c05e2d2823f079da45d7b1f042b35d84017abe1d0"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+# The Go gateway image (G77): dendra-gateway and the dendrad it speaks to the chain through, two static binaries on an
+# empty base: no shell, no Python, no package manager. The gateway signs and queries by running dendrad (tx.go,
+# chainread.go, signing.go), so the client binary is part of the image; the node's own image is never reused, it carries
+# a shell and a package manager. Built off the host and pinned by digest (`dendra_host.sh image gateway`), it runs on the
+# mainnet host under dendra/ops/hote/mainnet-host/compose/gateway.yml. The testnet stack keeps its Python gateway
+# (docker/Dockerfile.services) until its own switch; nothing that image reads changes here.
+# Build context = repository root:
+#   docker build -f docker/Dockerfile.gateway-go -t <registry>/dendra-gateway:<version> .
+#   (optionally --build-arg VERSION="$(git describe --tags --match 'v[0-9]*' --always)" --build-arg COMMIT="$(git rev-parse HEAD)")
+#
+# The base is named by the digest of its multi-platform index, the one docker/Dockerfile.relay-go and
+# docker/Dockerfile.miner-go pin, and the compiler is the one the `toolchain` directive of chain/go.mod names:
+# nothing is downloaded at build time. To move the base, read the new index digest with
+#   docker buildx imagetools inspect <image>:<tag>
+# and replace the tag and the digest together.
+
+FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+
+ENV GOTOOLCHAIN=go1.26.11
+ARG VERSION=dev
+ARG COMMIT=unknown
+WORKDIR /chain
+COPY chain/ /chain/
+# The same three flags as the node image and the release workflow: -trimpath, -buildvcs=false, CGO_ENABLED=0, and the
+# version stamps of dendrad, so `dendrad version` in this image names the build it is.
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dendra-gateway ./cmd/dendra-gateway
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+      -ldflags "-X github.com/cosmos/cosmos-sdk/version.Name=dendra \
+                -X github.com/cosmos/cosmos-sdk/version.AppName=dendrad \
+                -X github.com/cosmos/cosmos-sdk/version.Version=${VERSION} \
+                -X github.com/cosmos/cosmos-sdk/version.Commit=${COMMIT}" \
+      -o /out/dendrad ./cmd/dendrad
+
+FROM scratch
+COPY --from=build /out/dendra-gateway /usr/local/bin/dendra-gateway
+COPY --from=build /out/dendrad /usr/local/bin/dendrad
+# The uid of the gateway on the mainnet host (dendra_host.sh GATEWAY_UID), apart from the node's, the bot's, the
+# validator's, the gate's and the relay's. Its home (the keyring dendrad signs from) and its free-tier counters are the
+# host's /srv/dendra/gateway folders, owned by this uid, mounted at DENDRA_HOME and under DENDRA_QUOTA_FILE. dendrad
+# looks for the executables by name in PATH.
+USER 10006:10006
+ENV PATH=/usr/local/bin
+ENV DENDRA_HOME=/data/home
+EXPOSE 8651
+ENTRYPOINT ["/usr/local/bin/dendra-gateway"]

@@ -1,0 +1,184 @@
+{
+ "amendments": [
+  {
+   "decision": "Owner decision of 2026-10-26: pay days 16 and 17 to the kit-3 identities paid nothing for want of a signed capacity report",
+   "id": 1,
+   "plan": "cff2f8f6c1fa",
+   "total_udndr": 71772000,
+   "txs": [
+    "F14142C07D4900C1D5AD2EEDC8E7123F82D04A7D6294B88E7D9C575310E66EE3"
+   ]
+  },
+  {
+   "decision": "Owner decision of 2026-10-30: pay every day an identity was paid nothing for the missing signed capacity report alone, since the notice was never posted; this amendment covers days 18 and 19",
+   "id": 2,
+   "plan": "c3f03ca3f5d3",
+   "total_udndr": 24296000,
+   "txs": [
+    "D47DCAE5E2F0C18FDFCF9EED88B3EB8CE7127F3DC416038340DBE5B5A3541FAA"
+   ]
+  },
+  {
+   "decision": "Owner decision of 2026-10-30: pay every day an identity was paid nothing for the missing signed capacity report alone, since the notice was never posted; this amendment covers days 20 and 21",
+   "id": 3,
+   "plan": "0bf4e22bfbb0",
+   "total_udndr": 11500000,
+   "txs": [
+    "4396D6E4FF4FA96F454D9F8DD8DA3FF7D04CACD563C3495B820FAAA5F0D5F39D"
+   ]
+  },
+  {
+   "decision": "Owner decision of 2026-11-12: pay every day from 22 to the season's last day an identity was paid nothing for the missing signed capacity report alone; days 22 to 24 are proven by relay deposits recovered from the 2026-11-09 copy of the season volumes; days 26 and 27 are paid pro rata at the day's rate",
+   "id": 4,
+   "plan": "a39d5e47f3d2",
+   "total_udndr": 20570557,
+   "txs": [
+    "FF0A06D091A5C09B7FBEFD4AFDFAAF997DFFF2BFBFEE12505549D8431909BDCF"
+   ]
+  }
+ ],
+ "last_day": 30,
+ "paid_udndr": {
+  "dendra1078m22v0dlz8yzjessjzmanx82vrkp7lq2zd2m": 43072000,
+  "dendra10h9se8fdeqqmhtatuhpm6ft03djwu4mcjdnxyw": 12200000,
+  "dendra128kj6kj8uqgmuyahp432p52t9mt6sg07lkl0zz": 89473935,
+  "dendra133yrjhmq2ddcjphj6hlns8nfav9zpc9cx8u8rx": 333517834,
+  "dendra13w9ftns7q75yrjs60w0r2pwqnvlj9jrkru3ku7": 8336738,
+  "dendra14tl5ex5gx3gwhcmuf0m3lnfg9rr368a9c4rqhl": 76912643,
+  "dendra150k00vxs96mgytap0wp4vl9lunw4dkf8zlsy76": 45372000,
+  "dendra156msnrzz59gzd7g8fuhv8s37wedt9rg83dwn9v": 30508000,
+  "dendra15fqev6j043gsyxad0fpgxxzl9c2m0ddr0w4zq7": 47243141,
+  "dendra15g7dv2zmj7wqj2xjff24zjvkyagjen7fky89nu": 528000,
+  "dendra15rhrutnygnsr2x2hdk9yxn0m2m0fc7sy9str34": 46096000,
+  "dendra160ny9pufxns5a474n8769y9adnxazlrgjjcr7v": 4000000,
+  "dendra16aqam79hjff580zuegvpjqrf5smcll68q6cvme": 7112000,
+  "dendra16j5855u6wmy2rwna4z2f07mp5d6d2tgf6wzz3g": 42064000,
+  "dendra1737szsfsctax22amheyqqzlz2dmyj5kkdemgf5": 5996502,
+  "dendra174x7tml0qf66lr66sxvdk5yge0lzh7yp7zm9v7": 42080000,
+  "dendra17ga4tzjegscwjhscwr0hut7wga0vep79m9jcdu": 44180000,
+  "dendra18c38sf9a2nhvlktdcgezvegjd3vcrq7hcdypkh": 81006959,
+  "dendra18d4xv6s3ht8r2sgqnjy3k23glyycr9wszjq3p4": 44376892,
+  "dendra18xaqqetez5fuv5cqyk0jsjwnzr6ulwu85hm9zm": 45460000,
+  "dendra18y757w257pq0lrv6z6x6xdjw88k3dy64qtyzfx": 77592204,
+  "dendra1940sgqg08qrq74m2fywlp2q6vvrxthxku8mrgg": 3620000,
+  "dendra19skfu97qgwx6hfja80njcvg0fqr5h6ks0jcw9y": 12829110,
+  "dendra19tnp6pc3ydldg2g2duzdeujura6lpqudqdtaxd": 8401631,
+  "dendra1a400e598y4lvrlzuwelxk2eeuvjwn79d43n2l0": 82289757,
+  "dendra1cncuq89tftf0yssznxxc6nvah4etrt99aty00x": 1752000,
+  "dendra1e2878n8pzzsgx22tr5yntdtu0f0pflxzgs6t25": 14676000,
+  "dendra1ea4m7l0t9fmq7fudurg8d0uc5ys2s30n79jf5a": 3808000,
+  "dendra1f9pf37tkhf3mn9fsqv64tfefrmx426vhfdmvpn": 41764000,
+  "dendra1fkf5unayn2tm0amfl5arqrvp29f9ck7kl0gdpu": 117109915,
+  "dendra1fp6g72j6eptdhyk76yvt5p75z3s5hpg7ncjlcw": 41396000,
+  "dendra1ftnfdqvpqh73qurcynzxyucs0pdlkc3qps2505": 29978233,
+  "dendra1hckf8unrsw7yw6emwxmg3c85p2sm5rq9uc5nxd": 79804859,
+  "dendra1ja38ge3xl5dccl0mmk0z7kecf3zqhzz95nnpgq": 7062000,
+  "dendra1klqn9zp3dhalhh38fzt9ystva0karu0vhq80um": 23725600,
+  "dendra1lea4yx0ueucr0gl5ref953vc2hc2xcaqda6pzy": 92763580,
+  "dendra1ljgw48sutkatc29uk70c3pmzl9szz2j35g92wx": 17746000,
+  "dendra1lm5m7znm889huz7jnfwg8g3ksm56y4tt60dnkg": 34552000,
+  "dendra1lz2g5tt7x8al8qkuhevx4s97fzx4hqdz2d3fyw": 93934269,
+  "dendra1n3pf80sv45ktp68k8my643qvpwpfd3xwyws6zq": 2192000,
+  "dendra1nl60v99dkc8n9qycdsmrx0wtgw5ul52epy0g0s": 12576897,
+  "dendra1nyc30ej93qwmz8ysmmqexx5we9hk2sly4n8lyp": 40864000,
+  "dendra1p5std8gwtunex6xw0ksra2ncw3kk7gpanx2qpu": 608930,
+  "dendra1pc0m9y9zjljkx3ate7rkjy4rtz9l3vj2gd7w96": 59040118,
+  "dendra1psmp5xzkdtxlwtjqmxu3alzqvcr7d5th9hck95": 14844000,
+  "dendra1q8u5m4ws7s9uqy35qev3x03kgsfp5jwmt448rk": 5368000,
+  "dendra1qe5rc35u58wel3n3vcrjn8yg90j2n3jzj3gahs": 53412000,
+  "dendra1qlgpjhw0uxzm924dnxqpy3sy9esglzchhm6y8e": 44639496,
+  "dendra1tyfxkq80p9nvws4cprcnh6e0l9q9t5lgkusmsj": 28230000,
+  "dendra1u2qnjd730vtg7qyxfmxrsdlnfdm0p4vsplhuym": 52473020,
+  "dendra1ua48akzmuxrxyz7exxjjc5zyrhw2fhml9sc4qt": 30545550,
+  "dendra1ukmquqfynzth35ph8vdxkah29d29dsuteyzcjn": 300000,
+  "dendra1utfh6w0z5esr4uujeajet052zgah0fvgtqq58p": 54000,
+  "dendra1va32mqsaks29y0f26cxtm4qxyuuajrz5rtw5mz": 91064463,
+  "dendra1wayrmqf6qwyjhfqcmtgug6hlgkpzrhcux66ruf": 208000,
+  "dendra1wt3eh6yxftwsln0y0r2j27jkdzlwxng5urx4gd": 2292000,
+  "dendra1wvm97we8rkvz33awfa9d587ltxuzar9x7z6gay": 38778000,
+  "dendra1xgpag7cvu8gv99tajqudw6t62ghfhy5j5w3c09": 12824936,
+  "dendra1ysq53p259eqgu9m3gf649ncw57y4a8nykw74cl": 18973600,
+  "dendra1zhnrzq95pzaz0augc5ntv6qy5879ruw2l7jw9w": 2900000,
+  "dendra1zk22ennr05hrlqewqw2u5ew9v3fuxvet3f6mnz": 7506000,
+  "dendra1zl9euqm798vekfgh9n52fptc90l9c2gaanuhwz": 2630877,
+  "dendra1zvq8pr02g235jdhg5fdas4dr9xc5r3zzzm59pt": 1000000
+ },
+ "payer": "dendra1dwz6zavyfl87wn724sgy3m8c3jhej3dsztu4al",
+ "payments": [
+  {
+   "plan": "eed87df9982b",
+   "txs": [
+    "E55DBD2B6E62B9F6B121D831F205C113D1B11A1EDA4FC1AABF7F4EF97A9072F5"
+   ],
+   "week": 0
+  },
+  {
+   "plan": "30608cc51fc8",
+   "txs": [
+    "F3CC50D29BC5261FDA98D1892FA7AB4396B482703DD1A47CC4BCCD199103C6FE"
+   ],
+   "week": 1
+  },
+  {
+   "plan": "70e5760d73a3",
+   "txs": [
+    "137376324CA8D2FE9903BB5B6D48F23473A31F9CEB08D5B05E2F23B05BAB2FE7"
+   ],
+   "week": 2
+  },
+  {
+   "plan": "e973c5f71100",
+   "txs": [
+    "E5603729B4837D663E5DF8DDF0C1B8C7419CC403AB89F625D3A69937D10CE7B7"
+   ],
+   "week": 3
+  },
+  {
+   "plan": "0a3fe919f6fa",
+   "txs": [
+    "DF6DD76077E509288E6A63FD211595CCA2A422E6EE89100FB9F4919E9A7ADC23"
+   ],
+   "week": 4
+  }
+ ],
+ "rankings_sha256": {
+  "day-000.json": "99197387b25e69fabefcef8b6be142ec1ffe3f4e887d77c86209938c90347e96",
+  "day-001.json": "e417f618db532865557fb73ed50653b99a3d32d73afed22c5eff56157bda119d",
+  "day-002.json": "16a17ecaccd2cc630b0033da510df1cad8c135f8d194244f8e54abed883b77f3",
+  "day-003.json": "348a942719f58b645ccd086bcf7a3b66e004e21fa4895d293449f8a067c9eb81",
+  "day-004.json": "d59269f5c2e6a16b1fa40f6ca7203ec5aefe52fbf91e854b5e7e8c502e7e9e0a",
+  "day-005.json": "ca310ae30baefaefdbc5ca8341d152240cab4b8755fb5dafc7d5cc964c80878d",
+  "day-006.json": "175a6995611784f81cfea40548740827a68cb129d04730f51744d1d93c5b12dc",
+  "day-007.json": "fbf3f3301e866026de4ac531a9ebb363f276b70257d0451a5ee56ec5929de6a8",
+  "day-008.json": "0713ff93ed859b5c6f83dc2a6a34d4ce13de5c26943ad936e41eb7bb282cbe2d",
+  "day-009.json": "bfc8d3db852a3e03d8c305836ad641c410ec795b47d4322c5025272650557f92",
+  "day-010.json": "ffeda02a92fcd5ec0680fc35a6cc872e8251e9783614896d11c2fcfe1e79e986",
+  "day-011.json": "39a8398ed4531493827fb516a7b2e032300ae4814274fa6a585082b7760b7ede",
+  "day-012.json": "84efd5d05aeea37cb5bcf54065e3c58b9a9ca86c2ad38f6cb43cdb238adb6c04",
+  "day-013.json": "5ac77714745147f931f732a9e754952f36870918fe8f1ad6d9a72ffb553b869e",
+  "day-014.json": "fe6589ea688a459eb6dbb6a35ae1265b562628c45e732f862652b9352af58f7a",
+  "day-015.json": "3584a0f5a1fea04721816d91d5ab5ee61fcb39c9fc8636fd7acb92c1819ef532",
+  "day-016.json": "1905fdfa1d190a2fc6c500250b61621b42fabe19a9393e8f6470ed1e7ca53c52",
+  "day-017.json": "37a013b186e881a859dd1d5f149bc8f0cd30e1d201a7b35144ff018ae4e0afbc",
+  "day-018.json": "3102f806ebbdf1defd0a148d5b61a10ad4da964bdae8eb382bdd1e1cafd15e29",
+  "day-019.json": "d95d9c3b147a2c93325f4f3ba53ad252e5040d6dfb512060f8794d56fb8453f7",
+  "day-020.json": "08d11d9b4b830ed541d7cff455499165803ebb291b0bd1bf05ca89315d0c58d4",
+  "day-021.json": "ef670c90c8ac9548021bc881f68a916f53917156af8e7b97f7f56c6d6c0632a5",
+  "day-022.json": "29c8377a28d3b70ebbbad19a0607a5abefff8c466c3168701b556f5bb8a9da44",
+  "day-023.json": "d641640db584b59fc2d3e42d5ccc0c2c5ea021d03dd199a51c7e113146d5240d",
+  "day-024.json": "8fd120e9bb7d133e8fe6f81200cb7772a89729cdb18706e99d5d86f6abd4cd99",
+  "day-025.json": "45b5b4a13a1c2f8322d541130a92f137ea50d52c8eccea952e9d9d7102cde0ea",
+  "day-026.json": "a8690f697779baf6c39efca2110e6679a970cb7f717a37c1a3289b8c43e59fdd",
+  "day-027.json": "744af862bf77465618c2875c981ae1076a8f887f6c1a3bdc9b01226c9e75dda2",
+  "day-028.json": "38f9f3169ec7521d79d908361a3bd6236b25cf948a663008dae3283bd29a6826",
+  "day-029.json": "8697bf460e91e6407ce2bfb2548e1b2e1f0ee76f9b68e5251996b69ddb01b3ce",
+  "day-030.json": "5f9844efac86e54ce587e2e35360a4017971a7c1645f0b29c67fd8b6759da0b3"
+ },
+ "rankings_total_paid_udndr": 2229529132,
+ "schema": 2,
+ "season_end_height": 524304,
+ "set_aside_udndr": {},
+ "total_amended_udndr": 128138557,
+ "total_paid_udndr": 2357667689,
+ "total_set_aside_udndr": 0
+}

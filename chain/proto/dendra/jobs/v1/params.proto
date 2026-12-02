@@ -1,0 +1,497 @@
+syntax = "proto3";
+package dendra.jobs.v1;
+
+import "amino/amino.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/jobs/types";
+
+// Params holds the economic and security parameters of the jobs module.
+// Every *_bps field is expressed in basis points: 1 bps = 1/10000, so 10000 = 100%.
+//
+// Many fields below are dormant at their zero value: the keeper then reproduces the behaviour that
+// existed before the feature was introduced. Turning one on is a governance act, and each such
+// field states what changes when it stops being zero.
+message Params {
+  option (amino.name) = "dendra/x/jobs/Params";
+  option (gogoproto.equal) = true;
+
+  // Withdrawn field numbers. Each of these was displayed by `query jobs params` and read by no line
+  // of production code: a governance vote on any of them passed and changed nothing, which is worse
+  // than an absent lever because the decision had the appearance of having taken place.
+  //
+  //   6  miner_vest_blocks  — vesting duration for a schedule that was never built. `pools.MinerLocked`
+  //                           has a single writer and no decrement, so the quantity it names is a
+  //                           historical total, not a balance awaiting release.
+  //   8  burn_bps           — burn leg of an intended slash split. The whole slashed amount is credited
+  //   9  reporter_bps       — reporter leg of the same split. to `pools.Treasury`; no coin is burned and
+  //                           no reporter is paid. The two legs do not even sum to 10000, so the third
+  //                           leg was never decided: wiring them is a design act, not a connection.
+  //   12 demand_client_cap  — per distinct client, per epoch cap on the demand counted toward a miner's
+  //                           subsidy base. That semantics requires an epoch-bucketed demand
+  //                           ledger; this chain accumulates demand as one lifetime counter on the
+  //                           miner, so the cap cannot be connected without first replacing the base it
+  //                           is supposed to bound. A lifetime cap would instead stop counting the
+  //                           network's best real customer.
+  //
+  // The numbers are reserved, never recycled: a node built before the withdrawal that meets a message
+  // built after it must not decode a new field as one of these. The subsidy stays bounded by
+  // work_gate_bps, which is read and tested.
+  reserved 6, 8, 9, 12;
+  reserved "miner_vest_blocks", "burn_bps", "reporter_bps", "demand_client_cap";
+
+  uint64 min_stake = 1; // Minimum stake (udndr) a miner must bond to be eligible for work.
+  uint64 protocol_fee_bps = 2; // Protocol cut taken from the job fee; 1500 = 15%.
+  uint64 validator_reward_bps = 3; // Validator share of that cut; 5000 = 50% of the cut, not of the fee.
+  uint64 team_fee_bps = 4; // Team share of the cut; 2000 = 20% of the cut.
+  // Fraction of the miner's share held back at settlement; 3000 = 30%. Read by the authority-gated
+  // legacy settlement only, where it splits the payment between `pools.MinerPaid` and
+  // `pools.MinerLocked`. There is no release schedule: what it holds back is retained, not vested.
+  uint64 miner_vest_bps = 5;
+  uint64 slash_leak_bps = 7; // Fraction of a slashed miner's stake actually removed; 8000 = 80%.
+  // Reserved. Epoch length for this module, read by nothing: the epoch that actually drives
+  // emission is a parameter of the emission module, and availability has its own period in
+  // avail_epoch_blocks. Setting this field changes no behaviour here.
+  uint64 epoch_blocks = 10;
+  // Work gate on the subsidy: a miner can claim at most demand * work_gate_bps / 10000, so 15000
+  // caps the claim at 1.5x the non-recoverable demand it actually served. The gate is what keeps a
+  // wash trade negative-EV — buying your own demand must cost more than the subsidy it unlocks.
+  uint64 work_gate_bps = 11;
+  uint64 fee_burn_bps = 13; // Fraction of the job escrow burned before the rest is split; 0 = no burn at settlement.
+  // Off by default. When on, CreateCommit requires a model that is registered and active, so a
+  // miner cannot bill for a model the network has never seen.
+  bool enforce_model_registry = 14;
+  // 0 (default): the committee seed is fixed when the job opens, which is adequate only on a
+  // development network. >0: the seed is revealed N blocks later, taken from the app hash of a
+  // future block. A seed knowable at open time lets the party choosing when to open a job grind it
+  // until the committee draw favours them; a seed that does not exist yet cannot be ground.
+  uint64 committee_reveal_delay = 15;
+  // 0 (default): availability is off. >0: period, in blocks, of the availability challenge and of
+  // the payout drawn from the availability pool.
+  uint64 avail_epoch_blocks = 16;
+  // Fraction of the availability pool paid out per availability epoch (1/10000); 0 pays nothing.
+  uint64 avail_payout_bps = 17;
+  // Off by default. When on, only miners that served real demand (demand > 0) draw from the
+  // availability pool. Liveness alone can be farmed by a process holding no GPU at all, so paying
+  // for liveness alone funds exactly the participant the pool is meant to exclude.
+  bool avail_require_demand = 18;
+  // VRF public key (hex, 32 bytes) of the beacon authority. Empty disables it, and seeds fall back
+  // to app-hash revelation.
+  string vrf_beacon_pubkey = 19;
+  // 0 (default): legacy seed (height:time / app hash). 1: decentralized VRF, the seed aggregated
+  // from validator vote extensions. A single-source seed is only as unpredictable as the party that
+  // produces it; aggregation removes that party.
+  uint64 committee_seed_source = 20;
+  // Fraud proof / dispute: bonded re-adjudication of a settled verdict (see
+  // docs/DISPUTE-FRAUDPROOF.md, development repository). Off by default.
+  uint64 dispute_window = 21; // 0 (default): disputes disabled. >0: enabled, and the window is N blocks.
+  // Bond (udndr) escrowed to challenge a verdict. The bond is what makes the dispute permissionless
+  // without making it free: anyone may contest, a losing challenger pays for the network's time.
+  uint64 dispute_bond = 22;
+  // Optimistic verification by VRF sampling. Dormant by default.
+  // 0 (default): redundant verification, k = 3 miners answer every job and are compared.
+  // 1: optimistic, k = 1 answers, a sampled subset is audited, and a caught liar is slashed hard.
+  // Optimistic mode trades redundancy for a penalty: the deterrent must exceed what cheating pays,
+  // which is why audit_sample_bps and slash_leak_bps are checked against each other at open time.
+  uint64 verification_mode = 23;
+  uint64 audit_sample_bps = 24;  // Audit probability in optimistic mode (1/10000; 1000 = 10%); 0 audits nothing.
+  // Optional refinements of the audit draw, all dormant at 0.
+  // 0: off. >0: reference fee. The effective rate becomes audit_sample_bps * (1 + fee/reference),
+  // capped at 10000, so a job worth more to cheat on is audited more often.
+  uint64 audit_adaptive = 25;
+  // 0: off. N: a miner is audited at 100% over its first N optimistic jobs. A fresh identity is
+  // exactly the one whose behaviour is unknown, so a Sybil pays full verification before it can
+  // benefit from sampling.
+  uint64 audit_probation_jobs = 26;
+  // 0: off. >0: blocks after an audit is drawn without sealed verdicts, or a dispute is opened,
+  // before it is decided at end of block on the committee's verdicts: a cheat quorum slashes, a
+  // valid quorum vindicates, and below either the audit is deferred by this many blocks with no
+  // funds moving (an audit that did not take place is not a verdict). Under sealed verdicts the
+  // first deadline is the end of the round's reveal (keeper/audit_round.go), and this field is the
+  // stride of each deferral. A human dispute left unhonoured keeps the primary's innocence. Read by
+  // keeper/audit_sampling.go (runAuditResolveTimeout, resolveDisputedAudit).
+  uint64 audit_resolve_timeout = 27;
+  // Anti-evasion levers, governable and dormant at 0.
+  //
+  // Inert at every value: its only reader, keeper/antievasion.go (clawbackPayment), has no
+  // production caller since the no-quorum clawback was replaced by a deferral. It is validated (at
+  // most 10000) and changes no behaviour. A silent primary is caught by the cheat quorum the
+  // committee posts against a missing reveal, not by this field.
+  uint64 silence_slash_bps = 28;
+  // 0 (dormant): an optimistic audit still below the relative quorum at its resolve deadline is
+  // deferred again on the audit retry cadence (audit_resolve_timeout blocks, the compiled stride
+  // when that is 0), and no funds move. >0: that deferral goes first to an appeal deadline this
+  // many blocks later (PendingAppealResolve, event audit_appeal_scheduled), to leave room for a
+  // late reveal, unless the sealed-jury or audit_unwind_blocks unwind settles the job before. At
+  // the appeal deadline the tally runs again over the verdicts posted by then, which may slash or
+  // vindicate; still below quorum, the job goes back to the retry cadence, and its next resolve
+  // deadline can schedule another appeal. Requires audit_resolve_timeout > 0. Read by
+  // keeper/audit_sampling.go (resolveDisputedAudit, runAppealResolveTimeout).
+  uint64 appeal_window = 29;
+  // 0 (dormant): the participation floor is the default ceil(CommitteeSize/2)+1. >0: a governed
+  // floor, expressed as a whole number of distinct fresh judges required before a hard slash. A
+  // floor in seats rather than in fractions is what a quorum check can be read against directly.
+  uint64 audit_min_quorum = 30;
+  // Fee hold: makes the optimistic payment genuinely provisional.
+  // 0 (dormant): the optimistic payment is released in full, immediately. >0: that fraction of the
+  // payment is held by the module until the audit window closes, then released to the primary if it
+  // is vindicated or never audited, and refunded to the client otherwise. The refund is always
+  // taken from the held fee, never from the bond: a bond answers for misconduct, not for a payment
+  // the protocol chose to advance.
+  uint64 hold_bps = 31;
+  // Floor on the number of contributors below which the decentralized seed is not decentralized
+  // enough to draw a committee on an incentivized network.
+  // 0 (dormant): no minimum, and only the total absence of a seed raises an alert. >0: when
+  // committee_seed_source = 1 and the seed has fewer than N contributors, the chain raises a visible
+  // alert and falls back to the legacy seed. It never halts: a chain that stops on a weak seed
+  // converts a randomness problem into an availability problem.
+  // Suggested setting for an incentivized testnet: ceil(2/3 of the expected validator set), fixed
+  // for the run. A live ceil(2N/3) tracking the actual set requires wiring the staking keeper.
+  // Raise it as the validator set grows.
+  uint64 committee_min_vrf_contributors = 32;
+  // Slashable availability, the "proof of availability". At every avail_epoch_blocks boundary the
+  // keeper rolls one public challenge for all miners, the AppHash in the boundary block's header
+  // (keeper/availability.go, runAvailabilityEpoch). A miner answers with MsgProveAvailability,
+  // which checks that the challenge equals the current one and, for a miner with an anchored
+  // vrf_pubkey, an ECVRF proof over it (required when verification_mode = 1); no inference output
+  // is computed or compared. At the next boundary, each miner that held stake during the epoch,
+  // owed a proof (every one, or the avail_sample_bps draw) and recorded none counts one failure,
+  // and a bounded slash, burned, follows once avail_fail_k failures fall within the last
+  // avail_fail_window epochs (runAvailabilitySlash). It proves liveness, not inference capability.
+  //
+  // The five fields after this one are dormant at 0 and stay inert until avail_epoch_blocks > 0
+  // and they are set.
+  //
+  // avail_threshold_bps is validated (at most 10000) and read by nothing else: no keeper path
+  // checks a challenge answer semantically, so no value of this field changes any behaviour.
+  uint64 avail_threshold_bps = 33;
+  // 0 (dormant): no deadline, so no challenge is ever due. >0: blocks the challenged miner has to
+  // answer before a failure is recorded.
+  uint64 avail_deadline_blocks = 34;
+  // 0 (dormant): availability never slashes. >0: fraction of stake (1/10000) slashed once the
+  // failure quorum is reached.
+  uint64 avail_slash_bps = 35;
+  // 0 (dormant): no upper bound. >0: absolute cap (udndr) on one availability slash, so the applied
+  // amount is min(stake * avail_slash_bps / 10000, avail_slash_max). The cap bounds what a
+  // misconfigured threshold can cost the largest miner on the network.
+  uint64 avail_slash_max = 36;
+  // 0 (dormant): empty window, so the quorum is never reached. >0: length, in epochs, of the
+  // sliding window over which one miner's failures are counted.
+  uint64 avail_fail_window = 37;
+  // 0 (dormant): never slashes. >0: number of failures within avail_fail_window required to trigger
+  // the slash. A single missed challenge is a network hiccup, not evidence of absence, and slashing
+  // on one sample bills honest operators for the transport layer.
+  uint64 avail_fail_k = 38;
+  // Governable vitality windows. These are values that will have to be
+  // recalibrated against real data (the p99 of the interval between commits of honest miners),
+  // and a value known in advance to need recalibration must not require a binary upgrade.
+  // 0 (dormant): the compiled defaults in miner_vitality.go apply (juror freshness about 3 days,
+  // 51840 blocks; pruning about 7 days, 120960; both at the 5 s target interval of x/chaintime).
+  // Direction of safety: too short bills an outage to an honest miner, which is the failure these
+  // windows exist to avoid; too long merely under-punishes.
+  uint64 juror_freshness_blocks = 39; // >0: recency window a miner must satisfy to sit on a jury.
+  uint64 miner_prune_blocks = 40;     // >0: inactivity before a miner is pruned; keep it above juror_freshness_blocks.
+
+  // audit_unwind_blocks: age beyond which a retention that no audit can ever
+  // conclude is unwound instead of being deferred again.
+  //
+  // Why it exists. Both deferral sites (a jury under the floor, and a committee below the relative
+  // quorum) reschedule for ever, on purpose: releasing after N attempts would make evasion free, and
+  // clawing back would punish an honest primary for a network failure. The accepted consequence was
+  // that held escrow can grow without bound on a thin network. This parameter closes that consequence
+  // without reopening either hole: the client is refunded, the miner is neither paid nor slashed, its
+  // stake and the dispute bond stay intact. Silence yields zero rather than yielding a free pass.
+  //
+  // 0 = dormant, and dormant means byte-identical: every deferral behaves exactly as before. It ships
+  // at 0 deliberately — the unwind is only correct once an operator has decided how long a debt may
+  // stay unresolvable on this network, and that number cannot be guessed from the code.
+  //
+  // Fail-closed on the date. The age is derived from HeldSince. If that date is unreadable, or
+  // absent while HeldFee exists, the job is deferred as today. An unknown age is never a licence to
+  // unwind: the whole point is that no one loses to a network failure, and unwinding a debt whose age
+  // we cannot establish would do exactly that.
+  uint64 audit_unwind_blocks = 41;
+
+  // team_address: where the team share of every optimistic job is sent at finality.
+  // Until epoch 14 that share, like the validators' share, was a counter in `Pools` that nothing ever
+  // paid out. The validators' share now goes to `fee_collector` (x/distribution pays it to stakers); this
+  // address receives the team's. Empty = the share stays in the module, counted in `Pools.Team` as before:
+  // an operator who has not named an address keeps the old behaviour rather than inventing a recipient.
+  string team_address = 42;
+
+  // The four policy constants below were Go constants. Same dormant pattern as the
+  // vitality windows: 0 selects the compiled value, so a genesis that omits them behaves exactly as
+  // before; a posted value is bounded in `Validate`.
+  //
+  // job_expiry_blocks — how long a job may sit unserved before its escrow returns to the client
+  // (compiled default 100000). Counted from the opening block.
+  uint64 job_expiry_blocks = 43;
+  // work_committee_size — how many miners are assigned to a job (compiled default 3). In optimistic mode
+  // only the first one, the primary, is paid; in redundant mode it is the redundancy factor k.
+  uint64 work_committee_size = 44;
+  // assignment_stake_cap_multiple — the weight ceiling of a miner in the work draw, as a multiple of
+  // `min_stake` (compiled default 2). Since epoch 16 `stake.draw_cap_udndr` caps the same weight in
+  // udndr and the lower of the two binds. The juries do not read it; `stake.jury_cap_udndr` caps them.
+  uint64 assignment_stake_cap_multiple = 45;
+  // audit_committee_draw_size — how many jurors are drawn and anchored per audited job (compiled
+  // default 15). Never below `audit_min_quorum`.
+  uint64 audit_committee_draw_size = 46;
+
+  // Consensus epoch 15. Same dormant pattern: 0 selects the compiled behaviour, and the
+  // upgrade migration writes every field below at 0.
+  //
+  // min_kit_version — a presence proof (MsgProveAvailability) whose kit_version is below this value
+  // is refused, so with availability windows armed the miner is absent for the next window: drawn
+  // neither as primary nor as juror, and paid no availability reward. 0: dormant, every proof is
+  // accepted as before. With windows disarmed (avail_epoch_blocks = 0) the parameter refuses proofs
+  // and filters nothing, since presence is not measured there. The first value is the kit number of
+  // the release that carries this field or a later one, set by a vote announced ahead, never here.
+  uint64 min_kit_version = 47;
+  // judge_verdict_window_blocks — a declared judge is a jury candidate when its last verdict commit,
+  // or its declaration, is at most this many blocks before the draw height. 0 selects the juror
+  // freshness window (`juror_freshness_blocks`, compiled 51840: about 3 days at the 5 s target interval,
+  // and the block interval is not fixed by consensus), so the two windows cannot cross; a posted value may
+  // not be below a posted `juror_freshness_blocks`. Counted in blocks, the unit the chain counts.
+  uint64 judge_verdict_window_blocks = 48;
+  // judge_missed_draws_max — a declared judge seated on this many concluded audits without a
+  // verdict commit is not a candidate until it votes on an audit it is still anchored on, or
+  // declares again. Counted in draws, never in time. 0 selects the compiled default (3: one missed
+  // draw is a hiccup, two can be a restart, three with no verdict in between is a machine that does
+  // not answer). A higher value weakens only this exclusion; the verdict window still applies. The
+  // count lands at the conclusion whatever its timing: a redo jury concluded by AdjudicateDispute as
+  // soon as `dispute_window` has elapsed and its quorum is in bills the seats that had not
+  // re-committed yet, and the reset on the judge's next answer bounds what that costs.
+  uint64 judge_missed_draws_max = 49;
+  // avail_sample_bps — share (1/10000) of the bonded miners that owe a presence proof at each
+  // availability epoch, drawn by H(challenge | epoch | miner_id) mod 10000 < avail_sample_bps. A
+  // miner not drawn counts no failure for that epoch (its mask slides in a zero); a proof it sends
+  // anyway is accepted as presence. 0: every bonded miner must prove, the behaviour before this field.
+  // The draw spares the slash, not the presence: a miner not drawn that sends no proof writes no
+  // presence either, and with windows armed two windows without a proof make it absent from the
+  // draws and from the availability pay (minerPresentAt). A daemon that answers every challenge is
+  // not affected.
+  uint64 avail_sample_bps = 50;
+  // committee_min_vrf_power_bps — the power bar of the decentralised seed, in bps of the commit
+  // power held by the valid VRF contributors (`committeeBaseSeedSourced`). 0 selects the compiled
+  // bar (6667, two thirds); a posted value may raise it, never lower it below that bar, and is
+  // bounded by 10000. Like the contributor floor, it is only evaluated when committee_seed_source = 1.
+  uint64 committee_min_vrf_power_bps = 51;
+  // Fields 80 to 89 belong to the model registry wave (G68).
+  // The kit floor (R151). The floor in force at height h is `next_min_kit_version` from
+  // `next_min_kit_version_height` on, `min_kit_version` before (`keeper/kit_floor.go::kitFloorAt`). A
+  // presence proof or a commit below it is refused. Lowering the floor is immediate; raising it is
+  // announced: a vote may not raise the floor in force at any height of the next
+  // `min_kit_floor_notice_blocks` blocks (`keeper/kit_floor.go::kitFloorChangeAllowed`).
+  // next_min_kit_version - the announced floor, 0 for none (then its height is 0 too).
+  uint64 next_min_kit_version = 80;
+  // next_min_kit_version_height - the first height of the announced floor.
+  uint64 next_min_kit_version_height = 81;
+  // min_kit_floor_notice_blocks - the notice a raise of the floor needs, in blocks. 0 is refused.
+  uint64 min_kit_floor_notice_blocks = 82;
+  // max_served_models — the longest list of models a miner may declare as served
+  // (`keeper/served_models.go::servedList`). 0: no model can be declared, so no miner serves a job of an
+  // enforced registry. Bounded by `types/params.go::MaxServedModelsCap`.
+  uint64 max_served_models = 83;
+  // min_model_pool - the fewest miners serving a job's model and its embedder, in the pool the job
+  // would freeze, for the job to open (`keeper/pool_freeze.go::enoughEligibleMinersToVerify`). 0 selects
+  // one (`effectiveMinModelPool`): someone must be there to serve.
+  uint64 min_model_pool = 84;
+  // The fee-free work messages of the miners (R153, `keeper/free_work.go::FreeWork`): a transaction with
+  // no fee, one signer, a gas limit at most `free_tx_max_gas`, and only the work messages of miners its
+  // signer operates is exempt within `free_msgs_per_miner_per_block` messages per miner and
+  // `free_msgs_per_block` per block. Beyond them it takes the normal fee path. Any of the three at 0
+  // turns the exemption off.
+  uint64 free_msgs_per_miner_per_block = 85;
+  uint64 free_msgs_per_block = 86;
+  uint64 free_tx_max_gas = 87;
+  // kit_floor_raise_not_before - no raise of the kit floor may take effect below this height. Written by
+  // the chain, whatever the vote carries: a vote that lowers `min_kit_floor_notice_blocks` sets it to the end
+  // of the former notice (`keeper/kit_floor.go::raiseNotBefore`), any other vote keeps it.
+  uint64 kit_floor_raise_not_before = 88;
+
+  // Field 90 and up: after the model registry wave.
+  //
+  // job_early_expiry_blocks (G16) - how many blocks a job's work committee has to answer, counted from the
+  // first block in which a member can commit (the opening block without a reveal delay, the block after
+  // the reveal with one), before anyone may declare the job unserved (MsgDeclareUnserved,
+  // keeper/msg_server_declare_unserved.go). The end blocker of the declaration's block returns the whole
+  // fee to the client when no member of the committee has committed, the same refund the expiry gives
+  // at job_expiry_blocks. 0 (dormant): the declaration is refused and the escrow waits for the expiry,
+  // the behaviour before this field. A posted value lies strictly above committee_reveal_delay and
+  // strictly below the effective job_expiry_blocks (0 there selecting the compiled 100000),
+  // `types/params.go::validateEarlyExpiry`. Too short a value refunds jobs whose miner is merely slow,
+  // and their answers then go unpaid.
+  uint64 job_early_expiry_blocks = 90;
+
+  // job_retention_blocks (G18) - how long a finished job stays in the state, counted in blocks from the
+  // height it finished at, before the end blocker deletes it with what only settles it (its beacon, its
+  // commits, its work committee and its pool freeze height), `keeper/job_prune.go::pruneFinishedJobs`.
+  // A job that still carries an obligation (a held amount, a release due, an audit, a jury, a lottery
+  // draw, a reveal) is never deleted, whatever its age. A deleted id can never be opened again. The
+  // finish height is recorded at every finish whatever this value, so arming it later reaches the jobs
+  // that finished while it was 0. 0 (dormant): nothing is deleted, the behaviour before this field. A
+  // posted value is at least every window the chain keeps on a job (the effective job_expiry_blocks,
+  // dispute_window, audit_resolve_timeout, appeal_window, audit_unwind_blocks) and at most 2^32 blocks,
+  // `types/params.go::validateJobRetention`. Once armed it is also the last height at which a paid job
+  // can still be disputed, which no other rule bounds.
+  uint64 job_retention_blocks = 91;
+
+  // Epoch 16, the stake (fields 60 to 69). Each group is a nullable message read through its
+  // `...OrZero()` accessor: absent reads as the zero value of every field, never as a compiled number.
+  // stake — the caps, the unbonding queue and the newcomer rules (keeper/stake.go).
+  StakeParams stake = 60;
+  // open_phase — entry without the full stake for a bounded time (keeper/stake.go::requiredStake).
+  OpenPhaseParams open_phase = 61;
+  // registration_cap — at most `cap_per_window` new identities per window (keeper/registration_cap.go).
+  RegistrationCapParams registration_cap = 62;
+  // card_proof — one identity per proven card, attested by the hardware registry (keeper/card_proof.go).
+  CardProofParams card_proof = 63;
+  // presence_prorata — GPU presence paid in proportion to the availability challenges a miner passed in
+  // the presence window (keeper/presence_source.go).
+  PresenceProrataParams presence_prorata = 64;
+
+  // Consensus epoch 16, the judges of the genesis (fields 70 to 79). Each mechanism has its own
+  // switch, and the zero value of every field is written in DefaultParams with what it means.
+  //
+  // sealed_verdicts — audit juries vote in two phases, a commitment (MsgSealVerdict) and then the
+  // vote (MsgRevealVerdict), and a verdict written in the open through MsgCreateCommit is refused. The
+  // mode of a jury is fixed when it is anchored: an audit opened sealed is tallied on its reveals to
+  // the end, whatever this field says later. false: the epoch 15 behaviour, verdicts in the open.
+  bool sealed_verdicts = 70;
+  // verdict_commit_blocks — length of the commit phase of a sealed jury, in blocks from the anchor.
+  // Required above 0 when sealed_verdicts is true; at most 2^32.
+  uint64 verdict_commit_blocks = 71;
+  // verdict_reveal_blocks — length of the reveal phase, in blocks after the commit phase. Required
+  // above 0 when sealed_verdicts is true; at most 2^32.
+  uint64 verdict_reveal_blocks = 72;
+  // audit_max_rounds — rounds a sealed audit jury may run. At the end of a commit phase whose seals
+  // are below the seat bar, the seats that did not seal are billed and replaced by a fresh draw, and
+  // a new commit phase opens for the replacements only; nothing has been revealed yet, so there is
+  // nothing to copy. 1: no replacement. Required in [1, 4] when sealed_verdicts is true.
+  uint64 audit_max_rounds = 73;
+  // judge_pay_mode — how the judges' seats are paid (keeper/judge_pay.go). off: no seat is counted
+  // and nobody is paid; a judge share retained meanwhile waits in the emission module's JudgeFees.
+  // presence: every vote (valid or invalid) revealed in time is one unit, paid at one rate.
+  // weighted: each unit is multiplied by the judge's weight in the last list the signer posted
+  // (MsgPostJudgeWeights); a judge absent from the list, or no list at all, is paid nothing.
+  JudgePayMode judge_pay_mode = 74;
+  // judge_share_bps — share of every optimistic job's fee kept for the judges, taken from the
+  // miner's part, retained with the job until finality, sent to the emission module at finality and
+  // given back to the client on a refund. burn + protocol cut + this share are at most 10000.
+  uint64 judge_share_bps = 75;
+  // judge_weights_signer — the only account that may post the judges' weight lists and the trap
+  // roots. Required, and a valid address, when judge_pay_mode is weighted; empty refuses every list.
+  string judge_weights_signer = 76;
+  // unwound_honest_pay_bps (G90) — when a sealed audit jury finishes voting without reaching the bar
+  // and the retention is unwound, the primary is still paid this share of its retained part, from
+  // the emission Reserve, if at least audit_min_quorum seats revealed valid, none invalid, none
+  // ABSTAIN_ANSWER, and the client is neither its operator nor its payee. The client is refunded
+  // either way. 0: nothing is paid, the unwind of epoch 15. At most 10000.
+  uint64 unwound_honest_pay_bps = 78;
+}
+
+// PresenceProrataParams pays GPU presence in proportion to the availability challenges passed in the
+// window: min(1, passed / (challenges of the window - forgiven_checks)). The cadence is
+// avail_epoch_blocks, and the window is the emission epoch, which must be a whole number of them.
+message PresenceProrataParams {
+  option (gogoproto.equal) = true;
+  // enabled — the switch. Off, a miner earns the window when it is present at its last block.
+  bool enabled = 1;
+  // forgiven_checks — challenges a miner may miss in a window and still earn it in full.
+  uint64 forgiven_checks = 2;
+}
+
+// StakeParams bounds what a miner's own stake buys. Every amount is in udndr.
+message StakeParams {
+  option (gogoproto.equal) = true;
+  // draw_cap_udndr — the most a miner weighs in the work draw. Stake above it buys no more work; it
+  // only opens larger jobs through the deterrence guard. Never 0.
+  uint64 draw_cap_udndr = 1;
+  // jury_cap_udndr — the most a miner weighs in the draw of both juries and in their tallies. Never 0.
+  uint64 jury_cap_udndr = 2;
+  // unbonding_seconds — block time a withdrawn stake waits in the queue, where it stays slashable for
+  // faults committed before the withdrawal. Never 0.
+  uint64 unbonding_seconds = 3;
+  // max_unbonding_entries — queue entries one miner may hold at once. Never 0.
+  uint64 max_unbonding_entries = 4;
+  // zero_stake_draw_weight_udndr — the draw weight of a newcomer, and while the open phase is on the floor
+  // of the draw weight of a miner whose own stake is below min_stake. 0 relegates both behind every staked
+  // miner. With the open phase on, min_stake may not be below it, so that reaching min_stake never lowers a
+  // weight (keeper/stake.go::drawWeight).
+  uint64 zero_stake_draw_weight_udndr = 5;
+  // newcomer_seconds — how long after registration a miner is a newcomer. 0: nobody is.
+  uint64 newcomer_seconds = 6;
+  // newcomer_max_fee_udndr — in optimistic mode, the most a newcomer may hold in open job fees, the job it
+  // is drawn for included, whatever it staked. While the open phase is on, a miner whose own stake is below
+  // min_stake has this cap too, or the jobs its own stake covers over the same sum, whichever is more.
+  // 0: the cap opens no job. With the open phase on in optimistic mode, min_stake may not be below the own
+  // stake that covers a job of this fee, so that reaching min_stake never loses a job
+  // (keeper/stake.go::coversJob, R171).
+  uint64 newcomer_max_fee_udndr = 7;
+  // newcomer_audit_bps — the audit probability of a newcomer's job (keeper/stake.go::newcomerAuditBps).
+  // 0: the ordinary rate.
+  uint64 newcomer_audit_bps = 8;
+  // judge_min_stake_udndr — the stake an identity must hold to sit on a jury, the minimum of a judge alone
+  // (R272, R273): juries, their weights and the hold of the seat pay read it, the work draw reads min_stake,
+  // so an identity that does both needs min_stake. During the open phase it rises from the entry stake as
+  // min_stake does (keeper/stake.go::requiredStakeFor), and a juror below it is welcomed as a miner below
+  // min_stake is. 0: the judge's minimum is min_stake. Never above min_stake; with the open phase on, never
+  // below zero_stake_draw_weight_udndr, so that reaching it never lowers a jury weight.
+  uint64 judge_min_stake_udndr = 9;
+}
+
+// OpenPhaseParams is the entry phase without the full stake (G65). Off when absent or not enabled:
+// the required stake is then min_stake. Every value is a governed decision; none is compiled.
+message OpenPhaseParams {
+  option (gogoproto.equal) = true;
+  bool enabled = 1;
+  // entry_stake_udndr — the stake required before `ramp_start_time`; it rises in a straight line to
+  // min_stake at `ramp_end_time`.
+  uint64 entry_stake_udndr = 2;
+  int64 ramp_start_time = 3; // unix seconds, block time
+  int64 ramp_end_time = 4;   // unix seconds, block time
+  // end_time — the phase ends by itself at this block time: the required stake is min_stake again.
+  int64 end_time = 5;
+  // held_pay_bps — while the phase is on, the part of the pay of a miner whose own stake is below min_stake
+  // that is held for `held_pay_seconds` and lost to a cheating sanction (keeper/stake.go::heldPayShare).
+  uint64 held_pay_bps = 6;
+  uint64 held_pay_seconds = 7;
+  // held_pay_to_stake — at maturity the held pay is added to the stake instead of being paid out.
+  bool held_pay_to_stake = 8;
+  // presence_floor_stake_udndr — while the phase is on, the stake GPU presence counts for a miner whose
+  // stake over the window, its low-water mark, is below min_stake, whatever it staked. 0: such a miner earns
+  // no GPU presence.
+  uint64 presence_floor_stake_udndr = 9;
+  // jury_min_stake_udndr — the own stake a juror must hold while the phase is on. 0: no floor.
+  uint64 jury_min_stake_udndr = 10;
+}
+
+// RegistrationCapParams bounds how many identities register per window of block time. An address
+// with a valid card attestation is not counted (keeper/registration_cap.go).
+message RegistrationCapParams {
+  option (gogoproto.equal) = true;
+  bool enabled = 1;
+  uint64 window_seconds = 2;
+  uint64 cap_per_window = 3;
+}
+
+// CardProofParams names the hardware registry's attestor and the readers that require a valid
+// card attestation (keeper/card_proof.go). The chain trusts the attestor fully: it can verify neither
+// the proof nor the uniqueness of a card.
+message CardProofParams {
+  option (gogoproto.equal) = true;
+  // attestor — the only address MsgAttestCards and MsgRevokeCards accept. Empty: nobody attests.
+  string attestor = 1;
+  // max_validity_seconds — the furthest an attestation may expire after the block that records it.
+  uint64 max_validity_seconds = 2;
+  bool required_for_draw = 3;     // the work draw skips an identity with no valid card
+  bool required_for_presence = 4; // GPU presence skips it
+  bool required_for_jury = 5;     // both juries skip it
+}
+
+// JudgePayMode is the mode of the judges' pay. The zero value is a decision: off.
+enum JudgePayMode {
+  JUDGE_PAY_MODE_OFF = 0;
+  JUDGE_PAY_MODE_PRESENCE = 1;
+  JUDGE_PAY_MODE_WEIGHTED = 2;
+}

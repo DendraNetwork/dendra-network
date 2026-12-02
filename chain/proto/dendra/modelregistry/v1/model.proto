@@ -1,0 +1,84 @@
+syntax = "proto3";
+package dendra.modelregistry.v1;
+
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/modelregistry/types";
+
+// ModelKind is what a model is used for. Work is opened only on text and image models; the judge and
+// embedding models in force are frozen on each job from the registry's schedule
+// (`keeper/is_active.go::CurrentOfKind`).
+enum ModelKind {
+  MODEL_KIND_UNSPECIFIED = 0;
+  MODEL_KIND_TEXT = 1;
+  MODEL_KIND_IMAGE = 2;
+  MODEL_KIND_JUDGE = 3;
+  MODEL_KIND_EMBEDDING = 4;
+}
+
+// ArtifactRole is the part an artifact plays in a model.
+enum ArtifactRole {
+  ARTIFACT_ROLE_UNSPECIFIED = 0;
+  ARTIFACT_ROLE_WEIGHTS = 1; // the weights file of the model
+  ARTIFACT_ROLE_ADAPTER = 2; // an adapter applied on the weights of `base_model_id`
+  ARTIFACT_ROLE_AUX = 3;     // any other pinned file (tokenizer, template, projector)
+}
+
+// Artifact is one file of a model, pinned by its content and by an immutable source revision. The chain
+// stores no download URL: the kit builds it from `hf_repo`, `hf_revision` and `path`, and checks `sha256`
+// and `merkle_root`.
+message Artifact {
+  string path = 1;        // relative path inside the repository revision
+  string sha256 = 2;      // 64 lowercase hex digits
+  uint64 size_bytes = 3;  // exact size of the file
+  string hf_repo = 4;     // Hugging Face source repository, "org/name"
+  string hf_revision = 5; // 40 lowercase hex digits: a commit SHA, never a branch or a tag
+  ArtifactRole role = 6;
+  string format = 7;      // file format, e.g. "gguf" or "safetensors"
+  // merkle_root: 64 lowercase hex digits, the root of the file's chunk tree (`types/merkle.go::WeightsMerkleRoot`),
+  // so a trace audit can prove one chunk of the weights against the chain. Required on a weights or adapter
+  // artifact, empty on an aux one.
+  string merkle_root = 8;
+}
+
+// ComputeConfig is the inference configuration a model is served with: replays and fingerprints depend on
+// it. Its digest is computed, never stored (`types/model.go::ComputeConfig.Digest`), and an enforced registry
+// checks it on every commit. The rules on each field are in `types/model.go::ComputeConfig.ValidateBasic`.
+message ComputeConfig {
+  string engine = 1;         // one of the model's `engines`
+  string kv_cache_type = 2;  // KV cache type, e.g. "f16" or "q8_0"
+  bool speculative = 3;      // whether speculative decoding is on
+  uint32 parallel_slots = 4; // number of parallel request slots
+  uint32 context_tokens = 5; // context length, in tokens
+}
+
+// Model is an inference model admitted on-chain by governance. Whether it is active is not stored: it is
+// computed from its heights (`types/model.go::Model.ActiveAt`). The rules on each field are in
+// `types/model.go::Model.ValidateBasic`.
+message Model {
+  reserved 2 to 8;
+  reserved "weights_sha256", "quant", "engine", "hw_class", "active", "hf_repo", "hf_revision";
+
+  string id = 1;
+  ModelKind kind = 9;
+  uint64 param_count = 10;                           // number of parameters
+  uint64 min_mem_mb = 11;                            // GPU memory for text, image and embedding, RAM for judge
+  repeated Artifact artifacts = 12 [(gogoproto.nullable) = false];
+  string replaces = 13;                              // the registered model of the same kind this one succeeds
+  string base_model_id = 14;                         // the registered model an adapter artifact applies to
+  int64 activate_height = 15;                        // first height at which the model is active
+  int64 sunset_height = 16;                          // 0, or the first height at which it is no longer active
+  int64 revoked_height = 17;                         // 0, or the height of its emergency revocation
+  repeated string engines = 18;                      // inference engines the kit may run it with, e.g. "ollama-0.34.4" or a llama.cpp build
+  uint64 min_job_fee_udndr = 19;                     // minimum fee of a job on this model, enforced at opening
+  uint64 price_out_per_mtok_udndr = 20;              // price per million output tokens, published for clients
+  // price_in_per_mtok_udndr: price per million input tokens, published for clients; no chain path computes a fee
+  // from it or from the output price yet (only min_job_fee_udndr is enforced). Above zero and at most the
+  // output price on a text or image model, zero on a judge or an embedder (`types/model.go::ValidatePrices`).
+  // On a text or image model each of the three prices is also at most the total supply (`types/model.go::MaxPriceUdndr`).
+  // Field 24: numbers 21 to 23 were already taken.
+  uint64 price_in_per_mtok_udndr = 24;
+  string license = 21;                               // SPDX identifier or license name
+  int64 registered_height = 22;                      // written by the chain
+  ComputeConfig compute = 23 [(gogoproto.nullable) = false]; // required for every kind; changing it means a new id
+}

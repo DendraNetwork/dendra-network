@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package dendra.jobs.v1;
+
+import "amino/amino.proto";
+import "dendra/jobs/v1/beacon.proto";
+import "dendra/jobs/v1/commit.proto";
+import "dendra/jobs/v1/job.proto";
+import "dendra/jobs/v1/miner.proto";
+import "dendra/jobs/v1/params.proto";
+import "dendra/jobs/v1/pools.proto";
+import "dendra/jobs/v1/verdict.proto";
+import "dendra/jobs/v1/stake.proto";
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/jobs/types";
+
+// GenesisState defines the jobs module's genesis state.
+message GenesisState {
+  // params defines all the parameters of the module.
+  Params params = 1 [
+    (gogoproto.nullable) = false,
+    (amino.dont_omitempty) = true
+  ];
+  repeated Miner miner_map = 2 [(gogoproto.nullable) = false];
+  repeated Job job_map = 3 [(gogoproto.nullable) = false];
+  Pools pools = 4;
+  repeated Commit commit_map = 5 [(gogoproto.nullable) = false];
+  repeated Beacon beacon_map = 6 [(gogoproto.nullable) = false];
+
+  // --- Transported state (fields 7 and above) ------------------------------------------------
+  // The module holds 23 collections. Fields 1 to 6 cover six of them, so an export limited to that
+  // range dropped the other seventeen silently — no error, just state that ceased to exist.
+  //
+  // Five of them must not be transported: four caches keyed by height (the decentralized seed
+  // tables and the block-hash cache) and `available`, keyed by epoch. After a genesis, neither a
+  // height nor an epoch index designates anything, so carrying them across would restore entries
+  // that point nowhere.
+  //
+  // The remaining twelve carry value, deadlines or authorization. Each field below states what
+  // losing it would actually cost.
+
+  // Value. Fee and burn held per job. The coins stay in the module account either way, but without
+  // these two tables nothing records who they belong to or when to release them: orphaned funds.
+  repeated HeldAmount held_fee = 7 [(gogoproto.nullable) = false];
+  repeated HeldAmount held_burn = 8 [(gogoproto.nullable) = false];
+
+  // Deadlines. Each entry is an appointment the end blocker must keep. Losing one does not lose
+  // coins directly, which is worse: the affected jobs never resolve, so their escrow and their held
+  // fee stay locked and no error is ever raised.
+  repeated PendingEntry pending_reveal = 9 [(gogoproto.nullable) = false];
+  repeated PendingEntry pending_audit = 10 [(gogoproto.nullable) = false];
+  repeated PendingEntry pending_audit_resolve = 11 [(gogoproto.nullable) = false];
+  repeated PendingEntry pending_appeal_resolve = 12 [(gogoproto.nullable) = false];
+
+  // Authorization. The anchored audit committee: who is entitled to vote. Absent,
+  // the tally fails closed — safe, but every dispute in flight becomes inert.
+  repeated StringEntry audit_committee = 13 [(gogoproto.nullable) = false];
+  // Validator VRF keys. Without them the seed has no contributors, so grinding resistance is
+  // inactive until every validator re-anchors its key. The logs show it; the state does not.
+  repeated StringEntry validator_vrf_pubkey = 14 [(gogoproto.nullable) = false];
+
+  // Anti-abuse. Sybil probation counters. Reset to zero, an already-known miner restarts with a
+  // fresh counter and buys back the full-audit period it had already served.
+  repeated Uint64Entry miner_optimistic_count = 15 [(gogoproto.nullable) = false];
+  // Sliding window of availability failures. Losing it erases the history that arms the slash.
+  repeated Uint64Entry avail_fail_count = 16 [(gogoproto.nullable) = false];
+  repeated Uint64Entry avail_fail_window_start = 17 [(gogoproto.nullable) = false];
+  // Current availability challenge. Proven presences are per-epoch and are not transported: see the
+  // reserved field below.
+  string avail_challenge = 18;
+  // 19 was `available`. Removed: its key is an epoch, purged at every boundary, and an epoch index
+  // designates nothing after a genesis. The number stays reserved so it is never reused.
+  reserved 19;
+
+  // Jobs selected by the audit lottery and waiting to be opened. Losing the marker on
+  // migration would replay the lottery on the retry, which reopens the evasion it exists to close:
+  // a miner that gets a second draw can have an audit cancelled by chance.
+  repeated string audit_selected = 20;
+  // Held-fee releases that are due after a failed transfer, retried once per epoch by the end
+  // blocker. Losing the queue would make "a held fee stays claimable" false again after a
+  // migration: held_fee itself travels in field 7, but nothing would retry it.
+  repeated string pending_held_release = 21;
+  // Monotonic count of audits opened — the independent side of the partition check.
+  // Losing it on migration would break the sum permanently: the classes are counted from the
+  // transported job states while this counter would restart at zero.
+  uint64 audits_opened = 22;
+  // Date of each held fee, transported as an age in elapsed blocks. Same relative rule as
+  // PendingEntry: an absolute height designates nothing after a genesis, so the import re-anchors
+  // `since = max(initial_height - value, 0)`. The clamp always keeps the debt old, never the
+  // reverse — the oldest-held-fee alarm must survive a migration rather than reset to zero.
+  repeated Uint64Entry held_since_elapsed = 23 [(gogoproto.nullable) = false];
+  // Anchoring date of each seated committee, transported as an age under the same relative rule and
+  // the same keep-it-old clamp as held_since_elapsed. A juror's seat lock must survive the
+  // migration without rejuvenating, or the oldest-lock age would fall silent exactly when it
+  // matters. The committee itself travels in audit_committee; its date travels here.
+  repeated Uint64Entry committee_since_elapsed = 24 [(gogoproto.nullable) = false];
+  // Expiry of an unserved job. Travels like the other deadlines, as an age re-anchored on import: an
+  // absolute height means nothing after a genesis. Losing these entries does not lose coins directly,
+  // which is worse -- the client's escrow of every job whose miner never answered would stay locked
+  // for ever, with nothing to raise.
+  repeated PendingEntry pending_job_expiry = 25 [(gogoproto.nullable) = false];
+
+  // work_committee — the anchored work committee of each job, ordered member ids
+  // joined by ',', element 0 being the primary. It travels for the same reason the audit committee
+  // does: a committee that did not survive the export would be re-derived on import, hence from the
+  // stake of that moment -- which is the defect the anchoring exists to close, back on the first
+  // restart. Distinct from audit_committee on purpose: three consumers read every audit_committee
+  // entry as a jury seat.
+  repeated StringEntry work_committee = 26 [(gogoproto.nullable) = false];
+
+  // The protocol cut of each job, retained until finality. At settlement the three
+  // shares stay in the module, per job, exactly like held_fee and held_burn: paid out at finality (the
+  // validators' share to fee_collector, the team's to team_address, the treasury's into Pools), returned
+  // to the client on a refund. They are coins the module holds, so they travel: an export that dropped
+  // them would leave the coins in the module account with no key that accounts for them.
+  repeated HeldAmount held_validator_share = 27 [(gogoproto.nullable) = false];
+  repeated HeldAmount held_team_share = 28 [(gogoproto.nullable) = false];
+  repeated HeldAmount held_treasury_share = 29 [(gogoproto.nullable) = false];
+  // The subsidy right of a job, credited to the miner's Demand at finality and not at
+  // settlement. It is a right the miner holds, and dropping it on export would lose a miner's subsidy
+  // for work already done, so it travels with the job it belongs to.
+  repeated HeldAmount held_demand = 30 [(gogoproto.nullable) = false];
+
+  // Epoch 15: the declared judges, the ids whose operator sent MsgDeclareJudge with
+  // `judge = true` and has not left the pool since. A declaration is a signed statement, so it
+  // travels; a chain that forgot it would draw no jury until every judge declared again. The
+  // declaration height does not travel (an absolute height means nothing after a genesis): the
+  // import re-dates every listed judge at the import anchor, which reopens its trial window, the
+  // same grace MinerRegisteredHeight gives an imported miner. The last verdict height is not
+  // carried either: with the trial reopened it decides nothing on the new chain.
+  repeated string miner_judge = 31;
+  // Epoch 15: draws a judge was seated on and did not answer. A count, not a height, so it
+  // travels as is: an identity at the cap must not launder its count through a migration. It ends
+  // where it ends on a live chain, by a verdict on an anchored audit or by a new declaration.
+  repeated Uint64Entry miner_missed_draws = 32 [(gogoproto.nullable) = false];
+
+  // Epoch 16 (fields 70 to 79): the sealed juries in progress. A seal and a reveal are signed
+  // statements and travel as they are; the phase clock travels as blocks remaining.
+  repeated VerdictSeal verdict_seals = 70 [(gogoproto.nullable) = false];
+  repeated VerdictReveal verdict_reveals = 71 [(gogoproto.nullable) = false];
+  repeated VerdictRoundEntry verdict_rounds = 72 [(gogoproto.nullable) = false];
+  // The end-of-commit-phase appointments of the sealed juries, `id` being the jury key.
+  repeated PendingEntry pending_verdict_phase = 73 [(gogoproto.nullable) = false];
+  // The judges' share of each job, retained until finality like the cut.
+  repeated HeldAmount held_judge_share = 74 [(gogoproto.nullable) = false];
+  // Seats revealed in time and not yet read by an emission epoch, per judge.
+  repeated Uint64Entry judge_seat_units = 75 [(gogoproto.nullable) = false];
+  // The weight lists posted by judge_weights_signer, and the last period posted.
+  repeated JudgeWeightEntry judge_weights = 76 [(gogoproto.nullable) = false];
+  uint64 judge_weights_period = 77;
+  // The trap roots, published ahead of their period.
+  repeated TrapRootEntry judge_trap_roots = 78 [(gogoproto.nullable) = false];
+  // G90: what the honest primaries of unwound audits are owed and not yet read by an emission epoch.
+  repeated Uint64Entry unwound_honest_due = 79 [(gogoproto.nullable) = false];
+  // G18 (fields 80 and up): the deletion of finished jobs (keeper/job_prune.go).
+  // The height each finished job finished at, carried as an age (blocks elapsed at the export) under the
+  // rule of held_since_elapsed, and re-anchored on the import height. Losing it would restart the
+  // retention of every finished job at the import; carrying the absolute height would date it on a scale
+  // the new chain does not have. A job finished before G18 has no entry and is never deleted.
+  repeated Uint64Entry job_finished_elapsed = 80 [(gogoproto.nullable) = false];
+  // The ids the end blocker deleted. Carried as they are: an import that dropped them would let a
+  // deleted id be opened again, and a leftover appointment of the deleted job would then act on the new one.
+  repeated string job_tombstone = 81;
+  // G16 (fields 82 and 83): the early declaration of an unserved job (keeper/msg_server_declare_unserved.go).
+  // The answer anchor of each job, the last block before the first one in which a member of its work
+  // committee could commit, carried as an age (blocks elapsed at the export) under the rule of
+  // held_since_elapsed and re-anchored on the import height. The declaration counts its
+  // job_early_expiry_blocks from the block after it; a job without an entry cannot be declared and waits
+  // for its expiry, so a lost entry delays a refund and never brings one forward.
+  repeated Uint64Entry job_answer_anchor_elapsed = 82 [(gogoproto.nullable) = false];
+  // The declarations sent and not judged yet. Each is judged by the end blocker of the block it was sent
+  // in, so the list is empty at an export unless that block had more than its cap; an imported entry is
+  // judged by the first end blocker after the import, on the imported state.
+  repeated string pending_declaration = 83;
+  // Epoch 16, the stake (fields 60 to 69).
+  // The unbonding queue holds coins of the module that belong to a creator: losing it would be a
+  // silent confiscation. `creation_height` does not survive a genesis (heights restart): the import
+  // re-dates every entry at the import anchor, which keeps it slashable for every fault the
+  // imported jobs can still bring, never less.
+  repeated UnbondingEntry unbonding_queue = 60 [(gogoproto.nullable) = false];
+  // Card attestations are signed statements with an expiry in block time: carried as they are.
+  repeated AddressCardEntry address_cards = 61 [(gogoproto.nullable) = false];
+  // The registration window counter, in block time: carried, or an export would reopen the cap.
+  RegistrationWindow registration_window = 62;
+  // The registration time of each miner, in block time: carried, or every imported miner would be a
+  // newcomer again. The stake low-water mark is not carried: it is keyed by height, and the import
+  // re-anchors it at the stake each miner holds (keeper/presence_source.go).
+  repeated TimeEntry miner_registered_time = 63 [(gogoproto.nullable) = false];
+  // The highest card attestation epoch seen per address, kept through a revocation and an expiry:
+  // carried, or an attestation replayed after an import would bring a revoked card back.
+  repeated Uint64Entry address_card_epochs = 64 [(gogoproto.nullable) = false];
+  // The weight each juror was seated with on an anchored committee, which the tallies read: carried
+  // with the committees it belongs to, or a juror could raise its stake across an import.
+  repeated SeatWeightEntry seat_weights = 65 [(gogoproto.nullable) = false];
+  // The availability challenges each miner passed since its presence window opened, which GPU presence
+  // pays in proportion to (keeper/presence_source.go). Carried, with the window it counts for.
+  repeated PresenceCountEntry presence_checks_passed = 66 [(gogoproto.nullable) = false];
+  // G125: the cheating convictions that withdrew a miner's welcome, per (miner, job). Carried whether or
+  // not the miner is still registered: an exit does not lift a conviction, or leaving and registering again
+  // would bring the welcome back (keeper/stake.go::welcomeRevoked).
+  repeated WelcomeRevokedEntry welcome_revoked = 67 [(gogoproto.nullable) = false];
+  // G125: the miners that entered the welcome of the open phase through the registration cap (a
+  // place, or the cap off). While the cap is on, a miner below min_stake during the phase without this mark or a
+  // valid card gets nothing from the welcome beyond its own stake (keeper/stake.go::welcomeAdmitted).
+  repeated string welcome_admitted = 68;
+}
+
+// WelcomeRevokedEntry is one conviction that withdrew a miner's welcome; job_id is empty for a conviction
+// without a job.
+message WelcomeRevokedEntry {
+  string miner_id = 1;
+  string job_id = 2;
+}
+
+// PresenceCountEntry is the count of availability challenges one miner passed in its presence window.
+message PresenceCountEntry {
+  string miner_id = 1;
+  PresenceCount count = 2 [(gogoproto.nullable) = false];
+}
+
+// SeatWeightEntry is the weight a juror was seated with on one anchored committee.
+message SeatWeightEntry {
+  string committee = 1;
+  string miner_id = 2;
+  uint64 weight = 3;
+}
+
+// TimeEntry is one entry of a string-keyed map of unix seconds.
+message TimeEntry {
+  string key = 1;
+  int64 unix = 2;
+}
+
+// HeldAmount is an amount withheld by the module on behalf of one job.
+message HeldAmount {
+  string job_id = 1;
+  uint64 amount = 2;
+}
+
+// PendingEntry is one appointment from a key set indexed by (height, identifier) pairs.
+//
+// `blocks_remaining` is relative, not an absolute height. Height-indexed collections are not
+// transported at all because heights restart at genesis, and the same reasoning applies here: a
+// deadline exported as an absolute height would fire thousands of blocks late on a chain restarted
+// at 1, and would never fire if the restart height is already past it, because the end blocker
+// matches the exact height. What travels is therefore the time left to wait, which the import
+// re-anchors on the height the chain resumes from.
+message PendingEntry {
+  int64 blocks_remaining = 1;
+  string id = 2;
+}
+
+// StringEntry is one entry of a string-keyed, string-valued map.
+message StringEntry {
+  string key = 1;
+  string value = 2;
+}
+
+// Uint64Entry is one entry of a string-keyed, uint64-valued map.
+message Uint64Entry {
+  string key = 1;
+  uint64 value = 2;
+}

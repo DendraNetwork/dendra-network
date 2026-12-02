@@ -1,0 +1,260 @@
+{
+ "now": 1800000123.4,
+ "cases": [
+  {
+   "name": "one model",
+   "start": "",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"one two three\", \"eval_duration\": 1500000000}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 2.0, \"samples\": 1, \"at\": 1800000123}}"
+  },
+  {
+   "name": "median of an even count",
+   "start": "",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a b c d\", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": 3000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a b c\", \"eval_duration\": 7000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a\", \"eval_duration\": 2000000000}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 0.58, \"samples\": 4, \"at\": 1800000123}}"
+  },
+  {
+   "name": "refused notes write nothing",
+   "start": "",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": 0}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": -5}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": 1.5}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": true}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": \"100\"}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"\", \"eval_duration\": 100}"
+    ],
+    [
+     "m1",
+     "{\"response\": null, \"eval_duration\": 100}"
+    ],
+    [
+     "m1",
+     "{\"eval_duration\": 100}"
+    ],
+    [
+     "",
+     "{\"response\": \"a b\", \"eval_duration\": 100}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"  \\t\\n \", \"eval_duration\": 100}"
+    ]
+   ],
+   "want": ""
+  },
+  {
+   "name": "words split as Python splits",
+   "start": "",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a\\u001cb\\u00a0c\\u2003d  e\\u200bf\", \"eval_duration\": 123456789}"
+    ],
+    [
+     "m2",
+     "{\"response\": 12, \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m3",
+     "{\"response\": [\"x\", \"y\"], \"eval_duration\": 1000000000}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 40.5, \"samples\": 1, \"at\": 1800000123}, \"m2\": {\"words_per_s\": 1.0, \"samples\": 1, \"at\": 1800000123}, \"m3\": {\"words_per_s\": 2.0, \"samples\": 1, \"at\": 1800000123}}"
+  },
+  {
+   "name": "the last twenty samples",
+   "start": "",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ],
+    [
+     "m1",
+     "{\"response\": \"w w w w w w w w w w w w w w w w w w w w w w w w w \", \"eval_duration\": 1000000000}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 15.5, \"samples\": 20, \"at\": 1800000123}}"
+  },
+  {
+   "name": "other models kept in order",
+   "start": "{\"zeta\": {\"words_per_s\": 1.0, \"samples\": 1, \"at\": 5}, \"m1\": {\"words_per_s\": 9, \"samples\": 2, \"at\": 6}, \"alpha\": 3}",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a b c\", \"eval_duration\": 900000000}"
+    ],
+    [
+     "new\u00e9",
+     "{\"response\": \"x\", \"eval_duration\": 3}"
+    ]
+   ],
+   "want": "{\"zeta\": {\"words_per_s\": 1.0, \"samples\": 1, \"at\": 5}, \"m1\": {\"words_per_s\": 3.33, \"samples\": 1, \"at\": 1800000123}, \"alpha\": 3, \"new\\u00e9\": {\"words_per_s\": 333333333.33, \"samples\": 1, \"at\": 1800000123}}"
+  },
+  {
+   "name": "a file that is not an object",
+   "start": "[1, 2]",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a\", \"eval_duration\": 1000}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 1000000.0, \"samples\": 1, \"at\": 1800000123}}"
+  },
+  {
+   "name": "a file that is not JSON",
+   "start": "{\"m1\": ",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a\", \"eval_duration\": 1000}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 1000000.0, \"samples\": 1, \"at\": 1800000123}}"
+  },
+  {
+   "name": "a duration beyond 64 bits",
+   "start": "",
+   "notes": [
+    [
+     "m1",
+     "{\"response\": \"a b\", \"eval_duration\": 123456789012345678901234567890}"
+    ]
+   ],
+   "want": "{\"m1\": {\"words_per_s\": 0.0, \"samples\": 1, \"at\": 1800000123}}"
+  }
+ ]
+}

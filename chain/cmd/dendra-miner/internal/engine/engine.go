@@ -1,0 +1,250 @@
+// Package engine is the miner's client of its inference engine (Ollama): generation, the result
+// embedding, the presence probe and the weights blob a commit names (weights.go). Moved from the main
+// package at step 0.
+package engine
+
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+)
+
+// Engine is one inference engine and the model it serves. NumCtx is the context every generation asks for
+// (num_ctx), the registry's compute.context_tokens of the model as the serve gate read it
+// (internal/models::Verdict.ContextTokens); 0 asks for none, and the engine keeps its own. An Engine is never
+// encoded; APIKey is kept out of any JSON encoding all the same.
+type Engine struct {
+	Name, Endpoint, Model, EmbedMode, EmbedModel string
+	APIKey                                       string `json:"-"`
+	NumCtx                                       int
+}
+
+// Generate asks for a greedy answer to prompt, capped at limit tokens, within bound.
+func (e *Engine) Generate(prompt string, limit int, bound time.Duration) (string, int, int, error) {
+	if e.Name == "mock" {
+		out := fmt.Sprintf("[mock:%s] simulated answer to the request (length %d).", wire.Digest([]byte(prompt))[:8], utf8.RuneCountInString(prompt))
+		return out, max(1, utf8.RuneCountInString(prompt)/4), max(1, utf8.RuneCountInString(out)/4), nil
+	}
+	if bound == 0 {
+		bound = time.Duration(config.IntEnv("OLLAMA_TIMEOUT", 600)) * time.Second
+	}
+	if limit == 0 {
+		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
+	}
+	limit = min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
+	options := wire.Object{"temperature": 0.0, "top_k": 1, "seed": 0, "num_predict": limit}
+	if e.NumCtx > 0 {
+		options["num_ctx"] = e.NumCtx
+	}
+	payload := wire.Object{"model": e.Model, "prompt": prompt, "stream": false, "options": options}
+	b, _ := json.Marshal(payload)
+	out, status, err := wire.HTTPJSON("POST", strings.TrimRight(e.Endpoint, "/")+"/api/generate", b, nil, bound)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if status >= 400 {
+		return "", 0, 0, errors.New("inference engine refused")
+	}
+	d, err := wire.Parse(out)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	answer, ok := d["response"].(string)
+	if !ok {
+		if _, has := d["response"]; has {
+			return "", 0, 0, errors.New("invalid inference response")
+		}
+	}
+	inTok, err := wire.PythonInt(d["prompt_eval_count"])
+	if err != nil {
+		return "", 0, 0, err
+	}
+	outTok, err := wire.PythonInt(d["eval_count"])
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if inTok == 0 {
+		inTok = max(1, utf8.RuneCountInString(prompt)/4)
+	}
+	if outTok == 0 {
+		outTok = max(1, utf8.RuneCountInString(answer)/4)
+	}
+	// The engine's speed for the private hardware report (G109, hwsend.NoteSpeed, modea/inference.py's
+	// engine_speed.note); a note that fails never fails a job.
+	hwsend.NoteSpeed(hwsend.SpeedFile(os.Getenv), e.Model, out, time.Now())
+	return answer, inTok, outTok, nil
+}
+
+var words = regexp.MustCompile(`[a-z0-9\x{00e0}\x{00e2}\x{00e4}\x{00e9}\x{00e8}\x{00ea}\x{00eb}\x{00ee}\x{00ef}\x{00f4}\x{00f6}\x{00f9}\x{00fb}\x{00fc}\x{00e7}]+`)
+
+// FeatureEmbed is the hash embedding of the Python reference.
+func FeatureEmbed(s string) string {
+	// Python expands this capital letter to two code points before tokenizing.
+	s = strings.ReplaceAll(s, "\u0130", "i\u0307")
+	v := make([]int, 64)
+	for _, word := range words.FindAllString(strings.ToLower(s), -1) {
+		h := md5.Sum([]byte(word))
+		v[binary.BigEndian.Uint32(h[:4])%64]++
+	}
+	out := make([]string, len(v))
+	for i, n := range v {
+		out[i] = strconv.Itoa(n)
+	}
+	return strings.Join(out, ",")
+}
+
+// Quantize writes the first 384 components as micro-units, rounded half to even and clipped.
+func Quantize(v []float64) (string, error) {
+	out := make([]string, min(384, len(v)))
+	for i := range out {
+		f := v[i] * 1000000
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", errors.New("non-finite embedding")
+		}
+		q := math.RoundToEven(f)
+		q = math.Min(1<<20, math.Max(-(1<<20), q))
+		out[i] = strconv.FormatInt(int64(q), 10)
+	}
+	return strings.Join(out, ","), nil
+}
+
+var errTooLong = errors.New("embedding context length exceeded")
+
+func (e *Engine) embedChecked(s string) ([]float64, error) {
+	if e.EmbedModel == "" {
+		return nil, errors.New("DENDRA_EMBED_API_MODEL is required")
+	}
+	b, _ := json.Marshal(wire.Object{"model": e.EmbedModel, "prompt": s})
+	out, status, err := wire.HTTPJSON("POST", strings.TrimRight(e.Endpoint, "/")+"/api/embeddings", b, nil, 120*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 400 {
+		lower := strings.ToLower(string(out))
+		for _, hint := range []string{"exceeds the context length", "maximum context length", "exceeds the available context size", "input is too large to process"} {
+			if strings.Contains(lower, hint) {
+				return nil, errTooLong
+			}
+		}
+		return nil, errors.New("embedding engine refused")
+	}
+	var d struct {
+		Embedding []float64 `json:"embedding"`
+	}
+	if err := json.Unmarshal(out, &d); err != nil {
+		return nil, err
+	}
+	if len(d.Embedding) == 0 {
+		return nil, errors.New("no embedding")
+	}
+	return d.Embedding, nil
+}
+
+type piece struct {
+	weight int
+	vector []float64
+}
+
+func splitPoint(s []rune) int {
+	mid := len(s) / 2
+	for d := 0; d < len(s); d++ {
+		for _, j := range []int{mid - d, mid + d} {
+			if j > 0 && j < len(s) && strings.ContainsRune(" \t\n\r\v\f", s[j]) {
+				return j
+			}
+		}
+	}
+	return mid
+}
+
+func (e *Engine) pieces(s []rune, budget *int) ([]piece, error) {
+	if *budget <= 0 {
+		return nil, errors.New("embedding call budget exhausted")
+	}
+	*budget--
+	v, err := e.embedChecked(string(s))
+	if err == nil {
+		return []piece{{len(s), v}}, nil
+	}
+	if !errors.Is(err, errTooLong) || len(s) < 2 {
+		return nil, err
+	}
+	j := splitPoint(s)
+	a, err := e.pieces(s[:j], budget)
+	if err != nil {
+		return nil, err
+	}
+	b, err := e.pieces(s[j:], budget)
+	if err != nil {
+		return nil, err
+	}
+	return append(a, b...), nil
+}
+
+// Embedding is the result commitment of s.
+func (e *Engine) Embedding(s string) (string, error) {
+	if e.EmbedMode != "api" && e.EmbedMode != "backend" {
+		if e.EmbedMode == "st" {
+			return "", errors.New("sentence-transformers is outside this port; select a local engine embedding")
+		}
+		return FeatureEmbed(s), nil
+	}
+	budget := 256
+	pieces, err := e.pieces([]rune(s), &budget)
+	if err != nil {
+		return "", err
+	}
+	if len(pieces) == 1 {
+		return Quantize(pieces[0].vector)
+	}
+	dim := len(pieces[0].vector)
+	total := 0
+	mean := make([]float64, dim)
+	for _, p := range pieces {
+		if len(p.vector) != dim {
+			return "", errors.New("embedding dimension changed")
+		}
+		total += p.weight
+		for i, v := range p.vector {
+			mean[i] += float64(p.weight) * v
+		}
+	}
+	for i := range mean {
+		mean[i] /= float64(total)
+	}
+	return Quantize(mean)
+}
+
+// Probe says whether the engine answers and embeds within the presence bound.
+func (e *Engine) Probe() bool {
+	bound := time.Duration(config.PositiveEnv("DENDRA_PRESENCE_PROBE_S", 120) * float64(time.Second))
+	start := time.Now()
+	answer, _, _, err := e.Generate("Reply with the single word: ready", 16, bound)
+	if err != nil || strings.TrimSpace(answer) == "" || time.Since(start) > bound {
+		return false
+	}
+	v, err := e.Embedding("Reply with the single word: ready")
+	return err == nil && v != ""
+}
+
+// Weights is the SHA-256 of the weights file of model (ReadWeights), or "" when it is not found.
+func (e *Engine) Weights(model string) string {
+	state, digest, _ := ReadWeights(e.Endpoint, model)
+	if state != WeightsFound {
+		return ""
+	}
+	return digest
+}

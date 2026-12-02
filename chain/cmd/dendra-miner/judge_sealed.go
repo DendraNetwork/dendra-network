@@ -1,0 +1,882 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
+)
+
+// Sealed verdicts (consensus epoch 16).
+//
+// A jury anchored while `sealed_verdicts` is armed votes in two phases (x/jobs/keeper/audit_round.go): a seat
+// sends a seal, sha256 of its vote and a secret salt, while `a < h <= commit_end`, then opens it while
+// `commit_end < h <= reveal_end`. A verdict in the open is refused on such a jury
+// (x/jobs/keeper/msg_server_commit.go, "this jury votes sealed"), and only the reveals are tallied.
+//
+// The chain has no query for the clock of a jury; its events carry it. The anchoring block holds
+// `audit_requested` (audit jury) or `redo_committee_anchored` (redo jury) with `commit_end` and `reveal_end`,
+// and the block `commit_end` of a round holds `audit_round_opened` when replacements open the next round
+// (audit_round.go::closeCommitPhase). An anchoring event without `commit_end` is a jury in the open. The
+// anchoring height is the one `query jobs audit-committee` reports (`anchored_height`), which a replacement
+// does not rewrite.
+//
+// The vote and the salt of a seat are written to disk before its seal is broadcast (internal/sealbox), and
+// the reveal reads them back: a judge that restarts between its seal and its reveal still reveals, and it
+// never reveals another vote than the one it sealed.
+
+// juryClock is the phase clock of one jury as its events give it.
+type juryClock struct {
+	sealed               bool
+	round                uint64
+	commitEnd, revealEnd int64
+	// commitBlocks: the length of this round's commit phase, the jury's verdict_commit_blocks copied at its anchor
+	// (audit_round.go::openSealedRound), read on its clock: commit_end less the anchoring height, then less the
+	// previous round's commit_end. 0 when it could not be read.
+	commitBlocks int64
+	// final: the block commit_end of this round was read and no further round opened in it.
+	final bool
+}
+
+type blockEvent struct {
+	kind  string
+	attrs map[string]string
+}
+
+// blockEventsOf reads the events of `query block-results`: the events of the transactions that executed
+// with code 0, then the events of the block itself (end block included).
+func blockEventsOf(d object) ([]blockEvent, error) {
+	var out []blockEvent
+	add := func(raw any) error {
+		if raw == nil {
+			return nil
+		}
+		list, ok := raw.([]any)
+		if !ok {
+			return errors.New("block events unreadable")
+		}
+		for _, item := range list {
+			ev := obj(item)
+			if ev == nil {
+				return errors.New("block event unreadable")
+			}
+			e := blockEvent{kind: text(ev["type"]), attrs: map[string]string{}}
+			if raw, present := ev["attributes"]; present && raw != nil {
+				attrs, ok := raw.([]any)
+				if !ok {
+					return errors.New("block event attributes unreadable")
+				}
+				for _, a := range attrs {
+					kv := obj(a)
+					if kv == nil {
+						return errors.New("block event attribute unreadable")
+					}
+					if _, seen := e.attrs[text(kv["key"])]; !seen {
+						e.attrs[text(kv["key"])] = text(kv["value"])
+					}
+				}
+			}
+			out = append(out, e)
+		}
+		return nil
+	}
+	if raw := firstField(d, "txs_results", "txsResults"); raw != nil {
+		txs, ok := raw.([]any)
+		if !ok {
+			return nil, errors.New("block transactions unreadable")
+		}
+		for _, item := range txs {
+			tx := obj(item)
+			if tx == nil {
+				return nil, errors.New("block transaction unreadable")
+			}
+			if code, ok := zeroUint(tx, "code"); !ok || code != 0 {
+				continue
+			}
+			if err := add(tx["events"]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := add(firstField(d, "finalize_block_events", "finalizeBlockEvents")); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func positiveHeight(s string) (int64, bool) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil && n > 0 && strconv.FormatInt(n, 10) == s
+}
+
+// heightValue reads a block height from a decoded JSON field: a positive integer in canonical decimal, as a
+// string (the chain's uint64 fields) or a JSON number.
+func heightValue(v any) (int64, bool) {
+	switch x := v.(type) {
+	case string:
+		return positiveHeight(x)
+	case json.Number:
+		return positiveHeight(string(x))
+	}
+	return 0, false
+}
+
+// clockOf reads a clock from one event; ok=false when the event does not carry a well formed one.
+func clockOf(e blockEvent, defaultRound uint64) (juryClock, bool) {
+	ce, okC := positiveHeight(e.attrs["commit_end"])
+	re, okR := positiveHeight(e.attrs["reveal_end"])
+	if !okC || !okR || re <= ce {
+		return juryClock{}, false
+	}
+	round := defaultRound
+	if s, present := e.attrs["round"]; present {
+		n, err := strconv.ParseUint(s, 10, 64)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != s {
+			return juryClock{}, false
+		}
+		round = n
+	}
+	return juryClock{sealed: true, round: round, commitEnd: ce, revealEnd: re}, true
+}
+
+// anchorClock finds the anchoring event of a job's jury in the events of its anchoring block. found=false: no
+// such event (the judge does not act on a jury it cannot place); an event without a clock is a jury in the
+// open; a clock that does not read is an error.
+func anchorClock(events []blockEvent, job string, redo bool) (juryClock, bool, error) {
+	kind := "audit_requested"
+	if redo {
+		kind = "redo_committee_anchored"
+	}
+	for _, e := range events {
+		if e.kind != kind || e.attrs["job_id"] != job {
+			continue
+		}
+		_, hasC := e.attrs["commit_end"]
+		_, hasR := e.attrs["reveal_end"]
+		if !hasC && !hasR {
+			return juryClock{}, true, nil
+		}
+		c, ok := clockOf(e, 1)
+		if !ok {
+			return juryClock{}, true, errors.New("the anchoring event carries an unreadable clock")
+		}
+		if redo && c.round != 1 {
+			return juryClock{}, true, errors.New("a redo jury opens at round 1")
+		}
+		return c, true, nil
+	}
+	return juryClock{}, false, nil
+}
+
+// nextRound finds the round a job's audit jury opened in the block of its commit_end.
+func nextRound(events []blockEvent, job string, after juryClock) (juryClock, bool, error) {
+	for _, e := range events {
+		if e.kind != "audit_round_opened" || e.attrs["job_id"] != job {
+			continue
+		}
+		c, ok := clockOf(e, 0)
+		if !ok || c.round != after.round+1 || c.commitEnd <= after.commitEnd {
+			return juryClock{}, true, errors.New("the round event carries an unreadable clock")
+		}
+		c.commitBlocks = c.commitEnd - after.commitEnd // closeCommitPhase opens it at the previous commit_end
+		return c, true, nil
+	}
+	return juryClock{}, false, nil
+}
+
+type sealedStep int
+
+const (
+	sealedWait sealedStep = iota
+	sealedSeal
+	sealedReveal
+	sealedDone
+	sealedExpired
+)
+
+// sealedNext decides what one seat does now, `latest` being the last committed height. A transaction is
+// simulated (`--gas auto`) on the state of that height, the check state that baseapp's Commit sets with the
+// header of the block it committed, and lands at latest+1 at the earliest; the chain checks the phase at both
+// (x/jobs/keeper/msg_server_verdict.go: SealVerdict refuses h > commit_end, RevealVerdict h <= commit_end and
+// h > reveal_end). A seal goes while latest+1 is in the commit phase and no seal of the seat is confirmed. A
+// reveal goes once the clock is final (no further round can open), latest is past the commit phase and latest+1
+// is in the reveal phase: a reveal phase of one block leaves no such height, which
+// x/jobs/types/params_judges.go::validateJudges refuses.
+func sealedNext(r sealbox.Record, c juryClock, latest int64) (sealedStep, uint64) {
+	switch {
+	case r.Revealed:
+		return sealedDone, 0
+	case !c.sealed:
+		return sealedWait, 0
+	case latest+1 <= c.commitEnd:
+		if r.Confirmed == 0 {
+			return sealedSeal, c.round
+		}
+		return sealedWait, 0
+	case latest+1 > c.revealEnd:
+		return sealedExpired, 0
+	case latest <= c.commitEnd:
+		return sealedWait, 0
+	case !c.final || len(r.RevealRounds()) == 0:
+		return sealedWait, 0
+	}
+	return sealedReveal, 0
+}
+
+func juryName(j int32) string {
+	if j == sealbox.JuryRedo {
+		return "redo"
+	}
+	return "audit"
+}
+
+// voteName is a vote as the CLI reads it (autocli: the enum name less its VERDICT_VOTE_ prefix, in kebab case).
+func voteName(v int32) string {
+	switch v {
+	case sealbox.VoteValid:
+		return "valid"
+	case sealbox.VoteAbstain:
+		return "abstain"
+	case sealbox.VoteAbstainAnswer:
+		return "abstain-answer"
+	}
+	return "invalid"
+}
+
+func sealedVote(v judgeTruth) (int32, bool) {
+	switch v {
+	case judgeTrue:
+		return sealbox.VoteValid, true
+	case judgeFalse:
+		return sealbox.VoteInvalid, true
+	}
+	return 0, false
+}
+
+// sealedState is what the judge keeps in memory for the seats of this process.
+type sealedState struct {
+	box    *sealbox.Box
+	clocks map[sealbox.Seat]sealedClockCache
+	said   map[sealbox.Seat]sealedStep
+	// passing: a pass's relay reads or judgements are under way on its job list jobs, which the duties run between
+	// those reads and during an engine call read (judgeWorker.sealedPass, sealedTick). every: their turn (0:
+	// sealedEvery); last: when the last turn ended.
+	passing bool
+	jobs    []judgeJob
+	every   time.Duration
+	last    time.Time
+}
+
+type sealedClockCache struct {
+	anchored int64
+	clock    juryClock
+}
+
+func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
+	if w.sealed.box == nil {
+		b, err := sealbox.Open(filepath.Join(w.dir, "sealed-verdicts"))
+		if err != nil {
+			return nil, err
+		}
+		w.sealed.box = b
+		w.sealed.clocks = map[sealbox.Seat]sealedClockCache{}
+		w.sealed.said = map[sealbox.Seat]sealedStep{}
+	}
+	return w.sealed.box, nil
+}
+
+func (w *judgeWorker) seat(job string, jury int32) sealbox.Seat {
+	return sealbox.Seat{ChainID: w.chain.ChainID, JobID: job, MinerID: w.chain.ID, Jury: jury}
+}
+
+// juryAnchor reads a jury's members and anchoring height. absent: no jury is anchored under that key.
+func (c *chain) juryAnchor(job string, redo bool) (members []string, anchored int64, absent bool, err error) {
+	var flags []string
+	if redo {
+		flags = []string{"--redo"}
+	}
+	d, absent, err := c.judgeRead("audit-committee", job, flags...)
+	if err != nil || absent {
+		return nil, 0, absent, err
+	}
+	anchored, ok := heightValue(firstField(d, "anchored_height", "anchoredHeight"))
+	if !ok {
+		return nil, 0, false, errors.New("anchoring height unreadable")
+	}
+	if raw, present := d["members"]; present && raw != nil {
+		list, ok := raw.([]any)
+		if !ok {
+			return nil, 0, false, errors.New("jury members unreadable")
+		}
+		for _, m := range list {
+			members = append(members, strings.TrimSpace(text(m)))
+		}
+	}
+	return members, anchored, false, nil
+}
+
+func (c *chain) latestHeight() (int64, error) {
+	h, ok := uintValue(c.status()["latest_block_height"])
+	if !ok || h == 0 || h > 0x7fffffffffffffff {
+		return 0, errors.New("latest height unreadable")
+	}
+	return int64(h), nil
+}
+
+func (c *chain) blockEvents(h int64) ([]blockEvent, error) {
+	// The command prints through the client's output format (server/cmt_cmds.go::QueryBlockResultsCmd, PrintRaw):
+	// YAML unless JSON is asked for.
+	d, err := c.read("query", "block-results", strconv.FormatInt(h, 10), "--output", "json")
+	if err != nil {
+		return nil, err
+	}
+	return blockEventsOf(d)
+}
+
+// juryClockAt reads the clock of a jury anchored at `anchored`, following the replacement rounds of an
+// audit jury through the blocks already committed. A clock read final is kept for the life of the process.
+func (w *judgeWorker) juryClockAt(s sealbox.Seat, anchored, latest int64) (juryClock, error) {
+	if cached, ok := w.sealed.clocks[s]; ok && cached.anchored == anchored && (cached.clock.final || !cached.clock.sealed) {
+		return cached.clock, nil
+	}
+	events, err := w.chain.blockEvents(anchored)
+	if err != nil {
+		return juryClock{}, err
+	}
+	redo := s.Jury == sealbox.JuryRedo
+	c, found, err := anchorClock(events, s.JobID, redo)
+	if err != nil {
+		return juryClock{}, err
+	}
+	if !found {
+		return juryClock{}, fmt.Errorf("no anchoring event for %s at height %d", s.JobID, anchored)
+	}
+	if c.sealed && c.commitEnd > anchored {
+		c.commitBlocks = c.commitEnd - anchored
+	}
+	// A round opens only in the block of the previous commit_end, so one read per round, bounded by the
+	// four rounds the parameters allow (x/jobs/types/params_judges.go::validateJudges).
+	for i := 0; c.sealed && i < 8; i++ {
+		if latest < c.commitEnd {
+			break
+		}
+		if redo {
+			c.final = true
+			break
+		}
+		events, err := w.chain.blockEvents(c.commitEnd)
+		if err != nil {
+			return juryClock{}, err
+		}
+		next, found, err := nextRound(events, s.JobID, c)
+		if err != nil {
+			return juryClock{}, err
+		}
+		if !found {
+			c.final = true
+			break
+		}
+		c = next
+	}
+	w.sealed.clocks[s] = sealedClockCache{anchored, c}
+	return c, nil
+}
+
+// sealedTx sends one seal or reveal and reads its fate: "included" (executed with code 0), "already" (the
+// chain says the seat already holds what was sent), or another status with its detail. A message the chain
+// refuses fails at the simulation of `--gas auto`, before any broadcast, and costs nothing.
+func (w *judgeWorker) sealedTx(sub string, pos []string, already string) (string, string) {
+	out, err := w.chain.judgeTx(sub, pos, nil)
+	if err != nil {
+		return "unconfirmed", err.Error()
+	}
+	if strings.Contains(out, already) {
+		return "already", already
+	}
+	d, code, ok := transaction(out)
+	if !ok {
+		return "unconfirmed", sealedClip(strings.TrimSpace(out), 300)
+	}
+	if code == 0 {
+		d = w.chain.judgeInclusion(d)
+		if d == nil {
+			return "unconfirmed", "broadcast accepted, inclusion not seen within the wait"
+		}
+		code, ok = zeroUint(d, "code")
+		if !ok || code > 0xffffffff {
+			return "unconfirmed", "included, execution code unreadable"
+		}
+		if code == 0 {
+			return "included", ""
+		}
+	}
+	raw := text(d["raw_log"])
+	if strings.Contains(raw, already) {
+		return "already", raw
+	}
+	return "refused", fmt.Sprintf("%s (code=%d)", sealedClip(raw, 300), code)
+}
+
+func sealedClip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+// sealedStepOne moves one seat one step: a seal, a reveal, or nothing.
+func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
+	members, anchored, absent, err := w.chain.juryAnchor(r.Seat.JobID, r.Seat.Jury == sealbox.JuryRedo)
+	if err != nil || absent {
+		return err
+	}
+	seated := false
+	for _, m := range members {
+		seated = seated || m == r.Seat.MinerID
+	}
+	if !seated {
+		return nil
+	}
+	latest, err := w.chain.latestHeight()
+	if err != nil {
+		return err
+	}
+	c, err := w.juryClockAt(r.Seat, anchored, latest)
+	if err != nil {
+		return err
+	}
+	step, round := sealedNext(*r, c, latest)
+	tag := fmt.Sprintf("%s %s jury of %s", w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID)
+	switch step {
+	case sealedSeal:
+		if err := w.sealed.box.NoteRound(r, round); err != nil {
+			return err
+		}
+		status, detail := w.sealedTx("seal-verdict", []string{r.Seat.JobID, r.Seat.MinerID, juryName(r.Seat.Jury),
+			strconv.FormatUint(round, 10), r.Seal(round)}, "this seat has already sealed its verdict")
+		if status == "included" || status == "already" {
+			if err := w.sealed.box.Confirm(r, round); err != nil {
+				return err
+			}
+			w.ledger.answered(r.Seat.JobID)
+			fmt.Printf("[judge] %s: verdict sealed, round %d (%s)\n", tag, round, status)
+			return nil
+		}
+		fmt.Printf("[judge] %s: seal round %d %s: %s\n", tag, round, status, detail)
+	case sealedReveal:
+		for _, n := range r.RevealRounds() {
+			// The reveal sends the vote and the salt the record holds, those its seal was computed from
+			// (Record.Seal). The record does not keep the seal it sent: the chain recomputes it from the pair and
+			// refuses, at the simulation, a pair that does not open the seal it holds.
+			status, detail := w.sealedTx("reveal-verdict", []string{r.Seat.JobID, r.Seat.MinerID, juryName(r.Seat.Jury),
+				strconv.FormatUint(n, 10), voteName(r.Vote), r.Salt}, "this seat has already revealed its verdict")
+			if status == "included" || status == "already" {
+				if err := w.sealed.box.MarkRevealed(r); err != nil {
+					return err
+				}
+				v := "0"
+				if r.Vote == sealbox.VoteValid {
+					v = "1"
+				}
+				w.ledger.anchored[v]++
+				w.ledger.changed = true
+				fmt.Printf("[judge] %s: verdict=%s revealed, round %d (%s)\n", tag, v, n, status)
+				if w.options.adjudicate {
+					state, detail := w.chain.judgeAdjudicate(r.Seat.JobID)
+					fmt.Printf("[judge] %s adjudicate-dispute %s: %s %s\n", w.chain.ID, r.Seat.JobID, state, detail)
+				}
+				return nil
+			}
+			fmt.Printf("[judge] %s: reveal round %d %s: %s\n", tag, n, status, detail)
+		}
+	case sealedExpired, sealedWait, sealedDone:
+		if step == sealedExpired && w.sealed.said[r.Seat] != sealedExpired {
+			fmt.Printf("[judge] %s: the reveal phase ended at %d without a reveal from this seat\n", tag, c.revealEnd)
+		}
+		w.sealed.said[r.Seat] = step
+	}
+	return nil
+}
+
+// sealedDuties moves every seat this judge holds a record for, and forgets the seats of the jobs that are
+// no longer under dispute (their juries are purged when the audit concludes).
+func (w *judgeWorker) sealedDuties(jobs []judgeJob) error {
+	open := map[string]bool{}
+	for _, j := range jobs {
+		open[j.id] = open[j.id] || j.disputed
+	}
+	return w.sealedMove(func(job string) bool { return open[job] })
+}
+
+// sealedKeep moves every seat this judge holds a record for and forgets none: the list of jobs did not read, and a
+// reveal phase does not wait for it.
+func (w *judgeWorker) sealedKeep() error {
+	return w.sealedMove(func(string) bool { return true })
+}
+
+// sealedMove moves the seats of this chain and this miner that hold a record, and forgets those whose job is not
+// disputed. The records of another chain or another miner are neither moved nor forgotten.
+func (w *judgeWorker) sealedMove(disputed func(job string) bool) error {
+	box, err := w.sealedBox()
+	if err != nil {
+		return err
+	}
+	records, err := box.List()
+	if err != nil {
+		return err
+	}
+	for i := range records {
+		r := &records[i]
+		if r.Seat.ChainID != w.chain.ChainID || r.Seat.MinerID != w.chain.ID {
+			continue
+		}
+		if !disputed(r.Seat.JobID) {
+			if err := box.Remove(r.Seat); err != nil {
+				return err
+			}
+			delete(w.sealed.clocks, r.Seat)
+			delete(w.sealed.said, r.Seat)
+			continue
+		}
+		if r.Revealed {
+			continue
+		}
+		if err := w.sealedStepOne(r); err != nil {
+			fmt.Printf("[judge] %s %s jury of %s: %v\n", w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, err)
+		}
+	}
+	return nil
+}
+
+// sendSealed fixes the verdict of every sealed jury this judge sits on for one job and moves those seats at
+// once. open: the audit jury votes in the open, so the verdict also goes by create-commit. An error is a
+// clock or a record that could not be read: nothing is fixed for a jury the judge cannot place.
+func (w *judgeWorker) sendSealed(o judgeObservation, vote judgeTruth) (open bool, err error) {
+	v, ok := sealedVote(vote)
+	if !ok {
+		return false, errors.New("no verdict to seal")
+	}
+	open, _, err = w.sendSealedVote(o, v, nil)
+	if err == nil {
+		o.audit.abstainPending = false // a verdict takes the seat an abstention was waiting on
+	}
+	return open, err
+}
+
+// sendSealedVote fixes vote v on every sealed jury this judge sits on for one job, where due (nil: everywhere)
+// says the time has come, and moves those seats at once. A seat that already holds a record keeps it: the first
+// vote written is the seat's vote. pending: a sealed seat was left for later because it was not due yet.
+func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryClock, int64) bool) (open, pending bool, err error) {
+	box, err := w.sealedBox()
+	if err != nil {
+		return false, false, err
+	}
+	var latest int64
+	for _, redo := range []bool{false, true} {
+		if (!redo && !o.audit.onAudit) || (redo && !o.audit.onRedo) {
+			continue
+		}
+		jury, anchored := sealbox.JuryAudit, o.audit.auditAt
+		if redo {
+			jury, anchored = sealbox.JuryRedo, o.audit.redoAt
+		}
+		// A seat whose jury could not be placed (an audit seat read as unknown, as before the sealed jury
+		// existed) keeps the open path: the chain refuses a verdict in the open on a sealed jury.
+		if anchored == 0 {
+			open = open || !redo
+			continue
+		}
+		if latest == 0 {
+			if latest, err = w.chain.latestHeight(); err != nil {
+				return false, false, err
+			}
+		}
+		s := w.seat(o.id, jury)
+		c, err := w.juryClockAt(s, anchored, latest)
+		if err != nil {
+			return false, false, err
+		}
+		if !c.sealed {
+			open = open || !redo
+			continue
+		}
+		if due != nil && !due(c, latest) {
+			if held, lErr := box.Load(s); lErr != nil || held == nil {
+				pending = pending || latest+1 <= c.commitEnd // past the commit phase nothing can be sealed
+			}
+			continue
+		}
+		r, err := box.Create(s, v)
+		if err != nil {
+			return false, false, err
+		}
+		if r.Vote != v && v != sealbox.VoteAbstain && v != sealbox.VoteAbstainAnswer {
+			fmt.Printf("[judge] %s %s jury of %s: keeps the vote it wrote first\n", w.chain.ID, juryName(jury), o.id)
+		}
+		if err := w.sealedStepOne(r); err != nil {
+			fmt.Printf("[judge] %s %s jury of %s: %v\n", w.chain.ID, juryName(jury), o.id, err)
+		}
+	}
+	return open, pending, nil
+}
+
+// Sealed abstentions (R226). A judge that abstains on a sealed jury seals its abstention, so that it answers and is
+// not billed a missed draw (x/jobs/keeper/judge.go::seatAnswered): a final abstention at once, with the vote of its
+// stage; an abstention it will try again (an engine that failed, an absent reveal) only once a verdict can no longer
+// be expected in time, in the last share of the jury's commit phase, as `ABSTAIN`. A seal is never replaced, so an
+// early `ABSTAIN` would forfeit the vote a later attempt could have found. On a jury in the open nothing is posted, as
+// before.
+
+// The late seal of a retried abstention: the last sealedAbstainShare-th of the jury's own commit phase, and never
+// fewer than sealedAbstainFloor blocks, the time a seal needs to be simulated, broadcast and included. Both are
+// written here only (sealedAbstainMargin); the phase's length is the jury's, read on its clock (juryClock.commitBlocks).
+const (
+	sealedAbstainShare = 4
+	sealedAbstainFloor = 3
+)
+
+func sealedAbstainMargin(commitBlocks int64) int64 {
+	return max(sealedAbstainFloor, commitBlocks/sealedAbstainShare)
+}
+
+// sealedAbstainDue says whether a retried abstention is sealed now: the next transaction, at latest+1, still lands
+// in the commit phase, and the margin no longer fits before its end.
+func sealedAbstainDue(c juryClock, latest int64) bool {
+	return c.sealed && latest+1 <= c.commitEnd && latest+1+sealedAbstainMargin(c.commitBlocks) > c.commitEnd
+}
+
+// judgeAbstainVote is the vote of an abstention stage. ABSTAIN_ANSWER says the answer itself prevents judging and
+// blocks the primary's pay at the unwind (x/jobs/keeper/judge_pay.go::unwoundHonestDue), so it is kept to the one
+// stage whose cause is the answer's own text for certain, and only once that text is bound to the primary's
+// commitment by its answer digest (bound, judge.go::judgePrompt match-bound; before, a cosine of 0.98 on the anchor
+// leaves room for an edited answer): coherence-partial, a segment of word salad in an answer that reads coherent as a
+// whole, the reading the chain already trusts for an invalid vote. Everything else is `ABSTAIN`: the screen of a listed
+// form (it reads the client's question too, and an honest answer may quote an instruction), relevance and a held
+// divergence (the judge's model and the client's question weigh in them), an absent or unusable reveal (the relay may
+// lose or forge one), a commitment that does not open (a rotated key gives another salt), a cap the relay serves, the
+// judge's engine, memory or model, an ambiguous question, and any stage this list does not know.
+func judgeAbstainVote(stage string, bound bool) int32 {
+	if stage == "coherence-partial" && bound {
+		return sealbox.VoteAbstainAnswer
+	}
+	return sealbox.VoteAbstain
+}
+
+// noteAbstention records an abstention for the sealed juries of a job: a final one is sealed at once (and kept
+// pending if the seal could not be fixed), a retried one waits for sealedAbstentions.
+func (w *judgeWorker) noteAbstention(o judgeObservation, stage string, final bool) {
+	a := o.audit
+	if !final {
+		if !a.abstainPending {
+			a.abstainPending, a.abstainFinal, a.abstainVote = true, false, sealbox.VoteAbstain
+		}
+		return
+	}
+	a.abstainPending, a.abstainFinal, a.abstainVote = true, true, judgeAbstainVote(stage, a.answerBound)
+	if _, pending, err := w.sendSealedVote(o, a.abstainVote, nil); err == nil && !pending {
+		a.abstainPending = false
+	}
+}
+
+// sealedAbstentions seals, once due, the abstentions still waiting on the sealed juries of the jobs under dispute.
+// It visits every job, whatever its retry delay: the deadline is the chain's, not the judge's.
+func (w *judgeWorker) sealedAbstentions(jobs []judgeJob) {
+	for _, j := range jobs {
+		a := w.audits[j.id]
+		if a == nil || !a.abstainPending || !j.disputed {
+			continue
+		}
+		o := judgeObservation{judgeJob: j, audit: a}
+		var due func(juryClock, int64) bool
+		if !a.abstainFinal {
+			due = sealedAbstainDue
+		}
+		_, pending, err := w.sendSealedVote(o, a.abstainVote, due)
+		if err != nil {
+			fmt.Printf("[judge] %s sealed abstention for %s: %v\n", w.chain.ID, j.id, err)
+			continue
+		}
+		a.abstainPending = pending
+	}
+}
+
+// sealedHeld reports whether every jury this judge sits on for a job votes sealed and holds its record: the
+// job's verdict is fixed, and judging it again would only cost an engine call.
+func (w *judgeWorker) sealedHeld(o judgeObservation) bool {
+	box, err := w.sealedBox()
+	if err != nil || (!o.audit.onAudit && !o.audit.onRedo) {
+		return false
+	}
+	for _, redo := range []bool{false, true} {
+		if (!redo && !o.audit.onAudit) || (redo && !o.audit.onRedo) {
+			continue
+		}
+		jury := sealbox.JuryAudit
+		if redo {
+			jury = sealbox.JuryRedo
+		}
+		r, err := box.Load(w.seat(o.id, jury))
+		if err != nil || r == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// sealHeldVote seals at once, on the placed seats of a job that hold no record yet, the verdict this judge has
+// already fixed on another jury of the job (judgeWorker.watchSeats calls it when a seat is placed): the same judge,
+// job and answer give the same verdict, and the new jury's commit phase may end before the pass that would judge the
+// job again. An abstention is not carried over, since a later attempt may find a verdict.
+func (w *judgeWorker) sealHeldVote(o judgeObservation) {
+	box, err := w.sealedBox()
+	if err != nil {
+		return
+	}
+	var vote int32
+	bare := false
+	for _, redo := range []bool{false, true} {
+		on, at, jury := o.audit.onAudit, o.audit.auditAt, sealbox.JuryAudit
+		if redo {
+			on, at, jury = o.audit.onRedo, o.audit.redoAt, sealbox.JuryRedo
+		}
+		if !on || at == 0 {
+			continue
+		}
+		r, err := box.Load(w.seat(o.id, jury))
+		switch {
+		case err != nil:
+			return
+		case r == nil:
+			bare = true
+		case r.Vote == sealbox.VoteValid || r.Vote == sealbox.VoteInvalid:
+			vote = r.Vote
+		}
+	}
+	if !bare || vote == 0 {
+		return
+	}
+	if _, _, err := w.sendSealedVote(o, vote, nil); err != nil {
+		fmt.Printf("[judge] %s sealed verdict for %s on a new seat: %v\n", w.chain.ID, o.id, err)
+	}
+}
+
+// sealedBare says whether a placed seat of a job holds no record (or one that does not read): nothing is fixed on it
+// yet. A seat on a jury in the open never holds one; an abstention noted for it posts nothing (sendSealedVote).
+func (w *judgeWorker) sealedBare(o judgeObservation) bool {
+	box, err := w.sealedBox()
+	if err != nil {
+		return true
+	}
+	for _, redo := range []bool{false, true} {
+		on, at, jury := o.audit.onAudit, o.audit.auditAt, sealbox.JuryAudit
+		if redo {
+			on, at, jury = o.audit.onRedo, o.audit.redoAt, sealbox.JuryRedo
+		}
+		if !on || at == 0 {
+			continue
+		}
+		if r, err := box.Load(w.seat(o.id, jury)); err != nil || r == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// auditGainsSeats says whether this judge, read not seated on a job's audit jury anchored at `at`, may still be
+// drawn on it. A sealed jury replaces its mute seats by a fresh draw at the end of a commit phase
+// (x/jobs/keeper/audit_round.go::closeCommitPhase) until its clock is final; a jury in the open has no round. A
+// jury the judge cannot place may.
+func (w *judgeWorker) auditGainsSeats(id string, at int64) bool {
+	if at == 0 {
+		return true
+	}
+	if _, err := w.sealedBox(); err != nil {
+		return true
+	}
+	latest, err := w.chain.latestHeight()
+	if err != nil {
+		return true
+	}
+	c, err := w.juryClockAt(w.seat(id, sealbox.JuryAudit), at, latest)
+	return err != nil || (c.sealed && !c.final)
+}
+
+// sealedEvery is the turn of the sealed duties while an engine call runs (judgeWorker.whileEngine): a block at the
+// mainnet's interval (5 s, the block_interval hypothesis of dendra/onchain-staging/mainnet-genesis-table.json), well
+// inside its reveal phase (verdict_reveal_blocks, 60 blocks in that table).
+const sealedEvery = 5 * time.Second
+
+// sealedPass opens the sealed duties of a pass's relay reads (judgeWorker.pass) or judgements (judgeWorker.judgeEach)
+// on the pass's job list, which sealedTick reads; the function it returns closes them. The first turn is due
+// sealedEvery after the opening: the pass's own duties have just run, or will at its end.
+func (w *judgeWorker) sealedPass(jobs []judgeJob) func() {
+	w.sealed.passing, w.sealed.jobs, w.sealed.last = true, jobs, time.Now()
+	return func() { w.sealed.passing, w.sealed.jobs = false, nil }
+}
+
+// sealedTurn is the turn of the sealed duties: sealedEvery unless a bench sets its own.
+func (w *judgeWorker) sealedTurn() time.Duration {
+	if w.sealed.every > 0 {
+		return w.sealed.every
+	}
+	return sealedEvery
+}
+
+// sealedTickDue runs a turn of the sealed duties when one is due: between the relay reads of a pass's observation
+// loop, each of which may wait 10 s and then 0.3 s (relayGet), and which a pass makes for every job it observes.
+func (w *judgeWorker) sealedTickDue(now time.Time) {
+	if now.Sub(w.sealed.last) >= w.sealedTurn() {
+		w.sealedTick()
+	}
+}
+
+// sealedTick is one turn of the sealed duties of the pass under way: the seats of its disputed jobs read again
+// where due (watchSeats), the abstentions due (sealedAbstentions), then every seat that holds a record
+// (sealedDuties). Outside a pass it does nothing: it has no job list to forget seats by.
+func (w *judgeWorker) sealedTick() {
+	if !w.sealed.passing {
+		return
+	}
+	now := time.Now()
+	for _, j := range w.sealed.jobs {
+		if a := w.audits[j.id]; a != nil && j.disputed {
+			w.watchSeats(judgeObservation{judgeJob: j, audit: a}, now)
+		}
+	}
+	w.sealedAbstentions(w.sealed.jobs)
+	if err := w.sealedDuties(w.sealed.jobs); err != nil {
+		fmt.Printf("[judge] %s sealed duties: %v\n", w.chain.ID, err)
+	}
+	w.sealed.last = time.Now()
+}
+
+// whileEngine runs one engine call on a goroutine of its own and, until it returns, the sealed duties of the pass
+// under way on this one, every sealedEvery. A judgement can outlast a sealed jury's reveal phase: one generation
+// alone may take judgeReferenceTimeout (600 s by default), the mainnet's reveal phase lasts 60 blocks. The call
+// touches only the engine, the memo and the chain's reads, which the duties do not write; everything else stays on
+// this goroutine. A panic of the call is raised again here, where the judge's supervisor recovers it.
+func (w *judgeWorker) whileEngine(call func()) {
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		call()
+	}()
+	tick := time.NewTicker(w.sealedTurn())
+	defer tick.Stop()
+	for {
+		select {
+		case p := <-done:
+			if p != nil {
+				panic(p)
+			}
+			return
+		case <-tick.C:
+			w.sealedTick()
+		}
+	}
+}

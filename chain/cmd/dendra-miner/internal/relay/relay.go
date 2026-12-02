@@ -1,0 +1,314 @@
+// Package relay is the miner's client of the relay: its queue listing, request reads, and signed deposits.
+//
+// Since step 0 of G73 a deposit is never sent unsigned. Before, a signing failure sent the deposit without
+// signature headers ("relay deposit sent unsigned", relay.go::put), and so does the Python reference
+// (relay_client.py::_signature): at the mainnet the relay requires the signature, so an unsigned deposit
+// is only a refusal postponed. A signing failure is now a failed deposit, retried like any other.
+package relay
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+)
+
+// Domain is the chain id of a relay write: a document signed under it cannot be broadcast to any chain.
+const Domain = "dendra/relay-write/v1"
+
+// Client reads and writes the relay for one miner identity.
+type Client struct {
+	URL, ID string
+}
+
+// Headers are the headers every relay call carries.
+func Headers() map[string]string {
+	h := map[string]string{}
+	if v := os.Getenv("DENDRA_RELAY_TOKEN"); v != "" {
+		h["X-Dendra-Token"] = v
+	}
+	return h
+}
+
+// relayDepositBound is the relay's own bound on a deposit (chain/cmd/dendra-relay/config.go::maxBody,
+// 1 MiB): no item it stores is longer.
+const relayDepositBound = 1 << 20
+
+// MaxItem bounds the read of one relay item: twice relayDepositBound, so that an item the relay stored is
+// always read whole, and an answer past it is refused (wire.ErrBodyBound) instead of read into memory.
+// A listing keeps wire.MaxHTTPBody: its size grows with the queue, which the relay does not bound.
+const MaxItem = 2 * relayDepositBound
+
+// Call is every request to the relay (G76): held to the transport rule before it is dialled, so that the
+// token (X-Dendra-Token) and the signed headers never leave unencrypted for a remote host; no redirect
+// followed; at most limit bytes of the answer.
+func Call(method, u string, body []byte, headers map[string]string, timeout time.Duration, limit int64) ([]byte, int, error) {
+	return wire.NetworkJSON(method, u, body, headers, timeout, limit)
+}
+
+// Listing is the relay queue restricted to this identity, or nil when it cannot be read.
+func (c *Client) Listing() wire.Object {
+	suffix := "__" + c.ID
+	read := func(u string) (wire.Object, int, error) {
+		b, status, err := Call("GET", u, nil, Headers(), 15*time.Second, wire.MaxHTTPBody)
+		if err != nil || status >= 400 {
+			return nil, status, err
+		}
+		d, _ := wire.Parse(b)
+		return OnlyListing(d, suffix), status, nil
+	}
+	d, status, err := read(c.URL + "/list?suffix=" + url.QueryEscape(suffix))
+	if err != nil || status == 429 {
+		return nil
+	}
+	if d == nil {
+		d, _, _ = read(c.URL + "/list")
+	}
+	return d
+}
+
+// OnlyListing keeps the keys that end with suffix; a listing of the wrong shape is no listing.
+func OnlyListing(d wire.Object, suffix string) wire.Object {
+	if len(d) == 0 {
+		return nil
+	}
+	out := wire.Object{}
+	for kind, value := range d {
+		list, ok := value.([]any)
+		if !ok {
+			return nil
+		}
+		filtered := []any{}
+		for _, v := range list {
+			if k, ok := v.(string); ok && strings.HasSuffix(k, suffix) {
+				filtered = append(filtered, k)
+			}
+		}
+		out[kind] = filtered
+	}
+	return out
+}
+
+// Get reads one request, or nil.
+func (c *Client) Get(key string) wire.Object {
+	b, status, err := Call("GET", c.URL+"/req/"+url.PathEscape(key), nil, Headers(), 15*time.Second, MaxItem)
+	if err != nil || status >= 400 {
+		return nil
+	}
+	d, _ := wire.Parse(b)
+	return d
+}
+
+// Put deposits one sealed response. It reports success only for a 2xx answer to a signed deposit.
+func (c *Client) Put(key string, body wire.Object, kit *uint64, s *Signer) bool {
+	declared := wire.Object{}
+	for k, v := range body {
+		declared[k] = v
+	}
+	if _, ok := declared["kit_version"]; !ok && kit != nil {
+		declared["kit_version"] = *kit
+	}
+	b, err := json.Marshal(declared)
+	if err != nil {
+		return false
+	}
+	h := Headers()
+	signed, err := s.Sign("res", key, b)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "relay deposit not sent, signing failed:", err)
+		return false
+	}
+	for k, v := range signed {
+		h[k] = v
+	}
+	_, status, err := Call("POST", c.URL+"/res/"+url.PathEscape(key), b, h, 30*time.Second, MaxItem)
+	return err == nil && status >= 200 && status < 300
+}
+
+// CanonicalDigest is the hexadecimal digest of one relay write at height 0, the memo of the signed document.
+func CanonicalDigest(kind, key, id string, body []byte) (string, error) {
+	return CanonicalDigestAt(kind, key, id, body, 0)
+}
+
+// CanonicalDigestAt is the digest of one relay write claiming the chain height height
+// (modea/relay_canon.py::digest: the height closes the message as eight bytes, big-endian).
+func CanonicalDigestAt(kind, key, id string, body []byte, height uint64) (string, error) {
+	var message bytes.Buffer
+	for _, s := range []string{Domain, kind, key, id} {
+		if len(s) > 65535 {
+			return "", errors.New("relay field exceeds cap")
+		}
+		if err := binary.Write(&message, binary.BigEndian, uint32(len(s))); err != nil {
+			return "", err
+		}
+		message.WriteString(s)
+	}
+	h := sha256.Sum256(body)
+	message.Write(h[:])
+	if err := binary.Write(&message, binary.BigEndian, height); err != nil {
+		return "", err
+	}
+	return wire.Digest(message.Bytes()), nil
+}
+
+// Signer signs relay writes for one identity. It takes only a 32-byte digest, under Domain only: it is the
+// relay signer of the security review (G73 section 7), separate from the chain signer and without a generic sign.
+type Signer struct {
+	Chain   *chaincli.Chain
+	Address string
+	Dir     string
+	account []uint64
+}
+
+// Sign returns the signature headers of one write at height 0, after verifying the signature locally.
+func (s *Signer) Sign(kind, key string, body []byte) (map[string]string, error) {
+	return s.SignAt(kind, key, body, 0)
+}
+
+// SignAt signs one write claiming the chain height height, which the relay reads as its anti-replay bound
+// (hw_sender.py signs its report at the node's height).
+func (s *Signer) SignAt(kind, key string, body []byte, height uint64) (map[string]string, error) {
+	if s == nil || s.Chain == nil {
+		return nil, errors.New("no relay signer")
+	}
+	c := s.Chain
+	if s.account == nil {
+		d, err := c.Read("query", "auth", "account", s.Address, "--output", "json")
+		if err != nil {
+			return nil, err
+		}
+		a := wire.Obj(d["account"])
+		if a == nil {
+			a = d
+		}
+		for _, field := range []string{"value", "base_account"} {
+			if r := wire.Obj(a[field]); r != nil {
+				a = r
+			}
+		}
+		an, ok := wire.UintValue(a["account_number"])
+		if !ok {
+			return nil, errors.New("account number unreadable")
+		}
+		seq, ok := wire.ZeroUint(a, "sequence")
+		if !ok {
+			return nil, errors.New("account sequence unreadable")
+		}
+		s.account = []uint64{an, seq}
+	}
+	memo, err := CanonicalDigestAt(kind, key, c.ID, body, height)
+	if err != nil {
+		return nil, err
+	}
+	doc := wire.Object{
+		"body":      wire.Object{"messages": []any{wire.Object{"@type": "/cosmos.bank.v1beta1.MsgSend", "from_address": s.Address, "to_address": s.Address, "amount": []any{wire.Object{"denom": "udndr", "amount": "1"}}}}, "memo": memo, "timeout_height": "0", "extension_options": []any{}, "non_critical_extension_options": []any{}},
+		"auth_info": wire.Object{"signer_infos": []any{}, "fee": wire.Object{"amount": []any{}, "gas_limit": "200000", "payer": "", "granter": ""}}, "signatures": []any{},
+	}
+	b, _ := json.Marshal(doc)
+	f, err := os.CreateTemp(s.Dir, "relay-sign-*.json")
+	if err != nil {
+		return nil, err
+	}
+	path := f.Name()
+	defer os.Remove(path)
+	if _, err = f.Write(b); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err = f.Close(); err != nil {
+		return nil, err
+	}
+	args := []string{"tx", "sign", path, "--from", c.ID, "--chain-id", "dendra/relay-write/v1", "--sign-mode", "amino-json", "--offline", "--account-number", strconv.FormatUint(s.account[0], 10), "--sequence", strconv.FormatUint(s.account[1], 10)}
+	args = append(args, c.KeyFlags()...)
+	args = append(args, "--output", "json")
+	out, _, err := chaincli.Command(c.Input(), args...)
+	if err != nil {
+		return nil, err
+	}
+	signed, err := wire.Parse([]byte(out))
+	if err != nil {
+		return nil, err
+	}
+	a := wire.Obj(signed["auth_info"])
+	infos, _ := a["signer_infos"].([]any)
+	signatures, _ := signed["signatures"].([]any)
+	if len(infos) != 1 || len(signatures) != 1 {
+		return nil, errors.New("invalid signed relay document")
+	}
+	info := wire.Obj(infos[0])
+	pk := wire.Text(wire.Obj(info["public_key"])["key"])
+	sig := wire.Text(signatures[0])
+	pub, pe := base64.StdEncoding.DecodeString(pk)
+	signature, se := base64.StdEncoding.DecodeString(sig)
+	if pe != nil || se != nil || len(pub) != 33 || len(signature) != 64 {
+		return nil, errors.New("invalid relay signature elements")
+	}
+	if mode := wire.Text(wire.Obj(wire.Obj(info["mode_info"])["single"])["mode"]); mode != "SIGN_MODE_LEGACY_AMINO_JSON" {
+		return nil, fmt.Errorf("relay signature mode %q is not amino-json", mode)
+	}
+	if err := Verify(pub, signature, memo, s.Address, s.account[0], s.account[1]); err != nil {
+		return nil, err
+	}
+	return map[string]string{"X-Dendra-Miner": c.ID, "X-Dendra-Height": strconv.FormatUint(height, 10), "X-Dendra-Pubkey": pk, "X-Dendra-Sig": sig, "X-Dendra-Acct": strconv.FormatUint(s.account[0], 10), "X-Dendra-Seq": strconv.FormatUint(s.account[1], 10)}, nil
+}
+
+// SignBytes are the bytes `dendrad tx sign --sign-mode amino-json` signs for a relay write, as the relay
+// rebuilds them (modea/relay_carrier.py::document_amino_note): sorted keys, compact, integers as strings.
+func SignBytes(memo, address string, account, sequence uint64) ([]byte, error) {
+	doc := map[string]any{
+		"account_number": strconv.FormatUint(account, 10),
+		"chain_id":       Domain,
+		"fee":            map[string]any{"amount": []any{}, "gas": "200000"},
+		"memo":           memo,
+		"msgs": []any{map[string]any{"type": "cosmos-sdk/MsgSend", "value": map[string]any{
+			"amount":       []any{map[string]any{"amount": "1", "denom": "udndr"}},
+			"from_address": address, "to_address": address}}},
+		"sequence": strconv.FormatUint(sequence, 10),
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(out.Bytes(), "\n"), nil
+}
+
+// Verify checks a relay signature the way the relay will: the key derives the identity's address, and the
+// signature (low-S) verifies over the rebuilt document. Before step 0 only the lengths were checked.
+func Verify(pub, signature []byte, memo, address string, account, sequence uint64) error {
+	hrp, want, err := bech32.DecodeAndConvert(address)
+	if err != nil {
+		return fmt.Errorf("identity address unreadable: %w", err)
+	}
+	key := &secp256k1.PubKey{Key: pub}
+	got, err := bech32.ConvertAndEncode(hrp, key.Address())
+	if err != nil {
+		return err
+	}
+	if again, _ := bech32.ConvertAndEncode(hrp, want); got != again {
+		return errors.New("relay signature key is not the identity's key")
+	}
+	msg, err := SignBytes(memo, address, account, sequence)
+	if err != nil {
+		return err
+	}
+	if !key.VerifySignature(msg, signature) {
+		return errors.New("relay signature does not verify")
+	}
+	return nil
+}

@@ -1,0 +1,69 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+func judgeCLI(args []string) int {
+	flags := flag.NewFlagSet("dendra-miner judge", flag.ContinueOnError)
+	id := flags.String("id", "", "registered miner acting as a juror")
+	relay := flags.String("relay", "", "relay URL")
+	dir := flags.String("keydir", "", "existing miner keys directory")
+	poll := flags.Float64("poll", 4, "seconds between passes")
+	once := flags.Bool("once", false, "run one pass")
+	passes := flags.Int("passes", 0, "number of passes, or zero to keep running")
+	pause := flags.Float64("retry-pause", 60, "initial retry delay in seconds")
+	abandon := flags.Float64("abandon-after", 0, "unreadable reveal horizon in seconds")
+	grace := flags.Int("reveal-grace", 5, "reveal attempts before applying the absence policy")
+	epoch := flags.Int("epoch-blocks", 600, "blocks per reveal-marker epoch")
+	model := flags.String("model-id", "", "override the judge model")
+	adjudicate := flags.Bool("adjudicate", false, "attempt adjudication after a verdict")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	validSeconds := func(n float64) bool { return n >= 0 && !math.IsInf(n, 0) }
+	if !safeKey.MatchString(*id) || *relay == "" || *dir == "" || flags.NArg() != 0 || *passes < 0 ||
+		*epoch <= 0 || !validSeconds(*poll) || !validSeconds(*pause) || !validSeconds(*abandon) {
+		fmt.Fprintln(os.Stderr, "invalid judge arguments")
+		return 2
+	}
+	if *once {
+		*passes = 1
+	}
+	w, err := openJudge(*id, *relay, *dir, judgeOptions{*model, *passes, *grace, *epoch, judgeDuration(*pause), judgeDuration(*abandon), *adjudicate})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "judge startup:", err)
+		var usage judgeUsageError
+		if errors.As(err, &usage) {
+			return 2
+		}
+		return 3
+	}
+	defer clear(w.sk)
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(stop)
+	for pass := 1; ; pass++ {
+		if err := w.pass(); err != nil {
+			fmt.Fprintln(os.Stderr, "judge pass:", err)
+		}
+		if w.options.passes != 0 && pass >= w.options.passes {
+			return 0
+		}
+		select {
+		case <-stop:
+			return 0
+		case <-time.After(judgeDuration(*poll)):
+		}
+	}
+}

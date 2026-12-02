@@ -1,0 +1,307 @@
+{
+ "about": "x/jobs/keeper/stake.go::requiredStake, read by internal/identity/cardstake_test.go and x/jobs/keeper/required_stake_vectors_test.go; the wants are computed apart from both, in unbounded integers.",
+ "vectors": [
+  {
+   "name": "no open phase",
+   "min_stake": "30000000",
+   "now": "1000",
+   "want": "30000000"
+  },
+  {
+   "name": "phase disabled",
+   "min_stake": "30000000",
+   "now": "1500",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": false
+   }
+  },
+  {
+   "name": "phase without enabled",
+   "min_stake": "30000000",
+   "now": "1500",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000"
+   }
+  },
+  {
+   "name": "before the ramp",
+   "min_stake": "30000000",
+   "now": "500",
+   "want": "0",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "at the ramp start",
+   "min_stake": "30000000",
+   "now": "1000",
+   "want": "0",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "a quarter of the ramp",
+   "min_stake": "30000000",
+   "now": "1250",
+   "want": "7500000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "the ramp's last second",
+   "min_stake": "30000000",
+   "now": "1999",
+   "want": "29970000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "at the ramp end",
+   "min_stake": "30000000",
+   "now": "2000",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "after the ramp",
+   "min_stake": "30000000",
+   "now": "2500",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "at the phase end",
+   "min_stake": "30000000",
+   "now": "3000",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "after the phase end",
+   "min_stake": "30000000",
+   "now": "9000",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "a remainder dropped",
+   "min_stake": "30000001",
+   "now": "1001",
+   "want": "10000005",
+   "open_phase": {
+    "entry_stake_udndr": "7",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "1003",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "the phase ends inside the ramp, before",
+   "min_stake": "30000000",
+   "now": "1400",
+   "want": "12000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "1500",
+    "enabled": true
+   }
+  },
+  {
+   "name": "the phase ends inside the ramp, at",
+   "min_stake": "30000000",
+   "now": "1500",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "1500",
+    "enabled": true
+   }
+  },
+  {
+   "name": "an entry above min_stake",
+   "min_stake": "30000000",
+   "now": "1500",
+   "want": "50000000",
+   "open_phase": {
+    "entry_stake_udndr": "50000000",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "an entry equal to min_stake",
+   "min_stake": "30000000",
+   "now": "1500",
+   "want": "30000000",
+   "open_phase": {
+    "entry_stake_udndr": "30000000",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "an entry below min_stake before the ramp",
+   "min_stake": "30000000",
+   "now": "10",
+   "want": "1000000",
+   "open_phase": {
+    "entry_stake_udndr": "1000000",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "min_stake 0 in the ramp",
+   "min_stake": "0",
+   "now": "1500",
+   "want": "0",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "min_stake 0 after the ramp",
+   "min_stake": "0",
+   "now": "2500",
+   "want": "0",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "1000",
+    "ramp_end_time": "2000",
+    "end_time": "3000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "128 bits, half of a long ramp",
+   "min_stake": "18446744073709551615",
+   "now": "2305843009213693952",
+   "want": "9223372036854775807",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "0",
+    "ramp_end_time": "4611686018427387904",
+    "end_time": "9223372036854775807",
+    "enabled": true
+   }
+  },
+  {
+   "name": "128 bits, the long ramp's last second",
+   "min_stake": "18446744073709551615",
+   "now": "4611686018427387903",
+   "want": "18446744073709551611",
+   "open_phase": {
+    "entry_stake_udndr": "1",
+    "ramp_start_time": "0",
+    "ramp_end_time": "4611686018427387904",
+    "end_time": "9223372036854775807",
+    "enabled": true
+   }
+  },
+  {
+   "name": "128 bits, a ramp of 2^40 seconds",
+   "min_stake": "18446744073709551610",
+   "now": "549756874809",
+   "want": "9223372243969507326",
+   "open_phase": {
+    "entry_stake_udndr": "3",
+    "ramp_start_time": "1048576",
+    "ramp_end_time": "1099512676352",
+    "end_time": "1125899906842624",
+    "enabled": true
+   }
+  },
+  {
+   "name": "negative times",
+   "min_stake": "30000000",
+   "now": "0",
+   "want": "15000000",
+   "open_phase": {
+    "entry_stake_udndr": "0",
+    "ramp_start_time": "-1000",
+    "ramp_end_time": "1000",
+    "end_time": "2000",
+    "enabled": true
+   }
+  },
+  {
+   "name": "only enabled and the ends set",
+   "min_stake": "30000000",
+   "now": "500",
+   "want": "7500000",
+   "open_phase": {
+    "enabled": true,
+    "ramp_end_time": "2000",
+    "end_time": "3000"
+   }
+  }
+ ]
+}

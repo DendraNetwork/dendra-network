@@ -1,0 +1,740 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The chain, spoken to through the dendrad binary, exactly as the prototype's client engine
+// does: transactions (open-job, settle-semantic) go through the CLI because they need the
+// keyring, and so does the transaction lookup. The reads that decode no transaction (params,
+// the miner registry, one miner record) go to the node's REST unless DENDRA_CHAIN_READ=cli
+// (chainread.go); the committee draw and the beacon are asked from the CLI, where the
+// prototype asks them.
+
+var reJID = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+var reTxHash = regexp.MustCompile(`^[A-Fa-f0-9]{64}$`)
+var reDigits = regexp.MustCompile(`^[0-9]+$`)
+var reSeed = regexp.MustCompile(`^(?:[0-9a-fA-F]{16,}|[0-9]+:[0-9]+)$`)
+var reSeqMismatch = regexp.MustCompile(`account sequence mismatch`)
+
+// dendradArgv assembles [*base, sub, *flags, "--", *positionals]: every flag goes before the
+// terminator, and a positional may begin with "-" without being read as an option. The
+// terminator is emitted unconditionally, so its absence can never be the one thing a bad
+// argument value needs to pass.
+func dendradArgv(base []string, sub string, positionals, flags []string) []string {
+	out := append([]string{}, base...)
+	out = append(out, sub)
+	out = append(out, flags...)
+	out = append(out, "--")
+	out = append(out, positionals...)
+	return out
+}
+
+// runCommand runs one dendrad call and returns stdout then stderr combined, with a timeout
+// of t seconds. The combined text is what the parsers read, exactly as the prototype joins
+// the two streams: a binary built with a newer toolchain prints warnings on stderr.
+func runCommand(argv []string, t int) (string, error) {
+	ctx := context.Background()
+	if t > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(t)*time.Second)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if len(argv) > 1 && (argv[1] == "query" || argv[1] == "status") && err == nil {
+		return stdout.String(), nil
+	}
+	return stdout.String() + stderr.String(), err
+}
+
+// nodeFlags is ["--node", `NODE`] when DENDRA_NODE is set, [] when the local node is meant.
+func nodeFlags(cfg *config) []string {
+	if cfg.node == "" {
+		return nil
+	}
+	return []string{"--node", cfg.node}
+}
+
+// keyFlags names the keyring location explicitly: without them dendrad looks in its default
+// home while the keys may live elsewhere, and a signing failure would then look like a
+// sequence failure or a silent node.
+func keyFlags(cfg *config) []string {
+	var out []string
+	if cfg.keyringDir != "" {
+		out = append(out, "--keyring-dir", cfg.keyringDir)
+	}
+	if cfg.homeDir != "" {
+		out = append(out, "--home", cfg.homeDir)
+	}
+	return out
+}
+
+// txDoc is the transaction response carried by a command output, parsed. An output that does
+// not start with the response object carries none, and neither does an object without a
+// 64-hex txhash: every transaction response names its hash, so an object without one is
+// something else, and reading its absent code as a zero would accept it.
+type txDoc struct {
+	raw       map[string]any
+	txhash    string
+	code      *int64 // nil when nothing was read: an unread code is neither an acceptance nor a refusal
+	rawLog    string
+	codespace string
+	height    int64
+}
+
+func parseTxDoc(text string) *txDoc {
+	t := strings.TrimLeft(text, " \t\n\r")
+	if !strings.HasPrefix(t, "{") {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(t))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil || raw == nil {
+		return nil
+	}
+	h, _ := raw["txhash"].(string)
+	if !reTxHash.MatchString(h) {
+		return nil
+	}
+	d := &txDoc{raw: raw, txhash: h}
+	if v, has := raw["code"]; has {
+		code, ok := uintField(v)
+		d.code = &code
+		if !ok {
+			d.code = nil
+		}
+	} else {
+		zero := int64(0) // the zero of the field: proto3 omits it, absence is a reading of zero
+		d.code = &zero
+	}
+	if log, ok := raw["raw_log"].(string); ok {
+		d.rawLog = log
+	}
+	if space, ok := raw["codespace"].(string); ok {
+		d.codespace = space
+	}
+	d.height, _ = uintField(raw["height"])
+	return d
+}
+
+// uintField reads a non-negative integer out of a decoded JSON value: 0 when the field was
+// absent, ok=false when it is present and not a number. A bool is not a number.
+func uintField(v any) (int64, bool) {
+	switch n := v.(type) {
+	case nil:
+		return 0, false
+	case json.Number:
+		if !reDigits.MatchString(string(n)) {
+			return 0, false
+		}
+		out, err := strconv.ParseInt(string(n), 10, 64)
+		return out, err == nil
+	case float64:
+		if n < 0 || n != float64(int64(n)) {
+			return 0, false
+		}
+		return int64(n), true
+	case string:
+		if !reDigits.MatchString(n) {
+			return 0, false
+		}
+		out, err := strconv.ParseInt(n, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return out, true
+	default:
+		return 0, false
+	}
+}
+
+// txCode is the result code of the transaction response in text: the number its code field
+// carries, 0 when the response carries no code, and (false) when the text is no transaction
+// response at all or its code is not a number. The field is parsed, never searched for in
+// the text: a text search would read the normal form of a success (the one without the
+// field) as a failure.
+func txCode(text string) (int64, bool) {
+	d := parseTxDoc(text)
+	if d == nil || d.code == nil {
+		return 0, false
+	}
+	return *d.code, true
+}
+
+// txReason is a readable reason for a refused or unread transaction: the response raw_log
+// when it carries one, otherwise its code and codespace; when the text is no response at
+// all, the head of the output as it was read. A guessed cause would send the operator after
+// the wrong fault.
+func txReason(text string) string {
+	d := parseTxDoc(text)
+	if d != nil {
+		if strings.TrimSpace(d.rawLog) != "" {
+			return clip(strings.TrimSpace(d.rawLog), 300)
+		}
+		code, ok := uintField(d.raw["code"])
+		if !ok {
+			return fmt.Sprintf("unreadable `code` field (%q)", clip(fmt.Sprint(d.raw["code"]), 40))
+		}
+		out := "code " + strconv.FormatInt(code, 10)
+		if d.codespace != "" {
+			out += " (codespace " + d.codespace + ")"
+		}
+		return out
+	}
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return "(empty output)"
+	}
+	return clip(s, 200)
+}
+
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// resolveChainID returns the chain id the transactions are signed for: DENDRA_CHAIN_ID when
+// the operator set it, else the network the node serves, and an error when both are present
+// and differ or when neither is known. There is no default, because the only plausible
+// default is the name of the previous chain, and that is exactly the wrong one.
+func resolveChainID(cfg *config) (string, error) {
+	declared := strings.TrimSpace(cfg.chainIDEnv)
+	if declared != "" {
+		served := networkFromStatus(cfg)
+		if served != "" && served != declared {
+			return "", fmt.Errorf("DENDRA_CHAIN_ID is %q but the node serves %q: this process would sign for one "+
+				"network while talking to another. Fix DENDRA_CHAIN_ID or DENDRA_NODE; nothing is guessed.",
+				declared, served)
+		}
+		return declared, nil
+	}
+	served := networkFromStatus(cfg)
+	if served != "" {
+		return served, nil
+	}
+	return "", errors.New("the chain id is unknown: DENDRA_CHAIN_ID is not set and the node did not answer `dendrad status`. " +
+		"Set DENDRA_CHAIN_ID (the network file carries it) or point DENDRA_NODE at a running node.")
+}
+
+// networkFromStatus reads the network field of `dendrad status`: whole text first, then every
+// line that looks like a JSON object, since a warning line printed by a newer toolchain once
+// made the whole text unparsable.
+func networkFromStatus(cfg *config) string {
+	argv := append([]string{"dendrad", "status"}, nodeFlags(cfg)...)
+	text, err := runCommand(argv, 20)
+	if err != nil && text == "" {
+		return ""
+	}
+	candidates := []string{text}
+	for _, ln := range strings.Split(text, "\n") {
+		if strings.HasPrefix(strings.TrimLeft(ln, " \t"), "{") {
+			candidates = append(candidates, ln)
+		}
+	}
+	for _, cand := range candidates {
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(cand), &doc); err != nil {
+			continue
+		}
+		for _, key := range []string{"node_info", "NodeInfo"} {
+			info, ok := doc[key].(map[string]any)
+			if !ok {
+				continue
+			}
+			if net, ok := info["network"].(string); ok && strings.TrimSpace(net) != "" {
+				return strings.TrimSpace(net)
+			}
+		}
+	}
+	return ""
+}
+
+// txFrom signs and broadcasts one `dendrad tx jobs <sub>` with the account named by client.
+// The account is shared under concurrency, so an "account sequence mismatch" is retried,
+// dendrad reading the sequence again on each attempt. A call that cannot run at all is an
+// error of its own, and is never retried.
+func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []string) (string, error) {
+	chainID, err := c.chainID()
+	if err != nil {
+		if sub == "open-job" {
+			return "", &beforeEscrowError{&notSentError{err}}
+		}
+		return "", &notSentError{err}
+	}
+	// The fee of the transaction, as the kit pays it (gas.go): a price the grammar refuses, or
+	// none outside the testnet, stops the transaction before anything is signed.
+	gas, err := gasFlags(chainID, c.cfg.gasPriceRaw)
+	if err != nil {
+		if sub == "open-job" {
+			return "", &beforeEscrowError{&notSentError{err}}
+		}
+		return "", &notSentError{err}
+	}
+	tail := append(keyFlags(c.cfg), nodeFlags(c.cfg)...)
+	argvWith := func(from string, fee []string, more ...string) []string {
+		flags := append(append([]string{}, extraFlags...), "--from", from, "--keyring-backend", "test",
+			"--chain-id", chainID, "--yes", "--output", "json")
+		flags = append(append(append(flags, fee...), tail...), more...)
+		return dendradArgv([]string{"dendrad", "tx", "jobs"}, sub, positionals, flags)
+	}
+	notSent := func(err error) error {
+		if sub == "open-job" {
+			return &beforeEscrowError{&notSentError{err}}
+		}
+		return &notSentError{err}
+	}
+	// Every fee is bounded at the source by the reserve, in paid mode as in free mode (money
+	// review A1, G156 s12): a dry run, which never broadcasts (client/tx/tx.go::BroadcastTx
+	// returns after the estimate under --dry-run), gives the gas; a fee above the reserve, a
+	// refused simulation (A4) or an estimate that cannot be read stop the transaction before
+	// anything is signed; otherwise it is sent with that gas fixed, its fee that gas at the price
+	// and never more, whatever the chain then does with it. A fee with no reserve to bound it is
+	// never sent: the kit's --gas auto, unbounded, is not a path of the gateway.
+	bounded := len(gas) > 0
+	if bounded && c.cfg.gasReserve <= 0 {
+		return "", notSent(fmt.Errorf("%s carries a fee and DENDRA_GAS_RESERVE_UDNDR is not above zero: nothing bounds "+
+			"the fee, nothing was sent", sub))
+	}
+	// In simulation mode the SDK opens no keyring and takes --from as an address only
+	// (client/context.go::GetFromFields): the dry run names the key by its address.
+	dryFrom := ""
+	if bounded {
+		addr, aerr := c.fromAddress(client)
+		if aerr != nil {
+			return "", notSent(fmt.Errorf("the dry run of %s needs the address of the key: %v; nothing was sent", sub, aerr))
+		}
+		dryFrom = addr
+	}
+	var out string
+	lock := signLock(client)
+	for attempt := 0; attempt < 6; attempt++ {
+		fee := gas
+		lock.Lock()
+		if bounded {
+			price := gas[len(gas)-1]
+			// Without --gas auto: with it, the SDK looks the signing key up in the keyring by the
+			// name of --from (client/tx/factory.go::getSimPK), and a dry run names an address, so
+			// there is no name. --dry-run alone estimates, adjusts and prints the gas
+			// (client/tx/tx.go::BroadcastTx).
+			dry, derr := runCommand(argvWith(dryFrom, []string{"--gas-adjustment", "1.6", "--gas-prices", price}, "--dry-run"), 120)
+			var exit *exec.ExitError
+			if derr != nil && !errors.As(derr, &exit) {
+				lock.Unlock()
+				return dry, notSent(derr)
+			}
+			n, ok := gasEstimate(dry)
+			if !ok {
+				lock.Unlock()
+				if reSeqMismatch.MatchString(dry) && attempt < 5 {
+					time.Sleep(time.Duration((1.0 + 0.8*float64(attempt)) * float64(time.Second)))
+					continue
+				}
+				return dry, notSent(fmt.Errorf("the dry run of %s gave no gas estimate, nothing was sent: %s", sub, txReason(dry)))
+			}
+			cost, ok := gasFee(n, price)
+			if !ok || cost > c.cfg.gasReserve {
+				lock.Unlock()
+				return dry, notSent(fmt.Errorf("%s needs %d gas, %d udndr at %s, above DENDRA_GAS_RESERVE_UDNDR (%d udndr): "+
+					"nothing was sent", sub, n, cost, price, c.cfg.gasReserve))
+			}
+			fee = []string{"--gas", strconv.FormatInt(n, 10), "--gas-prices", price}
+		}
+		out, err = runCommand(argvWith(client, fee), 120)
+		lock.Unlock()
+		if err != nil {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				if sub == "open-job" && attempt == 0 && errors.Is(err, exec.ErrNotFound) {
+					return out, &beforeEscrowError{err}
+				}
+				return out, err
+			}
+		}
+		reason := out
+		if doc := parseTxDoc(out); doc != nil {
+			reason = doc.rawLog
+		}
+		if !reSeqMismatch.MatchString(reason) {
+			return out, nil
+		}
+		time.Sleep(time.Duration((1.0 + 0.8*float64(attempt)) * float64(time.Second)))
+	}
+	// The output comes back even on failure: the caller only gets a boolean from waitTx, and
+	// without this text a signing failure would look like a sequence failure or a silent node.
+	return out, nil
+}
+
+// waitTxReason judges one broadcast output: (true, "") only for a code read as zero at both
+// the broadcast response and the included transaction. An output that carries no readable
+// response is a failure with that output as its reason, never a success. A lookup that
+// cannot run is an error, never a verdict.
+func (c *chainClient) waitTxReason(out string, timeout int) (bool, string, error) {
+	rec, why := c.txVerdict(out, timeout)
+	return rec.class == txIncludedOK, why, nil
+}
+
+// txClass is what one broadcast did, as far as money goes (the ledger's outcomes).
+type txClass int
+
+const (
+	txNotSent        txClass = iota // (a) nothing was broadcast: the CLI never ran
+	txCheckRefused                  // (b) the broadcast answer was read, code != 0: refused at CheckTx, no fee
+	txIncludedFailed                // (c) included in a block with code != 0: the fee is paid, the message did nothing
+	txIncludedOK                    // (d) included with code 0
+	txUnknown                       // (e) anything else: a timeout, an unreadable output, a transaction never seen
+)
+
+// txRecord is one broadcast as the ledger counts it. fee is the fee read from the included
+// transaction (tx.auth_info.fee.amount, udndr only), or -1 when it was not read.
+type txRecord struct {
+	sub   string
+	class txClass
+	fee   int64
+	hash  string
+}
+
+// txMeter collects the broadcasts of one question, in order. A nil meter records nothing.
+type txMeter struct {
+	mu   sync.Mutex
+	recs []txRecord
+}
+
+func (m *txMeter) add(r txRecord) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.recs = append(m.recs, r)
+	m.mu.Unlock()
+}
+
+func (m *txMeter) records() []txRecord {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]txRecord{}, m.recs...)
+}
+
+// txVerdict judges one broadcast output read from a CLI that ran: included with code 0 only
+// when both the broadcast answer and the included transaction read code 0. An output with no
+// readable answer is unknown, never a refusal: nothing proves it was not broadcast.
+func (c *chainClient) txVerdict(out string, timeout int) (txRecord, string) {
+	d := parseTxDoc(out)
+	if d == nil || d.code == nil {
+		return txRecord{class: txUnknown, fee: -1}, txReason(out)
+	}
+	if *d.code != 0 {
+		return txRecord{class: txCheckRefused, fee: 0, hash: d.txhash}, txReason(out)
+	}
+	h := strings.ToUpper(d.txhash)
+	argv := append([]string{"dendrad", "query", "tx", d.txhash, "--output", "json"}, nodeFlags(c.cfg)...)
+	for i := 0; i < timeout; i++ {
+		text, err := runCommand(argv, 120)
+		if err != nil {
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		q := parseTxDoc(text)
+		// Not found yet answers an error and no JSON: that is "keep waiting", never a verdict.
+		// A response for another hash is not this transaction's either.
+		if q != nil && strings.ToUpper(q.txhash) == h && q.height > 0 {
+			fee := txFeeUdndr(q)
+			qc, ok := txCode(text)
+			if ok && qc == 0 {
+				return txRecord{class: txIncludedOK, fee: fee, hash: d.txhash}, ""
+			}
+			if ok {
+				return txRecord{class: txIncludedFailed, fee: fee, hash: d.txhash}, txReason(text)
+			}
+			return txRecord{class: txUnknown, fee: -1, hash: d.txhash}, txReason(text)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return txRecord{class: txUnknown, fee: -1, hash: d.txhash},
+		fmt.Sprintf("tx %s... never included (timeout %ds)", d.txhash[:12], timeout*2)
+}
+
+// txFeeUdndr reads the fee an included transaction paid: the sum of tx.auth_info.fee.amount,
+// 0 for an empty list, and -1 when the field is missing, holds another denomination or a value
+// that is not a whole number: a fee that cannot be read is never read as zero.
+func txFeeUdndr(q *txDoc) int64 {
+	tx, _ := q.raw["tx"].(map[string]any)
+	auth, _ := gField(tx, "auth_info", "authInfo")
+	authMap, _ := auth.(map[string]any)
+	fee, _ := authMap["fee"].(map[string]any)
+	raw, present := fee["amount"]
+	if !present {
+		return -1
+	}
+	if raw == nil {
+		return 0
+	}
+	coins, ok := raw.([]any)
+	if !ok {
+		return -1
+	}
+	var total int64
+	for _, entry := range coins {
+		coin, _ := entry.(map[string]any)
+		denom, _ := coin["denom"].(string)
+		amount, ok := uintField(coin["amount"])
+		if denom != "udndr" || !ok || amount < 0 || total > (1<<62)-amount {
+			return -1
+		}
+		total += amount
+	}
+	return total
+}
+
+// openJob escrows the fee on chain, one transaction per job. The refusal is reported as the
+// chain or the node wrote it: a guessed cause would send the operator after the wrong fault.
+// An error return means the command never ran; a refused escrow is a job error instead.
+//
+// The model is read against the chain's registry setting before anything is escrowed: see
+// openJobFlags.
+func (c *chainClient) openJob(jid string, fee int64, client, model string) error {
+	return c.openJobMetered(jid, fee, client, model, nil)
+}
+
+// openJobMetered is openJob that records what its broadcast did in the meter.
+func (c *chainClient) openJobMetered(jid string, fee int64, client, model string, meter *txMeter) error {
+	modelFlags, err := c.openJobFlags(model)
+	if err != nil {
+		return err
+	}
+	out, err := c.txFrom(client, "open-job", []string{jid, strconv.FormatInt(fee, 10)}, modelFlags)
+	if err != nil {
+		meter.add(failedRunRecord("open-job", out, err))
+		return err
+	}
+	rec, why := c.txVerdict(out, 24)
+	rec.sub = "open-job"
+	meter.add(rec)
+	if rec.class != txIncludedOK {
+		return fmt.Errorf("open-job (escrow) refused: %s", why)
+	}
+	return nil
+}
+
+// notSentError is a transaction stopped before its CLI ran: nothing was signed or broadcast.
+type notSentError struct{ error }
+
+func (e *notSentError) Unwrap() error { return e.error }
+
+// failedRunRecord is the record of a transaction whose CLI call returned an error: nothing was
+// sent when the call stopped before the CLI ran (a refused gas price, a binary that is not
+// there, an unknown chain id), unknown in every other case, since a CLI that ran may have
+// broadcast before it failed.
+func failedRunRecord(sub, out string, err error) txRecord {
+	inner := err
+	var before *beforeEscrowError
+	if errors.As(err, &before) {
+		inner = before.error // beforeEscrowError has no Unwrap: its inner error is read here
+	}
+	var notSent *notSentError
+	if errors.As(inner, &notSent) || errors.Is(inner, exec.ErrNotFound) {
+		return txRecord{sub: sub, class: txNotSent, fee: 0}
+	}
+	rec := txRecord{sub: sub, class: txUnknown, fee: -1}
+	if d := parseTxDoc(out); d != nil {
+		rec.hash = d.txhash
+	}
+	return rec
+}
+
+// commitAnchored says whether the miner's commit for this job is anchored on chain, read
+// from the text of a get-commit query. The marker is searched in the output, as the
+// prototype does: the command is judged by its return code and its text together.
+func (c *chainClient) commitAnchored(key string) bool {
+	argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-commit", []string{key}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
+	text, err := runCommand(argv, 120)
+	if err != nil {
+		return false
+	}
+	var doc map[string]any
+	if json.Unmarshal([]byte(text), &doc) != nil {
+		return false
+	}
+	rec, ok := doc["commit"].(map[string]any)
+	if !ok {
+		return false
+	}
+	value, _ := gField(rec, "resultCommit", "result_commit")
+	result, ok := value.(string)
+	return ok && result != ""
+}
+
+// settle pays the winners out of the escrow and slashes the divergent answers, on the
+// chain's own verdict of which answers agree. Idempotent. An error return means the command
+// never ran; a refused settlement is a settleOut with the chain's reason.
+func (c *chainClient) settle(jid string, reward int64, client string, thresholdBps int64) (*settleOut, error) {
+	return c.settleMetered(jid, reward, client, thresholdBps, nil)
+}
+
+// settleMetered is settle that records what its broadcast did in the meter.
+func (c *chainClient) settleMetered(jid string, reward int64, client string, thresholdBps int64, meter *txMeter) (*settleOut, error) {
+	out, err := c.txFrom(client, "settle-semantic", []string{jid, strconv.FormatInt(reward, 10), strconv.FormatInt(thresholdBps, 10)}, nil)
+	accepted := false
+	why := ""
+	if err == nil {
+		var rec txRecord
+		rec, why = c.txVerdict(out, 24)
+		rec.sub = "settle-semantic"
+		meter.add(rec)
+		accepted = rec.class == txIncludedOK
+	} else {
+		meter.add(failedRunRecord("settle-semantic", out, err))
+		why = errTypeName(err)
+		var stopped *notSentError
+		if errors.As(err, &stopped) {
+			why = err.Error() // the dry run's reason or the fee above the reserve, with its figures
+		}
+	}
+	if accepted {
+		return &settleOut{Settled: true}, nil
+	}
+	paid, known := c.jobSettlementStatus(jid)
+	if paid {
+		why = ""
+	}
+	if known && !paid {
+		c.warnSettleFailure(jid, why)
+	}
+	return &settleOut{Settled: paid, Unknown: !known, Reason: why}, nil
+}
+
+func (c *chainClient) jobSettlementStatus(jid string) (bool, bool) {
+	var doc map[string]any
+	if c.useREST() {
+		doc = c.restJSON(jobsPath+"job/"+jid, 60)
+	} else {
+		argv := append([]string{"dendrad", "query", "jobs", "get-job", jid, "--output", "json"}, nodeFlags(c.cfg)...)
+		text, err := runCommand(argv, 60)
+		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+			return false, false
+		}
+	}
+	rec, ok := doc["job"].(map[string]any)
+	if !ok {
+		return false, false
+	}
+	id, _ := gField(rec, "jobId", "job_id")
+	if id != jid {
+		return false, false
+	}
+	state, ok := rec["state"].(string)
+	if !ok || state == "" {
+		return false, false
+	}
+	for _, marker := range strings.Split(state, "+") {
+		if marker == "paid" || marker == "settled" {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// settleWarned holds the jobs whose settlement refusal was already printed, once per job.
+var settleWarned sync.Map
+
+// warnSettleFailure is loud on draw parity: the committee is computed twice, here off-chain
+// and by the chain at settlement, and when the two diverge the miner that did the work is
+// never paid and the escrow stays locked without a single message on chain.
+func (c *chainClient) warnSettleFailure(jid, why string) {
+	if _, loaded := settleWarned.LoadOrStore(jid, true); loaded {
+		return
+	}
+	c.logf("settlement refused  job=%s: %s", jid, why)
+	low := strings.ToLower(why)
+	if strings.Contains(low, "primary") || strings.Contains(low, "committee") {
+		c.logf("  ^^ draw divergence: the chain designated a different primary from the one that served the job. " +
+			"The miner that did the work will not be paid and the escrow stays locked. Known causes: a committee " +
+			"seed absent or stale on the client side, or a desynchronized stake weighting. Check `query jobs " +
+			"get-beacon <jid>` and draw parity.")
+	}
+}
+
+// assignedCommittee reads the committee the chain drew for this job, polling until the seed
+// is revealed: the query refuses while it is not, and its polling replaces any wait on the
+// beacon. There is never a silent local redraw: a local draw that diverged would send the
+// work to a miner the chain will never pay.
+func (c *chainClient) assignedCommittee(jid string, k int, timeoutS int, poll time.Duration) ([]string, error) {
+	deadline := time.Now().Add(time.Duration(timeoutS) * time.Second)
+	argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "assigned-committee", []string{jid},
+		append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
+	last := ""
+	for {
+		text, err := runCommand(argv, 60)
+		members := []string{}
+		if err == nil && strings.TrimSpace(text) != "" {
+			var doc struct {
+				Members []string `json:"members"`
+			}
+			if json.Unmarshal([]byte(text), &doc) == nil {
+				members = doc.Members
+			}
+		}
+		if len(members) > 0 {
+			if k > 0 && len(members) < k {
+				return nil, fmt.Errorf("assigned-committee %s: incomplete committee (%d < %d) - "+
+					"not enough registered miners to seal at k=%d.", jid, len(members), k, k)
+			}
+			if k > 0 && len(members) > k {
+				return members[:k], nil
+			}
+			return members, nil
+		}
+		last = "response with no members (`members` field empty or omitted)"
+		if err != nil {
+			last = clip(strings.ReplaceAll(strings.TrimSpace(text), "\n", " "), 300)
+			if last == "" {
+				last = fmt.Sprintf("%v", err)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("assigned-committee %s: the chain returned no committee within %ds "+
+				"(last reason: %s). Refusing to re-derive locally: a local draw that diverged would send the work "+
+				"to a miner the chain will never pay.", jid, timeoutS, last)
+		}
+		time.Sleep(poll)
+	}
+}
+
+// getBeacon reads the anchored committee seed of this job, "" when it is absent or not yet
+// revealed. Both seed formats are accepted: the historical height:index form and the
+// 64-character hex VRF output. A "" here is a stop for the caller, never a default.
+func (c *chainClient) getBeacon(jid string) string {
+	argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-beacon", []string{jid}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
+	text, err := runCommand(argv, 120)
+	if err != nil {
+		return ""
+	}
+	var doc struct {
+		Beacon struct {
+			Seed string `json:"seed"`
+		} `json:"beacon"`
+	}
+	if json.Unmarshal([]byte(text), &doc) != nil || !reSeed.MatchString(doc.Beacon.Seed) {
+		return ""
+	}
+	return doc.Beacon.Seed
+}

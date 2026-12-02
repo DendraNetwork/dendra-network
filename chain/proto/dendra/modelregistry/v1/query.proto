@@ -1,0 +1,80 @@
+syntax = "proto3";
+package dendra.modelregistry.v1;
+
+import "amino/amino.proto";
+import "cosmos/base/query/v1beta1/pagination.proto";
+import "dendra/modelregistry/v1/model.proto";
+import "dendra/modelregistry/v1/params.proto";
+import "gogoproto/gogo.proto";
+import "google/api/annotations.proto";
+
+option go_package = "github.com/DendraNetwork/dendra-network/chain/x/modelregistry/types";
+
+// Query defines the gRPC querier service.
+service Query {
+  // Parameters queries the parameters of the module.
+  rpc Params(QueryParamsRequest) returns (QueryParamsResponse) {
+    option (google.api.http).get = "/dendra/modelregistry/v1/params";
+  }
+
+  // Model queries a registered model by its id.
+  rpc Model(QueryModelRequest) returns (QueryModelResponse) {
+    option (google.api.http).get = "/dendra/modelregistry/v1/model/{id}";
+  }
+
+  // Models lists every registered model.
+  rpc Models(QueryModelsRequest) returns (QueryModelsResponse) {
+    option (google.api.http).get = "/dendra/modelregistry/v1/models";
+  }
+
+  // CurrentModels lists, at a height, the active work models and the judge and embedding models in force.
+  rpc CurrentModels(QueryCurrentModelsRequest) returns (QueryCurrentModelsResponse) {
+    option (google.api.http).get = "/dendra/modelregistry/v1/current_models";
+  }
+}
+
+// QueryParamsRequest is request type for the Query/Params RPC method.
+message QueryParamsRequest {}
+
+// QueryParamsResponse is response type for the Query/Params RPC method.
+message QueryParamsResponse {
+  // params holds all the parameters of this module.
+  Params params = 1 [
+    (gogoproto.nullable) = false,
+    (amino.dont_omitempty) = true
+  ];
+}
+
+message QueryModelRequest {
+  string id = 1;
+}
+
+message QueryModelResponse {
+  Model model = 1 [(gogoproto.nullable) = false];
+}
+
+message QueryModelsRequest {}
+
+message QueryModelsResponse {
+  repeated Model models = 1 [(gogoproto.nullable) = false];
+}
+
+// QueryCurrentModelsRequest: `height` 0 reads the current block height.
+message QueryCurrentModelsRequest {
+  int64 height = 1;
+}
+
+// CurrentModel is a model with the total size of its artifacts.
+message CurrentModel {
+  Model model = 1 [(gogoproto.nullable) = false];
+  uint64 total_size_bytes = 2;
+}
+
+// QueryCurrentModelsResponse: `work` holds the text and image models active at `height`, sorted by id;
+// `judge` and `embedder` are absent when no model of that kind is in force.
+message QueryCurrentModelsResponse {
+  int64 height = 1;
+  repeated CurrentModel work = 2 [(gogoproto.nullable) = false];
+  CurrentModel judge = 3;
+  CurrentModel embedder = 4;
+}
