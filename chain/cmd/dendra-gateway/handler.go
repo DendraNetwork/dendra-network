@@ -230,7 +230,7 @@ func (g *gateway) clientIP(r *http.Request) string {
 // acct keys the per-device quota: the hash of the key plus the IP, so that one greedy client
 // cannot exhaust the whole per-device allowance for everyone sharing the key.
 func (g *gateway) acct(r *http.Request) string {
-	ip := g.clientIP(r)
+	ip := g.quota.privateKey(g.clientIP(r))
 	if g.cfg.apiKey != "" {
 		sum := sha256.Sum256([]byte(g.cfg.apiKey))
 		return "acct:" + hex.EncodeToString(sum[:])[:12] + "|" + ip
@@ -282,6 +282,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET":
 		g.handleGet(w, r, p)
 	case "POST":
+		if g.cfg.workloadGate && (p == workloadPath || p == "/internal/workload/identity" || p == "/internal/workload/reconcile" || p == "/internal/workload/ack" || p == "/internal/workload/settle" || p == "/internal/workload/declare") {
+			g.workloadRequest(w, r)
+			return
+		}
 		g.handlePost(w, r, p)
 	default:
 		unsupportedMethod(w, r)
@@ -421,7 +425,7 @@ type completionResp struct {
 }
 
 func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
-	if p != "/v1/chat/completions" && p != "/chat/completions" {
+	if (g.cfg.workloadGate && p != workloadPath) || (!g.cfg.workloadGate && p != "/v1/chat/completions" && p != "/chat/completions") {
 		g.writeJSON(w, 404, map[string]any{"error": "not found"})
 		return
 	}
@@ -560,6 +564,10 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	var streamValue any
 	json.Unmarshal(req["stream"], &streamValue)
 	stream := pythonTruthy(streamValue)
+	if g.cfg.workloadGate && stream {
+		g.writeJSON(w, 400, map[string]string{"error": "workload streaming is unavailable"})
+		return
+	}
 	// The model the caller asked for: a registry-enforcing chain judges it, any other chain ignores it.
 	// A value that is not a string names no model.
 	var model string
@@ -568,9 +576,17 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	}
 	var answer string
 	var out outcome
-	if g.cfg.freeBudget {
+	var private *workloadReceipt
+	if g.cfg.workloadGate {
+		if buf, ok := w.(*replyBuffer); ok {
+			buf.ran = true
+		}
+		var receipt workloadReceipt
+		answer, out, receipt = g.runWorkload(r, msgs, model, limit)
+		private = &receipt
+	} else if g.cfg.freeBudget {
 		bucket, _ := addressBucket(g.clientIP(r))
-		answer, out = g.runFree(msgs, model, bucket, trialID, limit)
+		answer, out = g.runFree(msgs, model, g.quota.privateKey(bucket), trialID, limit)
 	} else if _, present := req["max_tokens"]; present {
 		copyGateway := *g
 		copyConfig := *g.cfg
@@ -585,11 +601,15 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	} else {
 		answer, out = g.run(msgs, model, g.clientIP(r), g.acct(r))
 	}
-	if g.filter != nil && out.fail == nil { // the output screen: an illegal answer despite a benign prompt
+	if g.filter != nil && out.fail == nil && (out.res == nil || !out.res.screened) { // the output screen: an illegal answer despite a benign prompt
 		ov := g.filter.screenOutput(answer)
 		if ov.blocked {
 			g.filter.logRefusal(g.acct(r), ov, answer)
-			g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content", "dendra": g.outputRefusalMeta(out.res)})
+			meta := map[string]any{"error": "content refused", "code": "illegal_content", "dendra": g.outputRefusalMeta(out.res)}
+			if private != nil {
+				meta["workload"] = private
+			}
+			g.writeJSON(w, 403, meta)
 			return
 		}
 	}
@@ -602,6 +622,10 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 			typ = "insufficient_quota"
 		case 400:
 			typ = "invalid_request_error"
+		}
+		if private != nil {
+			g.writeJSON(w, out.fail.http, map[string]any{"workload": private, "error": map[string]string{"code": out.fail.code, "message": answer}})
+			return
 		}
 		g.writeJSON(w, out.fail.http, map[string]any{"error": map[string]any{
 			"message": answer,
@@ -618,14 +642,20 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	if out.res != nil {
 		inTok, outTok = out.res.InTok, out.res.OutTok
 	}
-	dmeta := g.contractMeta(req, out.res, stream, limit, clamped)
+	served := modelID
+	if private != nil {
+		served = private.Model
+	} else if out.res != nil && out.res.ServedModel != "" {
+		served = out.res.ServedModel
+	}
+	dmeta := g.contractMeta(req, out.res, stream, limit, clamped, served)
 	finish := "stop"
 	if out.res != nil && out.res.Truncated {
 		finish = "length"
 	}
 	if !stream {
 		resp := completionResp{
-			ID: cid, Object: "chat.completion", Created: created, Model: g.servedModel(model),
+			ID: cid, Object: "chat.completion", Created: created, Model: served,
 			Choices: []completionChoice{{
 				Index: 0, FinishReason: finish,
 				Message: choiceMessage{Role: "assistant", Content: answer},
@@ -635,24 +665,17 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		if dmeta != nil {
 			resp.Dendra = dmeta
 		}
+		if private != nil {
+			g.writeJSON(w, 200, struct {
+				completionResp
+				Workload *workloadReceipt `json:"workload"`
+			}{resp, private})
+			return
+		}
 		g.writeJSON(w, 200, resp)
 		return
 	}
-	g.streamAnswer(w, cid, created, g.servedModel(model), answer, inTok, outTok, dmeta)
-}
-
-// servedModel is the model a completion names: the caller's model when the chain enforces its
-// registry (then the job was opened with --model-id and that model), the gateway's alias
-// otherwise, since a chain without a registry runs no model the caller can name.
-func (g *gateway) servedModel(model string) string {
-	engine, ok := g.jobs.(pricedRunner)
-	if !ok || model == "" || model == modelID {
-		return modelID
-	}
-	if enforced, err := engine.registryEnforced(); err == nil && enforced {
-		return model
-	}
-	return modelID
+	g.streamAnswer(w, cid, created, served, answer, inTok, outTok, dmeta)
 }
 
 // parseMessages decodes the raw messages field. Absent is empty; a present null or a value
@@ -736,7 +759,7 @@ type dendraMeta struct {
 // dendraMeta extracts the block from a completed job, nil when the job did not complete
 // (there is no job id to verify) or when the block is switched off.
 func (g *gateway) dendraMeta(r *jobResult) *dendraMeta {
-	if !g.cfg.exposeMeta || r == nil || r.JID == "" {
+	if (!g.cfg.exposeMeta && !g.cfg.workloadGate) || r == nil || r.JID == "" {
 		return nil
 	}
 	comm := r.Committee
@@ -878,13 +901,16 @@ func (g *gateway) outputLimit() int64 {
 	return g.cfg.paidOutAllow
 }
 
-func (g *gateway) contractMeta(req map[string]json.RawMessage, result *jobResult, stream bool, limit int64, clamped bool) *dendraMeta {
+func (g *gateway) contractMeta(req map[string]json.RawMessage, result *jobResult, stream bool, limit int64, clamped bool, served string) *dendraMeta {
 	meta := g.dendraMeta(result)
 	if meta == nil {
 		meta = &dendraMeta{ContractOnly: true}
 	}
 	ignored := []string{}
 	for key := range req {
+		if key == "model" && (g.cfg.workloadGate || served != modelID) {
+			continue
+		}
 		if key != "messages" && key != "stream" && key != "max_tokens" {
 			ignored = append(ignored, key)
 		}

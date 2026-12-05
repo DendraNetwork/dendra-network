@@ -98,24 +98,14 @@ func (c *chainClient) workModels() ([]string, error) {
 // prices (pricing.go::readModelInfo). Same read, same cache, same refusals.
 func (c *chainClient) workModelInfo() ([]modelInfo, error) {
 	c.mu.Lock()
-	if !c.workAt.IsZero() && time.Since(c.workAt) < paramsTTLS {
+	if !c.cfg.workloadGate && !c.workAt.IsZero() && time.Since(c.workAt) < paramsTTLS {
 		out := append([]modelInfo{}, c.workRows...)
 		c.mu.Unlock()
 		return out, nil
 	}
 	c.mu.Unlock()
 
-	var doc map[string]any
-	if c.useREST() {
-		doc = c.restJSON(modelsPath, 60)
-	} else {
-		argv := dendradArgv([]string{"dendrad", "query", "modelregistry"}, "current-models", []string{"0"},
-			append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
-		text, err := runCommand(argv, 60)
-		if err == nil && strings.TrimSpace(text) != "" {
-			json.Unmarshal([]byte(strings.TrimSpace(text)), &doc)
-		}
-	}
+	doc := c.currentRegistry()
 	if doc == nil || answerHeight(doc) < 1 {
 		return nil, errors.New("the current models could not be read")
 	}
@@ -132,7 +122,11 @@ func (c *chainClient) workModelInfo() ([]modelInfo, error) {
 			if id == "" {
 				return nil, errors.New("a work model of the current models has no text id")
 			}
-			infos = append(infos, readModelInfo(id, model))
+			info := readModelInfo(id, model)
+			if c.cfg.workloadGate {
+				info.quoteHeight = answerHeight(doc)
+			}
+			infos = append(infos, info)
 		}
 	}
 	c.mu.Lock()
@@ -140,6 +134,21 @@ func (c *chainClient) workModelInfo() ([]modelInfo, error) {
 	c.workAt = time.Now()
 	c.mu.Unlock()
 	return append([]modelInfo{}, infos...), nil
+}
+
+func (c *chainClient) currentRegistry() map[string]any {
+	var doc map[string]any
+	if c.useREST() {
+		doc = c.restJSON(modelsPath, 60)
+	} else {
+		argv := dendradArgv([]string{"dendrad", "query", "modelregistry"}, "current-models", []string{"0"},
+			append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
+		text, err := runCommand(argv, 60)
+		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+			return nil
+		}
+	}
+	return doc
 }
 
 // answerHeight is the `height` of a current-models answer (an int64, written as digits or as a

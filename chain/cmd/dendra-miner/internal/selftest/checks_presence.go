@@ -306,7 +306,7 @@ func c4Presence(ctx context.Context, c *Ctx) Result {
 	}
 	return result(id, name, KO, fmt.Sprintf("no accepted availability proof for %s in blocks [%d, %d]", c.MID, first, h),
 		"the chain draws only present miners for work and juries: an absent miner gets nothing."+lastAttempt(c),
-		"docker compose -p dendra-miner logs miner | grep -i availability")
+		"check the miner's logs for availability proofs")
 }
 
 // floorDiv is Python's //, which rounds toward minus infinity.

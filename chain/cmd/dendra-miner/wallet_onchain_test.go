@@ -44,7 +44,7 @@ func TestWalletOnChain(t *testing.T) {
 		chaincli.Use(nil)
 		chain := &chaincli.Chain{Node: e("NODE"), ChainID: e("CHAIN"), ID: mid, KeyDir: e("KEYRING_DIR"), Backend: "test"}
 		w := &identity.OwnerWait{Chain: chain, KeyDir: e("KEYDIR"), ID: mid, Addr: e("ADDRESS"), Owner: owner, PayoutNamed: true,
-			Payout: owner, EncPub: e("ENC"), StakeMax: stakeMax, Log: os.Stdout}
+			Project: e("PROJECT"), Payout: payoutOf(owner, owner, os.Stdout), EncPub: e("ENC"), StakeMax: stakeMax, Log: os.Stdout}
 		mining, r, phase := w.Pass(time.Now())
 		prepared := "-"
 		if w.Prepared != nil {

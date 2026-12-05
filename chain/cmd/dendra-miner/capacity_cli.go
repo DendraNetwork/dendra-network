@@ -148,6 +148,10 @@ func capacityCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "invalid capacity arguments")
 		return exitRefused
 	}
+	if verbSettings == nil && *postTo == "" {
+		fmt.Fprintln(os.Stderr, "the report requires a signed network declaration")
+		return exitRefused
+	}
 	if *postTo != "" && (os.Getenv("DENDRA_ALLOW_MOCK") != "1" || !capacity.BenchTarget(*postTo)) {
 		fmt.Fprintln(os.Stderr, "--post-to is a bench option: a loopback address, with DENDRA_ALLOW_MOCK=1")
 		return exitRefused

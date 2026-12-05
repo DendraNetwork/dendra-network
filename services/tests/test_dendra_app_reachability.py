@@ -63,8 +63,8 @@ def rpc():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     def node(listen, inbound=0, outbound=1, rpc_address="tcp://127.0.0.1:26657"):
-        peers = [{"is_outbound": False, "remote_ip": "198.51.100.%d" % i} for i in range(inbound)]
-        peers += [{"is_outbound": True, "remote_ip": "192.0.2.%d" % i} for i in range(outbound)]
+        peers = [{"node_info":{"id": "%040x" % (i+1)}, "is_outbound": False, "remote_ip": "198.51.100.%d" % i} for i in range(inbound)]
+        peers += [{"node_info":{"id": "%040x" % (i+1+inbound)}, "is_outbound": True, "remote_ip": "192.0.2.%d" % i} for i in range(outbound)]
         srv.docs["/net_info"] = {"result": {"n_peers": str(len(peers)), "peers": peers}}
         srv.docs["/status"] = {"result": {"node_info": {"id": "abc", "listen_addr": listen, "other": {"rpc_address": rpc_address}},
                                           "sync_info": {"latest_block_height": "1000", "catching_up": False}}}
@@ -100,6 +100,7 @@ def test_an_open_node_is_announced_at_its_public_address(rig, rpc):
     at(rpc("tcp://203.0.113.7:26656", inbound=2, outbound=3))
     v = A.reachability_view()
     assert (v["state"], v["case"], v["word"]) == ("open", "open", "reachable")
+    assert "external callback has not been measured" in v["says"]
     assert v["reachable_at"] == "203.0.113.7:26656" and "203.0.113.7:26656" in v["says"]
     assert v["peers"] == "2 inbound, 3 outbound" and v["advertised"] == "tcp://203.0.113.7:26656"
     # Nothing to fix, so nothing to do: no steps, and the card does not tell an open node how to open itself.
@@ -112,7 +113,7 @@ def test_an_open_node_is_announced_at_its_public_address(rig, rpc):
     ("tcp://127.0.0.1:26656", 1, "loopback", "only this machine can reach"),
     ("tcp://192.168.1.42:26656", 2, "private", "only your own network can reach"),
     ("tcp://169.254.10.1:26656", 1, "link-local", "network segment"),
-    ("tcp://203.0.113.7:26656", 0, "no-inbound", "no node has ever connected in"),
+    ("tcp://203.0.113.7:26656", 0, "no-inbound", "no inbound session is open"),
 ])
 def test_a_node_nobody_can_dial_is_not_reachable_and_the_steps_that_open_it_are_given(rig, rpc, listen, inbound, case, words):
     A, _kit, nodekit, at = rig
@@ -260,7 +261,7 @@ def test_the_fixtures_of_the_scripts_own_bench_never_decide_what_is_read(rig, rp
     A, _kit, _nodekit, at = rig
     at(rpc("tcp://0.0.0.0:26656", inbound=0))
     green_net, green_st = tmp_path / "n.json", tmp_path / "s.json"
-    green_net.write_text(json.dumps({"result": {"peers": [{"is_outbound": False}]}}))
+    green_net.write_text(json.dumps({"result": {"peers": [{"node_info":{"id":"a"*40},"is_outbound": False}]}}))
     green_st.write_text(json.dumps({"result": {"node_info": {"listen_addr": "tcp://203.0.113.7:26656", "other": {}},
                                               "sync_info": {"latest_block_height": "1", "catching_up": False}}}))
     monkeypatch.setenv("DENDRA_NETINFO_FILE", str(green_net))
@@ -396,6 +397,8 @@ NODE_JOIN = os.path.join(ROOT, "docker", "node-join.sh")
 # its second part, a missing or non-numeric port, the IPv6 forms the node names.
 EXTERNAL_VALUES = [
     "", "203.0.113.7:26656", "node.example.org:26656", "203.0.113.7", "203.0.113.7:", ":26656", "203.0.113.7:26x56", "198.51.100.4:26656:26657",
+    "203.0.113.7:0", "203.0.113.7:1023", "203.0.113.7:1024", "203.0.113.7:01024", "203.0.113.7:001024",
+    "203.0.113.7:65535", "203.0.113.7:65536", "203.0.113.7:123456789012345678901234567890",
     "0.0.0.0:26656", "127.0.0.1:26656", "127:26656", "localhost:26656", "LOCALHOST:26656", "10.1.2.3:26656", "10.:26656", "100.0.0.1:26656",
     "192.168.1.20:26656", "192.169.1.20:26656", "192.168:26656", "169.254.1.1:26656", "169.253.1.1:26656",
     "172.15.0.1:26656", "172.16.0.1:26656", "172.16.:26656", "172.16:26656", "172.19.4.4:26656", "172.20.4.4:26656", "172.29.4.4:26656",
@@ -407,15 +410,13 @@ EXTERNAL_VALUES = [
 
 
 def _shipped_refuses(value: str) -> bool:
-    """True when the shipped test of DENDRA_EXTERNAL_ADDRESS in docker/node-join.sh exits 1 on `value`. Its own lines run,
-    cut out between two anchors (the assignment of _EA and the line that builds P2P_ARGS) and closed by the `fi` of the
-    `if` they open; a block that is not found, or that is longer than the test ever was, fails the case."""
+    """Run the shipped check of DENDRA_EXTERNAL_ADDRESS without starting the node."""
     with open(NODE_JOIN, encoding="utf-8") as f:
         lines = f.read().split(chr(10))
     start = next(i for i, ln in enumerate(lines) if ln == '_EA="${DENDRA_EXTERNAL_ADDRESS:-}"')
-    stop = next(i for i, ln in enumerate(lines) if i > start and ln.startswith('  P2P_ARGS="--p2p.external-address'))
+    stop = next(i for i, ln in enumerate(lines) if i > start and ln.startswith('echo "[node] starting'))
     assert stop - start < 40
-    script = chr(10).join(lines[start:stop + 1] + ["fi"])
+    script = chr(10).join(lines[start:stop])
     r = subprocess.run(["bash", "-c", script], env={"PATH": os.environ.get("PATH", ""), "DENDRA_EXTERNAL_ADDRESS": value},
                        capture_output=True, text=True, timeout=20)
     assert r.returncode in (0, 1), r.stderr
@@ -536,3 +537,34 @@ def test_the_page_says_it_is_optional_and_does_not_touch_the_miner_s_state():
     script = page[page.index("<script>"):]
     state_part = script[script.index("function renderStatus"):script.index('// "Test my machine"')]
     assert "reachab" not in state_part.lower() and "reachState" not in state_part
+
+def test_mesh_view_requires_fresh_callback(app):
+    view = app[0].mesh_reachability
+    block = {"process": "catching up", "checked_at": 1000, "proof_at": 999,
+             "proof_expires": 1100, "inbound_status": "verified reachable",
+             "address": "peer.example:28000", "incoming": 0, "outgoing": 9}
+    assert "00:16:39 UTC" in view(block, 1000)["says"]
+    assert view(block, 1000)["reachable_at"] == block["address"]
+    assert view(block, 1101)["word"] == "proof expired"
+    assert view(block, 1200)["state"] == "unknown"
+    block["relayed"] = True
+    assert "relayed" in view(block, 1000)["says"]
+    block["inbound_status"] = "wrong ID"
+    assert "forwarded port" in view(block, 1001)["steps"][0]
+
+
+def test_mesh_view_withdraws_expired_announcement(app):
+    view = app[0].mesh_reachability
+    block = {"process": "running", "checked_at": 1000, "inbound_status": "proof expired",
+             "address": "203.0.113.7:26656", "announcement_status": "saved callback", "announcement_expires": 1010}
+    assert view(block, 1009)["advertised"] == block["address"]
+    expired = view(block, 1010)
+    assert expired["advertised"] is None
+    assert "Saved announcement expired" in expired["says"]
+    del block["announcement_expires"]
+    assert view(block, 1009)["advertised"] is None
+    block["announcement_expires"] = 1300
+    assert view(block, 1200)["advertised"] is None
+    block.update(announcement_status="no current local address")
+    del block["address"], block["announcement_expires"]
+    assert "No current local address" in view(block, 1011)["says"]

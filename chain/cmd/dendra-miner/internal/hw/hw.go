@@ -51,7 +51,7 @@ var (
 var CardQuery = []string{"uuid", "pci.device_id", "pci.sub_device_id", "vbios_version", "driver_version", "driver_model.current",
 	"memory.total", "memory.used", "power.limit", "enforced.power.limit", "power.default_limit",
 	"power.max_limit", "clocks.max.graphics", "clocks.max.memory", "pcie.link.gen.current", "pcie.link.gen.max",
-	"pcie.link.width.current", "pcie.link.width.max", "name"}
+	"pcie.link.width.current", "pcie.link.width.max", "pci.bus_id", "name"}
 
 type named struct{ field, key string }
 
@@ -237,6 +237,7 @@ func cardRows(run Run) (*table, error) {
 
 // Card is one card of the detail, its fields in the reference's order.
 type Card struct {
+	PCIBus      string // Local reconciliation only.
 	Fingerprint string
 	Text        map[string]*string
 	Numbers     map[string]*int64
@@ -293,21 +294,18 @@ func ReadCards(env map[string]string, run Run, root string) (string, string, []C
 		}
 		order = kept
 	}
-	wsl := IsWSL(root)
 	cards := []Card{}
 	for _, uuid := range order {
 		vals := t.rows[uuid]
 		c := Card{Fingerprint: Fingerprint(uuid), Text: map[string]*string{}, Numbers: map[string]*int64{}}
+		if bus := vals["pci.bus_id"]; bus != nil {
+			c.PCIBus = strings.ToLower(*bus)
+		}
 		for _, f := range textFields {
 			c.Text[f.key] = vals[f.field]
 		}
 		for _, f := range numberFields {
 			c.Numbers[f.key] = number(vals[f.field])
-		}
-		// Under WSL the driver is the Windows one, which nvidia-smi does not name from Linux.
-		if wsl && c.Text["driver_model"] == nil {
-			w := "WDDM"
-			c.Text["driver_model"] = &w
 		}
 		cards = append(cards, c)
 	}
@@ -444,6 +442,7 @@ func ReadHost(env map[string]string, root string, sample time.Duration) Host {
 
 // Detail is hw_reader.py::detail.
 type Detail struct {
+	CUDA                    string
 	At                      int64
 	Machine                 string
 	Host                    Host

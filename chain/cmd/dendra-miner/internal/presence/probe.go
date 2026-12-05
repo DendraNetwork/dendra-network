@@ -1,7 +1,6 @@
 package presence
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -89,18 +88,14 @@ func (e *HTTPError) Error() string { return fmt.Sprintf("HTTP %d", e.Status) }
 // (deterministic decoding, the cap floor of 64, the OLLAMA_NUM_PREDICT_MAX ceiling and the context of the gate),
 // within bound.
 func (g Generator) Generate(prompt string, limit int, bound time.Duration) (any, error) {
-	if limit == 0 {
-		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
-	}
-	limit = min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
-	payload := wire.Object{"model": g.Model, "prompt": prompt, "stream": false,
-		"options": wire.Object{"temperature": 0.0, "top_k": 1, "seed": 0, "num_predict": limit}}
+	numCtx := 0
 	if g.Context != nil {
-		if n := g.Context(); n > 0 {
-			payload["options"].(wire.Object)["num_ctx"] = n
-		}
+		numCtx = g.Context()
 	}
-	b, _ := json.Marshal(payload)
+	b, err := engine.GenerationRequest(g.Model, prompt, limit, numCtx)
+	if err != nil {
+		return nil, err
+	}
 	out, status, err := wire.HTTPJSON("POST", strings.TrimRight(g.Endpoint, "/")+"/api/generate", b, nil, bound)
 	if err != nil {
 		return nil, err
@@ -112,25 +107,13 @@ func (g Generator) Generate(prompt string, limit int, bound time.Duration) (any,
 	if err != nil {
 		return nil, err
 	}
-	// The token counts are read as the reference reads them (int(...)); a count that is not one fails the call.
+	// Match job decoding when the engine supplies token counts.
 	for _, field := range []string{"prompt_eval_count", "eval_count"} {
 		if _, err := wire.PythonInt(d[field]); err != nil {
 			return nil, err
 		}
 	}
-	v, ok := d["response"]
-	if !ok {
-		v = ""
-	}
-	// Without an output count the reference measures len(response), which fails on a value without a length.
-	if n, _ := wire.PythonInt(d["eval_count"]); n == 0 {
-		switch v.(type) {
-		case string, []any, map[string]any:
-		default:
-			return nil, errors.New("the answer has no length")
-		}
-	}
-	return v, nil
+	return engine.FinalResponse(d)
 }
 
 // errorWord names a failure without Python's exception class: the bench compares the state and the words
@@ -155,6 +138,9 @@ func ProbeGeneration(g interface {
 	out, err := g.Generate(ProbePrompt, ProbeMaxOut, time.Duration(bound*float64(time.Second)))
 	secs := round1(clock().Sub(t0).Seconds())
 	if err != nil {
+		if errors.Is(err, engine.ErrNoFinalAnswer) {
+			return Reading{Silent, "the served model returned an empty answer", secs}
+		}
 		var he *HTTPError
 		if errors.As(err, &he) {
 			return Reading{Silent, fmt.Sprintf("the engine refused the test request (HTTP %d): the served model is absent or failing", he.Status), secs}

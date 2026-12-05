@@ -330,16 +330,20 @@ services:
   # Requires DNS-only A records (testnet-api. + testnet-proof.) -> VPS IP and ports 80/443 open. Config: docker/Caddyfile.
   caddy:
     image: caddy:2.11.8-alpine@sha256:3db3a09e418f86a8fce8de4bc0026fccd2b4cd925aef00cc7d843d9fdc75e442
+    command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/dendra/Caddyfile"]
     restart: always
     depends_on: [gateway]
     mem_limit: 256m
     cpu_shares: 512
     logging: *logging
     # Key injected server-side on the public /demo path (browser never sees it) — see docker/Caddyfile.
-    environment: { DENDRA_API_KEY: "${DENDRA_API_KEY:-}" }
+    environment:
+      DENDRA_API_KEY: "${DENDRA_API_KEY:-}"
+      DENDRA_TELEMETRY_UPSTREAM: "${DENDRA_TELEMETRY_UPSTREAM:-collector:8096}"
+    networks: [default, telemetry-front]
     ports: ["80:80", "443:443"]
     volumes:
-      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./docker/Caddyfile:/etc/dendra/Caddyfile:ro
       # The network's description files (deploy/testnet/publish_network.sh writes them here), served over TLS
       # by the routes /network-info.txt and /genesis.json of docker/Caddyfile: the same bytes as the plain-HTTP
       # server on :8088, so a joiner can read them without trusting the network path.
@@ -360,11 +364,14 @@ services:
     # (the_proof.py::origin_partition): the season generator's (read from the season service's status), the
     # gateway's, every other client's. Empty, the gateway's and the other clients' counts are null and the partition
     # says the address is not set. DENDRA_PROOF_SEASON_STATUS keeps its compiled default (the final-season service).
+    # On mainnet, the active chat and workload addresses must be first in their payer histories.
+    # DENDRA_PROOF_PROJECT_PAYERS is JSON with chat and workload address arrays and an integer through_height.
+    # Include retired addresses and attest coverage through that height before enabling measurement.
     # DENDRA_PROOF_CORS: every origin whose pages read the feed (the two hosts of the site, the chat on app., the explorer on
     # explorer.); the_proof.py::cors_allow echoes the one asking.
     # Deploy the services image that carries cors_allow before this list: an older image sends the whole list as the
     # header value, which every browser refuses, so neither host could read the feed.
-    environment: { <<: *svc-env, DENDRA_PROOF_HOST: "0.0.0.0", DENDRA_PROOF_PORT: "8090", DENDRA_PROOF_CORS: "${DENDRA_PROOF_CORS:-https://dendranetwork.com,https://www.dendranetwork.com,https://app.dendranetwork.com,https://explorer.dendranetwork.com}", DENDRA_PROOF_GATEWAY_ADDRESS: "${DENDRA_PROOF_GATEWAY_ADDRESS:-}", DENDRA_PROOF_REFRESH_S: "${DENDRA_PROOF_REFRESH_S:-15}", DENDRA_SUPPLY_GENESIS: "/srv/published/genesis.json" }
+    environment: { <<: *svc-env, DENDRA_PROOF_HOST: "0.0.0.0", DENDRA_PROOF_PORT: "8090", DENDRA_PROOF_CORS: "${DENDRA_PROOF_CORS:-https://dendranetwork.com,https://www.dendranetwork.com,https://app.dendranetwork.com,https://explorer.dendranetwork.com}", DENDRA_PROOF_GATEWAY_ADDRESS: "${DENDRA_PROOF_GATEWAY_ADDRESS:-}", DENDRA_PROOF_WORKLOAD_ADDRESS: "${DENDRA_PROOF_WORKLOAD_ADDRESS:-}", DENDRA_PROOF_PROJECT_PAYERS: "${DENDRA_PROOF_PROJECT_PAYERS:-}", DENDRA_PROOF_REFRESH_S: "${DENDRA_PROOF_REFRESH_S:-15}", DENDRA_SUPPLY_GENESIS: "/srv/published/genesis.json" }
     # The route /supply (circulating_supply.py) takes its locked accounts from the published genesis: the file Caddy
     # serves at /genesis.json, from the folder publish_network.sh writes, mounted read-only here at the same place. It
     # holds no key, and it is the only thing this container mounts. Without the file the route answers 503 and `?`,
@@ -498,8 +505,10 @@ services:
     image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
     profiles: ["monitoring"]
     depends_on: [exporter]
+    command: ["--config.file=/etc/prometheus/dendra.yml", "--storage.tsdb.path=/prometheus"]
     volumes:
-      - "./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      - "./docker/prometheus.yml:/etc/prometheus/dendra.yml:ro"
+      - "${DENDRA_MESH_TARGETS_DIR:-./docker/prometheus-targets}:/etc/prometheus/mesh-targets:ro"
       - "./docker/prometheus-rules.yml:/etc/prometheus/rules.yml:ro"
     ports: ["127.0.0.1:9099:9090"]   # localhost only: internal metrics, reach them over an SSH tunnel (not public)
   grafana:
@@ -513,8 +522,9 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
       GF_SECURITY_ALLOW_EMBEDDING: "true"
+      GF_PATHS_PROVISIONING: "/etc/grafana/dendra-provisioning"
     volumes:
-      - "./docker/grafana-provisioning:/etc/grafana/provisioning:ro"
+      - "./docker/grafana-provisioning:/etc/grafana/dendra-provisioning:ro"
       - "grafana-data:/var/lib/grafana"
     ports: ["127.0.0.1:3000:3000"]
 
@@ -622,3 +632,8 @@ volumes:
   caddy-data: {}
   caddy-config: {}
   capacity-db: {}
+
+networks:
+  telemetry-front:
+    name: "${DENDRA_TELEMETRY_FRONT_NETWORK:-dendra-testnet-telemetry-front}"
+    internal: true

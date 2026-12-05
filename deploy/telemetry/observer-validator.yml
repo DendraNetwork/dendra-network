@@ -1,0 +1,78 @@
+# Optional overlay for a node host with a separate observer memory allocation.
+services:
+  hw-reader:
+    profiles: ["observer"]
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    entrypoint: ["/usr/local/bin/dendra-miner"]
+    command: ["probe", "--hw", "--out", "/data/hw"]
+    user: "65532:65532"
+    network_mode: none
+    logging: {driver: "none"}
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck: {disable: true}
+    pids_limit: 64
+    mem_limit: 128m
+    restart: unless-stopped
+    volumes:
+      - "observer-hardware:/data/hw"
+      - "/etc/os-release:/host/os-release:ro"
+    environment:
+      DENDRA_HW_HOST_CONTAINER: "1"
+      DENDRA_INVENTORY_DOCKER: "yes"
+
+  observer:
+    profiles: ["observer"]
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    entrypoint: ["/usr/local/bin/dendra-observer"]
+    command: []
+    user: "65532:65532"
+    network_mode: "service:node"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: 96m
+    pids_limit: 32
+    environment:
+      DENDRA_TELEMETRY_NETWORK: "${DENDRA_TELEMETRY_NETWORK:-}"
+      DENDRA_TELEMETRY_GENESIS: "${DENDRA_TELEMETRY_GENESIS:-}"
+      DENDRA_TELEMETRY_ENDPOINT: "${DENDRA_TELEMETRY_ENDPOINT:-}"
+      DENDRA_OBSERVER_SOCKET: /data/observer-link/report.sock
+    volumes:
+      - "observer-data:/data/observer"
+      - "node-readings:/run/dendra-observations:ro"
+      - "observer-hardware:/data/hw:ro"
+      - "observer-link:/data/observer-link"
+      - "/etc/os-release:/host/os-release:ro"
+  observer-forward:
+    profiles: ["observer"]
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    entrypoint: ["/usr/local/bin/dendra-observer"]
+    command: ["--forward"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: 96m
+    pids_limit: 32
+    environment:
+      DENDRA_TELEMETRY_ENDPOINT: "${DENDRA_TELEMETRY_ENDPOINT:-}"
+      DENDRA_OBSERVER_SOCKET: /data/observer-link/report.sock
+    volumes:
+      - "observer-link:/data/observer-link"
+    networks: [observer-egress]
+
+volumes:
+  observer-hardware: {}
+  observer-data: {}
+  observer-link: {}
+
+networks:
+  observer-egress: {}

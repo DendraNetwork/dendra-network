@@ -28,12 +28,13 @@
 # A fresh install applies no minimum age to a release: the delay of the automatic update (dendra-updater,
 # schedule.go) protects a fleet that updates by itself, an install is one machine and a person.
 #
-# Exit codes: 0 done (or the plan only), 2 refused with the reason named (nothing changed), 1 failure.
+# Exit codes: 0 done (or the plan only), 2 refused with the reason named (nothing changed), 1 failure, 75 update deferred before restart.
 #
-# Usage: bash deploy/mainnet-miner/install.sh --network mainnet|testnet --model <id> --judge on|off [options] [--yes]
+# Usage: bash deploy/mainnet-miner/install.sh --network mainnet|testnet [options] [--yes]
 #   --network    the network to join; its declaration is deploy/networks/<network>.conf of this clone
-#   --model      the served model id (the miner refuses models=auto)
-#   --judge      on or off, stated; the judge's automatic role is not ported
+#   --model      served model id on testnet. On mainnet each slot follows its card. A shared engine follows the smallest card.
+#   --judge      on or off. By default the kit enables the seat when there is enough RAM for the judge and node
+#   --no-auto-update  turn off daily kit updates and remove this kit's crontab entry
 #   --owner      the owner's wallet (dendra1...): the address the chain pays this miner's income to, the
 #                payout_address its registration writes. This machine's own key registers the miner (it needs no
 #                coin: the account service opens its account, and the chain asks no stake in the first 30 days of
@@ -48,18 +49,16 @@
 #                (dendra-miner wallet sign), and alone updates or deletes the miner
 #   --node URL   a node address for the settings file: https://, or tcp:// and http:// to this machine only
 #   --stake-max  the stake cap, in udndr, a whole number, or auto (the default): the stake the chain requires of the
-#                role, never more than the role's minimum
+#                role, never more than the role's minimum. Reinstalling keeps the existing cap unless you set this option
 #   --no-auto-stake  the kit does not complete the stake out of this machine's balance: the income goes to the
 #                wallet from the registration on, and a stake under the one the chain requires receives no work
 #   --no-node    no node on this machine: the miner reads the network's node. By default a node runs beside the
 #                miner (about two weeks of blocks, at most 3 GB of memory), and with --judge on only from 29 GB of
-#                system memory: under that the judge comes first and no node runs
+#                system memory. On mainnet, if only the models fit on disk, the kit checks and uses the project's public RPC.
 #   --no-upnp    the node asks the router for no port (TCP 26656): it reaches its peers but receives none
-#   --no-gpu     give the engine no NVIDIA card, though this host has one. A card nvidia-smi lists is given to the engine
-#                (docker-compose.gpu.yml) after a test that Docker hands it to a container (docker run --gpus all, before
-#                anything is written); a card Docker cannot hand over is a refusal that names the fix. A model that runs
-#                on the CPU is refused by the miner (selftest/guard.go): with no card, --judge off is refused, and a
-#                card recorded by an earlier run is never dropped but by --no-gpu (a machine that only judges: --judge on)
+#   --gpus       use one miner per selected mainnet card: all, indices (0,2), or NVIDIA UUIDs.
+#                The first slot keeps the existing miner. Each additional slot registers and stakes separately.
+#   --no-gpu     install the CPU judge without giving a card to the engine. The judge needs enough system RAM.
 #   --image      <ref>@sha256:<64 hex>, testnet only: an image built from this tree, not verified by a release
 #                signature (by default the image is read from the signed files of the release the clone sits on)
 #   --dir        where the per-chain-id directories go (default $HOME/dendra-miner)
@@ -67,8 +66,8 @@
 #                chain id (a key rotation you have checked against the project's published keys)
 #   --yes        write the files and start the miner
 # Environment, set by deploy/install.ps1 under WSL:
-#   DENDRA_WINDOWS_PORT_FORWARD  nat or mirrored: Windows forwards TCP 26656 to WSL and asks the router itself, so no
-#                UPnP request is made from Linux
+#   DENDRA_WINDOWS_PORT_FORWARD  nat or mirrored. Windows forwards TCP 26656 to WSL and handles UPnP.
+#   DENDRA_WSL_HOST_MOUNT        Windows drive backing the WSL disk (defaults to /mnt/c)
 #   DENDRA_EXTERNAL_ADDRESS      host:port the node announces to its peers
 set -u
 export LC_ALL=C
@@ -110,8 +109,8 @@ usage(){
 }
 
 # --- the options ------------------------------------------------------------------------------------------------
-NETWORK=""; MODEL=""; JUDGE=""; OWNER=""; WALLET=""; NODE=""; STAKE=""; IMAGE=""; DIR=""; YES=0; ACCEPT_NEW_SIGNERS=0
-OWNER_SIGNS=0; NO_AUTO_STAKE=0; NO_NODE=0; NO_UPNP=0; NO_GPU=0
+GPUS=""; NETWORK=""; MODEL=""; JUDGE=""; OWNER=""; WALLET=""; NODE=""; STAKE=""; IMAGE=""; DIR=""; YES=0; ACCEPT_NEW_SIGNERS=0
+OWNER_SIGNS=0; NO_AUTO_STAKE=0; NO_NODE=0; NO_UPNP=0; NO_GPU=0; AUTO_UPDATE=1
 
 # take <variable> <option> <value> -> sets the variable; an option given twice or empty is a refusal.
 take(){
@@ -126,14 +125,16 @@ while [ $# -gt 0 ]; do
     --accept-new-signers) ACCEPT_NEW_SIGNERS=1; shift ;;
     --owner-signs) OWNER_SIGNS=1; shift ;;
     --no-auto-stake) NO_AUTO_STAKE=1; shift ;;
+    --no-auto-update) AUTO_UPDATE=0; shift ;;
     --no-node) NO_NODE=1; shift ;;
     --no-upnp) NO_UPNP=1; shift ;;
     --no-gpu) NO_GPU=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    --network|--model|--judge|--owner|--wallet|--node|--stake-max|--image|--dir)
+    --network|--gpus|--model|--judge|--owner|--wallet|--node|--stake-max|--image|--dir)
       [ $# -ge 2 ] || refuse "$1 needs a value"
       case "$1" in
         --network)   take NETWORK "$1" "$2" ;;
+        --gpus)      take GPUS "$1" "$2" ;;
         --model)     take MODEL "$1" "$2" ;;
         --judge)     take JUDGE "$1" "$2" ;;
         --owner)     take OWNER "$1" "$2" ;;
@@ -155,16 +156,17 @@ done
 [ -n "$NETWORK" ] || refuse "--network is required: mainnet or testnet"
 case "$NETWORK" in mainnet|testnet) ;; *) refuse "--network $NETWORK is not mainnet or testnet" ;; esac
 
-[ -n "$MODEL" ] || refuse "--model is required: the served model id (the miner refuses models=auto)"
-[ "$MODEL" != auto ] || refuse "--model auto is refused: the miner needs the served model named"
-[[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "--model $MODEL is not a model id (one id, letters, digits and ._:/-)"
-
+if [ -n "$MODEL" ]; then
+  [ "$MODEL" != auto ] || refuse "--model auto is refused: pass a model id on testnet or omit the option on mainnet"
+  [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "--model is not a model id (one id, letters, digits and ._:/-)"
+fi
 case "$JUDGE" in
-  on|off) ;;
-  auto) refuse "--judge auto is refused: the automatic role of the judge (G103) is not ported; choose --judge on or --judge off" ;;
-  '') refuse "--judge is required and explicit: --judge on or --judge off" ;;
-  *) refuse "--judge $JUDGE is not on or off" ;;
+  on|off|'') ;;
+  *) refuse "--judge $JUDGE is not on or off; omit it to decide from system memory" ;;
 esac
+JUDGE_REQUEST="$JUDGE"
+# shellcheck source=deploy/mainnet-miner/hardware-policy.sh
+source "$KITDIR/hardware-policy.sh" || fail "cannot read the kit's hardware policy"
 
 # The module accounts of the chain (x/jobs/types/payee.go::ChainModuleAccounts, in its order), each the first 20 bytes
 # of the SHA-256 of its name: the chain never pays a miner there. TestInstallerModuleAccountsAreTheChains derives them
@@ -195,104 +197,105 @@ payout_check(){
   case " $PAYOUT_MODULES " in *" $a "*) echo "the account of a module, which the chain never pays a miner"; return 1 ;; esac
   return 0
 }
-# The owner's wallet is paid: an address of this chain whose checksum holds (an owner one character off is income
-# sent to an account nobody holds). With --owner-signs it signs the registration as well: the 20 bytes of a key, not
-# a derived account (chain/cmd/dendra-miner/internal/config/payout.go::OwnerAddressWhy).
-if [ -n "$OWNER" ]; then
-  [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38,90}$ ]] || refuse "--owner is not a dendra1 address"
-  why="$(payout_check "$OWNER")" || refuse "--owner $OWNER is refused: $why"
+read_wallet_options(){
+  # The owner's wallet is paid: an address of this chain whose checksum holds (an owner one character off is income
+  # sent to an account nobody holds). With --owner-signs it signs the registration as well: the 20 bytes of a key, not
+  # a derived account (chain/cmd/dendra-miner/internal/config/payout.go::OwnerAddressWhy).
+  if [ -n "$OWNER" ]; then
+    [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38,90}$ ]] || refuse "--owner is not a dendra1 address"
+    why="$(payout_check "$OWNER")" || refuse "--owner $OWNER is refused: $why"
+    if [ "$OWNER_SIGNS" = 1 ]; then
+      [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "--owner $OWNER is the address of a derived account, which holds no key and cannot sign the registration (--owner-signs): pass the wallet that owns the miner"
+    fi
+  fi
+  # A rented host (a pod, a HiveOS rig) is not the miner's own machine: its image or its package sets the flag, and no
+  # wallet is made or typed there (no wallet words on a rented machine; the kit reads the same flag,
+  # chain/cmd/dendra-miner/internal/wallet/terminal.go::RentedHost). A file that cannot be read sets it too.
+  RENTED=""
+  if [ -n "${DENDRA_RENTED_HOST:-}" ] && [ "${DENDRA_RENTED_HOST}" != 0 ]; then
+    RENTED="DENDRA_RENTED_HOST is set"
+  elif [ -e /etc/dendra/rented-host ] || [ -L /etc/dendra/rented-host ]; then
+    RENTED="/etc/dendra/rented-host exists"
+  elif [ -e /etc/dendra ] && ! [ -r /etc/dendra ]; then
+    RENTED="/etc/dendra cannot be read, so a rented host cannot be ruled out"
+  fi
+  WALLET_FROM="--wallet"
+  keep_installed_wallet_settings
+  # --wallet new: a new wallet, made at --yes by the image on this terminal (wallet_create below).
+  WALLET_NEW=0
+  if [ "$WALLET" = new ]; then
+    WALLET=""; WALLET_NEW=1
+    [ -z "$OWNER" ] || refuse "--wallet new makes the wallet that owns this miner: --owner is not given with it (pass --owner and --wallet dendra1..., or --wallet new alone)"
+    [ -z "$RENTED" ] || refuse "--wallet new is refused on a rented host ($RENTED): no wallet is made or typed on a machine that is not yours. Create the wallet on your own computer (the site's wallet, https://app.dendranetwork.com/wallet/) and pass its address with --wallet dendra1..."
+    { [ -t 0 ] && [ -t 1 ]; } || refuse "--wallet new needs an interactive terminal: the 24 words are shown on this terminal only, never through a pipe, a file or a log. Run it from a terminal, or pass an existing wallet with --wallet dendra1..."
+  fi
+  # DENDRA_PAYOUT_ADDRESS is the wallet a rented pod sets. A value with spaces may be a recovery phrase.
+  if [ -z "$WALLET" ] && [ "$WALLET_NEW" = 0 ] && [ -n "${DENDRA_PAYOUT_ADDRESS:-}" ]; then WALLET="$DENDRA_PAYOUT_ADDRESS"; WALLET_FROM="DENDRA_PAYOUT_ADDRESS"; fi
+  if [ -n "$WALLET" ]; then
+    case "$WALLET" in
+      *[[:space:]]*) refuse "$WALLET_FROM holds several words: it looks like a recovery phrase, which never belongs here; its value is not printed. If it is a real phrase, treat it as exposed and move what it holds" ;;
+    esac
+    if [[ $WALLET =~ ^(0[xX])?[0-9A-Fa-f]{64}$ ]]; then
+      refuse "$WALLET_FROM looks like a private key, which never belongs here; its value is not printed. If it is a real key, treat it as exposed and move what it holds"
+    fi
+    # The refused value is printed only when it is plainly an address (dendra1 and the bech32 characters): anything
+    # else may be a secret pasted in the wrong field (words joined by other separators, a key in another encoding).
+    shown="the value (not printed: it is not written like an address)"
+    [[ $WALLET =~ ^dendra1[02-9ac-hj-np-z]{1,100}$ ]] && shown="$WALLET"
+    why="$(payout_check "$WALLET")" || refuse "$WALLET_FROM $shown is refused: $why"
+  fi
+  # One miner, one wallet (R257): the miner pays a wallet that is not this machine's key, so that the machine, its
+  # backup or its passphrase lost or taken loses no income. The machine's key registers the miner by default (R273);
+  # with --owner-signs the owner's wallet signs it and owns the miner.
+  if [ -z "$OWNER" ] && [ -z "$WALLET" ] && [ "$WALLET_NEW" = 0 ]; then
+    refuse "a wallet is required (one miner, one wallet): pass --wallet dendra1... (your wallet's address, from the site's wallet, https://app.dendranetwork.com/wallet/, or another computer), --owner dendra1..., or --wallet new to make one on this terminal"
+  fi
+  OWNER_FROM="--owner"
   if [ "$OWNER_SIGNS" = 1 ]; then
-    [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "--owner $OWNER is the address of a derived account, which holds no key and cannot sign the registration (--owner-signs): pass the wallet that owns the miner"
+    if [ -z "$OWNER" ] && [ -n "$WALLET" ]; then
+      # An address the chain can pay is an account; the owner signs, so it is the 20 bytes of a key.
+      [[ $WALLET =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "$WALLET_FROM is the address of a derived account, which cannot sign the registration: pass the wallet that owns the miner with --owner dendra1..."
+      OWNER="$WALLET"; OWNER_FROM="the wallet ($WALLET_FROM)"
+    fi
+    [ -n "$OWNER" ] || [ "$WALLET_NEW" = 1 ] || refuse "--owner-signs needs the owner's wallet: pass --owner dendra1..."
+  else
+    # Self-registration (R273): this machine's key registers the miner, and the owner's wallet is the one paid.
+    # --owner and --wallet then name the same thing: two different addresses are a mistake, not a choice.
+    if [ -n "$OWNER" ] && [ -n "$WALLET" ] && [ "$OWNER" != "$WALLET" ]; then
+      refuse "--owner $OWNER and $WALLET_FROM $WALLET name two wallets: the owner's wallet is the one paid, so pass one of them (or --owner-signs, for the owner to sign the registration and $WALLET_FROM to be paid)"
+    fi
+    if [ -z "$WALLET" ] && [ -n "$OWNER" ]; then WALLET="$OWNER"; WALLET_FROM="--owner"; fi
+    OWNER=""
   fi
-fi
-# A rented host (a pod, a HiveOS rig) is not the miner's own machine: its image or its package sets the flag, and no
-# wallet is made or typed there (no wallet words on a rented machine; the kit reads the same flag,
-# chain/cmd/dendra-miner/internal/wallet/terminal.go::RentedHost). A file that cannot be read sets it too.
-RENTED=""
-if [ -n "${DENDRA_RENTED_HOST:-}" ] && [ "${DENDRA_RENTED_HOST}" != 0 ]; then
-  RENTED="DENDRA_RENTED_HOST is set"
-elif [ -e /etc/dendra/rented-host ] || [ -L /etc/dendra/rented-host ]; then
-  RENTED="/etc/dendra/rented-host exists"
-elif [ -e /etc/dendra ] && ! [ -r /etc/dendra ]; then
-  RENTED="/etc/dendra cannot be read, so a rented host cannot be ruled out"
-fi
-# --wallet new: a new wallet, made at --yes by the image on this terminal (wallet_create below).
-WALLET_NEW=0
-if [ "$WALLET" = new ]; then
-  WALLET=""; WALLET_NEW=1
-  [ -z "$OWNER" ] || refuse "--wallet new makes the wallet that owns this miner: --owner is not given with it (pass --owner and --wallet dendra1..., or --wallet new alone)"
-  [ -z "$RENTED" ] || refuse "--wallet new is refused on a rented host ($RENTED): no wallet is made or typed on a machine that is not yours. Create the wallet on your own computer (the site's wallet, https://app.dendranetwork.com/wallet/) and pass its address with --wallet dendra1..."
-  { [ -t 0 ] && [ -t 1 ]; } || refuse "--wallet new needs an interactive terminal: the 24 words are shown on this terminal only, never through a pipe, a file or a log. Run it from a terminal, or pass an existing wallet with --wallet dendra1..."
-fi
-# The wallet: --wallet, else DENDRA_PAYOUT_ADDRESS, the name a rented pod sets. A value with spaces is never printed:
-# it may be a recovery phrase pasted in the wrong field.
-WALLET_FROM="--wallet"
-if [ -z "$WALLET" ] && [ "$WALLET_NEW" = 0 ] && [ -n "${DENDRA_PAYOUT_ADDRESS:-}" ]; then WALLET="$DENDRA_PAYOUT_ADDRESS"; WALLET_FROM="DENDRA_PAYOUT_ADDRESS"; fi
-if [ -n "$WALLET" ]; then
-  case "$WALLET" in
-    *[[:space:]]*) refuse "$WALLET_FROM holds several words: it looks like a recovery phrase, which never belongs here; its value is not printed. If it is a real phrase, treat it as exposed and move what it holds" ;;
-  esac
-  if [[ $WALLET =~ ^(0[xX])?[0-9A-Fa-f]{64}$ ]]; then
-    refuse "$WALLET_FROM looks like a private key, which never belongs here; its value is not printed. If it is a real key, treat it as exposed and move what it holds"
-  fi
-  # The refused value is printed only when it is plainly an address (dendra1 and the bech32 characters): anything
-  # else may be a secret pasted in the wrong field (words joined by other separators, a key in another encoding).
-  shown="the value (not printed: it is not written like an address)"
-  [[ $WALLET =~ ^dendra1[02-9ac-hj-np-z]{1,100}$ ]] && shown="$WALLET"
-  why="$(payout_check "$WALLET")" || refuse "$WALLET_FROM $shown is refused: $why"
-fi
-# One miner, one wallet (R257): the miner pays a wallet that is not this machine's key, so that the machine, its
-# backup or its passphrase lost or taken loses no income. The machine's key registers the miner by default (R273);
-# with --owner-signs the owner's wallet signs it and owns the miner.
-if [ -z "$OWNER" ] && [ -z "$WALLET" ] && [ "$WALLET_NEW" = 0 ]; then
-  refuse "a wallet is required (one miner, one wallet): pass --wallet dendra1... (your wallet's address, from the site's wallet, https://app.dendranetwork.com/wallet/, or another computer), --owner dendra1..., or --wallet new to make one on this terminal"
-fi
-OWNER_FROM="--owner"
-if [ "$OWNER_SIGNS" = 1 ]; then
-  if [ -z "$OWNER" ] && [ -n "$WALLET" ]; then
-    # An address the chain can pay is an account; the owner signs, so it is the 20 bytes of a key.
-    [[ $WALLET =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "$WALLET_FROM is the address of a derived account, which cannot sign the registration: pass the wallet that owns the miner with --owner dendra1..."
-    OWNER="$WALLET"; OWNER_FROM="the wallet ($WALLET_FROM)"
-  fi
-  [ -n "$OWNER" ] || [ "$WALLET_NEW" = 1 ] || refuse "--owner-signs needs the owner's wallet: pass --owner dendra1..."
-else
-  # Self-registration (R273): this machine's key registers the miner, and the owner's wallet is the one paid.
-  # --owner and --wallet then name the same thing: two different addresses are a mistake, not a choice.
-  if [ -n "$OWNER" ] && [ -n "$WALLET" ] && [ "$OWNER" != "$WALLET" ]; then
-    refuse "--owner $OWNER and $WALLET_FROM $WALLET name two wallets: the owner's wallet is the one paid, so pass one of them (or --owner-signs, for the owner to sign the registration and $WALLET_FROM to be paid)"
-  fi
-  if [ -z "$WALLET" ] && [ -n "$OWNER" ]; then WALLET="$OWNER"; WALLET_FROM="--owner"; fi
-  OWNER=""
-fi
+}
 if [ -n "$NODE" ]; then
   [[ $NODE =~ ^(tcp|http|https)://[^/@?#[:space:]]+([/?#][^[:space:]]*)?$ ]] || refuse "--node is not a tcp, http or https node address"
   transport_ok "$NODE" || refuse "--node $CLEAR"
 fi
-# auto is the miner's default (config.go: stake_max=auto): no line is written for it.
-[ "$STAKE" != auto ] || STAKE=""
-if [ -n "$STAKE" ]; then
+validate_stake(){
+  case "$STAKE" in ""|auto) return 0 ;; esac
   [[ $STAKE =~ ^(0|[1-9][0-9]*)$ ]] || refuse "--stake-max is not a whole number of udndr, nor auto"
   [ "${#STAKE}" -le 20 ] || refuse "--stake-max does not fit in 64 bits"
   # Same length, so the string comparison is the numeric one (2^64 - 1 is the largest the miner parses).
   # shellcheck disable=SC2071
   if [ "${#STAKE}" -eq 20 ] && [[ $STAKE > 18446744073709551615 ]]; then refuse "--stake-max does not fit in 64 bits"; fi
-fi
+}
+validate_stake
 
 if [ -z "$DIR" ]; then
   [ -n "${HOME:-}" ] || refuse "HOME is not set: pass --dir"
   DIR="$HOME/dendra-miner"
 fi
 case "$DIR" in /*) ;; *) DIR="$PWD/$DIR" ;; esac
-while [ "${#DIR}" -gt 1 ] && [ "${DIR%/}" != "$DIR" ]; do DIR="${DIR%/}"; done
+DIR="$(realpath -m -- "$DIR")" || refuse "the installation directory could not be resolved"
 [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ ]] || refuse "the directory $DIR has characters the compose file cannot carry: use letters, digits and ._/- (pass --dir)"
-case "$DIR/" in */../*) refuse "the directory $DIR has a .. component" ;; esac
 
 # --- the network's declaration, read as the miner reads it (config::LoadNetwork) ------------------------------------
 trim(){ local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
 
 DECL="$REPO/deploy/networks/$NETWORK.conf"
 D_chain_id=""; D_node=""; D_relay=""; D_capacity_url=""; D_config_url=""; D_hw_report_url=""; D_min_gas_price=""
-D_statesync_rpc=""; D_account_url=""; D_genesis_url=""; D_genesis_sha256=""; D_seeds=""
+D_statesync_rpc=""; D_account_url=""; D_genesis_url=""; D_genesis_sha256=""; D_seeds=""; D_persistent_peers=""; D_p2p_witnesses=""
 [ -f "$DECL" ] && [ -r "$DECL" ] || refuse "the declaration of network $NETWORK is not readable: $DECL"
 [ "$(wc -c < "$DECL" | tr -dc '0-9')" -le 65536 ] || refuse "$DECL exceeds 65536 bytes"
 n=0; seen=" "
@@ -303,7 +306,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   k="$(trim "${line%%=*}")"; v="$(trim "${line#*=}")"
   case "$k" in
     chain_id|node|relay|capacity_url|config_url|hw_report_url|min_gas_price|statesync_rpc|account_url) ;;
-    genesis_url|genesis_sha256|seeds) ;;
+    genesis_url|genesis_sha256|seeds|persistent_peers|p2p_witnesses) ;;
     '') refuse "$NETWORK.conf:$n: line is not key=value" ;;
     *) refuse "$NETWORK.conf:$n: $k: unknown key" ;;
   esac
@@ -361,20 +364,78 @@ if [ -n "$D_genesis_url" ] && ! { [[ $D_genesis_url == https://* ]] && http_url 
 fi
 [[ -z $D_genesis_sha256 || $D_genesis_sha256 =~ ^[0-9a-f]{64}$ ]] || refuse "genesis_sha256 in $DECL is not a sha256 in 64 lowercase hex digits"
 [ "${D_genesis_url:+given}" = "${D_genesis_sha256:+given}" ] || refuse "genesis_url and genesis_sha256 are declared together or not at all in $DECL"
-if [ -n "$D_seeds" ]; then
+for peer_list in "$D_seeds" "$D_persistent_peers"; do
+  [ -n "$peer_list" ] || continue
   BAD_SEEDS="seeds in $DECL is not a list of distinct <node id>@<host>:<port> peers, sixteen at most"
-  [[ $D_seeds != *, ]] || refuse "$BAD_SEEDS"
-  IFS=',' read -r -a seed_peers <<< "$D_seeds"
+  [[ $peer_list != *, ]] || refuse "$BAD_SEEDS"
+  IFS=',' read -r -a seed_peers <<< "$peer_list"
   [ "${#seed_peers[@]}" -le 16 ] || refuse "$BAD_SEEDS"
   seen=" "
   for u in "${seed_peers[@]}"; do
     u="$(trim "$u")"
-    [[ $u =~ ^[0-9a-f]{40}@[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:([0-9]{1,5})$ ]] || refuse "$BAD_SEEDS"
-    [ $((10#${BASH_REMATCH[2]})) -ge 1 ] && [ $((10#${BASH_REMATCH[2]})) -le 65535 ] || refuse "$BAD_SEEDS"
-    case "$seen" in *" $u "*) refuse "$BAD_SEEDS" ;; esac
-    seen="$seen$u "
+    [[ $u =~ ^[0-9a-f]{40}@([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[a-fA-F0-9:]+\]):([0-9]{1,5})$ ]] || refuse "$BAD_SEEDS"
+    [ $((10#${BASH_REMATCH[3]})) -ge 1024 ] && [ $((10#${BASH_REMATCH[3]})) -le 65535 ] || refuse "$BAD_SEEDS"
+    if [[ $u == *@\[* ]]; then
+      ipv6="${u#*@\[}"; ipv6="${ipv6%%\]*}"
+      python3 -Ic 'import ipaddress,sys; ipaddress.IPv6Address(sys.argv[1])' "$ipv6" 2>/dev/null || refuse "$BAD_SEEDS"
+    fi
+    case "$seen" in *" ${u%%@*} "*) refuse "$BAD_SEEDS" ;; esac
+    seen="$seen${u%%@*} "
+  done
+done
+
+if [ -n "$D_p2p_witnesses" ]; then
+  [[ $D_p2p_witnesses != *, ]] || refuse "invalid p2p_witnesses in $DECL"
+  IFS=',' read -r -a witnesses <<< "$D_p2p_witnesses"
+  [ "${#witnesses[@]}" -le 4 ] || refuse "invalid p2p_witnesses in $DECL"
+  witness_keys=" "
+  witness_format='^https://(\[[a-fA-F0-9:]+\]|[a-zA-Z0-9.-]+)(:[0-9]{1,5})?/[a-zA-Z0-9_./-]+#[a-f0-9]{64}$'
+  for witness in "${witnesses[@]}"; do
+    case "$witness_keys" in *" ${witness##*#} "*) refuse "invalid p2p_witnesses in $DECL" ;; esac
+    witness_keys+="${witness##*#} "
+    [[ $witness =~ $witness_format ]] || refuse "invalid p2p_witnesses in $DECL"
   done
 fi
+
+# --- the directory of this chain id ------------------------------------------------------------------------------------
+ROOT_DIR="$DIR/$CHAIN"
+ROOT_ENV="$ROOT_DIR/.env"
+fresh_install=1
+[ ! -d "$ROOT_DIR" ] || fresh_install=0
+lock_kit_update(){
+  local lock="$ROOT_DIR/.kit-update.lock"
+  # The updater passes its open lock through to the installer it replays.
+  if ! [ /dev/fd/9 -ef "$lock" ]; then
+    exec 9>>"$lock" || fail "cannot open the update lock $lock"
+  fi
+  flock -xn 9 || refuse "another run holds the update lock $lock. Run the installer again when it finishes."
+  if [ "$fresh_install" = 1 ] && [ -e "$ROOT_ENV" ]; then
+    refuse "another installer finished while this run was verifying the release. Run it again to read the installed node state"
+  fi
+  fresh_install=0
+}
+UPDATE_REPLAY=0
+if [ "$YES" = 1 ] && [ -d "$ROOT_DIR" ]; then
+  if [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then UPDATE_REPLAY=1; fi
+  lock_kit_update
+fi
+
+keep_installed_wallet_settings(){
+  local saved_rented
+  if [ -z "$RENTED" ] && { [ -e "$ROOT_ENV" ] || [ -L "$ROOT_ENV" ]; }; then
+    saved_rented="$(sed -n 's/^DENDRA_RENTED_HOST=//p' "$ROOT_ENV")" || refuse "the rented-host setting could not be read from $ROOT_ENV"
+    if [ -n "$saved_rented" ] && [ "$saved_rented" != 0 ]; then
+      RENTED="the installed kit is marked as rented"
+    fi
+  fi
+  # An older installer left an explicit wallet out of the replay arguments when it matched the owner.
+  if [ "$UPDATE_REPLAY" = 1 ] && [ "$OWNER_SIGNS" = 1 ] && [ -z "$WALLET" ] &&
+     { [ -e "$ROOT_DIR/dendra-miner.conf" ] || [ -L "$ROOT_DIR/dendra-miner.conf" ]; }; then
+    WALLET="$(sed -n 's/^wallet=//p' "$ROOT_DIR/dendra-miner.conf")" || refuse "the installed wallet could not be read from $ROOT_DIR/dendra-miner.conf"
+    [ -z "$WALLET" ] || WALLET_FROM="the installed wallet"
+  fi
+}
+read_wallet_options
 
 # --- an amount for a person: DNDR only (R277), from a whole number of udndr (1 DNDR = 1 000 000 udndr) --------------
 dndr(){
@@ -384,58 +445,9 @@ dndr(){
   printf '%s%s DNDR' "$w" "${f:+.$f}"
 }
 
-# --- the memory, the node and its port ---------------------------------------------------------------------------------
-# The memory is the system total (MemTotal), as deploy/hw_probe.sh reads it for the judge's gate; DENDRA_MEMINFO names
-# another file for a bench. The judge on the CPU needs MOE_CPU_MIN_RAM_MB
-# (chain/cmd/dendra-miner/internal/judgerole/gate.go::DefaultMinRAMMB, never under HardMinRAMMB), and the judge and
-# the node together NODE_JUDGE_MIN_MB, 29 GB: the node is capped at 3 GB (docker-compose.node.yml), and a machine under
-# that keeps the judge and runs no node.
-NODE_JUDGE_MIN_MB=$((29 * 1024))
-JUDGE_MIN_MB="${DENDRA_MOE_CPU_MIN_RAM_MB:-26000}"
-[[ $JUDGE_MIN_MB =~ ^[1-9][0-9]{0,8}$ ]] && [ "$JUDGE_MIN_MB" -ge 24000 ] || JUDGE_MIN_MB=24000
-RAM_MB=""
-if kb="$(sed -n 's/^MemTotal:[[:space:]]*\([0-9]\{1,12\}\) kB$/\1/p' "${DENDRA_MEMINFO:-/proc/meminfo}" 2>/dev/null | head -1)" && [ -n "$kb" ]; then
-  RAM_MB=$((kb / 1024))
-fi
-if [ "$JUDGE" = on ]; then
-  [ -n "$RAM_MB" ] || refuse "--judge on: the system memory could not be read (MemTotal of ${DENDRA_MEMINFO:-/proc/meminfo}), and an unread gate is not a pass: the judge needs $JUDGE_MIN_MB MB. Pass --judge off, or run this where the memory can be read"
-  [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ] || refuse "--judge on: this machine has $RAM_MB MB of system memory, and the judge on the CPU needs $JUDGE_MIN_MB MB (its model is loaded in memory): pass --judge off"
-fi
-# The node of this machine: on by default, with the trust point of its state sync read from statesync_rpc.
-NODE_MODE=on; NODE_WHY=""
-if [ "$NO_NODE" = 1 ]; then
-  NODE_MODE=off; NODE_WHY="--no-node"
-elif [ "$SS_N" = 0 ]; then
-  NODE_MODE=off; NODE_WHY="the declaration names no statesync_rpc, so a node of this machine has no trust point to start from"
-elif [ "$JUDGE" = on ] && [ "$RAM_MB" -lt "$NODE_JUDGE_MIN_MB" ]; then
-  NODE_MODE=off; NODE_WHY="this machine has $RAM_MB MB of system memory, under the $NODE_JUDGE_MIN_MB MB the judge and a node need together: the judge comes first"
-fi
-NODE_COMPOSE="$KITDIR/docker-compose.node.yml"
-if [ "$NODE_MODE" = on ] && ! [ -r "$NODE_COMPOSE" ]; then
-  refuse "the node's compose file $NODE_COMPOSE is not in this clone: pass --no-node, or use a clone of a release that ships it"
-fi
-# Under WSL, install.ps1 forwards the node's port from Windows (DENDRA_WINDOWS_PORT_FORWARD, nat or mirrored) and asks
-# the router itself: no UPnP request is made from Linux then. An external address it learned comes in
-# DENDRA_EXTERNAL_ADDRESS, host:port, written for the node as its external_address.
-WPF="${DENDRA_WINDOWS_PORT_FORWARD:-}"
-case "$WPF" in ''|nat|mirrored) ;; *) refuse "DENDRA_WINDOWS_PORT_FORWARD is '${WPF//[^A-Za-z0-9._-]/?}', not nat or mirrored" ;; esac
-EXT="${DENDRA_EXTERNAL_ADDRESS:-}"
-if [ -n "$EXT" ]; then
-  [[ $EXT =~ ^([A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,39}\]):([1-9][0-9]{0,4})$ ]] && [ "${BASH_REMATCH[2]}" -le 65535 ] \
-    || refuse "DENDRA_EXTERNAL_ADDRESS is not host:port"
-fi
-UPNP=on; UPNP_WHY=""
-if [ "$NODE_MODE" = off ]; then
-  UPNP=off; UPNP_WHY="no node on this machine"
-elif [ "$NO_UPNP" = 1 ]; then
-  UPNP=off; UPNP_WHY="--no-upnp: the node reaches its peers and receives none"
-elif [ -n "$WPF" ]; then
-  UPNP=off; UPNP_WHY="Windows forwards the port ($WPF mode, install.ps1), and asks the router itself"
-fi
-
 # --- the card ------------------------------------------------------------------------------------------------------------
 # The host's reading only: the cards nvidia-smi -L lists (a failing or absent nvidia-smi is no card, and a listing with
-# no "GPU n:" line is none). Whether Docker can hand a card to a container is tested at --yes (gpu_check below), with the
+# no "GPU n:" line is none). Whether Docker can hand a card to a container is tested at --yes (check_gpu below), with the
 # engine's own image. DENDRA_GPU in the .env says what this run decided: on, off (--no-gpu) or none.
 # nvidia-smi is looked for on PATH and then in the directories where the NVIDIA tools live outside it (under WSL they
 # are in /usr/lib/wsl/lib), as deploy/install.sh does for its own run: kit_update.sh --cron replays this file under a
@@ -443,18 +455,164 @@ fi
 # DENDRA_NVIDIA_DIRS names other directories (empty: none), for a bench that must read no real card.
 GPU_COMPOSE="$KITDIR/docker-compose.gpu.yml"
 NVIDIA_DIRS="${DENDRA_NVIDIA_DIRS-/usr/lib/wsl/lib:/usr/local/nvidia/bin:/opt/nvidia/bin}"
-GPU_N=0; GPU_NAME=""; GPU_ON=0; GPU_STATE=none
+GPU_N=0; GPU_NAME=""; GPU_ON=0; GPU_STATE=none; GPU_READ_ERROR=0; GPU_COUNT_KNOWN=0; gl=""
 SMI="$( PATH="$PATH${NVIDIA_DIRS:+:$NVIDIA_DIRS}"; command -v nvidia-smi 2>/dev/null )" || SMI=""
 if [ -n "$SMI" ]; then
   TMO=(); command -v timeout >/dev/null 2>&1 && TMO=(timeout -k 2 30)
-  if gl="$("${TMO[@]}" "$SMI" -L 2>/dev/null)"; then
+  if gl="$("${TMO[@]}" "$SMI" -L 2>&1)"; then
     GPU_N="$(printf '%s\n' "$gl" | grep -c '^GPU [0-9][0-9]*:')" || true
-    [[ $GPU_N =~ ^[0-9]+$ ]] || GPU_N=0
+    [ "$gl" != "No devices were found" ] || GPU_COUNT_KNOWN=1
+    # Only the driver's explicit empty inventory can select a CPU judge.
+    if [ "$GPU_N" = 0 ] && [ "$gl" != "No devices were found" ]; then GPU_READ_ERROR=1; fi
     [ "$GPU_N" -le 0 ] || GPU_NAME="$(printf '%s\n' "$gl" | sed -n '1s/^GPU [0-9]*: //;1s/ (UUID.*//p' | tr -cd '[:print:]' | cut -c1-80)"
+  else
+    GPU_READ_ERROR=1
   fi
 fi
 [ "$GPU_N" -le 0 ] || GPU_STATE=seen
 [ "$NO_GPU" != 1 ] || [ "$GPU_STATE" != seen ] || GPU_STATE=off
+
+# --- the memory, the node and its port ---------------------------------------------------------------------------------
+# The memory is the system total (MemTotal), as deploy/hw_probe.sh reads it for the judge's gate; DENDRA_MEMINFO names
+# another file for a bench. The judge on the CPU needs MOE_CPU_MIN_RAM_MB
+# (chain/cmd/dendra-miner/internal/judgerole/gate.go::DefaultMinRAMMB, never under HardMinRAMMB), and the judge and
+# the node together NODE_JUDGE_MIN_MB, 29 GB: the node is capped at 3 GB (docker-compose.node.yml), and a machine under
+# that keeps the judge and runs no node.
+# Read a single setting with the whitespace rules of the miner's configuration reader.
+installed_setting(){
+  awk -F= -v key="$2" '
+    { name=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", name) }
+    name == key {
+      if (++count > 1 || NF != 2) exit 1
+      value=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (value == "") exit 1
+      print value
+    }' "$1"
+}
+
+# An installer replay inherits limits previously selected for this machine.
+judge_ram=""; judge_disk=""
+if [ -f "$DIR/$CHAIN/.env" ]; then
+  judge_ram="$(installed_setting "$DIR/$CHAIN/.env" DENDRA_MOE_CPU_MIN_RAM_MB)" || refuse "cannot read the installed judge RAM floor"
+  judge_disk="$(installed_setting "$DIR/$CHAIN/.env" DENDRA_MIN_DISK_GB_JUDGE)" || refuse "cannot read the installed judge disk floor"
+fi
+MIN_DISK_GB_JUDGE="${DENDRA_MIN_DISK_GB_JUDGE:-$judge_disk}"
+[[ -z $MIN_DISK_GB_JUDGE || $MIN_DISK_GB_JUDGE =~ ^[0-9]{1,9}$ ]] || refuse "the judge disk floor must be a whole number of GiB"
+NODE_JUDGE_MIN_MB=$((29 * 1024))
+JUDGE_MIN_MB="${DENDRA_MOE_CPU_MIN_RAM_MB:-${judge_ram:-26000}}"
+[[ $JUDGE_MIN_MB =~ ^[1-9][0-9]{0,8}$ ]] && [ "$JUDGE_MIN_MB" -ge 24000 ] || JUDGE_MIN_MB=24000
+RAM_MB="$(kit_ram_mb)" || RAM_MB=""
+if [ -z "$JUDGE" ]; then
+  [ -n "$RAM_MB" ] || refuse "the system memory could not be read; state --judge on or --judge off"
+  if [ "$NETWORK" = mainnet ] && [ "$GPU_STATE" != seen ] && [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ]; then
+    JUDGE=on
+  else
+    JUDGE="$(kit_judge_seat "$RAM_MB" "$JUDGE_MIN_MB")"
+  fi
+fi
+if [ "$JUDGE" = on ]; then
+  [ -n "$RAM_MB" ] || refuse "--judge on: the system memory could not be read (MemTotal of ${DENDRA_MEMINFO:-/proc/meminfo}), and an unread gate is not a pass: the judge needs $JUDGE_MIN_MB MB. Pass --judge off, or run this where the memory can be read"
+  [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ] || refuse "--judge on: this machine has $RAM_MB MB of system memory, and the judge on the CPU needs $JUDGE_MIN_MB MB (its model is loaded in memory): pass --judge off"
+  JUDGE_PCT="${DENDRA_JUDGE_CPU_PCT:-}"
+  if [ -z "$JUDGE_PCT" ] && [ -r "$DIR/$CHAIN/.env" ]; then
+    JUDGE_PCT="$(sed -n 's/^DENDRA_JUDGE_CPU_PCT=//p' "$DIR/$CHAIN/.env")"
+  fi
+  JUDGE_PCT="${JUDGE_PCT:-75}"
+  JUDGE_CPUS="$(kit_judge_cpus "$JUDGE_PCT")" ||
+    refuse "the judge needs a physical core count and a CPU share of 75 to 85 percent"
+  JUDGE_AVAILABLE="$(kit_ram_mb MemAvailable)" && [ "$JUDGE_AVAILABLE" -ge 6 ] && [ "$JUDGE_AVAILABLE" -le "$RAM_MB" ] ||
+    refuse "the judge's available memory could not be measured; check MemAvailable or pass --judge off"
+fi
+# The node of this machine: on by default, with the trust point of its state sync read from statesync_rpc.
+NODE_MODE=on; NODE_WHY=""
+if [ "$NO_NODE" = 1 ]; then
+  NODE_MODE=off; NODE_WHY="--no-node"
+elif [ -z "$D_genesis_url" ] || [ -z "$D_seeds$D_persistent_peers" ]; then
+  NODE_MODE=off; NODE_WHY="the declaration provides no genesis or bootstrap peers for this node"
+elif [ "$JUDGE" = on ] && [ "$RAM_MB" -lt "$NODE_JUDGE_MIN_MB" ]; then
+  NODE_MODE=off; NODE_WHY="this machine has $RAM_MB MB of system memory, under the $NODE_JUDGE_MIN_MB MB the judge and a node need together: the judge comes first"
+fi
+NODE_COMPOSE="$KITDIR/docker-compose.node.yml"
+# Under WSL, install.ps1 forwards the node's port from Windows (DENDRA_WINDOWS_PORT_FORWARD, nat or mirrored) and asks
+# the router itself: no UPnP request is made from Linux then. An external address it learned comes in
+# DENDRA_EXTERNAL_ADDRESS, host:port, written for the node as its external_address.
+WPF="${DENDRA_WINDOWS_PORT_FORWARD:-}"
+EXT="${DENDRA_EXTERNAL_ADDRESS:-}"
+# v1.0.0 replays the install without forwarding the Windows variables.
+if [ -r "$DIR/$CHAIN/.kit-update.pending" ] && [ -r "$DIR/$CHAIN/.env" ]; then
+  [ -n "$WPF" ] || WPF="$(sed -n 's/^DENDRA_WINDOWS_PORT_FORWARD=//p' "$DIR/$CHAIN/.env" | head -1)"
+  [ -n "$EXT" ] || EXT="$(sed -n 's/^DENDRA_EXTERNAL_ADDRESS=//p' "$DIR/$CHAIN/.env" | head -1)"
+fi
+case "$WPF" in ''|nat|mirrored) ;; *) refuse "DENDRA_WINDOWS_PORT_FORWARD is '${WPF//[^A-Za-z0-9._-]/?}', not nat or mirrored" ;; esac
+if [ -n "$EXT" ]; then
+  [[ $EXT =~ ^([A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,39}\]):([1-9][0-9]{0,4})$ ]] && [ "${BASH_REMATCH[2]}" -ge 1024 ] && [ "${BASH_REMATCH[2]}" -le 65535 ] \
+    || refuse "DENDRA_EXTERNAL_ADDRESS is not host:port"
+fi
+LAN_PEERS="${DENDRA_LAN_PEERS:-}"
+RELAYED="${DENDRA_P2P_RELAY:-off}"
+case "$RELAYED" in on|off) ;; *) refuse "DENDRA_P2P_RELAY must be on or off" ;; esac
+if [ -n "$LAN_PEERS" ]; then
+  lan_chars='^[][a-f0-9:@.,]+$'
+  [[ $LAN_PEERS =~ $lan_chars ]] || refuse "DENDRA_LAN_PEERS must name private routes by node ID"
+fi
+HOST_PORT="${DENDRA_P2P_PORT:-26656}"
+WAN_PORT="${DENDRA_WAN_PORT:-$HOST_PORT}"
+for port in "$HOST_PORT" "$WAN_PORT"; do
+  [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || refuse "the node port must be between 1024 and 65535"
+done
+UPNP=on; UPNP_WHY=""
+if [ "$NODE_MODE" = off ]; then
+  UPNP=off; UPNP_WHY="no node on this machine"
+elif [ "$NO_UPNP" = 1 ]; then
+  UPNP=off; UPNP_WHY="--no-upnp: configure any router forwarding manually"
+elif [ -n "$WPF" ]; then
+  UPNP=off; UPNP_WHY="Windows manages the port ($WPF mode, install.ps1)"
+elif grep -Eiq 'microsoft|wsl' "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null; then
+  UPNP=off; UPNP_WHY="WSL was started directly. To make the node reachable, start from Windows with deploy/install.ps1."
+fi
+
+# Older installers passed an explicit model. Mainnet always applies the policy of this release.
+GPU_VRAM=""
+MODEL_REQUEST="$MODEL"
+MODEL_TAG=""
+model_tag(){
+  awk -v model="$1" '
+    $1 == "DENDRA_MODEL_PINS:" { in_pins=1; next }
+    in_pins && $1 == model && NF == 3 {print $2; exit}
+    in_pins && NF != 3 {exit}
+  '
+}
+saved_cards=""
+if [ -e "$ROOT_ENV" ]; then
+  saved_cards="$(sed -n 's/^DENDRA_SLOT_CARDS=//p' "$ROOT_ENV")" || refuse "cannot read the installed card list"
+fi
+if [ -z "$saved_cards" ] && { grep -q '^DENDRA_GPU_UUID=' "$ROOT_ENV" 2>/dev/null || compgen -G "$ROOT_DIR/gpu/[0-9]*/.env" >/dev/null; }; then
+  refuse "the recorded card list is missing. Restore the card bindings before reinstalling"
+fi
+declare -A SLOT_MODELS=() SLOT_VRAM=()
+SLOT_UUIDS=(""); SLOT_CARDS=""
+if [ -n "$GPUS$saved_cards" ]; then
+  source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
+  select_card_slots "$saved_cards" "$GPUS" "$gl"
+  readings="$(kit_card_memory "$gl")" || refuse "cannot read the card memory for the capacity inventory"
+  while read -r _ uuid mb; do SLOT_VRAM[$uuid]="$mb"; done <<< "$readings"
+fi
+CPU_JUDGE=0
+if [ "$NETWORK" = mainnet ]; then
+  if [ -z "$SLOT_CARDS" ] && [ "$GPU_N" -gt 0 ]; then
+    GPU_VRAM="$(kit_card_vram "$gl")" || GPU_VRAM=""
+  fi
+  if [ "$GPU_STATE" != seen ] && [ "$JUDGE" = on ]; then
+    CPU_JUDGE=1
+    MODEL="$(awk -F'"' '/^      DENDRA_JUDGE_PIN: / {split($2,p," "); print p[1]}' "$KITDIR/docker-compose.yml")"
+    [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "the signed kit names no CPU judge model"
+    [ -r "$KITDIR/docker-compose.cpu.yml" ] || refuse "the CPU judge compose file is missing"
+  elif [ -z "$SLOT_CARDS" ]; then
+    [ -n "$GPU_VRAM" ] && MODEL="$(kit_model_for_vram "$GPU_VRAM")" || MODEL=""
+  fi
+else
+  [ -n "$MODEL" ] || refuse "--model is required on testnet"
+fi
 
 # --- the image, pinned by digest ------------------------------------------------------------------------------------
 # image_form <reference> <where it comes from>: a name and a full digest, never a tag, never a rehearsal reference.
@@ -470,197 +628,953 @@ else
   IMAGE_FROM=release
 fi
 
-# --- the directory of this chain id ------------------------------------------------------------------------------------
-CHAINDIR="$DIR/$CHAIN"
-SEC="$CHAINDIR/secrets"
-PF="$SEC/keyring-passphrase"
-CONF="$CHAINDIR/dendra-miner.conf"
-ENVF="$CHAINDIR/.env"
-
 # The volumes are named by the network, not by the chain id: another chain id under the same network name in
 # this directory would open the same keyring with another passphrase.
 for other in "$DIR"/*/.env; do
   [ -f "$other" ] || continue
-  [ "${other%/.env}" != "$CHAINDIR" ] || continue
+  [ "${other%/.env}" != "$ROOT_DIR" ] || continue
   if [ "$(sed -n 's/^DENDRA_NETWORK=//p' "$other" | head -1 | tr -d '\r[:space:]')" = "$NETWORK" ]; then
     refuse "network $NETWORK is already installed for another chain id in ${other%/.env}: its volumes are named by the network and would be shared"
   fi
 done
 
-# MINER_ID, as deploy/join.sh derives it (a pseudonym of the machine id, never the hostname), kept when this
-# directory's .env already has one: the identity on the chain is that name.
-# A card this miner was installed with is never lost in silence: the .env of the earlier run says on, and a host that
-# lists no card now (a driver waiting for a reboot, a tool out of reach) would have the engine recreated on the CPU,
-# where the miner serves no model. That is a refusal, as when Docker loses the card; --no-gpu alone removes the card.
-PREV_GPU=""
-[ ! -f "$ENVF" ] || PREV_GPU="$(sed -n 's/^DENDRA_GPU=//p' "$ENVF" | head -1 | tr -d '[:space:]')"
-if [ "$PREV_GPU" = on ] && [ "$GPU_STATE" = none ] && [ "$NO_GPU" != 1 ]; then
-  refuse "this miner was installed with its NVIDIA card given to the engine (DENDRA_GPU=on in $ENVF), and this host lists no card now (nvidia-smi: ${SMI:-not found}; also looked for in ${NVIDIA_DIRS:-no other directory}). Going on would recreate the engine on the CPU, where the miner serves no model; nothing was changed. Check by hand: nvidia-smi -L (after a driver update the host may need a reboot). To go without the card on purpose, run this again with --no-gpu"
-fi
-MINER_ID=""; ID_STATE=generated
-if [ -f "$ENVF" ]; then
-  MINER_ID="$(sed -n 's/^DENDRA_MINER_ID=//p' "$ENVF" | head -1 | tr -d '\r[:space:]')"
-  if [ -n "$MINER_ID" ]; then
-    [[ $MINER_ID =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || refuse "DENDRA_MINER_ID in $ENVF is not a key name"
-    ID_STATE=kept
-  fi
-fi
-if [ -z "$MINER_ID" ]; then
-  command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not available to derive the miner's key name"
-  MINER_ID="m-$( { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo machine; } | tr -d '\n' | head -c 64 | sha256sum | cut -c1-10)"
-  [[ $MINER_ID =~ ^m-[0-9a-f]{10}$ ]] || fail "the derived miner key name is malformed"
-fi
+disk_available_bytes(){
+  local reading bytes
+  reading="$(LC_ALL=C df -B1 --output=avail -- "$1" 2>/dev/null)" || return 1
+  bytes="$(awk 'NR == 2 && NF == 1 { print $1 } END { if (NR != 2) exit 1 }' <<< "$reading")" || return 1
+  [[ $bytes =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+  printf '%s\n' "$bytes"
+}
 
-# The judge's settings an operator writes in this .env (the compose file passes them to the judge from it,
-# docker-compose.yml, service miner): every run rewrites the file and keeps them. A value is kept only in the plain form
-# a compose .env carries unquoted (letters, digits and ._-, at most 32 characters); its meaning is the judge's to read.
-JUDGE_KEYS="DENDRA_JUDGE_DIVERGENCE_SLASH DENDRA_JUDGE_ABSTAIN_VOTE DENDRA_JUDGE_TIMEOUT_S"
-JUDGE_KEPT=""
-if [ -f "$ENVF" ]; then
-  for k in $JUDGE_KEYS; do
-    n="$(grep -c "^$k=" "$ENVF")"
-    [ "$n" -le 1 ] || refuse "$k is given $n times in $ENVF: keep one line; nothing was written"
-    [ "$n" = 1 ] || continue
-    v="$(sed -n "s/^$k=//p" "$ENVF" | tr -d '\r')"
-    [[ $v =~ ^[A-Za-z0-9._-]{0,32}$ ]] || refuse "$k in $ENVF is not a value this file keeps (letters, digits and ._-, at most 32 characters): nothing was written"
-    JUDGE_KEPT="$JUDGE_KEPT$k=$v"$'\n'
+# WSL exposes a Windows drive as drvfs or as 9p with the drvfs attach name.
+windows_drive_mount(){
+  local path="$1" row fs source options drive
+  [ -d "$path" ] && row="$(findmnt -rn -M "$path" -o FSTYPE,SOURCE,OPTIONS 2>/dev/null)" &&
+    [[ $row != *$'\n'* ]] && read -r fs source options <<< "$row" || return 1
+  case "$fs" in
+    drvfs) ;;
+    9p) [[ ",$options," == *,aname=drvfs[\;,]* ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  drive="${path:5:1}"
+  [[ $path != /mnt/[a-zA-Z] || ${source,,} == "${drive,,}:"* ]]
+}
+
+disk_setting(){
+  local explicit="$2"
+  if [ -n "$explicit" ]; then printf '%s\n' "$explicit"
+  elif [ -f "$ROOT_ENV" ]; then installed_setting "$ROOT_ENV" "$1"; fi
+}
+
+# A private Docker directory can be unsearchable to a member of the docker group.
+# In that case the kernel mount table still identifies the filesystem at a known local path.
+disk_probe_path(){
+  python3 - "$1" "$2" <<'PY'
+import os
+import re
+import sys
+
+path, root = map(os.path.normpath, sys.argv[1:])
+try:
+    if os.path.isdir(path):
+        print(path)
+        sys.exit(0)
+    if os.path.commonpath([path, root]) != root:
+        sys.exit(1)
+    # A new local volume inherits its closest existing parent. Never cross a mount
+    # to obtain a reading from an accessible, but unrelated, parent directory.
+    floor = root
+    with open("/proc/self/mountinfo") as mounts:
+        for line in mounts:
+            target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
+            if len(target) > len(floor) and os.path.commonpath([path, target]) == target:
+                floor = target
+    while not os.path.isdir(path):
+        if path == floor or os.path.lexists(path):
+            sys.exit(1)
+        path = os.path.dirname(path)
+    print(path)
+except (OSError, ValueError, IndexError):
+    sys.exit(1)
+PY
+}
+
+# These arrays belong to check_mainnet_disk. device is the result of the last probe.
+measure_disk(){
+  local path="$1" label="$2" bytes
+  DISK_PATH="$label"
+  device="$(stat -Lc '%d' -- "$path" 2>/dev/null)" && [[ $device =~ ^[0-9]+$ ]] || return 1
+  bytes="$(disk_available_bytes "$path")" || return 1
+  if [[ ! -v available[$device] || $bytes -lt ${available[$device]:-0} ]]; then
+    available[$device]="$bytes"; labels[$device]="$label"
+  fi
+}
+
+# Resolve both plugin roots from the effective configuration of the running daemon.
+containerd_paths(){
+  local driver="$1" pid arg config=/etc/containerd/config.toml root="" dump
+  local -a args=()
+  pid="$(pgrep -x containerd 2>/dev/null)" && [[ $pid =~ ^[0-9]+$ ]] || return 1
+  mapfile -d '' -t args < "/proc/$pid/cmdline" 2>/dev/null && [ "${#args[@]}" -gt 0 ] || return 1
+  set -- "${args[@]:1}"
+  while [ "$#" -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --config|-c|--root|-r) [ "$#" -gt 0 ] || return 1; arg="$arg=$1"; shift ;;
+    esac
+    case "$arg" in
+      --config=*|-c=*) config="${arg#*=}" ;;
+      --root=*|-r=*) root="${arg#*=}" ;;
+    esac
   done
-fi
+  [[ $config == /* ]] || return 1
+  if [ "$config" != /etc/containerd/config.toml ] || [ -e "$config" ]; then [ -r "$config" ] || return 1; fi
+  dump="$(containerd --config "$config" config dump 2>/dev/null)" || return 1
+  # containerd emits normalized TOML. Both v1 and v2 quote the plugin table name.
+  python3 -c '
+import os, re, sys
+driver, root, override = sys.argv[1:]
+config = sys.stdin.read()
+def setting(section, key):
+    match = re.search(r"(?m)^\s*" + key + r"""\s*=\s*(["\x27])([^"\x27\\\n]*)\1\s*$""", section)
+    if match is None:
+        sys.exit(1)
+    return match[2]
+root = override or root or setting(config.split("[", 1)[0], "root")
+plugin = "io.containerd.snapshotter.v1." + driver
+match = re.search(r"""(?m)^\s*\[plugins\.(["\x27])""" + re.escape(plugin) + r"""\1\][ \t]*$([^\[]*)""", config)
+proxy = r"""(?m)^\s*\[proxy_plugins\.(?:["\x27])?""" + re.escape(driver) + r"""(?:["\x27])?\]"""
+if not match or re.search(proxy, config):
+    sys.exit(1)
+snapshot = setting(match[2], "root_path") or os.path.join(root, plugin)
+if not all(os.path.isabs(p) and "\n" not in p for p in (root, snapshot)):
+    sys.exit(1)
+print(root)
+print(snapshot)
+' "$driver" "$root" "$CONTAINERD_ROOT" <<< "$dump"
+}
 
-if [ "$(id -u)" = 0 ]; then SUDO_NOTE="running as root"; else SUDO_NOTE="through sudo"; fi
-
-# --- the plan ----------------------------------------------------------------------------------------------------------
-say "Plan: the Go miner for network $NETWORK"
-say "  chain id         $CHAIN (declaration: $DECL)"
-say "  node             ${NODE:-$D_node}"
-say "  relay            $D_relay"
-say "  model            $MODEL"
-say "  judge            $JUDGE"
-if [ "$WALLET_NEW" = 1 ]; then
-  say "  paid to          a new wallet, made at --yes on this terminal: its 24 words are shown once, three are asked"
-  say "                   back, and only its address is kept. No word and no key of it is written on this machine."
-elif [ "$OWNER_SIGNS" = 1 ]; then
-  say "  owner            $OWNER (from $OWNER_FROM): bonds the stake, alone updates or deletes the miner"
-  if [ -n "$WALLET" ]; then
-    say "  paid to          $WALLET (the payout_address the registration writes, from $WALLET_FROM)"
-  else
-    say "  paid to          the owner $OWNER (no --wallet: the registration writes the owner as payout_address)"
+read_mainnet_disk(){
+  local kernel endpoint backend status driver roots image_root snapshot path store parent
+  DISK_PATH="Docker's data root (host type unknown)"
+  kernel="$(cat "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null)" && [ -n "$kernel" ] || return 1
+  DISK_PATH="Docker's data root"
+  endpoint="${DOCKER_HOST:-}"
+  if [ -z "$endpoint" ] || [ -n "${DOCKER_CONTEXT:-}" ]; then
+    endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || return 1
   fi
-else
-  say "  paid to          $WALLET (from $WALLET_FROM): the payout_address the registration writes"
-fi
-if [ "$OWNER_SIGNS" = 1 ]; then
-  say "  registration     signed by the owner's wallet, not by this machine: on this terminal with its 24 words"
-  say "                   (dendra-miner wallet sign, the key held in memory only), or offline as the miner's log shows"
-else
-  say "  registration     by this machine's key, which needs no word of the wallet: the account service opens its"
-  say "                   account (it holds 0 DNDR before), then the miner registers with the stake the chain requires"
-fi
-if [ -n "$STAKE" ]; then
-  say "  stake cap        $(dndr "$STAKE") ($STAKE udndr)"
-else
-  say "  stake cap        auto: the stake the chain requires of the role, read at registration"
-fi
-if [ "$NO_AUTO_STAKE" = 1 ]; then
-  say "  auto-stake       off (--no-auto-stake): the stake is raised by hand when the chain requires more"
-else
-  say "  auto-stake       on: while the stake is under the role's minimum, income tops it up, a fee kept aside"
-fi
-if [ "$NODE_MODE" = on ]; then
-  say "  full node        on: state sync from $D_statesync_rpc, pruned to about two weeks, capped at 3 GB of memory;"
-  say "                   the miner reads the project's node until its own has caught up"
-else
-  say "  full node        off: $NODE_WHY"
-fi
-if [ "$UPNP" = on ]; then
-  say "  port 26656       opened on the router by UPnP for the node's peers (--no-upnp to keep it closed)"
-else
-  say "  port 26656       no UPnP request: $UPNP_WHY"
-fi
-[ -z "$EXT" ] || say "  external address $EXT (DENDRA_EXTERNAL_ADDRESS), announced by the node"
-case "$GPU_STATE" in
-  seen) say "  NVIDIA card      $GPU_N seen ($GPU_NAME): given to the engine by $GPU_COMPOSE, once --yes has tested"
-        say "                   that Docker hands it to a container (docker run --gpus all, in the engine's image);"
-        say "                   a card Docker cannot hand over is a refusal that names the fix (--no-gpu goes without it)" ;;
-  off)  say "  NVIDIA card      $GPU_N seen ($GPU_NAME), not given to the engine: --no-gpu. The engine runs on the CPU and the"
-        say "                   miner refuses a model that runs entirely there: only the judge (--judge on) works" ;;
-  *)    say "  NVIDIA card      none seen (nvidia-smi absent, failing or listing no card): the engine runs on the CPU, and the"
-        say "                   miner refuses a model that runs entirely there, so this machine serves no model; the judge"
-        say "                   (--judge on) runs on the CPU and is not affected" ;;
-esac
-if [ "$GPU_STATE" != seen ] && [ "$JUDGE" = off ]; then
-  say "                   with --judge off nothing would serve on this machine: --yes refuses this install"
-fi
-if [ "$IMAGE_FROM" = release ]; then
-  say "  image            miner-go-image.txt of the release tag this clone sits on, read at --yes from the"
-  say "                   release's signed files, never below the consensus epoch of ${D_config_url:-config_url (empty)}"
-else
-  say "  image            $IMAGE ($IMAGE_FROM)"
-fi
-say "  miner key name   $MINER_ID ($ID_STATE)"
-say "  directory        $CHAINDIR"
-say "  compose project  dendra-miner-$NETWORK, volumes dendra-$NETWORK-*"
-say "Files, rewritten on every run from these options:"
-say "  $CONF"
-say "  $ENVF"
-[ -z "$JUDGE_KEPT" ] || say "  judge settings kept from $ENVF: $(printf '%s' "$JUDGE_KEPT" | tr '\n' ' ')"
-say "Keyring passphrase: $PF is created when absent (32 random bytes, 64 hex digits, mode 0400) and never rewritten:"
-say "  the keys depend on it. The directory $SEC is made 0700; both belong to 65532:65532, the image's user, and"
-say "  that chown needs root ($SUDO_NOTE). The passphrase is never printed."
-say "Then: docker compose pull, docker compose up -d --no-build, for the project of this network. No image is built here."
-[ "$IMAGE_FROM" != release ] || say "  (dendra-updater, the verifier, is compiled in a throwaway container of the pinned Go image, and removed after use.)"
-if [ "$IMAGE_FROM" = release ]; then
-  say "Before any file is written, --yes reads the chain's consensus epoch over https, verifies the release tag of this"
-  say "  clone, fetches the signed revocations from origin into it, builds dendra-updater from it in the pinned Go image,"
-  say "  and takes the image dendra-updater image-pin verifies. Any doubt is a refusal, with nothing written."
-  [ -n "$D_config_url" ] || say "Note: config_url is empty in $DECL: the chain's epoch cannot be read, and --yes refuses."
-fi
+  [[ $endpoint == unix:///* && $endpoint != *$'\n'* ]] || return 1
+  root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)" || return 1
+  [[ $root == /* && $root != *$'\n'* ]] || return 1
+  DISK_PATH="$root"
+  measure_disk "$root" "$root" || return 1
+  root_device="$device"
+  docker_endpoint="$endpoint"
 
+  DISK_PATH="Docker's image store (backend unknown)"
+  status="$(docker info --format '{{json .DriverStatus}}' 2>/dev/null)" || return 1
+  backend="$(python3 -c '
+import json
+import sys
+rows = json.load(sys.stdin)
+if rows is None:
+    rows = []
+if not isinstance(rows, list) or not all(isinstance(row, list) and len(row) == 2 and
+    all(isinstance(value, str) for value in row) for row in rows):
+    sys.exit(1)
+types = [value for key, value in rows if key == "driver-type"]
+if len(types) > 1 or (types and types[0] != "io.containerd.snapshotter.v1"):
+    sys.exit(1)
+print("containerd" if types else "classic")
+' <<< "$status" 2>/dev/null)" || return 1
+  if [ "$backend" = containerd ]; then
+    DISK_PATH="Docker's containerd image store (set DENDRA_CONTAINERD_ROOT to its local root if it cannot be discovered)"
+    CONTAINERD_ROOT="$(disk_setting DENDRA_CONTAINERD_ROOT "${DENDRA_CONTAINERD_ROOT:-}")" || return 1
+    [[ -z "$CONTAINERD_ROOT" || $CONTAINERD_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    driver="$(docker info --format '{{.Driver}}' 2>/dev/null)" || return 1
+    case "$driver" in native|overlayfs|btrfs|erofs|zfs) ;; *) DISK_PATH="the backing store of containerd snapshotter $driver"; return 1 ;; esac
+    SNAPSHOTTER_ROOT="$(disk_setting DENDRA_CONTAINERD_SNAPSHOTTER_ROOT "${DENDRA_CONTAINERD_SNAPSHOTTER_ROOT:-}")" || return 1
+    [[ -z "$SNAPSHOTTER_ROOT" || $SNAPSHOTTER_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    if [ -n "$CONTAINERD_ROOT" ] && [ -n "$SNAPSHOTTER_ROOT" ]; then
+      image_root="$CONTAINERD_ROOT"; snapshot="$SNAPSHOTTER_ROOT"
+    else
+      DISK_PATH="the containerd content and snapshotter roots (set DENDRA_CONTAINERD_ROOT and DENDRA_CONTAINERD_SNAPSHOTTER_ROOT if discovery is unavailable)"
+      roots="$(containerd_paths "$driver")" || return 1
+      image_root="${roots%$'\n'*}"; snapshot="${SNAPSHOTTER_ROOT:-${roots#*$'\n'}}"
+    fi
+    for store in "$image_root" "$image_root/io.containerd.content.v1.content" "$image_root/io.containerd.content.v1.content/ingest" \
+                 "$image_root/io.containerd.content.v1.content/blobs/sha256" "$snapshot" "$snapshot/snapshots"; do
+      DISK_PATH="Docker's containerd image store at $store"
+      parent="$image_root"
+      if [[ $store == "$snapshot" || $store == "$snapshot/snapshots" ]]; then parent="$snapshot"; fi
+      path="$(disk_probe_path "$store" "$parent")" || return 1
+      measure_disk "$path" "$DISK_PATH" || return 1
+      image_disks[$device]=1
+    done
+  fi
+  DISK_PATH="$root"
+  if [[ ${kernel,,} =~ microsoft|wsl ]]; then
+    WSL_DISK_PATH="$(disk_setting DENDRA_WSL_HOST_MOUNT "${DENDRA_WSL_HOST_MOUNT:-}")" || return 1
+    WSL_DISK_PATH="${WSL_DISK_PATH:-/mnt/c}"
+    DISK_PATH="$root and its Windows drive $WSL_DISK_PATH"
+    [[ $WSL_DISK_PATH =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    windows_drive_mount "$WSL_DISK_PATH" || return 1
+    WSL_DISK_BYTES="$(disk_available_bytes "$WSL_DISK_PATH")" || return 1
+  fi
+}
+
+# Check only the manifests and the sizes of their pinned blobs. The model-init services still verify the weights.
+# Inspect the named local volume directly when possible, or read it through the local Engine archive API.
+cached_model_store(){
+  local scope="$1" service="$2" model="$3"
+  python3 - "$KITDIR/docker-compose.yml" "$KITDIR" "$scope" "$service" "$model" "$CPU_JUDGE" "$docker_endpoint" <<'PY' 2>/dev/null
+import base64
+import http.client
+import json
+import re
+import socket
+import stat
+import tarfile
+import subprocess
+import urllib.parse
+import sys
+from pathlib import Path
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], stderr=subprocess.DEVNULL, timeout=5)
+
+def main():
+    compose, kit, scope, service, model, cpu, endpoint = sys.argv[1:]
+    text = Path(compose).read_text()
+
+    def field(name):
+        return re.findall(r'^      ' + name + r': "([^"\n]+)"$', text, re.M)[0].split()
+
+    tags = {}
+    if service == "ollama":
+        pin = re.search(r"^        " + re.escape(model) + r" (\S+) [0-9a-f]{64}$", text, re.M)[1]
+        digests = re.search(r"^        " + re.escape(pin) + r" ((?:[0-9a-f]{64} ?)+)$", text, re.M)[1].split()
+        tags.update({model: digests, pin: digests})
+        volume = f"dendra-{scope}-ollama-models"
+    else:
+        identity, pin, _ = field("DENDRA_JUDGE_PIN")
+        digests = field("DENDRA_JUDGE_MANIFEST")
+        tags.update({identity: digests, pin: digests})
+        volume = f"dendra-{scope}-ollama-judge-models"
+    if service == "ollama" or cpu == "1":
+        tag, _ = field("DENDRA_EMBED_PIN")
+        tags[tag] = field("DENDRA_EMBED_MANIFEST")
+
+    store, = json.loads(docker("volume", "inspect", volume))
+    mount = Path(store["Mountpoint"])
+    if store["Name"] != volume or store["Driver"] != "local" or not mount.is_absolute():
+        return False
+
+    def verify(read, size):
+        for tag, digests in tags.items():
+            if not re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+(?::[\w.-]+)?", tag, re.ASCII):
+                return False
+            name, _, version = tag.partition(":")
+            family = name if "/" in name else "library/" + name
+            manifest = json.loads(read(f"models/manifests/registry.ollama.ai/{family}/{version or 'latest'}"))
+            blobs = {}
+            for entry in [manifest["config"], *manifest["layers"]]:
+                digest, length = entry["digest"], entry["size"]
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or type(length) is not int or length <= 0:
+                    return False
+                if blobs.setdefault(digest, length) != length:
+                    return False
+            if set(blobs) != {"sha256:" + digest for digest in digests}:
+                return False
+            if any(size("models/blobs/" + digest.replace(":", "-")) != length for digest, length in blobs.items()):
+                return False
+        return True
+
+    def local_path(path):
+        root = mount.resolve(strict=True)
+        candidate = root / path
+        if candidate.resolve(strict=True) != candidate:
+            raise ValueError("the model path follows a symbolic link")
+        return candidate
+
+    def read(path):
+        with local_path(path).open("rb") as source:
+            return source.read(262145)
+
+    def size(path):
+        file = local_path(path).lstat()
+        return file.st_size if stat.S_ISREG(file.st_mode) else 0
+
+    if not store.get("Options"):
+        try:
+            return verify(read, size)
+        except (PermissionError, FileNotFoundError):
+            pass
+
+    filters = ["--filter", f"label=com.docker.compose.project=dendra-miner-{scope}",
+               "--filter", f"label=com.docker.compose.project.working_dir={kit}",
+               "--filter", f"label=com.docker.compose.service={service}"]
+    running = docker("ps", "-q", *filters).decode().splitlines()
+    container, = running or docker("ps", "-aq", *filters).decode().splitlines()
+    if not re.fullmatch(r"[a-f0-9]{12,64}", container):
+        return False
+    target = "/ollama/.ollama"
+    mounts = json.loads(docker("inspect", "--format", "{{json .Mounts}}", container))
+    if not any(row["Type"] == "volume" and row["Name"] == volume and row["Destination"] == target for row in mounts):
+        return False
+    if any(row["Destination"].startswith(target + "/") for row in mounts):
+        return False
+
+    if running:
+        def in_engine(path, *command):
+            return docker("exec", container, "sh", "-c",
+                          'path="$1"; shift; [ "$(readlink -f -- "$path")" = "$path" ] && [ -f "$path" ] && "$@" "$path"',
+                          "model-store", f"{target}/{path}", *command)
+        return verify(lambda path: in_engine(path, "head", "-c", "262145", "--"),
+                      lambda path: int(in_engine(path, "stat", "-c", "%s", "--")))
+
+    # The Engine archive API reads a stopped container's volumes too. HEAD
+    # returns the file size without transferring a model layer or starting it.
+    checked_dirs = set()
+
+    def archive(method, path):
+        conn = http.client.HTTPConnection("localhost", timeout=5)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(endpoint[len("unix://"):])
+            conn.sock = sock
+            query = urllib.parse.urlencode({"path": f"{target}/{path}"})
+            conn.request(method, f"/containers/{container}/archive?{query}")
+            with conn.getresponse() as res:
+                if res.status != 200:
+                    raise ValueError("the engine could not read the cache")
+                info = json.loads(base64.b64decode(res.headers["X-Docker-Container-Path-Stat"], validate=True))
+                if info["linkTarget"] or info["name"] != Path(path).name:
+                    raise ValueError("unexpected path in the model volume")
+                if method == "HEAD":
+                    return info
+                if not 0 < info["size"] <= 262144:
+                    raise ValueError("invalid manifest size")
+                with tarfile.open(fileobj=res, mode="r|") as files:
+                    entry = files.next()
+                    if not entry or not entry.isfile() or entry.name != info["name"] or entry.size != info["size"]:
+                        raise ValueError("invalid manifest archive")
+                    return files.extractfile(entry).read()
+
+    def file_info(path):
+        for parent in reversed(Path(path).parents):
+            if parent == Path(".") or parent in checked_dirs:
+                continue
+            if not archive("HEAD", str(parent))["mode"] & (1 << 31):
+                raise ValueError("the model path is not a directory")
+            checked_dirs.add(parent)
+        info = archive("HEAD", path)
+        if info["mode"] & 0xfff80000:
+            raise ValueError("the model path is not a regular file")
+        return info
+
+    def manifest(path):
+        file_info(path)
+        return archive("GET", path)
+
+    return verify(manifest, lambda path: file_info(path)["size"])
+
+try:
+    sys.exit(0 if main() else 1)
+except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, subprocess.SubprocessError, http.client.HTTPException, tarfile.TarError):
+    sys.exit(1)
+PY
+}
+
+# A local bind volume may be unmounted while its service is stopped. Docker's
+# device option then identifies the source that the next Compose run will mount.
+volume_disk(){
+  local name="$1" path metadata
+  DISK_PATH="Docker volume $name"
+  if grep -Fxq "$name" <<< "$volumes"; then
+    metadata="$(docker volume inspect "$name" 2>/dev/null)" || return 1
+    path="$(python3 -c '
+import json, os, re, stat, sys
+volume, = json.load(sys.stdin)
+mount = volume["Mountpoint"]
+if volume["Name"] != sys.argv[1] or not os.path.isabs(mount):
+    sys.exit(1)
+options = volume.get("Options") or {}
+local = volume["Driver"] == "local"
+if options or not local:
+    # A running volume can be a network mount or a bind. A stopped local bind
+    # retains its source in the volume options even when the mount disappears.
+    with open("/proc/self/mountinfo") as table:
+        mounted_device = None
+        for line in table:
+            fields = line.split()
+            target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+            if target == mount:
+                mounted_device = fields[2]
+    if mounted_device is None or not os.path.isdir(mount):
+        if not local or options.get("type") not in ("none", "") or not {"bind", "rbind"}.intersection(options.get("o", "").split(",")):
+            sys.exit(1)
+        mount = options["device"]
+        if not os.path.isabs(mount) or not os.path.isdir(mount):
+            sys.exit(1)
+        if mounted_device is not None:
+            dev = os.stat(mount).st_dev
+            if mounted_device != f"{os.major(dev)}:{os.minor(dev)}":
+                sys.exit(1)
+else:
+    try:
+        if not stat.S_ISDIR(os.stat(mount).st_mode):
+            sys.exit(1)
+    except PermissionError:
+        # The named local volume exists under the daemon-private volumes directory.
+        # disk_probe_path uses the visible mount table to locate its filesystem.
+        pass
+if "\n" in mount:
+    sys.exit(1)
+print(mount)
+' "$name" <<< "$metadata" 2>/dev/null)" || return 1
+  else
+    path="$root/volumes/$name/_data"
+  fi
+  DISK_PATH="Docker volume $name at $path"
+  path="$(disk_probe_path "$path" "$root")" || return 1
+  measure_disk "$path" "$path ($name)" || return 1
+}
+
+disk_unknown(){
+  [ "$YES" != 1 ] || refuse "free disk under $DISK_PATH could not be measured (?)"
+  say "  free disk        ? under $DISK_PATH. Applying this plan requires a disk reading"
+}
+
+check_mainnet_disk(){
+  local gib=$((1024 ** 3)) models=() model class card explicit slot scope
+  MIN_DISK_GB="$(disk_setting DENDRA_MIN_DISK_GB "${DENDRA_MIN_DISK_GB:-}")" ||
+    refuse "the saved disk floors could not be read (?)"
+  for explicit in "$MIN_DISK_GB" "$MIN_DISK_GB_JUDGE"; do
+    [[ -z "$explicit" || $explicit =~ ^[1-9][0-9]{0,8}$ ]] || refuse "the disk floors must be positive whole numbers of GiB"
+  done
+  if [ "$JUDGE" = on ]; then explicit="$MIN_DISK_GB_JUDGE"; else explicit="$MIN_DISK_GB"; fi
+  # The host installer's floor includes one entry-level work model. Budget by card class for larger models, and
+  # reserve each additional slot's model separately because each slot pulls into its own volume.
+  if [ -n "$SLOT_CARDS" ]; then
+    for card in "${SLOT_UUIDS[@]}"; do models+=("${SLOT_MODELS[$card]}"); done
+  elif [ "$GPU_STATE" = seen ] && [ -n "$MODEL" ]; then
+    models=("$MODEL")
+  fi
+  local root device root_device node_device docker_endpoint volumes default_floor=12
+  local -A available=() labels=() required=() image_disks=()
+  local -a stores=() costs=() services=() scopes=() tags=() model_devices=()
+  if ! read_mainnet_disk; then
+    disk_unknown; return
+  fi
+  volumes="$(docker volume ls -q)" || { DISK_PATH="Docker's volumes (cannot list the Docker volumes)"; disk_unknown; return; }
+  # The first 8 GiB work model is included in the 12 GiB entry-level kit budget.
+  required[$root_device]=12
+  if [ "${#models[@]}" -gt 0 ]; then required[$root_device]=4; fi
+  if [ "$JUDGE" = on ]; then
+    default_floor=32
+    stores+=("dendra-$NETWORK-ollama-judge-models"); costs+=(20)
+    services+=(ollama-cpu); scopes+=("$NETWORK"); tags+=("$MODEL")
+  fi
+  for slot in "${!models[@]}"; do
+    model="${models[$slot]}"
+    case "$model" in text-8gb|text-12gb|text-24gb|text-32gb|text-48gb) ;; *) refuse "the kit has no disk budget for model $model" ;; esac
+    class="${model#text-}"; scope="$NETWORK"
+    [ "$slot" = 0 ] || scope="$scope-g$slot"
+    stores+=("dendra-$scope-ollama-models"); costs+=("${class%gb}")
+    services+=(ollama); scopes+=("$scope"); tags+=("$model")
+  done
+  if [ -n "$explicit" ] && (( explicit > default_floor )); then
+    required[$root_device]=$((required[$root_device] + explicit - default_floor))
+  fi
+  for device in "${!image_disks[@]}"; do
+    [ "$device" = "$root_device" ] || required[$device]=12
+  done
+  local shared_models=1
+  for slot in "${!stores[@]}"; do
+    volume_disk "${stores[$slot]}" || { disk_unknown; return; }
+    [ "$device" = "$root_device" ] || shared_models=0
+    model_devices+=("$device")
+    required[$device]=$((${required[$device]:-0} + costs[slot]))
+  done
+  # An explicit floor replaces the default shared-disk floor. On split disks
+  # the selected models still need their own capacity on their respective volumes.
+  if [ "$shared_models" = 1 ] && [ -n "$explicit" ] && (( explicit < default_floor )); then
+    required[$root_device]=$((required[$root_device] + explicit - default_floor))
+  fi
+  node_device="$root_device"
+  if [ "$NODE_MODE" = on ]; then
+    volume_disk "dendra-$NETWORK-node-data" || { disk_unknown; return; }
+    node_device="$device"
+  fi
+
+  # Verify cached models only where they could affect the decision. On WSL
+  # all guest allocations can also draw on the same backing Windows drive.
+  local total=0 reserve cost
+  for reserve in "${required[@]}"; do total=$((total + reserve)); done
+  reserve="${explicit:-12}"
+  if (( required[$root_device] < reserve )); then total=$((total + reserve - required[$root_device])); fi
+  if [ -f "$ROOT_ENV" ]; then
+    for slot in "${!stores[@]}"; do
+      device="${model_devices[$slot]}"
+      reserve="${required[$device]}"
+      if [ "$NODE_MODE" = on ] && [ "$device" = "$node_device" ]; then reserve=$((reserve + 20)); fi
+      if (( available[$device] >= reserve * gib )) &&
+         { [ -z "$WSL_DISK_PATH" ] || (( WSL_DISK_BYTES >= (total + 20) * gib )); }; then continue; fi
+      if cached_model_store "${scopes[$slot]}" "${services[$slot]}" "${tags[$slot]}"; then
+        cost="${costs[$slot]}"
+        if [ "$device" = "$root_device" ] && [ "${services[$slot]}" = ollama ] && [ "${scopes[$slot]}" = "$NETWORK" ]; then
+          cost=$((cost - 8))
+        fi
+        required[$device]=$((required[$device] - cost))
+      fi
+    done
+  fi
+  reserve="${explicit:-12}"
+  (( required[$root_device] >= reserve )) || required[$root_device]="$reserve"
+  total=0
+  for device in "${!required[@]}"; do
+    reserve="${required[$device]}"; total=$((total + reserve))
+    if (( available[$device] == 0 )); then
+      refuse "no free disk space under ${labels[$device]}"
+    fi
+    if (( available[$device] < reserve * gib )); then
+      refuse "free disk under ${labels[$device]} is below the $reserve GiB floor for the selected models and kit ($((available[$device] / gib)) GiB free)"
+    fi
+  done
+  if [ -n "$WSL_DISK_PATH" ] && (( WSL_DISK_BYTES < total * gib )); then
+    refuse "free disk on the Windows drive $WSL_DISK_PATH is below the $total GiB floor for the selected models and kit"
+  fi
+  [ "$NODE_MODE" = on ] || return 0
+  local node_floor=$((${required[$node_device]:-0} + 20)) bytes="${available[$node_device]}" where="${labels[$node_device]}"
+  if [ -n "$WSL_DISK_PATH" ] && (( WSL_DISK_BYTES < (total + 20) * gib )); then
+    bytes="$WSL_DISK_BYTES"; where="the Windows drive $WSL_DISK_PATH"; node_floor=$((total + 20))
+  fi
+  if (( bytes < node_floor * gib )); then
+    NODE_MODE=off; DISK_REMOTE=1; UPNP=off; UPNP_WHY="no node on this machine"
+    NODE_WHY="$((bytes / gib)) GiB free under $where, below the $node_floor GiB needed with a local node"
+    [ "$JUDGE" != on ] || NODE_WHY="$NODE_WHY, so the judge comes first"
+    NODE_WHY="$NODE_WHY. The miner uses the project's public RPC at $D_node."
+  fi
+}
+
+verify_public_rpc(){
+  [[ $D_node =~ ^https://[^/@?#[:space:]]+(/[^?#[:space:]]*)?$ ]] || refuse "the project's public RPC must have an HTTPS address for the disk fallback"
+  if ! ( set -o pipefail
+    curl -q --proto '=https' --location --max-redirs 0 --globoff --fail --silent --show-error \
+      --max-time 15 --max-filesize 65536 -- "${D_node%/}/status" |
+      python3 -I -c '
+import json
+import re
+import sys
+
+try:
+    status = json.load(sys.stdin)
+    result = status["result"]
+    sync = result["sync_info"]
+    valid = (
+        status.get("error") is None
+        and result["node_info"]["network"] == sys.argv[1]
+        and sync["catching_up"] is False
+        and re.fullmatch(r"[1-9][0-9]{0,18}", sync["latest_block_height"])
+    )
+except (KeyError, TypeError, ValueError):
+    valid = False
+sys.exit(0 if valid else 1)
+' "$CHAIN"
+  ); then
+    refuse "the project's public RPC at $D_node could not be verified as synced on $CHAIN for the disk fallback"
+  fi
+  say "[ok] the project's public RPC at $D_node is synced on $CHAIN"
+}
+
+identity_settings(){
+  SLOT="$1"; CARD_UUID="${SLOT_UUIDS[SLOT]}"; SUFFIX=""
+  CHAINDIR="$ROOT_DIR"; PROJECT="dendra-miner-$NETWORK"
+  if [ -n "$CARD_UUID" ]; then
+    GPU_COMPOSE="$KITDIR/docker-compose.card.yml"
+    MODEL="${SLOT_MODELS[$CARD_UUID]}"; GPU_N=1; GPU_VRAM="${SLOT_VRAM[$CARD_UUID]}"
+    GPU_NAME="$(sed -n "s/^GPU [0-9]*: \(.*\) (UUID: $CARD_UUID)$/\1/p" <<< "$gl" | tr -cd '[:print:]' | cut -c1-80)"
+  fi
+  if [ "$SLOT" != 0 ]; then
+    SUFFIX="-g$SLOT"; CHAINDIR="$ROOT_DIR/gpu/$SLOT"; PROJECT="$PROJECT$SUFFIX"
+    if [ -L "$ROOT_DIR/gpu" ] || [ -L "$CHAINDIR" ]; then refuse "the directory of card slot $SLOT is a symbolic link"; fi
+    JUDGE=off; NODE_MODE=off; NODE_WHY="the first slot manages the node"; UPNP=off; UPNP_WHY="$NODE_WHY"
+  fi
+  SEC="$CHAINDIR/secrets"
+  PF="$SEC/keyring-passphrase"
+  CONF="$CHAINDIR/dendra-miner.conf"
+  ENVF="$CHAINDIR/.env"
+
+  # An update replays saved arguments shared by all cards. Each installed slot keeps its own limits.
+  local replay_slot=0
+  if [ "$UPDATE_REPLAY" = 1 ] && [ "$NETWORK" = mainnet ] && [ -f "$ENVF" ]; then
+    replay_slot=1
+  fi
+  if [ "$replay_slot" = 1 ] || { [ -z "$STAKE" ] && [ -f "$CONF" ]; }; then
+    STAKE="$(installed_setting "$CONF" stake_max)" || refuse "cannot read the stake cap of slot $SLOT"
+    validate_stake
+  fi
+  # An explicit auto restores the default on a manual reinstall.
+  [ "$STAKE" != auto ] || STAKE=""
+  if [ "$replay_slot" = 1 ]; then
+    case "$(installed_setting "$CONF" auto_stake || echo invalid)" in
+      off) NO_AUTO_STAKE=1 ;;
+      on|'') NO_AUTO_STAKE=0 ;;
+      *) refuse "cannot read the auto-stake setting of slot $SLOT" ;;
+    esac
+  fi
+  if [ -n "$CARD_UUID" ] && [ -e "$ENVF" ] && { [ "$SLOT" != 0 ] || [ -n "$saved_cards" ]; }; then
+    local prior
+    prior="$(sed -n 's/^DENDRA_GPU_UUID=//p' "$ENVF")" || refuse "cannot read the card identity in $ENVF"
+    [ "$prior" = "$CARD_UUID" ] || refuse "the recorded card of slot $SLOT disagrees with the selection"
+  fi
+  # MINER_ID, as deploy/join.sh derives it (a pseudonym of the machine id, never the hostname), kept when this
+  # directory's .env already has one: the identity on the chain is that name.
+  # A card this miner was installed with is never lost in silence: the .env of the earlier run says on, and a host that
+  # lists no card now (a driver waiting for a reboot, a tool out of reach) would have the engine recreated on the CPU,
+  # where the miner serves no model. That is a refusal, as when Docker loses the card; --no-gpu alone removes the card.
+  PREV_GPU=""
+  [ ! -f "$ENVF" ] || PREV_GPU="$(sed -n 's/^DENDRA_GPU=//p' "$ENVF" | head -1 | tr -d '[:space:]')"
+  if [ "$PREV_GPU" = on ] && [ "$GPU_STATE" = none ] && [ "$NO_GPU" != 1 ]; then
+    refuse "this miner was installed with its NVIDIA card given to the engine (DENDRA_GPU=on in $ENVF), and this host lists no card now (nvidia-smi: ${SMI:-not found}; also looked for in ${NVIDIA_DIRS:-no other directory}). Going on would recreate the engine on the CPU, where the miner serves no model; nothing was changed. Check by hand: nvidia-smi -L (after a driver update the host may need a reboot). To go without the card on purpose, run this again with --no-gpu"
+  fi
+  if [ "$NETWORK" = mainnet ] && [ "$GPU_READ_ERROR" = 1 ] && [ "$NO_GPU" = 0 ]; then
+    refuse "could not read the NVIDIA inventory. Check nvidia-smi -L, or choose the CPU judge with --no-gpu"
+  fi
+  if [ "$NETWORK" = mainnet ] && [ "$CPU_JUDGE" = 0 ]; then
+    [ -n "$MODEL" ] || refuse "could not select a model: read the total memory of every NVIDIA card and check that all can run a supported model"
+    MODEL_TAG="$(model_tag "$MODEL" < "$KITDIR/docker-compose.yml")"
+    [[ $MODEL_TAG =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "the kit has no engine tag for the selected model $MODEL"
+  fi
+  MINER_ID=""; ID_STATE=generated
+  if [ -f "$ENVF" ]; then
+    MINER_ID="$(sed -n 's/^DENDRA_MINER_ID=//p' "$ENVF" | head -1 | tr -d '\r[:space:]')"
+    if [ -n "$MINER_ID" ]; then
+      [[ $MINER_ID =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || refuse "DENDRA_MINER_ID in $ENVF is not a key name"
+      ID_STATE=kept
+    fi
+  fi
+  if [ -z "$MINER_ID" ]; then
+    command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is not available to derive the miner's key name"
+    MINER_ID="m-$( { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo machine; } | tr -d '\n' | head -c 64 | sha256sum | cut -c1-10)"
+    [ "$SLOT" = 0 ] || MINER_ID="$MINER_ID-g$SLOT"
+    [[ $MINER_ID =~ ^m-[0-9a-f]{10}(-g[0-9]+)?$ ]] || fail "the derived miner key name is malformed"
+  fi
+
+  # The judge's settings an operator writes in this .env (the compose file passes them to the judge from it,
+  # docker-compose.yml, service miner): every run rewrites the file and keeps them. A value is kept only in the plain form
+  # a compose .env carries unquoted (letters, digits and ._-, at most 32 characters); its meaning is the judge's to read.
+  JUDGE_KEYS="DENDRA_JUDGE_DIVERGENCE_SLASH DENDRA_JUDGE_ABSTAIN_VOTE DENDRA_JUDGE_TIMEOUT_S"
+  JUDGE_KEPT=""
+  if [ -f "$ENVF" ]; then
+    for k in $JUDGE_KEYS; do
+      n="$(grep -c "^$k=" "$ENVF")"
+      [ "$n" -le 1 ] || refuse "$k is given $n times in $ENVF: keep one line; nothing was written"
+      [ "$n" = 1 ] || continue
+      v="$(sed -n "s/^$k=//p" "$ENVF" | tr -d '\r')"
+      [[ $v =~ ^[A-Za-z0-9._-]{0,32}$ ]] || refuse "$k in $ENVF is not a value this file keeps (letters, digits and ._-, at most 32 characters): nothing was written"
+      JUDGE_KEPT="$JUDGE_KEPT$k=$v"$'\n'
+    done
+  fi
+
+  if [ "$(id -u)" = 0 ]; then SUDO_NOTE="running as root"; else SUDO_NOTE="through sudo"; fi
+}
+
+# systemctl may be installed on a host where systemd is not running.
+cron_running(){
+  local unit state namespaces pid candidates
+  for unit in cron.service crond.service; do
+    state="$(systemctl show -p SubState --value "$unit" 2>/dev/null)" && [ "$state" = running ] && return 0
+  done
+  # Compare both namespace identities. A container daemon may share either one.
+  namespaces="$(stat -Lc '%d:%i' /proc/self/ns/{pid,mnt} 2>/dev/null)" || return 1
+  for unit in cron crond; do
+    candidates="$(pgrep -u 0 -r R,S,D,I -x "$unit" 2>/dev/null)" || continue
+    for pid in $candidates; do
+      [[ $pid =~ ^[0-9]+$ ]] || continue
+      state="$(stat -Lc '%d:%i' "/proc/$pid/ns/"{pid,mnt} 2>/dev/null)" && [ "$state" = "$namespaces" ] && return 0
+    done
+  done
+  return 1
+}
+cron_startable_unit(){
+  local unit load_state
+  [ "$(id -u)" = 0 ] || command -v sudo >/dev/null 2>&1 || return 1
+  for unit in cron.service crond.service; do
+    load_state="$(systemctl show -p LoadState --value "$unit" 2>/dev/null)" && [ "$load_state" = loaded ] || continue
+    case "$(systemctl is-enabled "$unit" 2>/dev/null)" in
+      enabled|disabled) printf '%s' "$unit"; return 0 ;;
+    esac
+  done
+  return 1
+}
+manual_update(){
+  say "  Run by hand: $(printf 'bash %q --network %q --dir %q' "$KITDIR/kit_update.sh" "$NETWORK" "$DIR")"
+  if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
+    say "  Check the local node upgrade by hand: $(printf 'bash %q --dir %q watch' "$KITDIR/control.sh" "$DIR")"
+  fi
+}
+CRON_UNIT=""
+
+show_plan(){
+  say "Plan: the Go miner for network $NETWORK"
+  say "  chain id         $CHAIN (declaration: $DECL)"
+  say "  relay            $D_relay"
+  say "  model            $MODEL"
+  if [ "$NETWORK" = mainnet ] && [ "$CPU_JUDGE" = 0 ] && [ -n "$MODEL_REQUEST" ] && [ "$MODEL_REQUEST" != "$MODEL" ]; then
+    say "                   the card policy selected $MODEL (requested: $MODEL_REQUEST)"
+  fi
+  say "  judge            $JUDGE"
+  [ "$JUDGE" != on ] || say "  judge limits     $JUDGE_CPUS CPUs, $JUDGE_AVAILABLE MiB"
+  [ -z "$D_hw_report_url" ] || say "  hardware reports  The offline probe reads CPU, memory and GPU details for signed reports."
+  if [ "$WALLET_NEW" = 1 ]; then
+    say "  paid to          a new wallet, made at --yes on this terminal: its 24 words are shown once, three are asked"
+    say "                   back, and only its address is kept. No word and no key of it is written on this machine."
+  elif [ "$OWNER_SIGNS" = 1 ]; then
+    say "  owner            $OWNER (from $OWNER_FROM): bonds the stake, alone updates or deletes the miner"
+    if [ -n "$WALLET" ]; then
+      say "  paid to          $WALLET (the payout_address the registration writes, from $WALLET_FROM)"
+    else
+      say "  paid to          the owner $OWNER (no --wallet: the registration writes the owner as payout_address)"
+    fi
+  else
+    say "  paid to          $WALLET (from $WALLET_FROM): the payout_address the registration writes"
+  fi
+  if [ "$OWNER_SIGNS" = 1 ] && [ -n "$RENTED" ]; then
+    say "  registration     signed offline by the owner's wallet; follow the miner's log after installation"
+  elif [ "$OWNER_SIGNS" = 1 ]; then
+    say "  registration     signed by the owner's wallet, not by this machine: on this terminal with its 24 words"
+    say "                   (dendra-miner wallet sign, the key held in memory only), or offline as the miner's log shows"
+  else
+    say "  registration     by this machine's key, which needs no word of the wallet: the account service opens its"
+    say "                   account (it holds 0 DNDR before), then the miner registers with the stake the chain requires"
+  fi
+  if [ -n "$STAKE" ]; then
+    say "  stake cap        $(dndr "$STAKE") ($STAKE udndr)"
+  else
+    say "  stake cap        auto: the stake the chain requires of the role, read at registration"
+  fi
+  if [ "$NO_AUTO_STAKE" = 1 ]; then
+    say "  auto-stake       off (--no-auto-stake): the stake is raised by hand when the chain requires more"
+  else
+    say "  auto-stake       on: while the stake is under the role's minimum, income tops it up, a fee kept aside"
+  fi
+  case "$GPU_STATE" in
+    seen) say "  NVIDIA card      $GPU_N seen ($GPU_NAME): given to the engine by $GPU_COMPOSE, once --yes has tested"
+          say "                   that Docker hands it to a container (docker run --gpus ${CARD_UUID:+device=}${CARD_UUID:-all}, in the engine's image);"
+          say "                   a card Docker cannot hand over is a refusal that names the fix (--no-gpu goes without it)" ;;
+    off)  say "  NVIDIA card      $GPU_N seen ($GPU_NAME), not given to the engine: --no-gpu. The engine runs on the CPU and the"
+          say "                   miner refuses a model that runs entirely there: only the judge (--judge on) works" ;;
+    *)    say "  NVIDIA card      none seen (nvidia-smi absent, failing or listing no card): the engine runs on the CPU, and the"
+          say "                   miner refuses a model that runs entirely there, so this machine serves no model; the judge"
+          say "                   (--judge on) runs on the CPU and is not affected" ;;
+  esac
+  if [ "$GPU_STATE" != seen ] && [ "$JUDGE" = off ]; then
+    say "                   with --judge off nothing would serve on this machine: --yes refuses this install"
+  fi
+  if [ "$IMAGE_FROM" = release ]; then
+    say "  image            miner-go-image.txt of the release tag this clone sits on, read at --yes from the"
+    say "                   release's signed files, never below the consensus epoch of ${D_config_url:-config_url (empty)}"
+  else
+    say "  image            $IMAGE ($IMAGE_FROM)"
+  fi
+  say "  miner key name   $MINER_ID ($ID_STATE)"
+  say "  directory        $CHAINDIR"
+  say "  card memory      private readback check after startup, once per card and kit version; a fault is logged and mining resumes"
+  [ "$NETWORK" != mainnet ] || say "  miner app        install the systemd service and browser launcher, HTTPS on private TCP port 47860"
+  say "  compose project  $PROJECT, volumes dendra-$NETWORK$SUFFIX-*"
+  say "Files, rewritten on every run from these options:"
+  say "  $CONF"
+  say "  $ENVF"
+  [ -z "$JUDGE_KEPT" ] || say "  judge settings kept from $ENVF: $(printf '%s' "$JUDGE_KEPT" | tr '\n' ' ')"
+  say "Keyring passphrase: $PF is created when absent (32 random bytes, 64 hex digits, mode 0400) and never rewritten:"
+  say "  the keys depend on it. The directory $SEC is made 0700; both belong to 65532:65532, the image's user, and"
+  say "  that chown needs root ($SUDO_NOTE). The passphrase is never printed."
+  if [ -n "$D_capacity_url$D_hw_report_url" ]; then
+    say "Capacity and hardware reports are informational and do not affect mainnet pay."
+    say "The miner submits reports when the network registries are available."
+  fi
+  if [ -n "$D_hw_report_url" ]; then
+    say "Private telemetry goes to $D_hw_report_url when the network registry is available."
+    say "  Reports include GPU, CPU, RAM, system and process versions, model and weights, performance,"
+    say "  health and node progress. Enrollment links reports to the registered miner operator."
+  fi
+  say "Then: docker compose pull, docker compose up -d --no-build, and refresh both private inventory inputs. No image is built here."
+  [ "$IMAGE_FROM" != release ] || say "  (dendra-updater, the verifier, is compiled in a throwaway container of the pinned Go image, and installed with its checksum for subsequent controls.)"
+  if [ "$IMAGE_FROM" = release ]; then
+    say "Before any file is written, --yes reads the chain's consensus epoch over https, verifies the release tag of this"
+    say "  clone, fetches the signed revocations from origin into it, builds dendra-updater from it in the pinned Go image,"
+    say "  and takes the image dendra-updater image-pin verifies. Any doubt is a refusal, with nothing written."
+    [ -n "$D_config_url" ] || say "Note: config_url is empty in $DECL: the chain's epoch cannot be read, and --yes refuses."
+  fi
+}
+
+show_update_plan(){
+  if [ "$IMAGE_FROM" != release ]; then
+    say "  automatic update   off for a locally supplied image"
+  elif [ "$AUTO_UPDATE" = 1 ]; then
+    if command -v crontab >/dev/null 2>&1 && cron_running; then
+      say "  automatic update   daily signed kit check"
+      if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
+        say "                     local node checks voted upgrades every minute"
+      fi
+    elif command -v crontab >/dev/null 2>&1 && CRON_UNIT="$(cron_startable_unit)"; then
+      say "  automatic update   not scheduled (cron is inactive). Run systemctl enable --now $CRON_UNIT ($SUDO_NOTE), then schedule signed updates once cron is active."
+      [ "$YES" = 1 ] || manual_update
+    else
+      say "  automatic update   not scheduled (no usable cron scheduler)"
+      manual_update
+    fi
+  else
+    say "  automatic update   off (--no-auto-update)"
+  fi
+}
+
+show_node_plan(){
+  local remote="${NODE:-$D_node}"
+  [ "$DISK_REMOTE" = 0 ] || remote="$D_node"
+  say "  remote RPC       $remote"
+  if [ "$NODE_MODE" = on ]; then
+    local arrival="replay from verified genesis"
+    if [ "$SS_N" -ge 2 ]; then arrival="state sync from $D_statesync_rpc when independent servers agree"; fi
+    say "  full node        on: $arrival, pruned to about two weeks and capped at 3 GB of memory"
+    say "                   the miner reads the remote RPC until the local node has caught up"
+  else
+    say "  full node        off: $NODE_WHY"
+  fi
+  if [ "$UPNP" = on ]; then
+    say "  port $WAN_PORT       requested from the router by UPnP for the node's peers (--no-upnp to skip the router request)"
+  else
+    say "  port $WAN_PORT       no UPnP request: $UPNP_WHY"
+  fi
+  if [ "$NODE_MODE" = on ] && [ -n "$EXT" ]; then say "  external address $EXT (DENDRA_EXTERNAL_ADDRESS), announced by the node"; fi
+}
+
+reuse_payout(){
+  if [ "$WALLET_NEW" = 1 ] && [ -e "$ROOT_ENV" ]; then
+    WALLET="$(installed_setting "$ROOT_DIR/dendra-miner.conf" wallet)" || refuse "cannot read the installed payout wallet"
+    payout_check "$WALLET" >/dev/null || refuse "cannot verify the installed payout wallet; pass its address explicitly"
+    WALLET_FROM="the existing installation"; WALLET_NEW=0
+    if [ "$OWNER_SIGNS" = 1 ]; then
+      OWNER="$(installed_setting "$ROOT_DIR/dendra-miner.conf" owner)" || refuse "cannot read the installed owner"
+      [ -n "$OWNER" ] || OWNER="$WALLET"
+      [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] && payout_check "$OWNER" >/dev/null || refuse "cannot verify the installed owner"
+    fi
+  fi
+}
+reuse_payout
+declare -A planned_ids=()
+plan_identity(){
+  local STAKE="$STAKE" NO_AUTO_STAKE="$NO_AUTO_STAKE" JUDGE="$JUDGE" NODE_MODE="$NODE_MODE" NODE_WHY="$NODE_WHY" UPNP="$UPNP" UPNP_WHY="$UPNP_WHY"
+  identity_settings "$1"
+  [ -z "${planned_ids[$MINER_ID]:-}" ] || refuse "two card slots name the same miner $MINER_ID"
+  planned_ids[$MINER_ID]=1
+  show_plan
+}
+for slot in "${!SLOT_UUIDS[@]}"; do
+  plan_identity "$slot"
+done
+DISK_REMOTE=0; WSL_DISK_PATH=""; SNAPSHOTTER_ROOT=""; CONTAINERD_ROOT=""
+MIN_DISK_GB=""
+if [ "$YES" = 1 ]; then
+  command -v docker >/dev/null 2>&1 || refuse "docker is not installed: nothing was written"
+  # Direct installations and updaters from earlier releases also enter here.
+  if [ "$IMAGE_FROM" = release ] && { [ "$AUTO_UPDATE" = 1 ] || [ "$UPDATE_REPLAY" = 1 ]; }; then
+    command -v timeout >/dev/null || refuse "install timeout to check the miner after an update."
+    python3 -IB -c 'from time import time_ns; import calendar, datetime, json, re' 2>/dev/null ||
+      refuse "install python3 (3.7 or later) on the updater PATH to check the miner after an update."
+  fi
+fi
+[ "$NETWORK" != mainnet ] || check_mainnet_disk
+if [ "$NODE_MODE" = on ] && ! [ -r "$NODE_COMPOSE" ]; then
+  refuse "the node's compose file $NODE_COMPOSE is not in this clone: pass --no-node, or use a clone of a release that ships it"
+fi
+show_node_plan
+show_update_plan
 if [ "$YES" != 1 ]; then
   say "Nothing was written and nothing was started. Run it again with --yes to apply this plan."
   exit 0
 fi
-
+# The signed image and the owner's wallet are common to every card.
+CHAINDIR="$ROOT_DIR"
+CONF="$ROOT_DIR/dendra-miner.conf"
+ENVF="$ROOT_ENV"
+SEC="$ROOT_DIR/secrets"
+PF="$SEC/keyring-passphrase"
 # --- apply -------------------------------------------------------------------------------------------------------------
-command -v docker >/dev/null 2>&1 || refuse "docker is not installed: nothing was written"
-priv(){ if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
-if [ "$(id -u)" != 0 ]; then
+[ "$DISK_REMOTE" = 0 ] || verify_public_rpc
+# The v1.0.0 updater omits phase from its marker. On failure it runs the original
+# installer, which needs sudo even for an existing key. Exercise its privilege path
+# before writing the candidate settings or replacing a container.
+legacy_replay=0
+if [ "$UPDATE_REPLAY" = 1 ] && [ -f "$CHAINDIR/.kit-update.pending" ] &&
+   ! grep -q '^phase=' "$CHAINDIR/.kit-update.pending"; then
+  legacy_replay=1
+fi
+priv(){
+  if [ "$(id -u)" = 0 ]; then "$@"
+  elif [ "$legacy_replay" = 1 ] && [ ! -t 0 ]; then sudo -kn "$@"
+  elif [ -n "${DENDRA_KIT_UPDATE_CRON:-}" ]; then sudo -n "$@"
+  else sudo "$@"; fi
+}
+if [ "$legacy_replay" = 1 ] && ! priv test -s "$PF"; then
+  refuse "the previous installer needs sudo to restore this miner. Run bash $(printf '%q' "$KITDIR/kit_update.sh") --network $NETWORK --dir $(printf '%q' "$DIR") in a terminal as the installing user with sudo access."
+fi
+if [ ! -d "$SEC" ] && [ "$(id -u)" != 0 ]; then
   command -v sudo >/dev/null 2>&1 || refuse "chown of the passphrase to 65532:65532 needs root and sudo is not installed: run as root; nothing was written"
 fi
 
+# An earlier updater may already have checked out this installer. Keep descriptor
+# 8 in the installer so a withdrawal remains in force through Compose and its pulls.
+hold_installed_judge(){
+  [ -f "$CHAINDIR/.kit-update.pending" ] || return 0
+  local profiles
+  profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$ENVF")" || refuse "cannot read the installed profiles"
+  case ",$profiles," in *,judge,*) ;; *) return 0 ;; esac
+  if ! [[ /proc/self/fd/8 -ef "$CONF.jury-lock" ]]; then
+    unset JURY_UPDATE_TICKET
+    [[ ! -L "$CONF.jury-lock" && ( ! -e "$CONF.jury-lock" || -f "$CONF.jury-lock" ) ]] || refuse "invalid judge update lock file"
+    exec 8<>"$CONF.jury-lock" || refuse "cannot open the judge update lock"
+  fi
+  if ! bash "$KITDIR/kit_update.sh" --installed-jury "$NETWORK" "$CHAIN" "$CHAINDIR"; then
+    say "Update deferred until the installed judge clears its juries."
+    exit 75
+  fi
+}
 # put_file <path> <mode>: the content is read from the standard input; written aside and moved into place.
 put_file(){
   local t
   t="$(umask 077; mktemp "$1.XXXXXX")" || return 1
-  if ! cat > "$t" || ! chmod "$2" "$t" || ! mv -f "$t" "$1"; then rm -f "$t"; return 1; fi
+  if ! cat > "$t" || ! chmod "$2" "$t"; then rm -f "$t"; return 1; fi
+  # Preserve an unchanged configuration's bind mount across a replay.
+  if [ "${3:-}" = mounted ] && [ -f "$1" ] && [ ! -L "$1" ] &&
+     [ "$(stat -c '%a:%h' "$1")" = "${2#0}:1" ] && cmp -s "$t" "$1"; then
+    rm -f "$t"
+  else
+    mv -f "$t" "$1" || { rm -f "$t"; return 1; }
+  fi
 }
 
-# The passphrase and its directory are plain: a symbolic link would have root change the mode and the owner of
-# whatever it points at.
-for p in "$SEC" "$PF"; do
-  if priv test -L "$p"; then refuse "$p is a symbolic link: it is left as it is; nothing was written"; fi
-done
-if priv test -e "$SEC" && ! priv test -d "$SEC"; then refuse "$SEC exists and is not a directory: it is left as it is; nothing was written"; fi
-
-# A keys volume of this network with no passphrase in this directory: a new passphrase would not open those keys
-# (another --dir, or a run under sudo, whose HOME is root's). Refused before anything is written.
-if ! priv test -e "$PF"; then
-  VOLS="$(docker volume ls -q)" || refuse "cannot list the Docker volumes, so a keyring of this network cannot be ruled out: nothing was written"
-  for v in $VOLS; do
-    if [ "$v" = "dendra-$NETWORK-miner-keys" ]; then
-      refuse "the volume $v exists but $PF does not: a new passphrase would not open those keys. Run this with the --dir that holds its passphrase, or back the volume up and remove it; nothing was written"
-    fi
-  done
+# The watch and installer share the update lock. Keep its authenticated node pin across every replay.
+NODE_PIN=""; NODE_EPOCH=""
+if [ -e "$ROOT_DIR/node-upgrade.json" ] || [ -e "$ROOT_DIR/node-pin.json" ] || { [ -f "$ROOT_ENV" ] && grep -q '^DENDRA_NODE_GO_IMAGE=' "$ROOT_ENV"; }; then
+  result="$(bash "$KITDIR/control.sh" --dir "$DIR" replay-pin)" || refuse "the governed node state could not be confirmed"
+  if [ "$result" != staged ]; then
+    read -r NODE_EPOCH NODE_PIN extra <<< "$result"
+    [[ $NODE_EPOCH =~ ^[1-9][0-9]{0,8}$ && -z $extra ]] || refuse "unreadable governed node epoch"
+    image_form "$NODE_PIN" "the governed node record"
+  fi
 fi
 
 # --- the release, verified before anything is written (G33) -------------------------------------------------------------
 # verify_release -> TAG, CHAIN_EPOCH and IMAGE, or a refusal (2) or a failure (1) with nothing written. The steps are the
 # ones the header of this file lists, in that order.
 verify_release(){
-  local t n tags why clone_epoch goimg pin rc
+  local t n tags why clone_epoch goimg pin rc signed_tag
   # An exported GIT_DIR, GIT_WORK_TREE or GIT_CONFIG_* would have git read or verify another clone than this one.
   for t in $(compgen -e); do case "$t" in GIT_*) unset "$t" ;; esac; done
-  for t in git curl ssh-keygen; do
+  for t in git curl ssh-keygen tar; do
     command -v "$t" >/dev/null 2>&1 || refuse "$t is not installed: the release cannot be verified, and not measured is not a pass; nothing was written"
   done
   [ -n "$D_config_url" ] || refuse "config_url is empty in $DECL: the consensus epoch of the chain cannot be read, and an image is never pinned below it; nothing was written"
@@ -684,6 +1598,7 @@ verify_release(){
   if [ "$clone_epoch" -lt "$CHAIN_EPOCH" ]; then
     refuse "this clone is the tree of consensus epoch $clone_epoch, older than the epoch $CHAIN_EPOCH the chain answers: place it on the newest release tag of epoch $CHAIN_EPOCH, then run this again; nothing was written"
   fi
+  if [ "$clone_epoch" = "$NODE_EPOCH" ] && [ "$clone_epoch" -eq "$((CHAIN_EPOCH + 1))" ]; then CHAIN_EPOCH="$clone_epoch"; fi
   if [ "$clone_epoch" -gt "$CHAIN_EPOCH" ]; then
     refuse "this clone is the tree of consensus epoch $clone_epoch, ahead of the epoch $CHAIN_EPOCH that $D_config_url declares: if the network has passed its upgrade to epoch $clone_epoch, its network-info file is not republished yet, so wait for it and run this again (never install an older release for it); otherwise this tree applies after the upgrade. Nothing was written"
   fi
@@ -694,21 +1609,24 @@ verify_release(){
   n="$(printf '%s' "$tags" | grep -c .)"
   [ "$n" = 1 ] || refuse "this clone sits on $n release tags vX.Y.Z where exactly one is required: check out a release tag (git checkout --detach refs/tags/vX.Y.Z); nothing was written"
   TAG="$tags"
+  signed_tag="$(git -C "$REPO" rev-parse --verify "refs/tags/$TAG")" || refuse "cannot resolve the release tag"
   [ -f "$REPO/docker/RELEASE_SIGNERS" ] && [ -r "$REPO/docker/RELEASE_SIGNERS" ] || refuse "docker/RELEASE_SIGNERS is not readable in this clone: the release tag $TAG cannot be verified; nothing was written"
+  export GIT_NO_REPLACE_OBJECTS=1
   # The ref's name is the one the signed object names (a ref v1.2.9 on the object of v1.2.3 would dodge a revocation
   # of v1.2.3), and its signature is an SSH one (deploy/join.sh::verify_tag_signature): no gpg or x509 program runs.
-  t="$(git -C "$REPO" cat-file tag "refs/tags/$TAG" 2>/dev/null | sed -n '/^$/q;s/^tag //p' | head -1)"
+  t="$(git -C "$REPO" cat-file tag "$signed_tag" 2>/dev/null | sed -n '/^$/q;s/^tag //p' | head -1)"
   [ "$t" = "$TAG" ] || refuse "the ref refs/tags/$TAG points at a tag object that names '${t:-nothing}': it is not the signed release $TAG; nothing was written"
   # The dashes of a block line are composed here, so that no key-block marker is written in this file (as join.sh).
   local d='-----'
-  t="$(git -C "$REPO" cat-file tag "refs/tags/$TAG" 2>/dev/null | grep "^${d}BEGIN " | tail -1)"
+  t="$(git -C "$REPO" cat-file tag "$signed_tag" 2>/dev/null | grep "^${d}BEGIN " | tail -1)"
   [ "$t" = "${d}BEGIN SSH SIGNATURE${d}" ] || refuse "the release tag $TAG carries ${t:-no signature block}: the project signs its releases with an SSH key of docker/RELEASE_SIGNERS, and nothing else is verified; nothing was written"
-  why="$(git -C "$REPO" -c gpg.program=/bin/false -c gpg.x509.program=/bin/false -c gpg.ssh.allowedSignersFile="$REPO/docker/RELEASE_SIGNERS" verify-tag "refs/tags/$TAG" 2>&1)" \
+  cat "$REPO/docker/RELEASE_SIGNERS" > "$UPD/signers" || fail "cannot read release signers"
+  why="$(git -C "$REPO" -c gpg.program=/bin/false -c gpg.x509.program=/bin/false -c gpg.ssh.allowedSignersFile="$UPD/signers" verify-tag "$signed_tag" 2>&1)" \
     || refuse "the release tag $TAG does not verify with docker/RELEASE_SIGNERS of this clone ($(printf '%s' "$why" | head -1)); nothing was written"
   # The signers file vouches for itself on a first install (the HTTPS clone is trusted for it, as for the genesis pin):
   # its fingerprints are printed to be compared with the project's published keys, and its SHA-256 is recorded in the
   # .env of this chain id, so that a later run over another signers file is refused unless --accept-new-signers.
-  SIGNERS_SHA="$(sha256sum "$REPO/docker/RELEASE_SIGNERS" | cut -d' ' -f1)"
+  SIGNERS_SHA="$(sha256sum "$UPD/signers" | cut -d' ' -f1)"
   [[ $SIGNERS_SHA =~ ^[0-9a-f]{64}$ ]] || fail "the SHA-256 of docker/RELEASE_SIGNERS cannot be read"
   t=""
   [ ! -f "$ENVF" ] || t="$(sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' "$ENVF" | head -1 | tr -d '\r[:space:]')"
@@ -722,27 +1640,28 @@ verify_release(){
     t="$(printf '%s\n' "$t" | grep -oE '(ssh|sk|ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+' | head -1)"
     [ -n "$t" ] || continue
     printf '%s\n' "$t" > "$UPD/key.pub" && ssh-keygen -lf "$UPD/key.pub" 2>/dev/null | sed 's/^/       /'
-  done < "$REPO/docker/RELEASE_SIGNERS"
+  done < "$UPD/signers"
 
   # 4. The signed revocations, fetched from origin into this clone; dendra-updater reads them (step 6). Never forced:
   #    a revocation already here is never replaced by another object under its name (that is a refusal to read).
   git -C "$REPO" fetch --no-tags origin 'refs/tags/revoke-*:refs/tags/revoke-*' >/dev/null 2>"$UPD/fetch.err" \
     || fail "the signed revocations could not be fetched from origin into this clone ($(grep -vE '^[[:space:]]*$' "$UPD/fetch.err" | tail -2 | tr '\n' ' ')): a revoked release cannot be ruled out; a revoke-<n> that origin now names differently is left as it is and needs a look; nothing was written"
 
-  # 5. dendra-updater, built from this clone in the Go image docker/Dockerfile.miner-go pins: the verifier is the
-  #    installed kit's own code, never a binary of the release being verified.
-  goimg="$(sed -n 's/^FROM \(golang:[^ ]*@sha256:[0-9a-f]\{64\}\) AS build$/\1/p' "$REPO/docker/Dockerfile.miner-go" 2>/dev/null | head -1)"
+  # The signed tag fixes both the verifier source and its build image.
+  mkdir -p "$UPD/source" || fail "cannot prepare the signed source"
+  (set -o pipefail; git -C "$REPO" archive "$signed_tag^{commit}" chain docker/Dockerfile.miner-go | tar -xf - -C "$UPD/source") || fail "cannot extract the signed verifier source"
+  goimg="$(sed -n 's/^FROM \(golang:[^ ]*@sha256:[0-9a-f]\{64\}\) AS build$/\1/p' "$UPD/source/docker/Dockerfile.miner-go" 2>/dev/null | head -1)"
   [ -n "$goimg" ] || refuse "docker/Dockerfile.miner-go names no Go image pinned by digest for its build stage (golang:<version>@sha256:<64 hex>): dendra-updater cannot be built; nothing was written"
   say "[..] building dendra-updater from this clone in $goimg (the first run downloads that image and the Go modules)"
   docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOMODCACHE=/tmp/go-mod \
       -e GOTOOLCHAIN=local -e CGO_ENABLED=0 -e GOFLAGS=-mod=readonly \
-      -v "$REPO/chain:/src:ro" -v "$UPD:/out" -w /src "$goimg" \
+      -v "$UPD/source/chain:/src:ro" -v "$UPD:/out" -w /src "$goimg" \
       go build -trimpath -buildvcs=false -o /out/dendra-updater ./cmd/dendra-updater > "$UPD/build.log" 2>&1 \
     || fail "dendra-updater could not be built from this clone (last lines: $(tail -3 "$UPD/build.log" | tr '\n' ' ')); nothing was written"
   [ -x "$UPD/dendra-updater" ] || fail "the build left no dendra-updater; nothing was written"
 
   # 6. The image the release signs (chain/cmd/dendra-updater/imagepin.go): 0 pinned, 2 refused, 3 not measured.
-  pin="$("$UPD/dendra-updater" image-pin --tag "$TAG" --file miner-go-image.txt --kit "$REPO" --min-epoch "$CHAIN_EPOCH" 2>"$UPD/pin.err")"; rc=$?
+  pin="$("$UPD/dendra-updater" image-pin --tag "$TAG" --file miner-go-image.txt --kit "$REPO" --min-epoch "$CHAIN_EPOCH" --signers "$UPD/signers" 2>"$UPD/pin.err")"; rc=$?
   why="$(head -1 "$UPD/pin.err" | tr -d '\r')"
   case "$rc" in
     0) ;;
@@ -756,35 +1675,126 @@ verify_release(){
 TAG=""; CHAIN_EPOCH=""; UPD=""; SIGNERS_SHA=""
 [ "$IMAGE_FROM" != release ] || verify_release
 
-# --- the card, tested before anything is written -----------------------------------------------------------------------
 # A card the host lists is given to the engine only when Docker can hand it to a container, tested the way compose asks
 # for it (the reservation of docker-compose.gpu.yml is driver nvidia, count all, capability gpu: docker run --gpus all),
 # in the engine's own pinned image (x-ollama-image of docker-compose.yml): --entrypoint is required, for the image's
 # entrypoint is ollama. A card that is seen and not handed over is a refusal, not a warning: a miner without its card
 # serves no model (selftest/guard.go), and an update that started it without one would put a working engine back on the
 # CPU. --no-gpu is the stated way to go without.
-case "$GPU_STATE" in
-  seen)
-    [ -r "$GPU_COMPOSE" ] || refuse "this host has an NVIDIA card, and $GPU_COMPOSE, which gives it to the engine, is not in this clone: use a clone of a release that ships it (or pass --no-gpu, for a machine that only judges); nothing was written"
-    OLLAMA_IMAGE="$(sed -n 's/^x-ollama-image: &ollama-image "\(.*\)"$/\1/p' "$KITDIR/docker-compose.yml" | head -1)"
-    [[ $OLLAMA_IMAGE =~ ^[a-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]] \
-      || refuse "the engine's image that docker-compose.yml pins (its x-ollama-image line) cannot be read, so whether Docker hands the card to a container was not measured; nothing was written"
-    say "[..] testing that Docker hands the card to a container, in the engine's image (the first run pulls that image)"
-    # As the engine runs it (docker-compose.yml, service ollama: user 65532, no capability, no new privilege), for a host
-    # whose device nodes only root can open would pass a test run as root and fail the engine.
-    if gout="$(docker run --rm --gpus all -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi "$OLLAMA_IMAGE" -L 2>&1)"; then
-      GPU_ON=1; GPU_STATE=on
-      say "[ok] Docker hands the card to a container: it goes to the engine ($GPU_N seen, $GPU_NAME)"
-    else
-      refuse "this host has an NVIDIA card ($GPU_N seen: $GPU_NAME) and Docker cannot hand it to a container (docker said: $(printf '%s' "$gout" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)). A miner without its card serves no model. Install the NVIDIA container toolkit and register it with Docker (sudo nvidia-ctk runtime configure --runtime=docker, then restart Docker), check it by hand with: docker run --rm --gpus all -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi $OLLAMA_IMAGE -L, and run this again. Or pass --no-gpu to install a machine that only judges. Nothing was written"
-    fi ;;
-  off) say "[i] --no-gpu: the engine gets no card ($GPU_N seen, $GPU_NAME)" ;;
-  *)   say "[!] no NVIDIA card seen (nvidia-smi absent, failing or listing no card): the engine runs on the CPU, where the miner's serve guard refuses a model, so this machine serves no model. The judge (--judge on) runs on the CPU and is not affected." ;;
-esac
+check_gpu(){
+  case "$GPU_STATE" in
+    seen)
+      [ -r "$GPU_COMPOSE" ] || refuse "this host has an NVIDIA card, and $GPU_COMPOSE, which gives it to the engine, is not in this clone: use a clone of a release that ships it (or pass --no-gpu, for a machine that only judges); nothing was written"
+      OLLAMA_IMAGE="$(sed -n 's/^x-ollama-image: &ollama-image "\(.*\)"$/\1/p' "$KITDIR/docker-compose.yml" | head -1)"
+      [[ $OLLAMA_IMAGE =~ ^[a-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]] \
+        || refuse "the engine's image that docker-compose.yml pins (its x-ollama-image line) cannot be read, so whether Docker hands the card to a container was not measured; nothing was written"
+      say "[..] testing that Docker hands the card to a container, in the engine's image (the first run pulls that image)"
+      # As the engine runs it (docker-compose.yml, service ollama: user 65532, no capability, no new privilege), for a host
+      # whose device nodes only root can open would pass a test run as root and fail the engine.
+      local device=all listed
+      [ -z "$CARD_UUID" ] || device="device=$CARD_UUID"
+      if gout="$(docker run --rm --gpus "$device" -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi "$OLLAMA_IMAGE" -L 2>&1)"; then
+        if [ -n "$CARD_UUID" ]; then
+          listed="$(sed -nE 's/^GPU [0-9]+: .+ [(]UUID: (GPU-[a-f0-9-]+)[)]$/\1/p' <<< "$gout")"
+          [ "$listed" = "$CARD_UUID" ] && [ "$(grep -c '^GPU ' <<< "$gout")" = 1 ] || refuse "Docker did not expose exactly $CARD_UUID"
+        fi
+        say "[ok] Docker hands the card to a container: it goes to the engine ($GPU_N seen, $GPU_NAME)"
+      else
+        refuse "this host has an NVIDIA card ($GPU_N seen: $GPU_NAME) and Docker cannot hand it to a container (docker said: $(printf '%s' "$gout" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)). A miner without its card serves no model. Install the NVIDIA container toolkit and register it with Docker (sudo nvidia-ctk runtime configure --runtime=docker, then restart Docker), check it by hand with: docker run --rm --gpus $device -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi $OLLAMA_IMAGE -L, and run this again. Or pass --no-gpu to install a machine that only judges. Nothing was written"
+      fi ;;
+    off) say "[i] --no-gpu: the engine gets no card ($GPU_N seen, $GPU_NAME)" ;;
+    *)   say "[!] no NVIDIA card seen (nvidia-smi absent, failing or listing no card): the engine runs on the CPU, where the miner's serve guard refuses a model, so this machine serves no model. The judge (--judge on) runs on the CPU and is not affected." ;;
+  esac
+}
+for CARD_UUID in "${SLOT_UUIDS[@]}"; do
+  [ -z "$CARD_UUID" ] || GPU_COMPOSE="$KITDIR/docker-compose.card.yml"
+  # shellcheck disable=SC2030  # the subshell is deliberate: each card is checked with its own GPU_N and GPU_NAME, kept out of the installer
+  ( [ -z "$CARD_UUID" ] || { GPU_N=1; GPU_NAME="$CARD_UUID"; }; check_gpu ) || exit $?
+done
+if [ "$GPU_STATE" = seen ]; then GPU_STATE=on; GPU_ON=1; fi
 # Without a card, and with the judge off, nothing on this machine would serve: refused, as a card Docker cannot hand over.
 if [ "$GPU_ON" != 1 ] && [ "$JUDGE" = off ]; then
   refuse "the engine gets no NVIDIA card ($([ "$GPU_STATE" = off ] && echo "--no-gpu" || echo "none seen: nvidia-smi absent, failing or listing no card")) and --judge is off: the engine would run on the CPU, where the miner refuses its model (selftest/guard.go), and the judge would not run, so this machine would serve nothing. Nothing was written. Fix the card (the driver, the NVIDIA container toolkit), or pass --judge on to judge on the CPU"
 fi
+
+# Serialize a group installation before reading any existing keyring or creating its wallet.
+if [ -n "$SLOT_CARDS" ]; then
+  ( umask 022; mkdir -p "$ROOT_DIR" ) || fail "cannot create $ROOT_DIR"
+  lock_kit_update
+  reuse_payout
+fi
+
+check_slot_signers(){
+  [ "${#SLOT_UUIDS[@]}" -gt 1 ] || return 0
+  local volumes slot suffix dir volume report address id rc
+  local -A addresses=() identities=()
+  volumes="$(docker volume ls -q)" || refuse "cannot list the installed key volumes"
+  for slot in "${!SLOT_UUIDS[@]}"; do
+    suffix=""; dir="$ROOT_DIR"
+    if [ "$slot" != 0 ]; then suffix="-g$slot"; dir="$dir/gpu/$slot"; fi
+    volume="dendra-$NETWORK$suffix-miner-keys"
+    grep -Fxq "$volume" <<< "$volumes" || continue
+    rc=0
+    report="$(docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -e GOMAXPROCS=4 \
+      --mount "type=volume,src=$volume,dst=/data/keys,readonly" \
+      --mount "type=bind,src=$dir/secrets,dst=/run/dendra-secrets,readonly" "$IMAGE" keys address /data/keys)" || rc=$?
+    id="$(sed -n 's/^identity=//p' <<< "$report")"
+    address="$(sed -n 's/^address=//p' <<< "$report")"
+    if [ "$rc" = 3 ] && [ -z "$id$address" ] && grep -Fxq at_rest=none <<< "$report"; then continue; fi
+    [ "$rc" = 0 ] && [[ $id =~ ^dm1[a-z0-9]+$ && $address =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "cannot verify the signing key of slot $slot"
+    [ -z "${identities[$id]:-}${addresses[$address]:-}" ] || refuse "two card slots have the same signing identity. Restore the matching backup for each card"
+    identities[$id]=1; addresses[$address]=1
+  done
+}
+check_slot_signers
+
+# Verify every keyring before creating a wallet or starting the first project.
+declare -a slot_secrets_ready
+check_slot_secrets(){
+  # An unattended replay can reuse correctly protected files without a sudo password.
+  # The installing user cannot traverse the 0700 secrets directory, so check it read-only as its owner.
+  local dir="$ROOT_DIR" suffix=""
+  if [ "$1" != 0 ]; then dir="$ROOT_DIR/gpu/$1"; suffix="-g$1"; fi
+  local SEC="$dir/secrets" PF="$dir/secrets/keyring-passphrase" UPNPDIR="$dir/upnp"
+  local SEC_READY=0 checker p VOLS v
+  if [ "$legacy_replay" = 0 ] && [ -d "$SEC" ] && [ ! -L "$SEC" ] && [ "$(stat -c '%u:%g:%a' "$SEC")" = 65532:65532:700 ] &&
+     [ -d "$UPNPDIR" ] && [ ! -L "$UPNPDIR" ] && [ "$(stat -c '%u:%g:%a' "$UPNPDIR")" = 65532:65532:755 ]; then
+    checker="$(sed -n 's/^x-ollama-image: &ollama-image "\(.*\)"$/\1/p' "$KITDIR/docker-compose.yml" | head -1)"
+    if [[ $checker =~ ^[a-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]] &&
+       docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+         -u 65532:65532 --mount "type=bind,src=$SEC,dst=/secrets,readonly" --entrypoint /bin/sh "$checker" \
+         -ec 'p=/secrets/keyring-passphrase; test ! -L "$p" && test -f "$p" && test -s "$p" && test "$(stat -c "%u:%g:%a" "$p")" = 65532:65532:400'; then
+      SEC_READY=1
+    fi
+  fi
+  if [ "$SEC_READY" = 0 ]; then
+    if [ "$(id -u)" != 0 ]; then
+      command -v sudo >/dev/null 2>&1 || refuse "chown of the passphrase to 65532:65532 needs root and sudo is not installed: run as root; nothing was written"
+      if [ -n "${DENDRA_KIT_UPDATE_CRON:-}" ] && ! sudo -n true; then
+        refuse "the existing keyring files could not be reused without sudo; run the installer in a terminal"
+      fi
+    fi
+    # The passphrase and its directory are plain: a symbolic link would have root change the mode and the owner of
+    # whatever it points at.
+    for p in "$SEC" "$PF"; do
+      if priv test -L "$p"; then refuse "$p is a symbolic link: it is left as it is; nothing was written"; fi
+    done
+    if priv test -e "$SEC" && ! priv test -d "$SEC"; then refuse "$SEC exists and is not a directory: it is left as it is; nothing was written"; fi
+
+    # A keys volume of this network with no passphrase in this directory: a new passphrase would not open those keys
+    # (another --dir, or a run under sudo, whose HOME is root's). Refused before anything is written.
+    if ! priv test -e "$PF"; then
+      VOLS="$(docker volume ls -q)" || refuse "cannot list the Docker volumes, so a keyring of this network cannot be ruled out: nothing was written"
+      for v in $VOLS; do
+        if [ "$v" = "dendra-$NETWORK$suffix-miner-keys" ]; then
+          refuse "the volume $v exists but $PF does not: a new passphrase would not open those keys. Run this with the --dir that holds its passphrase, or back the volume up and remove it; nothing was written"
+        fi
+      done
+    fi
+  fi
+  slot_secrets_ready[$1]="$SEC_READY"
+}
+for slot in "${!SLOT_UUIDS[@]}"; do check_slot_secrets "$slot"; done
 
 # --- a new wallet, before anything is written (decision 3) ---------------------------------------------------------------
 # wallet_create <dir>: the image makes the wallet on this terminal and writes its address, public, to <dir>/address.
@@ -793,7 +1803,7 @@ fi
 # --network none and --read-only leave it nothing to send or write but the address file. TestInstallerWalletNewIsTheTerminalOnly
 # runs this line as it ships.
 wallet_create(){
-  docker run --rm -it --log-driver none --network none --ulimit memlock=-1:-1 --read-only --cap-drop ALL --security-opt no-new-privileges -u "$(id -u):$(id -g)" -e DENDRA_RENTED_HOST -v "$1:/out" "$IMAGE" wallet create --address-out /out/address
+  docker run --rm -it --log-driver none --network none --ulimit memlock=-1:-1 --read-only --cap-drop ALL --security-opt no-new-privileges -u "$(id -u):$(id -g)" -e DENDRA_RENTED_HOST -e GOMAXPROCS=4 -v "$1:/out" "$IMAGE" wallet create --address-out /out/address
 }
 if [ "$WALLET_NEW" = 1 ]; then
   NEWW="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/dendra-wallet.XXXXXX")" || fail "cannot create a temporary directory; nothing was written"
@@ -807,103 +1817,42 @@ if [ "$WALLET_NEW" = 1 ]; then
   say "[ok] new wallet $WALLET: it is paid this miner's income. Nothing of it was written but its address."
 fi
 
-( umask 022; mkdir -p "$CHAINDIR" ) || fail "cannot create $CHAINDIR"
 
-# The passphrase first: nothing is started without it.
-if priv test -e "$PF"; then
-  if ! priv test -f "$PF" || ! priv test -s "$PF"; then
-    refuse "$PF exists and is not a non-empty file: it is left as it is"
-  fi
-  PASS_STATE=kept
-else
-  tmp="$(umask 077; mktemp "$CHAINDIR/.keyring-passphrase.XXXXXX")" || fail "cannot write in $CHAINDIR"
-  ( umask 077; head -c 32 /dev/urandom | od -An -vtx1 | tr -dc '0-9a-f' > "$tmp" ) || { rm -f "$tmp"; fail "cannot generate the passphrase"; }
-  if [ "$(wc -c < "$tmp" | tr -dc '0-9')" != 64 ]; then rm -f "$tmp"; fail "the generated passphrase is not 64 hex digits"; fi
-  chmod 0400 "$tmp" || { rm -f "$tmp"; fail "cannot set the mode of the passphrase"; }
-  if ! priv mkdir -p "$SEC"; then rm -f "$tmp"; fail "cannot create $SEC"; fi
-  if ! priv ln "$tmp" "$PF"; then
-    rm -f "$tmp"
-    priv test -s "$PF" || fail "cannot place the passphrase in $SEC"
-    PASS_STATE=kept
-  else
-    rm -f "$tmp"
-    PASS_STATE=created
-  fi
-fi
-# Every run puts the modes and the owner back, so that a partial earlier run is repaired.
-priv chmod 0700 "$SEC" || fail "cannot set the mode of $SEC"
-priv chmod 0400 "$PF" || fail "cannot set the mode of $PF"
-priv chown -h 65532:65532 "$SEC" "$PF" || fail "cannot give $SEC and $PF to 65532:65532 (the image's user)"
-say "[ok] keyring passphrase $PASS_STATE: $PF (0400, 65532:65532)"
+# The previous updater writes no option snapshot. Save it before the new settings replace .env.
+save_legacy_update_args(){
+  local pending="$CHAINDIR/.kit-update.pending" contents commit args
+  [ "$UPDATE_REPLAY" = 1 ] && [ -n "$TAG" ] && [ -e "$pending" ] || return 0
+  [ -f "$pending" ] && contents="$(cat -- "$pending")" || return 1
+  grep -q '^original_args=' <<< "$contents" && return 0
+  commit="$(git -C "$REPO" rev-parse --verify "refs/tags/$TAG^{commit}")" || return 1
+  grep -Fxq -- "candidate=$TAG" <<< "$contents" &&
+    grep -Fxq -- "candidate_commit=$commit" <<< "$contents" || return 1
+  args="$(sed -n 's/^DENDRA_INSTALL_ARGS=//p' "$ENVF" | head -1)"
+  [ -n "$args" ] || return 1
+  printf '%s\noriginal_args=%s\n' "$contents" "$args" | put_file "$pending" 0600
+}
 
-# The forward the node's upnp service poses on the router is kept in this directory (upnp_cli.go::upnpCLI, --trace),
-# so that deploy/mainnet-miner/upnp.sh remove takes that forward off, and no other, at the uninstallation. The image's
-# user writes it; the kit's user sees whether it is there.
-UPNPDIR="$CHAINDIR/upnp"
-priv mkdir -p "$UPNPDIR" || fail "cannot create $UPNPDIR"
-priv chmod 0755 "$UPNPDIR" || fail "cannot set the mode of $UPNPDIR"
-priv chown -h 65532:65532 "$UPNPDIR" || fail "cannot give $UPNPDIR to 65532:65532 (the image's user)"
+save_legacy_update_args || fail "cannot save the previous installation options before replacing $ENVF"
+hold_installed_judge
 
-{
-  printf '# Written by deploy/mainnet-miner/install.sh for network %s (chain id %s); rewritten on every run.\n' "$NETWORK" "$CHAIN"
-  printf 'network=%s\n' "$NETWORK"
-  printf 'models=%s\n' "$MODEL"
-  printf 'judge=%s\n' "$JUDGE"
-  [ -z "$NODE" ] || printf 'node=%s\n' "$NODE"
-  [ -z "$OWNER" ] || printf 'owner=%s\n' "$OWNER"
-  [ -z "$WALLET" ] || printf 'wallet=%s\n' "$WALLET"
-  [ -z "$STAKE" ] || printf 'stake_max=%s\n' "$STAKE"
-  [ "$NO_AUTO_STAKE" != 1 ] || printf 'auto_stake=off\n'
-  # The node of this machine, in the miner's network namespace (network_mode: service:node), on its loopback.
-  [ "$NODE_MODE" != on ] || printf 'local_node=tcp://127.0.0.1:26657\n'
-} | put_file "$CONF" 0644 || fail "cannot write $CONF"
-
-# The options of this run, for kit_update.sh to run it again as it was asked: each a plain token, one space between,
-# never --yes nor --accept-new-signers (a later run asks again), a new wallet recorded as its address, and --no-node
-# only when it was asked (a node left off for the memory or the declaration is decided again on each run).
-IARGS=(--network "$NETWORK" --model "$MODEL" --judge "$JUDGE")
-if [ "$OWNER_SIGNS" = 1 ]; then
-  IARGS+=(--owner-signs --owner "$OWNER")
-  [ -z "$WALLET" ] || [ "$WALLET" = "$OWNER" ] || IARGS+=(--wallet "$WALLET")
-else
-  IARGS+=(--wallet "$WALLET")
-fi
-[ -z "$NODE" ] || IARGS+=(--node "$NODE")
-[ -z "$STAKE" ] || IARGS+=(--stake-max "$STAKE")
-[ "$NO_AUTO_STAKE" != 1 ] || IARGS+=(--no-auto-stake)
-[ "$NO_NODE" != 1 ] || IARGS+=(--no-node)
-[ "$NO_UPNP" != 1 ] || IARGS+=(--no-upnp)
-[ "$NO_GPU" != 1 ] || IARGS+=(--no-gpu)
-[ "$IMAGE_FROM" = release ] || IARGS+=(--image "$IMAGE")
-IARGS+=(--dir "$DIR")
-for t in "${IARGS[@]}"; do
-  [[ $t =~ ^[A-Za-z0-9._:/@=+-]+$ ]] || fail "the option value '${t//[^A-Za-z0-9._:\/@=+-]/?}' is not a plain token: the options of this run cannot be recorded for an update"
-done
-
-{
-  printf '# Written by deploy/mainnet-miner/install.sh for network %s (chain id %s); rewritten on every run.\n' "$NETWORK" "$CHAIN"
-  if [ -n "$TAG" ]; then printf '# Image of release %s, verified at consensus epoch %s.\n' "$TAG" "$CHAIN_EPOCH"; fi
-  [ -z "$SIGNERS_SHA" ] || printf 'DENDRA_RELEASE_SIGNERS_SHA256=%s\n' "$SIGNERS_SHA"
-  printf 'DENDRA_NETWORK=%s\n' "$NETWORK"
-  printf 'DENDRA_MINER_ID=%s\n' "$MINER_ID"
-  printf 'DENDRA_MINER_GO_IMAGE=%s\n' "$IMAGE"
-  printf 'DENDRA_MODEL_ID=%s\n' "$MODEL"
-  printf 'DENDRA_MINER_CONF=%s\n' "$CONF"
-  printf 'DENDRA_SECRETS_DIR=%s\n' "$SEC"
-  [ "$JUDGE" != on ] || printf 'COMPOSE_PROFILES=judge\n'
-  [ -z "$RENTED" ] || printf 'DENDRA_RENTED_HOST=1\n'
-  printf 'DENDRA_NODE_MODE=%s\n' "$NODE_MODE"
-  printf 'DENDRA_UPNP=%s\n' "$UPNP"
-  printf 'DENDRA_UPNP_DIR=%s\n' "$UPNPDIR"
-  # What this run decided about the card (on: docker-compose.gpu.yml is in every compose call; off: --no-gpu; none: no card
-  # seen). A reading, never an input: every run decides it again.
-  printf 'DENDRA_GPU=%s\n' "$GPU_STATE"
-  [ -z "$WPF" ] || printf 'DENDRA_WINDOWS_PORT_FORWARD=%s\n' "$WPF"
-  [ -z "$EXT" ] || printf 'DENDRA_EXTERNAL_ADDRESS=%s\n' "$EXT"
-  printf 'DENDRA_INSTALL_ARGS=%s\n' "${IARGS[*]}"
-  printf '%s' "$JUDGE_KEPT"
-} | put_file "$ENVF" 0600 || fail "cannot write $ENVF"
-say "[ok] wrote $CONF and $ENVF"
+# The revision label makes Compose remount the file when its contents change.
+# The installing user owns the private directory. Only the file is mounted.
+# shellcheck disable=SC2031  # GPU_N and GPU_NAME are the values read before the loop: the per-card subshell above must not leak
+store_capacity_inventory(){
+  local dir="$CHAINDIR/inventory" count=null node gpu body
+  if [ "$GPU_N" -gt 0 ] || [ "$GPU_COUNT_KNOWN" = 1 ]; then count="$GPU_N"; fi
+  node="$(printf 'capacity/%s/%s' "$CHAIN" "$MINER_ID" | sha256sum)" || return 1
+  # The GPU name contains printable ASCII. Escape the two JSON string delimiters.
+  gpu="${GPU_NAME//\\/\\\\}"
+  gpu="${gpu//\"/\\\"}"
+  body="$(printf '{"node_id":"%s","gpu":"%s","gpu_count":%s,"vram_mb":%s,"ram_mb":%s,"model":"%s"}' \
+    "${node:0:16}" "$gpu" "$count" "${GPU_VRAM:-null}" "${RAM_MB:-null}" "$MODEL")"
+  CAPACITY_INPUT="$dir/capacity-inventory.json"
+  CAPACITY_REV="$(printf '%s' "$body" | sha256sum)" || return 1
+  CAPACITY_REV="${CAPACITY_REV%% *}"
+  (umask 077; mkdir -p "$dir") && chmod 0700 "$dir" &&
+    printf '%s\n' "$body" | put_file "$CAPACITY_INPUT" 0444
+}
 
 # Compose reads the shell's environment before the --env-file: an exported DENDRA_NETWORK, DENDRA_SECRETS_DIR,
 # DENDRA_MINER_GO_IMAGE, COMPOSE_PROJECT_NAME or COMPOSE_PROFILES would win over the .env written above. Every
@@ -911,47 +1860,333 @@ say "[ok] wrote $CONF and $ENVF"
 # the project is named here as well.
 compose(){
   local drop=() v files=(-f "$KITDIR/docker-compose.yml")
+  [ "$NETWORK" != mainnet ] || files+=(-f "$KITDIR/docker-compose.app.yml")
   for v in $(compgen -e); do
     case "$v" in DENDRA_*|COMPOSE_*) drop+=(-u "$v") ;; esac
   done
   # The node of this machine (service node of this project, volumes dendra-<network>-*: deploy/uninstall.sh).
   [ "$NODE_MODE" != on ] || files+=(-f "$NODE_COMPOSE")
-  # The card for the engine (docker-compose.gpu.yml), when this run saw it handed to a container (gpu_check above).
+  # The card for the engine (docker-compose.gpu.yml), when this run saw it handed to a container (check_gpu above).
   [ "$GPU_ON" != 1 ] || files+=(-f "$GPU_COMPOSE")
-  env "${drop[@]}" docker compose -p "dendra-miner-$NETWORK" --project-directory "$KITDIR" "${files[@]}" --env-file "$ENVF" "$@"
-}
-compose pull || fail "docker compose pull failed: the files are written; run this command again once the image is reachable"
-# --remove-orphans: a reinstall with the node off (--no-node, or the judge first) removes the node's container that an
-# earlier install started, since its compose file is no longer given; its volumes are kept.
-compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
-
-say "[ok] the miner of network $NETWORK is started: project dendra-miner-$NETWORK"
-if [ "$GPU_ON" = 1 ]; then
-  say "The card goes to the engine. Check it from the container: docker compose -p dendra-miner-$NETWORK exec ollama nvidia-smi -L"
-fi
-if [ "$OWNER_SIGNS" = 1 ]; then
-  say "The miner waits for its registration, which the wallet $OWNER signs. Once the wallet holds the stake and a"
-  say "  fee, sign it on this machine's terminal (the 24 words are typed, never shown; the key is held in memory only):"
-  say "    docker compose -p dendra-miner-$NETWORK exec miner dendra-miner wallet sign"
-  say "  or offline, with the procedure the miner's log prints (docker compose -p dendra-miner-$NETWORK logs miner)."
-  say "Back up, together: the Docker volume dendra-$NETWORK-miner-keys and the file $PF."
-  say "  They hold this machine's key only: the miner, its stake and its income belong to the wallet."
-else
-  say "The miner registers itself: the account service opens this machine's account, then the registration carries"
-  if [ "$NO_AUTO_STAKE" = 1 ]; then
-    say "  the stake the chain requires at that time (none in the first days), and its income goes to $WALLET."
-  else
-    say "  the stake the chain requires at that time (none in the first days). Its income stays on this machine's key,"
-    say "  which stakes it each day, until the stake reaches the role's minimum (or --stake-max, when lower); from then"
-    say "  on it goes to $WALLET. What the key holds beyond the stake still missing moves to the wallet when you run:"
-    say "    docker compose -p dendra-miner-$NETWORK exec miner dendra-miner sweep"
+  [ -z "$MEMORY_COMPOSE" ] || files+=(-f "$MEMORY_COMPOSE")
+  [ "$CPU_JUDGE" = 0 ] || files+=(-f "$KITDIR/docker-compose.cpu.yml")
+  if [ "$IMAGE_FROM" = release ]; then
+    files+=(-f "$UPD/verified-images.yml")
   fi
-  say "  Its progress, and the reason when it waits: docker compose -p dendra-miner-$NETWORK exec miner dendra-miner status --json"
-  say "Back up, together: the Docker volume dendra-$NETWORK-miner-keys and the file $PF."
-  say "  They hold this machine's key, which registered the miner and holds its stake."
+  env "${drop[@]}" docker compose -p "$PROJECT" --project-directory "$KITDIR" "${files[@]}" --env-file "$ENVF" "$@"
+}
+
+apply_identity(){
+  UPNPDIR="$CHAINDIR/upnp"
+  SEC_READY="${slot_secrets_ready[SLOT]}"
+  ( umask 022; mkdir -p "$CHAINDIR/windows" ) || fail "cannot create $CHAINDIR"
+  lock_kit_update
+  if [ "$SLOT" = 0 ] && [ -e "$ROOT_ENV" ]; then
+    current="$(sed -n 's/^DENDRA_SLOT_CARDS=//p' "$ROOT_ENV")" || refuse "cannot read the installed card list"
+    [ "$current" = "$saved_cards" ] || refuse "the card selection changed during installation. Run the installer again"
+  fi
+  exec 7< "$CHAINDIR" || fail "cannot open $CHAINDIR"
+  flock -x 7 || fail "cannot lock $CHAINDIR"
+
+  if [ "$SEC_READY" = 1 ]; then
+    say "[ok] keyring passphrase kept: $PF (0400, 65532:65532)"
+  else
+    # The passphrase first: nothing is started without it.
+    if priv test -e "$PF"; then
+      if ! priv test -f "$PF" || ! priv test -s "$PF"; then
+        refuse "$PF exists and is not a non-empty file: it is left as it is"
+      fi
+      PASS_STATE=kept
+    else
+      tmp="$(umask 077; mktemp "$CHAINDIR/.keyring-passphrase.XXXXXX")" || fail "cannot write in $CHAINDIR"
+      ( umask 077; head -c 32 /dev/urandom | od -An -vtx1 | tr -dc '0-9a-f' > "$tmp" ) || { rm -f "$tmp"; fail "cannot generate the passphrase"; }
+      if [ "$(wc -c < "$tmp" | tr -dc '0-9')" != 64 ]; then rm -f "$tmp"; fail "the generated passphrase is not 64 hex digits"; fi
+      chmod 0400 "$tmp" || { rm -f "$tmp"; fail "cannot set the mode of the passphrase"; }
+      if ! priv mkdir -p "$SEC"; then rm -f "$tmp"; fail "cannot create $SEC"; fi
+      if ! priv ln "$tmp" "$PF"; then
+        rm -f "$tmp"
+        priv test -s "$PF" || fail "cannot place the passphrase in $SEC"
+        PASS_STATE=kept
+      else
+        rm -f "$tmp"
+        PASS_STATE=created
+      fi
+    fi
+    # Every run puts the modes and the owner back, so that a partial earlier run is repaired.
+    priv chmod 0700 "$SEC" || fail "cannot set the mode of $SEC"
+    priv chmod 0400 "$PF" || fail "cannot set the mode of $PF"
+    priv chown -h 65532:65532 "$SEC" "$PF" || fail "cannot give $SEC and $PF to 65532:65532 (the image's user)"
+    say "[ok] keyring passphrase $PASS_STATE: $PF (0400, 65532:65532)"
+
+    # The forward the node's upnp service poses on the router is kept in this directory (upnp_cli.go::upnpCLI, --trace),
+    # so that deploy/mainnet-miner/upnp.sh remove takes that forward off, and no other, at the uninstallation. The image's
+    # user writes it; the kit's user sees whether it is there.
+    priv mkdir -p "$UPNPDIR" || fail "cannot create $UPNPDIR"
+    priv chmod 0755 "$UPNPDIR" || fail "cannot set the mode of $UPNPDIR"
+    priv chown -h 65532:65532 "$UPNPDIR" || fail "cannot give $UPNPDIR to 65532:65532 (the image's user)"
+  fi
+
+  # Record the outgoing alias and its source before replacing the settings. A later run can retry cleanup.
+  if [ "$NETWORK" = mainnet ] && [ -r "$ENVF" ]; then
+    old_model="$(sed -n 's/^DENDRA_MODEL_ID=//p' "$ENVF" | head -1)"
+    old_tag="$(sed -n 's/^DENDRA_MODEL_TAG=//p' "$ENVF" | head -1)"
+    if [ -n "$old_model" ] && [ -z "$old_tag" ]; then
+      # v1.0.0 recorded the alias only. The previous signed tree supplies the original pin on update.
+      old_tag="$(git -C "$REPO" show kit-before-update:deploy/mainnet-miner/docker-compose.yml 2>/dev/null | model_tag "$old_model")"
+      [ -n "$old_tag" ] || old_tag="$(model_tag "$old_model" < "$KITDIR/docker-compose.yml")"
+      [ -n "$old_tag" ] || old_tag="$old_model"
+    fi
+    if [[ $old_model =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ && $old_tag =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] &&
+       { [ "$old_model" != "$MODEL" ] || [ "$old_tag" != "$MODEL_TAG" ]; }; then
+      retirement="$CHAINDIR/.model-retirement"
+      queue=""
+      if [ -e "$retirement" ] || [ -L "$retirement" ]; then
+        [ -f "$retirement" ] && queue="$(cat -- "$retirement")" || fail "cannot read the retirement queue"
+      fi
+      { [ -z "$queue" ] || printf '%s\n' "$queue"
+        printf '%s %s\n' "$old_model" "$old_tag"
+      } | sort -u | put_file "$CHAINDIR/.model-retirement" 0600 || fail "cannot record the outgoing model"
+    fi
+  fi
+
+  store_capacity_inventory || fail "cannot write the miner's capacity inventory"
+
+  if [ -n "$TAG" ]; then
+    helper_sha="$(sha256sum "$UPD/dendra-updater")" || fail "cannot hash the release verifier"
+    helper_sha="${helper_sha%% *}"
+    put_file "$CHAINDIR/dendra-updater" 0700 < "$UPD/dendra-updater" || fail "cannot install the release verifier"
+    printf '%s\n' "$IMAGE" | put_file "$CHAINDIR/miner-image" 0600 || fail "cannot record the authenticated miner image"
+  fi
+  {
+    printf '# Written by deploy/mainnet-miner/install.sh for network %s (chain id %s); rewritten on every run.\n' "$NETWORK" "$CHAIN"
+    printf 'network=%s\n' "$NETWORK"
+    [ "$CPU_JUDGE" = 0 ] || echo 'engine=http://ollama-cpu:11434'
+    [ -z "$CARD_UUID" ] || printf 'slot=%s\n' "$SLOT"
+    printf 'models=%s\n' "$MODEL"
+    printf 'judge=%s\n' "$JUDGE"
+    [ "$DISK_REMOTE" = 1 ] || [ -z "$NODE" ] || printf 'node=%s\n' "$NODE"
+    [ -z "$OWNER" ] || printf 'owner=%s\n' "$OWNER"
+    [ -z "$WALLET" ] || printf 'wallet=%s\n' "$WALLET"
+    [ -z "$STAKE" ] || printf 'stake_max=%s\n' "$STAKE"
+    [ "$NO_AUTO_STAKE" != 1 ] || printf 'auto_stake=off\n'
+    # The node of this machine, in the miner's network namespace (network_mode: service:node), on its loopback.
+    [ "$NODE_MODE" != on ] || printf 'local_node=tcp://127.0.0.1:26657\n'
+  } | put_file "$CONF" 0644 mounted || fail "cannot write $CONF"
+
+  # Keep the mounted lock inode across replays for every miner.
+  if [[ -L "$CONF.jury-lock" || ( -e "$CONF.jury-lock" && ! -f "$CONF.jury-lock" ) ]] ||
+     ! (umask 022; : >> "$CONF.jury-lock") || ! chmod 0644 "$CONF.jury-lock"; then
+    fail "cannot prepare the jury update lock"
+  fi
+
+  config_digest="$(sha256sum < "$CONF")" || fail "cannot hash $CONF"
+  # A manually edited cap can return to a previous digest while the running miner still has the old inode.
+  config_file="$(stat -c '%d-%i' "$CONF")" || fail "cannot identify the mounted file $CONF"
+  config_revision="${config_digest%% *}-$config_file"
+  # The options of this run, for kit_update.sh to run it again as it was asked: each a plain token, one space between,
+  # never --yes nor --accept-new-signers (a later run asks again), a new wallet recorded as its address, and --no-node
+  # only when it was asked (a node left off for the memory or the declaration is decided again on each run).
+  IARGS=(--network "$NETWORK")
+  [ -z "$SLOT_CARDS" ] || IARGS+=(--gpus "$SLOT_CARDS")
+  [ "$NETWORK" = mainnet ] || IARGS+=(--model "$MODEL")
+  [ -z "$JUDGE_REQUEST" ] || IARGS+=(--judge "$JUDGE_REQUEST")
+  [ "$AUTO_UPDATE" = 1 ] || IARGS+=(--no-auto-update)
+  if [ "$OWNER_SIGNS" = 1 ]; then
+    IARGS+=(--owner-signs --owner "$OWNER")
+    [ -z "$WALLET" ] || IARGS+=(--wallet "$WALLET")
+  else
+    IARGS+=(--wallet "$WALLET")
+  fi
+  [ -z "$NODE" ] || IARGS+=(--node "$NODE")
+  [ -z "$STAKE" ] || IARGS+=(--stake-max "$STAKE")
+  [ "$NO_AUTO_STAKE" != 1 ] || IARGS+=(--no-auto-stake)
+  [ "$NO_NODE" != 1 ] || IARGS+=(--no-node)
+  [ "$NO_UPNP" != 1 ] || IARGS+=(--no-upnp)
+  [ "$NO_GPU" != 1 ] || IARGS+=(--no-gpu)
+  [ "$IMAGE_FROM" = release ] || IARGS+=(--image "$IMAGE")
+  IARGS+=(--dir "$DIR")
+  for t in "${IARGS[@]}"; do
+    [[ $t =~ ^[A-Za-z0-9._:/@=+,-]+$ ]] || fail "the option value '${t//[^A-Za-z0-9._:\/@=+-]/?}' is not a plain token: the options of this run cannot be recorded for an update"
+  done
+
+  {
+    printf '# Written by deploy/mainnet-miner/install.sh for network %s (chain id %s); rewritten on every run.\n' "$NETWORK" "$CHAIN"
+    if [ -n "$TAG" ]; then printf '# Image of release %s, verified at consensus epoch %s.\n' "$TAG" "$CHAIN_EPOCH"; fi
+    [ -z "$SIGNERS_SHA" ] || printf 'DENDRA_RELEASE_SIGNERS_SHA256=%s\n' "$SIGNERS_SHA"
+    if [ -n "$TAG" ]; then printf 'DENDRA_UPDATER_SHA256=%s\n' "$helper_sha"; fi
+    if [ "$SLOT" = 0 ] && [ -n "$NODE_PIN" ]; then printf 'DENDRA_NODE_GO_IMAGE=%s\n' "$NODE_PIN"; fi
+    if [ "$NETWORK" = mainnet ]; then
+      app_lan="${DENDRA_APP_LAN-}"
+      if [ -z "${DENDRA_APP_LAN+x}" ] && [ -f "$ROOT_ENV" ]; then app_lan="$(installed_setting "$ROOT_ENV" DENDRA_APP_LAN)"; fi
+      if [[ $app_lan =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$ ]]; then printf 'DENDRA_APP_LAN=%s\n' "$app_lan"; fi
+      printf 'DENDRA_APP_RELEASE=%s\nDENDRA_APP_PUBLIC=%s/app-public\n' "$TAG" "$ROOT_DIR"
+    fi
+    printf 'DENDRA_NETWORK=%s\n' "$NETWORK"
+    if [ -n "$CARD_UUID" ]; then
+      printf 'DENDRA_GPU_UUID=%s\nDENDRA_SLOT_SUFFIX=%s\n' "$CARD_UUID" "$SUFFIX"
+      [ "$SLOT" != 0 ] || printf 'DENDRA_SLOT_CARDS=%s\n' "$SLOT_CARDS"
+    fi
+    [ "$CPU_JUDGE" = 0 ] || printf 'DENDRA_MODEL_ENGINE=ollama-cpu\n'
+    printf 'DENDRA_MOE_CPU_MIN_RAM_MB=%s\n' "$JUDGE_MIN_MB"
+    if [ "$NODE_MODE" = on ] && [ "${NODE_PIN:-$IMAGE}" = "$IMAGE" ]; then
+      echo DENDRA_NODE_HEALTH_VERB=node-health-and-usage
+    fi
+    printf 'DENDRA_MINER_ID=%s\n' "$MINER_ID"
+    # These read-only host commands have no equivalent inside the isolated reader.
+    docker_version="$(docker version --format '{{.Server.Version}}' 2>/dev/null)" || docker_version=""
+    if [ -r /var/lib/dpkg/status ]; then echo DENDRA_INVENTORY_PACKAGE_STATUS=/var/lib/dpkg/status; fi
+    toolkit_version="$(nvidia-ctk --version 2>/dev/null | awk '/version / {print $NF; exit}')" || toolkit_version=""
+    [[ $docker_version =~ ^[0-9][0-9A-Za-z.+~-]{0,80}$ ]] && printf 'DENDRA_INVENTORY_DOCKER_VERSION=%s\n' "$docker_version"
+    if [[ $toolkit_version =~ ^v?[0-9][0-9A-Za-z.+~-]{0,80}$ ]]; then
+      printf 'DENDRA_INVENTORY_TOOLKIT_VERSION_AT_INSTALL=%s\nDENDRA_INVENTORY_TOOLKIT_OBSERVED_AT=%s\n' "$toolkit_version" "$(date -u +%FT%TZ)"
+    fi
+    if [ -e /etc/hive-release ] || [ -d /hive/bin ] || [ "${DENDRA_HIVEOS:-}" = 1 ]; then echo DENDRA_INVENTORY_HIVEOS=yes; else echo DENDRA_INVENTORY_HIVEOS=no; fi
+    if [ -n "${RUNPOD_POD_ID:-}${CONTAINER_ID_VAST:-}${VAST_CONTAINERLABEL:-}" ]; then echo DENDRA_INVENTORY_CLOUD_POD=yes; elif [ ! -e /.dockerenv ] && [ ! -e /run/.containerenv ]; then echo DENDRA_INVENTORY_CLOUD_POD=no; fi
+    printf 'DENDRA_MINER_GO_IMAGE=%s\n' "$IMAGE"
+    printf 'DENDRA_MODEL_ID=%s\n' "$MODEL"
+    [ -z "$MODEL_TAG" ] || printf 'DENDRA_MODEL_TAG=%s\n' "$MODEL_TAG"
+    printf 'DENDRA_AUTO_UPDATE=%s\n' "$AUTO_UPDATE"
+    printf 'DENDRA_CONFIG_REVISION=%s\n' "$config_revision"
+    printf 'DENDRA_MINER_CONF=%s\n' "$CONF"
+    printf 'DENDRA_SECRETS_DIR=%s\n' "$SEC"
+    if [ "$JUDGE" = on ]; then
+      printf 'DENDRA_JUDGE_CPU_PCT=%s\n' "$JUDGE_PCT"
+      printf 'COMPOSE_PROFILES=judge\nDENDRA_JUDGE_CPUS=%s\nDENDRA_JUDGE_MEMORY=%sm\n' "$JUDGE_CPUS" "$JUDGE_AVAILABLE"
+    fi
+    printf 'DENDRA_CAPACITY_INPUT=%s\nDENDRA_CAPACITY_REV=%s\n' "$CAPACITY_INPUT" "$CAPACITY_REV"
+    [ -z "$RENTED" ] || printf 'DENDRA_RENTED_HOST=1\n'
+    printf 'DENDRA_P2P_PORT=%s\nDENDRA_WAN_PORT=%s\n' "$HOST_PORT" "$WAN_PORT"
+    [ -z "$LAN_PEERS" ] || printf 'DENDRA_LAN_PEERS=%s\n' "$LAN_PEERS"
+    [ "$RELAYED" != on ] || printf 'DENDRA_P2P_RELAY=on\n'
+    printf 'DENDRA_NODE_MODE=%s\n' "$NODE_MODE"
+    printf 'DENDRA_UPNP=%s\n' "$UPNP"
+    printf 'DENDRA_UPNP_DIR=%s\n' "$UPNPDIR"
+    # What this run decided about the card (on: docker-compose.gpu.yml is in every compose call; off: --no-gpu; none: no card
+    # seen). A reading, never an input: every run decides it again.
+    printf 'DENDRA_GPU=%s\n' "$GPU_STATE"
+    [ -z "$WPF" ] || printf 'DENDRA_WINDOWS_PORT_FORWARD=%s\n' "$WPF"
+    [ -z "$WSL_DISK_PATH" ] || printf 'DENDRA_WSL_HOST_MOUNT=%s\n' "$WSL_DISK_PATH"
+    [ -z "$SNAPSHOTTER_ROOT" ] || printf 'DENDRA_CONTAINERD_SNAPSHOTTER_ROOT=%s\n' "$SNAPSHOTTER_ROOT"
+    [ -z "$CONTAINERD_ROOT" ] || printf 'DENDRA_CONTAINERD_ROOT=%s\n' "$CONTAINERD_ROOT"
+    [ -z "$MIN_DISK_GB" ] || printf 'DENDRA_MIN_DISK_GB=%s\n' "$MIN_DISK_GB"
+    [ -z "$MIN_DISK_GB_JUDGE" ] || printf 'DENDRA_MIN_DISK_GB_JUDGE=%s\n' "$MIN_DISK_GB_JUDGE"
+    [ -z "$EXT" ] || printf 'DENDRA_EXTERNAL_ADDRESS=%s\n' "$EXT"
+    printf 'DENDRA_INSTALL_ARGS=%s\n' "${IARGS[*]}"
+    printf '%s' "$JUDGE_KEPT"
+  } | put_file "$ENVF" 0600 || fail "cannot write $ENVF"
+  say "[ok] wrote $CONF and $ENVF"
+
+  MEMORY_COMPOSE=""
+  if [ -f "$KITDIR/docker-compose.memory.yml" ]; then
+    # The host parent is private. Inside the read-only bind the miner runs as 65532.
+    if (umask 077; mkdir -p "$CONF.hardware") && mkdir -p "$CONF.hardware/report" && chmod 755 "$CONF.hardware/report"; then
+      MEMORY_COMPOSE="$KITDIR/docker-compose.memory.yml"
+    else
+      say "[!] Cannot prepare the private card memory report directory. Mining continues."
+    fi
+  fi
+  if [ "$IMAGE_FROM" = release ]; then
+    {
+      printf 'services:\n  miner:\n    image: %s\n' "$IMAGE"
+      if [ "$NODE_MODE" = on ]; then printf '  node:\n    image: %s\n' "${NODE_PIN:-$IMAGE}"; fi
+    } > "$UPD/verified-images.yml" || fail "cannot prepare the verified Compose images"
+  fi
+  if [ "$NETWORK" = mainnet ]; then
+    # shellcheck disable=SC2174  # mode 0755 is wanted on app-public only: its parent, ROOT_DIR, was created above
+    [ ! -L "$ROOT_DIR/app-public" ] && mkdir -p -m 0755 "$ROOT_DIR/app-public" || fail "cannot prepare the app address directory"
+  fi
+  compose pull || fail "docker compose pull failed: the files are written; run this command again once the image is reachable"
+  # --remove-orphans: a reinstall with the node off (--no-node, or the judge first) removes the node's container that an
+  # earlier install started, since its compose file is no longer given; its volumes are kept.
+  compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+
+  compose run --rm --no-deps -T hw-reader probe --hw --out /data/hw --once || echo "The initial hardware snapshot is unavailable. The reader runs during operation." >&2
+  compose run --rm --no-deps -T inventory-init || echo "The initial capacity snapshot is unavailable. The miner refreshes it during operation." >&2
+
+  # Even the v1.0.0 updater commits the transaction on this installer's exit code.
+  if [ "$UPDATE_REPLAY" = 1 ] && [ -f "$ROOT_DIR/.kit-update.pending" ] &&
+     ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending"; then
+    timeout -k 2 120 bash "$KITDIR/miner-ready.sh" "$KITDIR" "$NETWORK$SUFFIX" "$IMAGE" ||
+      fail "the miner did not report a fresh heartbeat for the expected image after startup."
+  fi
+
+
+  # shellcheck source=deploy/mainnet-miner/update-cron.sh
+  if [ "$IMAGE_FROM" = release ] && [ "$SLOT" = 0 ]; then
+    schedule_update=0
+    if [ "$AUTO_UPDATE" = 1 ]; then
+      if [ -n "$CRON_UNIT" ] && ! cron_running; then
+        priv systemctl enable --now "$CRON_UNIT" || say "[!] systemctl could not enable and start $CRON_UNIT."
+      fi
+      if command -v crontab >/dev/null 2>&1 && cron_running; then
+        schedule_update=1
+      else
+        say "[!] automatic update: not scheduled (no active cron scheduler)."
+        manual_update
+      fi
+    fi
+    source "$KITDIR/update-cron.sh"
+    local cron_rc=0
+    install_kit_update_cron "$schedule_update" || cron_rc=$?
+    if [ "$cron_rc" != 0 ]; then
+      [ "$AUTO_UPDATE" = 0 ] || manual_update
+      if [ "$cron_rc" != 2 ] || { [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; }; then
+        fail "The automatic update schedule could not be verified. Check crontab -l."
+      fi
+    fi
+  fi
+  if [ -s "$CHAINDIR/.model-retirement" ]; then
+    timeout 68 bash "$KITDIR/model-cleanup.sh" "$KITDIR" "$CHAINDIR" "$NETWORK$SUFFIX" --wait || true
+    [ ! -e "$CHAINDIR/.model-retirement" ] || say "[i] retired models are kept until the new model is ready; the next update or install checks again."
+  fi
+
+  say "[ok] the miner of network $NETWORK is started: project $PROJECT"
+  if [ "$GPU_ON" = 1 ]; then
+    say "The card goes to the engine. Check it from the container: docker compose -p $PROJECT exec ollama nvidia-smi -L"
+  fi
+  if [ "$OWNER_SIGNS" = 1 ]; then
+    say "The miner waits for its registration, which the wallet $OWNER signs. The wallet needs enough for the stake and fee."
+    if [ -n "$RENTED" ]; then
+      say "  Sign offline on your own computer using the procedure in the miner's log:"
+      say "    docker compose -p $PROJECT logs miner"
+    else
+      say "  Sign on this machine's terminal (the 24 words are typed, never shown; the key is held in memory only):"
+      say "    docker compose -p $PROJECT exec miner dendra-miner wallet sign"
+      say "  or offline, with the procedure the miner's log prints (docker compose -p $PROJECT logs miner)."
+    fi
+    say "Back up, together: the Docker volume dendra-$NETWORK$SUFFIX-miner-keys and the file $PF."
+    say "  They hold this machine's key only: the miner, its stake and its income belong to the wallet."
+  else
+    say "The miner registers itself: the account service opens this machine's account, then the registration carries"
+    if [ "$NO_AUTO_STAKE" = 1 ]; then
+      say "  the stake the chain requires at that time (none in the first days), and its income goes to $WALLET."
+    else
+      say "  the stake the chain requires at that time (none in the first days). Its income stays on this machine's key,"
+      say "  which stakes it each day, until the stake reaches the role's minimum (or --stake-max, when lower); from then"
+      say "  on it goes to $WALLET. What the key holds beyond the stake still missing moves to the wallet when you run:"
+      say "    docker compose -p $PROJECT exec miner dendra-miner sweep"
+    fi
+    say "  Its progress, and the reason when it waits: docker compose -p $PROJECT exec miner dendra-miner status --json"
+    say "Back up, together: the Docker volume dendra-$NETWORK$SUFFIX-miner-keys and the file $PF."
+    say "  They hold this machine's key, which registered the miner and holds its stake."
+  fi
+  say "  Read the passphrase for the backup with: sudo cat $PF"
+  say "If this machine, its passphrase or the wallet's device is lost, the guided recovery says what to do:"
+  say "    docker compose -p $PROJECT exec miner dendra-miner wallet recover"
+  say "Logs: docker compose -p $PROJECT logs -f miner"
+}
+
+for slot in "${!SLOT_UUIDS[@]}"; do
+  ( identity_settings "$slot"; apply_identity ) || exit $?
+done
+
+if [ "$UPDATE_REPLAY" = 0 ] && [ -r "$KITDIR/memtest_run.py" ]; then
+  ( umask 077; exec python3 -EsB "$KITDIR/memtest_run.py" --install --due "$ROOT_DIR" ) \
+    7<&- 8>&- 9>&- </dev/null >>"$ROOT_DIR/dendra-miner.conf.hardware/memtest.log" 2>&1 &
 fi
-say "  Read the passphrase for the backup with: sudo cat $PF"
-say "If this machine, its passphrase or the wallet's device is lost, the guided recovery says what to do:"
-say "    docker compose -p dendra-miner-$NETWORK exec miner dendra-miner wallet recover"
-say "Logs: docker compose -p dendra-miner-$NETWORK logs -f miner"
-exit 0
+if [ "$NETWORK" = mainnet ]; then
+  source "$KITDIR/app-service.sh" || fail "cannot read the miner app installer"
+  install_miner_app
+  # shellcheck disable=SC2181  # a plain call keeps errexit live inside install_miner_app; `|| fail` would switch it off there
+  [ "$?" = 0 ] || fail "the miner app installation failed"
+fi

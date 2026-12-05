@@ -332,6 +332,23 @@ func TestC8NodeIDOfSpaces(t *testing.T) {
 	}
 }
 
+func TestC8ReportsRegistry404AsNetworkAvailability(t *testing.T) {
+	now := time.Unix(1000, 0)
+	path := filepath.Join(t.TempDir(), "capacity.json")
+	if err := os.WriteFile(path, []byte(`{"outcome":"refused","at":1000,"http_code":404,"why":"old status text"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := newCtx(Options{NodeID: "dm1x", PrivateCapacity: true}, Env{
+		"DENDRA_CAPACITY_URL": "https://registry.example/capacity",
+		capacityStatusEnv:     path,
+	}, func() time.Time { return now })
+	got := c8Capacity(context.Background(), c)
+	if got.State != Unmeasured || got.Measured != "the network's capacity registry was unavailable at the last attempt (HTTP 404)" ||
+		got.Reason != "the capacity report is informational and does not affect mainnet pay" || got.Fix != "" {
+		t.Fatalf("capacity self-test = %+v", got)
+	}
+}
+
 func TestC12ReadsTheJudgeBlock(t *testing.T) {
 	now := time.Now()
 	jm := map[string]any{"at": now.Unix() - 5, "gate": "open", "unloads": 0, "oom_seen": 0}

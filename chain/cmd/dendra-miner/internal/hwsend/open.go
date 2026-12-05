@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -35,7 +34,7 @@ func do(req *http.Request, timeout time.Duration) (int, string, int, error) {
 	if r.StatusCode < 200 || r.StatusCode > 299 {
 		return r.StatusCode, "", int(time.Since(t0).Milliseconds()), nil
 	}
-	b, err := io.ReadAll(io.LimitReader(r.Body, maxAnswer))
+	b, err := wire.ReadBounded(r.Body, maxAnswer)
 	if err != nil {
 		return 0, "", 0, err
 	}
@@ -49,6 +48,9 @@ func Get(rawURL string, timeout time.Duration) (int, string, int) {
 		return 0, "", 0
 	}
 	code, text, ms, err := do(req, timeout)
+	if errors.Is(err, wire.ErrBodyBound) {
+		return 0, err.Error(), 0
+	}
 	if err != nil {
 		return 0, "", 0
 	}

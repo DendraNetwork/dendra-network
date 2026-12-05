@@ -17,8 +17,8 @@ ARG VERSION=dev
 ARG COMMIT=unknown
 WORKDIR /chain
 COPY chain/ /chain/
-RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dendra-accounts ./cmd/dendra-accounts
-RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dendra-workload ./cmd/dendra-accounts/client
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=${VERSION}" -o /out/dendra-accounts ./cmd/dendra-accounts
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=${VERSION}" -o /out/dendra-workload ./cmd/dendra-accounts/client
 RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false \
       -ldflags "-X github.com/cosmos/cosmos-sdk/version.Name=dendra \
                 -X github.com/cosmos/cosmos-sdk/version.AppName=dendrad \
@@ -27,6 +27,7 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false \
       -o /out/dendrad ./cmd/dendrad
 
 FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/dendra-accounts /usr/local/bin/dendra-accounts
 COPY --from=build /out/dendra-workload /usr/local/bin/dendra-workload
 COPY --from=build /out/dendrad /usr/local/bin/dendrad

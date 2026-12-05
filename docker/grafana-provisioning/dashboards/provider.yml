@@ -4,4 +4,4 @@ providers:
     type: file
     allowUiUpdates: true
     options:
-      path: /etc/grafana/provisioning/dashboards
+      path: /etc/grafana/dendra-provisioning/dashboards

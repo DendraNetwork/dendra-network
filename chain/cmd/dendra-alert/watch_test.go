@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -502,7 +506,7 @@ const (
 // diskOf builds a file system of totalGiB with usedBlocks used; the rest is free and available.
 func diskOf(totalGiB, usedBlocks uint64) diskStat {
 	blocks := totalGiB * diskGiBBlk
-	return diskStat{blockSize: diskBS, blocks: blocks, free: blocks - usedBlocks, avail: blocks - usedBlocks}
+	return diskStat{device: 1, blockSize: diskBS, blocks: blocks, free: blocks - usedBlocks, avail: blocks - usedBlocks}
 }
 
 // diskPct is a file system of 1000 GiB with exactly pct percent of its blocks used.
@@ -512,6 +516,7 @@ func diskPct(pct uint64) diskStat {
 }
 
 func (f *fixture) diskIs(st diskStat, err error) {
+	st.device = 1
 	f.app.statfs = func(string) (diskStat, error) { return st, err }
 }
 
@@ -522,7 +527,17 @@ func diskApp(t *testing.T, extra map[string]string, st diskStat, err error) chec
 		t.Fatal(e)
 	}
 	a := newApp(cfg, os.Stderr)
-	a.statfs = func(string) (diskStat, error) { return st, err }
+	a.nodeRoot = t.TempDir()
+	if extra[setDiskPath] == "" {
+		a.cfg.diskPath = a.nodeRoot
+	}
+	st.device = 1
+	a.statfs = func(path string) (diskStat, error) {
+		if path != a.cfg.diskPath {
+			t.Fatalf("disk fixture probed %q outside %q", path, a.cfg.diskPath)
+		}
+		return st, err
+	}
 	return a.checkDisk()
 }
 
@@ -596,20 +611,21 @@ func TestDiskFreeIsWhatANonRootProcessCanUse(t *testing.T) {
 	contains(t, "percent", r.Findings[0].Text, "is 91 % used with 9 GiB free")
 }
 
-func TestDiskMessageGivesPathPercentGiBAndDays(t *testing.T) {
+func TestDiskMessageGivesPathPercentAndGiB(t *testing.T) {
 	st := diskStat{blockSize: diskBS, blocks: 100 * diskGiBBlk, free: 10 * diskGiBBlk, avail: 10 * diskGiBBlk}
-	// 90 percent used, 10 GiB free: 10 * 1048576 KiB / 256000 KiB a day = 40 days.
-	r := diskApp(t, map[string]string{setDiskPath: "/data/nodes"}, st, nil)
+	// At 10 GiB free the percentage determines the alert.
+	path := filepath.Join(t.TempDir(), "nodes")
+	r := diskApp(t, map[string]string{setDiskPath: path}, st, nil)
 	if len(r.Findings) != 1 {
 		t.Fatalf("%+v", r)
 	}
-	for _, want := range []string{"/data/nodes", "90 %", "10 GiB", "40 days", "250 MB a day"} {
+	for _, want := range []string{path, "90 %", "10 GiB"} {
 		contains(t, "early message", r.Findings[0].Text, want)
 	}
 	if r.Findings[0].Fingerprint != "early" {
 		t.Errorf("fingerprint %q", r.Findings[0].Fingerprint)
 	}
-	if !strings.Contains(r.Note, "/data/nodes") {
+	if !strings.Contains(r.Note, path) {
 		t.Errorf("note %q", r.Note)
 	}
 	// Healthy: no finding, and the note carries the figures.
@@ -635,7 +651,7 @@ func TestDiskUnreadableIsAnAlertNotAZero(t *testing.T) {
 			t.Errorf("%s: %+v", name, r)
 			continue
 		}
-		contains(t, name, r.Findings[0].Text, "The free space of /srv/dendra is ?:")
+		contains(t, name, r.Findings[0].Text, "is ?:")
 	}
 }
 
@@ -711,37 +727,438 @@ func TestDiskAlertGoesThroughThePass(t *testing.T) {
 	}
 }
 
-// A guard on the shared thresholds: the host check script holds the same figures as the defaults here.
-func TestDiskThresholdsEqualTheHostCheck(t *testing.T) {
-	b, err := os.ReadFile("../../../dendra/ops/hote/mainnet-host/dendra_host.sh")
-	if err != nil {
-		t.Skip("the host script is not beside this package")
-	}
-	text := string(b)
-	i := strings.Index(text, "check_disk(){")
-	if i < 0 {
-		t.Fatal("check_disk is not in the host script")
-	}
-	body := text[i:]
-	if j := strings.Index(body, "\n}\n"); j > 0 {
-		body = body[:j]
-	}
-	grab := func(re string) int {
-		t.Helper()
-		m := regexp.MustCompile(re).FindStringSubmatch(body)
-		if m == nil {
-			t.Fatalf("no %s in check_disk", re)
+func TestDiskAlertChecksSignerDataMount(t *testing.T) {
+	f := newFixture(t)
+	f.healthy()
+	root := t.TempDir()
+	signer := filepath.Join(root, "validator", "home")
+	data := filepath.Join(signer, "data")
+	for _, path := range []string{filepath.Join(root, "node", "home", "data"), data} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
 		}
-		n, _ := strconv.Atoi(m[1])
-		return n
 	}
-	if n := grab(`-lt \$\(\(([0-9]+) \* 1048576\)\)`); strconv.Itoa(n) != defaultOf(setDiskMinGiB) {
-		t.Errorf("floor: host %d GiB, here %s", n, defaultOf(setDiskMinGiB))
+	f.app.cfg.diskPath = root
+	snapshots := filepath.Join(data, "snapshots")
+	db := filepath.Join(data, "state.db", "tables")
+	for _, path := range []string{snapshots, db} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if n := grab(`-ge ([0-9]+) \]`); strconv.Itoa(n) != defaultOf(setDiskMaxPct) {
-		t.Errorf("percent: host %d, here %s", n, defaultOf(setDiskMaxPct))
+	f.app.mountInfo = filepath.Join(root, "mountinfo")
+	table := fmt.Sprintf("1 0 0:1 / %s rw - tmpfs tmpfs rw\n2 0 0:2 / %s rw - tmpfs tmpfs rw\n", snapshots, db)
+	if err := os.WriteFile(f.app.mountInfo, []byte(table), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if n := grab(`avail / ([0-9]+)\)\) days`); n != diskBlocksKiBPerDay {
-		t.Errorf("KiB a day: host %d, here %d", n, diskBlocksKiBPerDay)
+	for _, full := range []string{snapshots, db, data, signer} {
+		if full == signer {
+			if err := os.RemoveAll(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.app.statfs = func(path string) (diskStat, error) {
+			if path == full {
+				st := diskPct(100)
+				st.device = 2
+				return st, nil
+			}
+			st := diskPct(10)
+			st.device = 1
+			return st, nil
+		}
+		result := f.app.checkDisk()
+		if len(result.Findings) != 1 || result.Findings[0].Fingerprint != "urgent" || !strings.Contains(result.Findings[0].Text, full+" is") {
+			t.Errorf("a full filesystem at %s: %+v", full, result)
+		}
+		if full == snapshots {
+			f.run()
+			if messages := f.messages(); len(messages) != 1 || !strings.Contains(messages[0], "Urgent: "+snapshots) {
+				t.Fatalf("snapshot disk webhook: %q", messages)
+			}
+		}
 	}
+}
+
+func TestDiskAlertKeepsActiveDisk(t *testing.T) {
+	f := newFixture(t)
+	f.healthy()
+	f.diskIs(diskPct(100), nil)
+	f.run()
+	home := filepath.Join(f.app.cfg.diskPath, "node", "home")
+	if err := os.MkdirAll(filepath.Join(home, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.run()
+	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing disk\n") {
+		t.Fatalf("one continuous disk emergency: %q", m)
+	}
+	// A persisted path key from an earlier release also keeps its reminder history.
+	st, _, err := loadState(f.app.cfg.dir, f.app.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Alerts["disk:"+home] = st.Alerts["disk"]
+	delete(st.Alerts, "disk")
+	if err := saveState(f.app.cfg.dir, st); err != nil {
+		t.Fatal(err)
+	}
+	f.run()
+	if m := f.messages(); len(m) != 1 {
+		t.Fatalf("migration posted %q", m)
+	}
+	f.diskIs(diskPct(10), nil)
+	f.run()
+	if m := f.messages(); len(m) != 2 || !strings.Contains(m[1], "resolved disk\n") {
+		t.Fatal(m)
+	}
+}
+
+// Compare the decisions made by the two checks at the percentage and byte boundaries.
+func TestDiskThresholdsEqualTheHostCheck(t *testing.T) {
+	host, err := filepath.Abs("../../../dendra/ops/hote/mainnet-host/dendra_host.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(host); os.IsNotExist(err) {
+		t.Skip("the host script is not beside this package")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	for _, c := range []struct {
+		name string
+		used uint64
+		free uint64
+		want string
+	}{
+		{"below warning", 74 << 30, 26 << 30, "ok"},
+		{"at warning", 75 << 30, 25 << 30, "early"},
+		{"above warning", 76 << 30, 24 << 30, "early"},
+		{"below floor", 1 << 30, 10<<30 - 1, "urgent"},
+		{"at floor", 1 << 30, 10 << 30, "ok"},
+		{"above floor", 1 << 30, 10<<30 + 1, "ok"},
+		{"urgent precedes early", 100 << 30, 1 << 30, "urgent"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st := diskStat{blockSize: 1, blocks: c.used + c.free, free: c.free, avail: c.free}
+			r := diskApp(t, nil, st, nil)
+			alert := "ok"
+			if r.Err != nil || len(r.Findings) > 1 {
+				t.Fatalf("expected one disk decision, got %+v", r)
+			}
+			if len(r.Findings) == 1 {
+				alert = r.Findings[0].Fingerprint
+			}
+			pct := (c.used*100 + st.blocks - 1) / st.blocks
+			out, err := exec.Command("bash", "-c", `
+source <(sed '$d' "$1")
+NODE_HOME="$2"
+role(){ echo validator; }
+BENCH_DISK_FREE="$3"; BENCH_DISK_PCT="$4"
+df(){ printf 'Avail Use%%\n%s %s%%\n' "$BENCH_DISK_FREE" "$BENCH_DISK_PCT"; }
+r_ok(){ echo ok; }
+r_warn(){ echo early; }
+r_fail(){ case "$2" in *'under 10 GiB'*) echo urgent ;; *) printf 'failure: %s\n' "$2" ;; esac; }
+check_disk
+`, "host-disk", host, home, strconv.FormatUint(c.free, 10), strconv.FormatUint(pct, 10)).CombinedOutput()
+			if shell := strings.TrimSpace(string(out)); err != nil || shell != alert || alert != c.want {
+				t.Errorf("host=%q (%v), alert=%q, want %q", shell, err, alert, c.want)
+			}
+		})
+	}
+}
+
+// Exercise the same run entry point as the timer with a private receiver, a
+// simulated node, and clock ticks that cost no wall-clock time.
+func TestMainnetWatchFiveMinuteCycle(t *testing.T) {
+	f := newFixture(t)
+	f.clock = f.clock.Truncate(24 * time.Hour)
+	f.healthy()
+	bank := newBankFake(t)
+	bank.amount(accountsAddr, "100")
+	params := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/dendra/emission/v1/params" {
+			fmt.Fprint(w, `{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"100"}}`)
+			return
+		}
+		bank.srv.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(params.Close)
+	receipt := filepath.Join(t.TempDir(), "last-pass")
+	f.intervalOn(map[string]string{setNetwork: "mainnet", "DENDRA_ALERT_INTERVAL_TOLERANCE_PCT": "20",
+		"DENDRA_ALERT_RECEIPT_FILE": receipt, setRESTURL: params.URL, setAccountsAddr: accountsAddr, setAccountsMin: "100",
+		setPlanHeight: "501", setStallS: "300", setUnknownN: "1", setProject: "dendra-node", setService: "node", setRepeatH: "1"})
+	f.status = func() (int, string) { t.Error("mainnet read the season programme"); return 500, "" }
+	f.writeEnv("KIT_MIN=\nKIT_DEADLINE=\n")
+	board := f.enableBoard()
+	original := f.app.runCmd
+	paid := true
+	f.app.runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 5 && args[0] == "exec" && args[4] == "emission" && args[5] == "params" {
+			return []byte(`{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"100"}}`), nil
+		}
+		if len(args) > 0 && args[0] == "exec" {
+			if len(args) < 6 || strings.Join(args[:5], " ") != "exec dendra-node-node-1 dendrad query block-results" {
+				return nil, fmt.Errorf("unexpected command %v", args)
+			}
+			events := "[]"
+			if paid {
+				events = `[{"type":"emission_presence_epoch"}]`
+			}
+			return []byte(fmt.Sprintf(`{"height":%s,"finalize_block_events":%s}`, args[5], events)), nil
+		}
+		return original(ctx, name, args...)
+	}
+	passes := 0
+	pass := func(want ...string) {
+		passes++
+		t.Helper()
+		before := len(f.messages())
+		if rc := f.run(); rc != 0 {
+			t.Fatalf("watch exit %d", rc)
+		}
+		var got []string
+		for _, m := range f.messages()[before:] {
+			line, _, _ := strings.Cut(m, "\n")
+			got = append(got, strings.TrimPrefix(line, "[dendra-alert] "))
+		}
+		sort.Strings(got)
+		sort.Strings(want)
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		b, err := os.ReadFile(receipt)
+		if err != nil || strings.TrimSpace(string(b)) != strconv.FormatInt(f.clock.Unix(), 10) {
+			t.Fatalf("missing completed pass at %s: %q, %v", f.clock, b, err)
+		}
+		f.advance(5 * time.Minute)
+	}
+	f.chainEvery(150, 5)
+	pass()
+	paid = false
+	bank.amount(accountsAddr, "99")
+	f.diskIs(diskPct(81), nil)
+	f.chainEvery(202, 8)
+	pass("firing payout-missed", "firing disk", "firing balance-accounts", "firing interval-drift")
+	pass("firing blocks-stalled")
+	for i := 0; i < 10; i++ {
+		pass()
+	}
+	pass("still firing payout-missed", "still firing disk", "still firing balance-accounts", "still firing interval-drift")
+	paid = true
+	f.healthy()
+	bank.amount(accountsAddr, "100")
+	f.diskIs(diskPct(20), nil)
+	f.chainEvery(302, 5)
+	pass("resolved payout-missed", "resolved disk", "resolved balance-accounts", "resolved interval-drift", "resolved blocks-stalled")
+	f.writeEnv("KIT_MIN=4\nKIT_DEADLINE=" + f.clock.Add(5*time.Minute).Format(time.RFC3339) + "\n")
+	f.chainEvery(400, 5)
+	pass("firing kit-adoption")
+	f.chainEvery(460, 5)
+	pass("resolved kit-adoption")
+	f.chainEvery(500, 5)
+	pass()
+	dockerFor(f, "", "")
+	f.rpc = func() (int, string) { return 503, "" }
+	pass()
+	f.diskIs(diskPct(81), nil)
+	pass("firing disk")
+	f.healthy()
+	f.diskIs(diskPct(20), nil)
+	f.chainEvery(550, 8)
+	pass("resolved disk")
+	f.chainEvery(1200, 4)
+	pass() // exactly on the tolerance boundary
+	f.chainEvery(1260, 3)
+	pass("firing interval-drift")
+	f.chainEvery(1320, 5)
+	pass("resolved interval-drift")
+	if len(board.summaries()) != 1 {
+		t.Fatal("missing first board summary")
+	}
+	f.clock = f.clock.Truncate(4 * time.Hour).Add(4 * time.Hour)
+	f.chainEvery(2000, 5)
+	pass()
+	if len(board.summaries()) != 2 {
+		t.Fatal("missing four-hour summary")
+	}
+	patches := 0
+	for _, req := range board.all() {
+		if req.method == http.MethodPatch {
+			patches++
+		}
+		if req.method == http.MethodPatch && req.path != board.base+"/messages/900000000000000001" {
+			t.Fatalf("board message changed: %s", req.path)
+		}
+	}
+	if patches != passes-1 {
+		t.Fatalf("%d board edits in %d passes", patches, passes)
+	}
+}
+
+func TestOutsideWitnessLosesAndRegainsHostClock(t *testing.T) {
+	host, outside := newFixture(t), newFixture(t)
+	host.healthy()
+	outside.healthy()
+	file := filepath.Join(t.TempDir(), "last-pass")
+	host.setConfig(map[string]string{"DENDRA_ALERT_RECEIPT_FILE": file})
+	outside.setConfig(map[string]string{"DENDRA_ALERT_WITNESS_FILE": file})
+	observe := func(want string) {
+		t.Helper()
+		before := len(outside.messages())
+		if rc := outside.run(); rc != 0 {
+			t.Fatalf("witness exit %d", rc)
+		}
+		got := outside.messages()[before:]
+		if want == "" && len(got) != 0 || want != "" && (len(got) != 1 || !strings.Contains(got[0], want)) {
+			t.Fatalf("witness got %q, want %q", got, want)
+		}
+	}
+	observe("firing watch-silent")
+	if host.run() != 0 {
+		t.Fatal("host pass failed")
+	}
+	observe("resolved watch-silent")
+	outside.status = func() (int, string) { t.Error("witness status read the host board"); return 500, "" }
+	if rc := outside.app.cmdStatus(); rc != 0 {
+		t.Fatalf("healthy witness status: %d", rc)
+	}
+	outside.advance(5 * time.Minute)
+	observe("")
+	outside.advance(5 * time.Minute)
+	observe("network height is advancing")
+	outside.advance(5 * time.Minute)
+	observe("")
+	outside.rpc = func() (int, string) { return 503, "" }
+	observe("network height is unknown")
+	if len(host.messages()) != 0 {
+		t.Fatal("a stopped scheduler sent an alert")
+	}
+	host.clock = outside.clock
+	host.hookCode = 500
+	host.diskIs(diskPct(99), nil)
+	if host.run() != 1 {
+		t.Fatal("failed delivery counted as a completed pass")
+	}
+	observe("")
+	host.hookCode = 204
+	if host.run() != 0 {
+		t.Fatal("retry failed")
+	}
+	observe("resolved watch-silent")
+	outside.advance(-15 * time.Minute)
+	observe("firing watch-silent")
+}
+
+func TestExpectedWorkloadMissingWhileNodeRuns(t *testing.T) {
+	f := newFixture(t)
+	f.healthy()
+	f.setConfig(map[string]string{"DENDRA_ALERT_EXPECTED_SERVICES": "dendra-accounts/accounts dendra-workload/workload"})
+	original := f.app.runCmd
+	running := "dendra-accounts/accounts\nother/workload\n"
+	f.app.runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "docker" && len(args) == 3 && args[0] == "ps" && args[1] == "--format" {
+			return []byte(running), nil
+		}
+		return original(ctx, name, args...)
+	}
+	if f.run() != 0 || len(f.messages()) != 1 || !strings.Contains(f.messages()[0], "firing service-dendra-workload/workload") {
+		t.Fatalf("missing workload while the node runs: %q", f.messages())
+	}
+	running += "dendra-workload/workload\n"
+	f.advance(5 * time.Minute)
+	if f.run() != 0 || len(f.messages()) != 2 || !strings.Contains(f.messages()[1], "resolved service-dendra-workload/workload") {
+		t.Fatalf("workload recovery: %q", f.messages())
+	}
+}
+
+func TestVotedHaltBetweenTimerPasses(t *testing.T) {
+	f := newFixture(t)
+	f.healthy()
+	file := filepath.Join(t.TempDir(), "upgrade-info.json")
+	f.setConfig(map[string]string{setNetwork: "mainnet", "DENDRA_ALERT_UPGRADE_INFO": file, setPlanHeight: "5000", setPlanGraceH: "1", setUnknownN: "1", setSkip: "payout,proof,interval"})
+	f.chainEvery(4950, 5)
+	if f.run() != 0 || len(f.messages()) != 0 {
+		t.Fatal(f.messages())
+	}
+	f.advance(5 * time.Minute)
+	dockerFor(f, "", "")
+	f.rpc = func() (int, string) { return 503, "" }
+	if err := os.WriteFile(file, []byte(`{"name":"upgrade","height":5000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(file, f.clock, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if f.run() != 0 || len(f.messages()) != 0 {
+		t.Fatalf("node reached the voted halt between observations: %q", f.messages())
+	}
+	f.advance(time.Hour)
+	if f.run() != 0 || len(f.messages()) != 2 {
+		t.Fatalf("grace elapsed without a restart: %q", f.messages())
+	}
+	f.healthy()
+	f.chainEvery(5010, 5)
+	if f.run() != 0 || len(f.messages()) != 4 {
+		t.Fatalf("restart after overdue halt: %q", f.messages())
+	}
+}
+
+func TestMainnetDashboardOnLoopback(t *testing.T) {
+	f := newNetFake(t)
+	server := httptest.NewUnstartedServer(nil)
+	t.Cleanup(server.Close)
+	board, _, code := setupDashboard([]string{"--listen", server.Listener.Addr().String()}, f.mainnetEnv(nil), io.Discard)
+	if code != 0 {
+		t.Fatal("dashboard setup failed")
+	}
+	board.a.now = func() time.Time { return netNow }
+	server.Config.Handler = board
+	server.Start()
+	resp, err := server.Client().Get(server.URL + "/api/network")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var report dashNetwork
+	if err := json.NewDecoder(resp.Body).Decode(&report); err != nil || !report.Complete {
+		t.Fatalf("mainnet dashboard: %v, %+v", err, report)
+	}
+	for _, line := range report.Lines {
+		if line.Name == "season" && line.Value == "not applicable on this network" {
+			return
+		}
+	}
+	t.Fatal("mainnet dashboard did not identify the absent season")
+}
+
+func TestPayoutUsesTheScheduleInForceAtTheDueBlock(t *testing.T) {
+	f := newFixture(t)
+	f.app.cfg.restURL = httptestParams(t)
+	f.app.runCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch strings.Join(args, " ") {
+		case "exec dendra-chain-1 dendrad query block-results 200 --node tcp://127.0.0.1:26657 --output json":
+			return []byte(`{"height":200,"finalize_block_events":[]}`), nil
+		case "exec dendra-chain-1 dendrad query emission params --height 200 --node tcp://127.0.0.1:26657 --output json":
+			return []byte(`{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"300"}}`), nil
+		}
+		return nil, fmt.Errorf("unexpected %s %v", name, args)
+	}
+	r := f.app.checkEpochPayout(t.Context(), checkResult{fig: checkFigures{height: 210}})
+	if r.Err != nil || len(r.Findings) != 0 || !r.paused {
+		t.Fatalf("a new cadence backdated a payout: %+v", r)
+	}
+}
+
+func httptestParams(t *testing.T) string {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/dendra/emission/v1/params" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"100"}}`)
+	}))
+	t.Cleanup(s.Close)
+	return s.URL
 }

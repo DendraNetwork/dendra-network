@@ -14,6 +14,7 @@
 //	POST /attest/<mid>         a signed software attestation of a miner
 //	GET  /list                 -> {kind: [keys...]}           the work queue, open, keys only
 //	GET  /list?suffix=<s>      the keys ending with <s>, with an ETag and 304 revalidation
+//	GET  /request-price       the active signed request price, open
 //	GET  /stats                aggregate counters, on the token
 //
 // Persistence is not optional: every deposit is written, the store is reloaded at startup, and the
@@ -156,6 +157,7 @@ func run(args []string, env getenv, stdout, stderr io.Writer, lookup ...func(str
 	for _, l := range r.startupAlarmLines() {
 		fmt.Fprintln(stdout, l)
 	}
+	fmt.Fprintf(stdout, "[relay] binary admission mode=%s, %d approved executable digest(s)\n", cfg.binary.mode, len(cfg.binary.allow))
 	digestCount := len(cfg.attestAllow)
 	required := "not required"
 	if cfg.attestRequire {

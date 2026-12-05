@@ -1,6 +1,7 @@
 package presence
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -42,5 +43,34 @@ func TestGeneratorImposesTheContext(t *testing.T) {
 	}
 	if _, set := got["num_ctx"]; set {
 		t.Fatalf("options %v: no num_ctx expected without a context reader", got)
+	}
+}
+
+type probeTransport func(*http.Request) (*http.Response, error)
+
+func (f probeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestReasoningModelPresence(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	for _, tc := range []struct{ response, state string }{
+		{"ready", Answered}, {"<think>private</think>", Silent}, {"", Silent},
+	} {
+		http.DefaultTransport = probeTransport(func(r *http.Request) (*http.Response, error) {
+			var request map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				return nil, err
+			}
+			answer := tc.response
+			if answer == "ready" && request["think"] != false {
+				answer = ""
+			}
+			body, _ := json.Marshal(map[string]string{"response": answer, "thinking": "private"})
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
+		})
+		got := ProbeGeneration(Generator{Endpoint: "http://localhost", Model: "bench"}, 1, time.Now)
+		if got.State != tc.state {
+			t.Errorf("response %q: got %s, want %s", tc.response, got.State, tc.state)
+		}
 	}
 }

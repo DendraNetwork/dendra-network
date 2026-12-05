@@ -23,7 +23,7 @@ func TestOwnerTransactionCarriesTheGasPrice(t *testing.T) {
 	dir := fake(t, ownerChain)
 	keydir := t.TempDir()
 	c := &chaincli.Chain{ChainID: "dendra", ID: "dm1x", Backend: "test"}
-	ok, text := OwnerPrepare(c, keydir, "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil)
+	ok, text := OwnerPrepare(c, keydir, "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil, "")
 	if !ok {
 		t.Fatal(text)
 	}
@@ -48,7 +48,7 @@ func TestOwnerTransactionRefusedWithoutAPrice(t *testing.T) {
 	dir := fake(t, ownerChain)
 	keydir := t.TempDir()
 	c := &chaincli.Chain{ChainID: "dendra", ID: "dm1x", Backend: "test"}
-	ok, text := OwnerPrepare(c, keydir, "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil)
+	ok, text := OwnerPrepare(c, keydir, "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil, "")
 	if ok || !strings.Contains(text, chaincli.GasPriceEnv) {
 		t.Fatalf("prepared without a price: %v\n%s", ok, text)
 	}
@@ -65,7 +65,7 @@ func TestOwnerTransactionOnTheTestnetPaysNothing(t *testing.T) {
 	t.Setenv(chaincli.GasPriceEnv, "")
 	dir := fake(t, ownerChain)
 	c := &chaincli.Chain{ChainID: "dendra-testnet", ID: "dm1x", Backend: "test"}
-	if ok, text := OwnerPrepare(c, t.TempDir(), "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil); !ok {
+	if ok, text := OwnerPrepare(c, t.TempDir(), "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil, ""); !ok {
 		t.Fatal(text)
 	}
 	if strings.Contains(calls(t, dir), "--gas-prices") {

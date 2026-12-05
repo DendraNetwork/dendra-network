@@ -5,7 +5,7 @@ miner shows on the same screens as the rest of the machine. It reads files and r
 
 ## What it reads
 
-The watch (`deploy/testnet-miner/miner_health.sh`), run on a schedule by the crontab line the kit
+The watch (`miner_health.sh` of the testnet miner kit, kept at the `v0.3.0` tag), run on a schedule by the crontab line the kit
 installs, writes one JSON document per miner identity after every run: `miner-health.last.json`.
 A machine with one card has one identity, slot 0, and one file in the kit folder (`deploy/testnet-miner`
 of the clone). A machine with several cards runs one identity per card: the file of slot 0 stays in the

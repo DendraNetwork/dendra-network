@@ -130,7 +130,7 @@ func TestJudgeFootprintReadsTheRecord(t *testing.T) {
 func TestPresenceProbeImposesTheContext(t *testing.T) {
 	eng, url := newLoadEngine(t)
 	m := &miner{engine: engine{Name: "ollama", Endpoint: url, Model: "work-model", EmbedMode: "hash", NumCtx: 8192}}
-	m.newProver().Probe()
+	m.newProver(nil).Probe()
 	if got := eng.numCtx(t, "/api/generate"); len(got) == 0 || got[0] != 8192.0 {
 		t.Fatalf("probe num_ctx %v, want 8192", got)
 	}

@@ -16,14 +16,15 @@ proven power" (the Proof feed, by contrast, is on-chain state).
 
 One machine, one row: a node reports unsigned when it joins and signed once its miner is registered; the
 declared twin of a signed report (same machine, same identity) is folded into it (`declared_folded_keys`),
-so one machine is listed and counted once.
+so one machine is listed and counted once. With DENDRA_CAPACITY_REQUIRE_SIGNED=1 the registry accepts only
+reports authenticated by a miner operator's signature and omits old unsigned rows from the public view.
 
 The declared list also leaves out the reports of a kit below DENDRA_KIT_MIN (`kit_filter_state`) and counts them
 apart (`below_kit_min`). An unset floor leaves nothing out, and a floor that cannot be read leaves nothing out and
 says so (`kit_filter`). `verified` is not filtered.
 
 The `onchain` block is not declared by anyone: it is read from the chain by this service (registered miners,
-and those with a presence proof the chain accepted in the current or previous availability window). A read
+and those present through a recent proof or registration, read at the same block). A read
 that fails is published as `measured: false` with its reason, never as a zero (`onchain_block`).
 
 Persistence: on disk, written atomically, since an in-memory registry would lose everything at each
@@ -44,6 +45,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import MappingProxyType
+from typing import NamedTuple
 
 import gpu_tflops
 from modea.persistence import sync_parent
@@ -96,26 +99,18 @@ NODE_CACHE_S = _positive_seconds("DENDRA_CAPACITY_NODE_CACHE_S", 60.0)   # on-ch
 PAGE_LIMIT = int(os.environ.get("DENDRA_CAPACITY_PAGE_LIMIT", "500"))
 MAX_PAGES = int(os.environ.get("DENDRA_CAPACITY_MAX_PAGES", "200"))
 PAGE_BUDGET_S = float(os.environ.get("DENDRA_CAPACITY_PAGE_BUDGET_S", "20"))
-# The `onchain` block: how long one reading of the chain is served before the next one, and how many pages
-# (100 proofs each) the presence search may read before it refuses. A search that does not end is refused,
-# never cut: a prefix of the proofs would publish fewer present miners than the chain holds.
+# Bound both the age and the cost of a height-pinned presence reading.
 ONCHAIN_CACHE_S = _positive_seconds("DENDRA_CAPACITY_ONCHAIN_CACHE_S", 60.0)
 ONCHAIN_MAX_PAGES = int(os.environ.get("DENDRA_CAPACITY_ONCHAIN_MAX_PAGES", "50"))
 ONCHAIN_CLI_TIMEOUT_S = float(os.environ.get("DENDRA_CAPACITY_ONCHAIN_CLI_TIMEOUT_S", "20"))
-# One budget for the whole reading, not one per call. A reading runs in the thread of the GET that found the
-# cache expired, and per-call timeouts alone could add up to fifty pages of sixty seconds, while every other
-# GET aged past its cached block into `measured: false`. Every CLI call takes what is left of this budget as
-# its timeout, and a step that finds it spent is not started. The two status reads go through the season
-# reader, which bounds each one itself, so a reading ends within this budget plus at most one of them: below
-# 2 * ONCHAIN_CACHE_S, the age up to which the other GETs keep the previous block.
 ONCHAIN_BUDGET_S = float(os.environ.get("DENDRA_CAPACITY_ONCHAIN_BUDGET_S", "30"))
 
 _LOCK = threading.Lock()
 _RATE: dict[str, list[float]] = {}           # unproven POSTs, by client IP
 _RATE_SIGNED: dict[str, list[float]] = {}    # proven POSTs, by miner id
 _MINERS = {"t": 0.0, "ids": set(), "ops": {}}
-# present_ids: who the last measured reading saw present, for `present_hardware` only. It never leaves this process.
-_ONCHAIN = {"t": 0.0, "block": None, "present_ids": None}
+_MINERS_LOCK = threading.Lock()
+_ONCHAIN = (0.0, None)
 _ONCHAIN_LOCK = threading.Lock()
 
 
@@ -301,9 +296,8 @@ def _proven_miner_of(headers, body: bytes) -> str:
     """Returns the miner_id proven by the signature, or "" when the report carries none (or when it does
     not hold).
 
-    "" means "no proof" and covers two different cases: an unsigned report, which stays accepted (no
-    new requirement for an operator that was running yesterday), and a false signature, which
-    proves nothing. Both stay outside the "verified" block, and neither makes the deposit fail.
+    An unsigned report and an invalid signature both return "". The caller decides whether that
+    report may be stored as an unauthenticated declaration.
 
     The proof goes all the way to the operator. A verified signature alone proves that a key signed, not
     that the key belongs to the miner named; without the last step anyone could sign a report naming
@@ -335,7 +329,10 @@ def _proven_miner_of(headers, body: bytes) -> str:
         return ""
     if not address:
         return ""
-    return mid if _onchain_miner_operators().get(mid) == address else ""
+    operators = _onchain_miner_operators()
+    if operators is None:
+        raise RegistryUnavailable
+    return mid if operators.get(mid) == address else ""
 
 
 def _carries_signature(headers) -> bool:
@@ -406,199 +403,121 @@ def cap_declared(store: dict, keep: str) -> dict:
     return store
 
 
-def _onchain_miner_operators() -> dict:
-    """{miner_id: operator address} -- the only table that lets a report be proven to come from the
-    miner it names. It shares the cache and the fallback of `_onchain_miner_ids`: an RPC hiccup must not
-    turn everyone "unproven", a false statement caused by a local outage."""
+class RegistryUnavailable(Exception):
+    """The operator of a signed report could not be checked recently."""
 
-    _onchain_miner_ids()
-    return _MINERS.get("ops") or {}
+
+def _read_registry(node, deadline, height=None):
+    """Read every page or raise. A historical read pins every continuation to the same height."""
+    operators = {}
+    seen_keys = set()
+    key = ""
+    limit = MAX_PAGES if height is None else min(MAX_PAGES, ONCHAIN_MAX_PAGES)
+    for _ in range(limit):
+        cmd = ["dendrad", "query", "jobs", "list-miner", "--page-limit", str(PAGE_LIMIT), "--output", "json"]
+        if height is not None:
+            cmd += ["--height", str(height)]
+        if node:
+            cmd += ["--node", node]
+        if key:
+            cmd += ["--page-key", key]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=min(8, _remaining(deadline)))
+        if result.returncode:
+            raise ValueError("miner query failed")
+        page = json.loads(result.stdout)
+        for miner in page.get("miner", []):
+            operators[miner["miner_id"]] = miner.get("operator") or ""
+        if "miner" not in page and "pagination" not in page:
+            raise ValueError("unreadable registry page")
+        pagination = page.get("pagination") or {}
+        key = pagination.get("next_key") or pagination.get("nextKey")
+        if not key:
+            return operators
+        if key in seen_keys:
+            raise ValueError("repeated registry page")
+        seen_keys.add(key)
+    raise ValueError("registry exceeds its page limit")
+
+
+def _miner_registry():
+    global _MINERS
+    with _MINERS_LOCK:
+        now = time.time()
+        if not _MINERS["t"] or not 0 <= now - _MINERS["t"] < NODE_CACHE_S:
+            try:
+                ops = _read_registry(os.environ.get("DENDRA_NODE", ""), time.monotonic() + PAGE_BUDGET_S)
+            except Exception:
+                return _MINERS
+            _MINERS = {"t": now, "ids": set(ops), "ops": ops}
+        return _MINERS
 
 
 def _onchain_miner_ids() -> set:
-    """Miner ids actually registered on-chain — lets the UI separate a staked identity from a claim."""
-    if time.time() - _MINERS["t"] < NODE_CACHE_S:
-        return _MINERS["ids"]
-    ids, ops, ok = set(), {}, False
-    try:
-        # Pagination matters here. `ListMiner` goes through `query.CollectionPaginate`, and the SDK applies
-        # `DefaultLimit = 100` when the request carries no limit, so a single call answers a prefix beyond 100
-        # registered miners, with no error. `registered_onchain` is the field that separates a staked
-        # identity from an anonymous hardware claim on the public /network page and in Prometheus: every
-        # miner past the 100th would be shown as not registered, more of them as the network grows.
-        #
-        # The known set is never overwritten during an RPC outage, and an incomplete read is handled the same
-        # way: keep the previous set, do not refresh the timestamp, retry on the next pass. Never a partial set.
-        node = os.environ.get("DENDRA_NODE", "")
-        key, pages = "", 0
-        deadline = time.time() + PAGE_BUDGET_S
-        while pages < MAX_PAGES:
-            cmd = ["dendrad", "query", "jobs", "list-miner",
-                   "--page-limit", str(PAGE_LIMIT), "--output", "json"]
-            if key:
-                cmd += ["--page-key", key]
-            if node:
-                cmd += ["--node", node]
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise TimeoutError("pagination budget exhausted")
-            result = subprocess.run(cmd, capture_output=True, text=True,
-                                    timeout=min(8, max(1, remaining)))
-            if result.returncode:
-                raise ValueError("miner query failed")
-            d = json.loads(result.stdout)
-            for m in (d.get("miner") or []):
-                if m.get("miner_id"):
-                    ids.add(m["miner_id"])
-                    # The operator is what allows an identity to be proven: without it
-                    # a report could only be taken at its word.
-                    ops[m["miner_id"]] = m.get("operator") or ""
-            pag = d.get("pagination") or {}
-            next_key = pag.get("next_key") or pag.get("nextKey") or ""
-            pages += 1
-            if not next_key:
-                ok = True
-                break
-            if next_key == key:
-                # The same key returned twice: the server is not making progress. Looping would hold the
-                # lock and burn the budget, and stopping as if complete would give a partial set, so the
-                # read fails and the previous set is kept.
-                raise ValueError("stalled page_key -> incomplete read")
-            key = next_key
-        if not ok:
-            raise ValueError(f"{MAX_PAGES} pages without reaching the end of the list -> incomplete read")
-    except Exception:
-        ok = False
-    if not ok:
-        # Chain unreachable: keep the last known set and do not refresh the timestamp, so the next call
-        # retries. An empty set would turn every node "unregistered" on a public page during an RPC hiccup.
-        # A successful empty answer is different and is recorded (a fresh genesis has no miners).
-        return _MINERS["ids"]
-    _MINERS["t"], _MINERS["ids"], _MINERS["ops"] = time.time(), ids, ops
-    return ids
+    """Row labels keep the last known registry during an outage."""
+    return _miner_registry()["ids"]
+
+
+def _fresh_registry_field(field):
+    registry = _miner_registry()
+    if registry["t"] and 0 <= time.time() - registry["t"] <= 2 * NODE_CACHE_S:
+        return registry[field]
+    return None
+
+
+def _onchain_miner_operators() -> dict | None:
+    return _fresh_registry_field("ops")
 
 
 def _fresh_registry():
-    """The registered miner ids when the last successful registry read is recent, else None (not known).
+    return _fresh_registry_field("ids")
 
-    `_onchain_miner_ids` keeps its last set on a failed read, so that a local outage does not flip every row to
-    "unregistered". That is right for a flag shown beside a row and wrong for a count or for a yes or no about one
-    identity: those are published only while the last successful read is at most 2 * NODE_CACHE_S old."""
-    ids = set(_onchain_miner_ids())
-    read_at = _MINERS.get("t") or 0.0
-    if not read_at or time.time() - read_at > 2 * NODE_CACHE_S:
+
+class PresenceSnapshot(NamedTuple):
+    public: MappingProxyType
+    present_ids: frozenset | None
+    registered_ids: frozenset | None = None
+
+
+def _unmeasured(why: str) -> PresenceSnapshot:
+    return PresenceSnapshot(MappingProxyType({"measured": False, "why": why}), None)
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("chain reading budget exhausted")
+    return remaining
+
+
+def _keeper_uint(fsc, rpc, height, prefix, miner, deadline):
+    key = (prefix + "/value/" + miner).encode()
+    url = f"{rpc}/abci_query?path=%22%2Fstore%2Fjobs%2Fkey%22&data=0x{key.hex()}&height={height}"
+    response = fsc._get(url, timeout=min(ONCHAIN_CLI_TIMEOUT_S, _remaining(deadline) / 3))["result"]["response"]
+    if (int(response["code"]) != 0 or int(response["height"]) != height
+            or base64.b64decode(response["key"], validate=True) != key):
+        raise ValueError("keeper query returned a different key or height, or failed")
+    value = response["value"]
+    if value is None:
         return None
-    return ids
+    raw = base64.b64decode(value, validate=True)
+    if len(raw) != 8:
+        raise ValueError("invalid keeper uint64")
+    return int.from_bytes(raw, "big")
 
 
-# ---------------------------------------------------------------------------------------------
-# The `onchain` block: what the chain says, read by this service, beside what operators declare.
-# The public chat counts miners registered and present. Those two numbers are chain state, so they are
-# read from the chain and never inferred from the reports above, which anyone can post.
-#   registered  the miners in the on-chain registry -- the same read the `registered_onchain` flag of
-#               every row comes from (`_onchain_miner_ids`): one source, never a second registry read;
-#   present     the registered miners with at least one presence proof (MsgProveAvailability) that the
-#               chain accepted at a height from `window_start` to `height`: the current availability window
-#               or the one before it, the two windows the chain's draws accept
-#               (x/jobs/keeper/presence.go::minerPresentAt). The window length, `avail_epoch_blocks`, is
-#               read on chain, never assumed;
-#   window_start  the first height whose proof counts.
-# A reading that fails is not a zero. Every step that cannot be read returns `measured: false` and the
-# reason, and no count: "nobody is present" and "the node did not answer" must never look alike. The status,
-# the index check and the CLI are final_season_chain's (`status`, `require_index_from`, `_cli`), the ones the
-# season pays from. The proof search is `_present_ids` below rather than the season's `presence_proofs`, which
-# gives each page the CLI's own sixty seconds with no overall deadline and stops on an empty page even when the
-# index counted more. Same query and same rules for which proof counts; the bench pins the two to the same
-# answer (test_the_presence_reader_agrees_with_the_seasons).
-# What `present` does not count: a miner registered in this window or the previous one is drawable before
-# its first proof (the newcomer's grace in minerPresentAt). Counted here is a proof, not a grace.
-
-
-def _unmeasured(why: str) -> dict:
-    """The only shape a failed reading takes: no count at all, and the reason."""
-    return {"measured": False, "why": why}
-
-
-def _left(deadline: float) -> float:
-    return deadline - time.monotonic()
-
-
-def _spent(deadline: float) -> bool:
-    """True once the reading's budget is gone: the next step is not started."""
-    return _left(deadline) <= 0
-
-
-def _call_timeout(deadline: float) -> float:
-    """The timeout of one CLI call: what is left of the reading's budget, never the CLI's own minute."""
-    return min(ONCHAIN_CLI_TIMEOUT_S, max(0.5, _left(deadline)))
-
-
-def _search_total(d: dict) -> int:
-    """The search's own count of matches. proto3 omits a zero, so an absent count is 0 -- and that cannot
-    end a search early: `_present_ids` refuses any reading whose distinct transactions differ from this
-    count, so a page that holds proofs under an absent count is refused, never read as complete."""
-    v = d.get("total_count", 0)
-    n = int(v)                      # a count that is present and not an integer raises: unreadable
-    if n < 0:
-        raise ValueError("negative total_count")
-    return n
-
-
-def _present_ids(fsc, node: str, first: int, last: int, deadline: float) -> set:
-    """Miner ids with a presence proof (MsgProveAvailability) the chain accepted at a height in [first, last],
-    read to the end within `deadline`, or an exception -- never a prefix.
-
-    Which proof counts -- the season's rules (final_season_chain.py::presence_proofs), kept identical: an
-    accepted transaction (`code` absent is 0, proto3), at a height inside the range (the query bounds it, and
-    it is checked again here), and only messages of the availability type: other messages name a miner too,
-    and one transaction can hold several.
-
-    What makes a reading whole, each one a refusal and never a cut:
-      * the count, read on the first page, fits in ONCHAIN_MAX_PAGES -- otherwise refused at once, rather
-        than after reading every page it allows;
-      * every page carries the same count: an index that moved during the reading served two different sets;
-      * the distinct transactions read equal that count, by hash. An empty page before the count is reached
-        ends the loop and then fails this test; so does a page that repeats an earlier one, which a raw
-        tally would have taken for new proofs;
-      * every call takes what is left of the reading's budget as its timeout."""
-    query = "message.action='%s' AND tx.height>=%d AND tx.height<=%d" % (fsc.AVAIL_ACTION, int(first), int(last))
-    seen, hashes, total, page = set(), set(), 0, 0
-    while page < ONCHAIN_MAX_PAGES:
-        if _spent(deadline):
-            raise TimeoutError("the reading's budget ran out during the presence search")
-        page += 1
-        d = fsc._cli(["query", "txs", "--query", query, "--page", str(page), "--limit", "100"], node,
-                     timeout=_call_timeout(deadline))
-        count = _search_total(d)
-        if page == 1:
-            total = count
-            if total > ONCHAIN_MAX_PAGES * 100:
-                raise ValueError("%d proofs to read, more than %d pages of 100" % (total, ONCHAIN_MAX_PAGES))
-        elif count != total:
-            raise ValueError("the index changed while it was read (%d, then %d)" % (total, count))
-        txs = d.get("txs") or []
-        for t in txs:
-            txhash = t.get("txhash")
-            if not isinstance(txhash, str) or not txhash:
-                raise ValueError("a transaction without a hash: the reading cannot be checked whole")
-            hashes.add(txhash)
-            if int(t.get("code", 0) or 0) != 0:
-                continue                      # a refused proof proved nothing
-            h = int(t.get("height", 0) or 0)
-            if not first <= h <= last:
-                continue
-            for m in ((t.get("tx") or {}).get("body") or {}).get("messages") or []:
-                if m.get("@type") != fsc.AVAIL_ACTION:
-                    continue
-                mid = m.get("miner_id") or m.get("minerId")
-                if mid:
-                    seen.add(mid)
-        if not txs or len(hashes) >= total:
-            break
-    if len(hashes) != total:
-        raise ValueError("%d distinct transactions read where the index counts %d: refused, never cut"
-                         % (len(hashes), total))
-    return seen
+def _present_ids(fsc, rpc, height, epoch_blocks, registry, deadline):
+    """Apply keeper.minerPresentAt to the stored epochs and registration heights at this block."""
+    epoch = height // epoch_blocks
+    present = set()
+    for miner in registry:
+        last = _keeper_uint(fsc, rpc, height, "miner_last_present_epoch", miner, deadline)
+        if last is not None and last + 1 >= epoch:
+            present.add(miner)
+            continue
+        registered = _keeper_uint(fsc, rpc, height, "miner_registered_height", miner, deadline)
+        if registered is not None and registered // epoch_blocks + 1 >= epoch:
+            present.add(miner)
+    return frozenset(present)
 
 
 def _onchain_log(stage: str, e: Exception) -> None:
@@ -607,105 +526,57 @@ def _onchain_log(stage: str, e: Exception) -> None:
     print(f"[capacity] onchain {stage}: {type(e).__name__}: {str(e)[:200]}", flush=True)
 
 
-def _read_onchain() -> dict:
-    """One reading of the chain for the `onchain` block (see above). Never raises, and ends within
-    ONCHAIN_BUDGET_S plus at most one bounded status read (see ONCHAIN_BUDGET_S)."""
+def _read_onchain() -> PresenceSnapshot:
     node = os.environ.get("DENDRA_NODE", "")
     if not node:
         return _unmeasured("no node is configured for this service (DENDRA_NODE), so the chain is not read")
+    deadline = time.monotonic() + ONCHAIN_BUDGET_S
+    stage = "status"
     try:
         import final_season_chain as fsc
-    except Exception as e:  # noqa: BLE001
-        _onchain_log("reader", e)
-        return _unmeasured("the chain reader is not installed beside this service")
-    deadline = time.monotonic() + ONCHAIN_BUDGET_S
-    over_budget = _unmeasured("the chain did not answer within the reading's budget (%d seconds)"
-                              % int(ONCHAIN_BUDGET_S))
-    # 1. The registry, from the read the rows use. `_onchain_miner_ids` keeps its last set on a failed read
-    # (so a local outage does not flip every row to "unregistered"), which is right for a flag and wrong for
-    # a count: the count is published only while the last successful read is recent.
-    ids = _fresh_registry()
-    if ids is None:
-        return _unmeasured("the on-chain miner registry could not be read")
-    rpc = fsc.rpc_url(node)
-    # 2. The height, from a node that says it is not catching up. `catching_up` is a bool whose expected value
-    # is false, so an absent flag is not read as false: it is not known.
-    if _spent(deadline):
-        return over_budget
-    try:
-        si = fsc.status(rpc).get("sync_info")
-        height = int(si["latest_block_height"])
-        catching_up = si["catching_up"]
-    except Exception as e:  # noqa: BLE001
-        _onchain_log("status", e)
-        return _unmeasured("the node's status could not be read")
-    if catching_up is not False:
-        return _unmeasured("the node is catching up (or did not say): its latest block is not the network's")
-    # 3. The window length. proto3 omits a zero field, so absent from a parameters answer that was read is 0
-    # -- and 0 means the chain refuses every presence proof: there is nothing to count, which is not zero.
-    if _spent(deadline):
-        return over_budget
-    try:
-        params = fsc._cli(["query", "jobs", "params"], node, timeout=_call_timeout(deadline))["params"]
-        if not isinstance(params, dict):
-            raise ValueError("params is not an object")
+        rpc = fsc.rpc_url(node)
+        _remaining(deadline)
+        sync = fsc.status(rpc)["sync_info"]
+        height = int(sync["latest_block_height"])
+        if sync["catching_up"] is not False or height <= 0:
+            return _unmeasured("the node has no synced block to read")
+        stage = "parameters"
+        params = fsc._cli(["query", "jobs", "params", "--height", str(height)], node,
+                          timeout=min(ONCHAIN_CLI_TIMEOUT_S, _remaining(deadline)))["params"]
         eb = fsc.param_int(params, "avail_epoch_blocks")
-    except Exception as e:  # noqa: BLE001
-        _onchain_log("params", e)
-        return _unmeasured("the chain's parameters could not be read")
-    if eb <= 0:
-        return _unmeasured("avail_epoch_blocks is 0 on this chain: it refuses every presence proof, "
-                           "so presence cannot be counted")
-    window = height // eb
-    first = max(0, (window - 1) * eb)
-    # 4. The index must reach back to the window start: a node that pruned it, or was state-synced past it,
-    # answers "no proof found" with every sign of success.
-    if _spent(deadline):
-        return over_budget
-    try:
-        fsc.require_index_from(rpc, first)
-    except Exception as e:  # noqa: BLE001
-        _onchain_log("index", e)
-        return _unmeasured("the node's transaction index does not reach back to the window start")
-    # 5. The proofs the chain accepted in the two windows, read to the end within the budget, or refused.
-    try:
-        proven = _present_ids(fsc, node, first, height, deadline)
-    except Exception as e:  # noqa: BLE001
-        _onchain_log("proofs", e)
-        return _unmeasured("the presence proofs could not be read whole from the node's transaction index")
-    present = len(proven & ids)
-    _ONCHAIN["present_ids"] = frozenset(proven & ids)
-    return {"measured": True, "registered": len(ids), "present": present, "window_start": first,
-            "height": height, "avail_epoch_blocks": eb}
+        if eb <= 0:
+            return _unmeasured("avail_epoch_blocks is zero: this chain does not measure presence")
+        epoch = height // eb
+        stage = "registry"
+        registry = _read_registry(node, deadline, height)
+        stage = "presence"
+        present = _present_ids(fsc, rpc, height, eb, registry, deadline)
+        _remaining(deadline)
+    except TimeoutError:
+        return _unmeasured("the chain did not answer within the reading's budget")
+    except Exception as e:
+        _onchain_log(stage, e)
+        return _unmeasured(f"the on-chain {stage} could not be read")
+    public = {"measured": True, "registered": len(registry), "present": len(present),
+              "window_start": max(0, (epoch - 1) * eb), "height": height, "avail_epoch_blocks": eb}
+    return PresenceSnapshot(MappingProxyType(public), present, frozenset(registry))
 
 
-def onchain_block() -> dict:
-    """The `onchain` block, read at most once per ONCHAIN_CACHE_S whatever the number of GETs.
-
-    Called outside the registry lock: a slow node must not hold every deposit and every GET behind it. One
-    request refreshes, within ONCHAIN_BUDGET_S plus at most one bounded status read; a request arriving
-    during that refresh is served the previous reading while it is recent (2 * ONCHAIN_CACHE_S, longer than
-    a refresh can last), and a `measured: false` otherwise -- never a block built in a hurry. A failed
-    reading is cached too: it is a true statement about the chain for that period, and retrying it on every
-    GET would only hammer a node that is already not answering."""
-    now = time.time()
-    cached = _ONCHAIN["block"]
-    if cached is not None and now - _ONCHAIN["t"] < ONCHAIN_CACHE_S:
+def onchain_block() -> PresenceSnapshot:
+    """One reader refreshes. Concurrent requests can retain the complete previous snapshot for two cache periods."""
+    global _ONCHAIN
+    read_at, cached = _ONCHAIN
+    age = time.monotonic() - read_at
+    if cached is not None and age < ONCHAIN_CACHE_S:
         return cached
     if not _ONCHAIN_LOCK.acquire(blocking=False):
-        if cached is not None and now - _ONCHAIN["t"] < 2 * ONCHAIN_CACHE_S:
+        if cached is not None and age < 2 * ONCHAIN_CACHE_S:
             return cached
         return _unmeasured("the chain is being read by another request")
     try:
-        try:
-            block = _read_onchain()
-        except Exception as e:  # noqa: BLE001
-            _onchain_log("unexpected", e)
-            block = _unmeasured("the chain could not be read")
-        if block.get("measured") is not True:
-            _ONCHAIN["present_ids"] = None
-        _ONCHAIN["t"], _ONCHAIN["block"] = time.time(), block
-        return block
+        snapshot = _read_onchain()
+        _ONCHAIN = (time.monotonic(), snapshot)
+        return snapshot
     finally:
         _ONCHAIN_LOCK.release()
 
@@ -1054,8 +925,7 @@ def kit_filter_state() -> tuple:
 
 
 # What the network holds now. A report stays live for STALE_S, so `verified` still holds a machine that left this
-# morning; a presence proof is a day's work of the chain, read in the current window. The block sums the live signed
-# reports of the identities present, which also keeps out a kit the chain refuses, since it writes that kit no proof.
+# morning. This block sums live signed reports from the identities present at the pinned block, including newcomers.
 # Summed from the coarsened row, like every total here, except the TFLOPS: only the exact name says what a card is
 # (gpu_tflops.py), so they are summed from it. Only totals leave, each rounded down to a step wider than one card or one
 # machine: the present set is public, so a reader can compare the block before and after an identity's first proof, and an
@@ -1086,10 +956,12 @@ def _note_unknown_card(name: str) -> None:
     print("[capacity] a card outside the TFLOPS table: %s" % _re.sub(r"[^A-Za-z0-9 ._+()-]", "", name)[:80], flush=True)
 
 
-def present_hardware(store: dict, now: float, chain: dict) -> dict:
-    present = _ONCHAIN.get("present_ids")
-    if chain.get("measured") is not True or present is None:
+def present_hardware(store: dict, now: float, chain: dict, present=None) -> dict:
+    present_count = chain.get("present")
+    if chain.get("measured") is not True or present is None or type(present_count) is not int or present_count < 0:
         return {"measured": False}
+    if present_count == 0:
+        present = frozenset()
     # A machine whose reports are one identity per card already counts each card; `gpu_count` adds the others only
     # where one report stands for the whole machine. So the reports of a machine are counted before the present ones.
     per_machine: dict = {}
@@ -1113,6 +985,8 @@ def present_hardware(store: dict, now: float, chain: dict) -> dict:
             judges += 1
         name = rep.get("gpu")
         if not name:
+            if _has_card(row):
+                not_read += 1
             continue
         cards = 1
         if per_machine.get(rep.get("machine") or key) == 1:
@@ -1130,37 +1004,42 @@ def present_hardware(store: dict, now: float, chain: dict) -> dict:
             _note_unknown_card(name)
         else:
             tflops += card * cards
-    if 0 < identities < PRESENT_MIN_IDENTITIES:
+    if present_count > 0 and identities < PRESENT_MIN_IDENTITIES:
         return {"measured": False}
     return {
         "measured": True, "judges_cpu_active": judges - judges % 5,
         "vram_total_mb": vram - vram % VRAM_STEP_MB, "ram_total_mb": ram - ram % RAM_STEP_MB,
         "cpu_cores_total": cores - cores % CORES_STEP,
-        # null while a present card's name is not known yet: a sum of the others would read as a fall of the network.
-        "tflops_total": None if not_read else int(tflops // TFLOPS_STEP) * TFLOPS_STEP,
+        # A single missing rating makes the total unknown, even when the rounded count is zero.
+        "tflops_total": None if not_read or not_in_table else int(tflops // TFLOPS_STEP) * TFLOPS_STEP,
         # A count that small would point at a machine: multiples of five, like the families below that.
         "cards_not_in_table": not_in_table - not_in_table % 5,
     }
 
 
-def aggregate(store: dict, chain: dict | None = None) -> dict:
+def aggregate(store: dict, chain: dict | PresenceSnapshot | None = None) -> dict:
     """The public document. `chain` is the `onchain` block when the caller read it already (do_GET reads it
     outside the registry lock); otherwise it is read here."""
     now = time.time()
     if chain is None:
         chain = onchain_block()
-    onchain = _onchain_miner_ids()
+    present_ids = onchain = None
+    if isinstance(chain, PresenceSnapshot):
+        present_ids = chain.present_ids
+        onchain = chain.registered_ids
+        chain = dict(chain.public)
+    if onchain is None:
+        onchain = _onchain_miner_ids()
+    if REQUIRE_SIGNED:
+        store = {key: rep for key, rep in store.items() if rep.get("_proven")}
     # One machine, one row (`declared_folded_keys`): the declared twin of a signed report is left out of the
     # rows and of every total below, the top-level ones included. `verified` never counted it.
     folded = declared_folded_keys(store)
     nodes, models, tiers = [], {}, {}
     vram = ram = cores = gpus = 0
     judges = live = 0
-    # Totals restricted to on-chain identities. The endpoint is public and unauthenticated, so anyone can
-    # POST `gpu_count: 5000`: the per-field bounds stop absurd values, but nothing stops summing nodes that do
-    # not exist, and the declared total is whatever the most motivated anonymous party wants. A parallel
-    # total counts only proven identities (see below). The declared total stays exposed, but it is not the
-    # figure to display.
+    # In compatibility mode the declared totals include unauthenticated reports. The verified totals
+    # always require a proof and a registered identity.
     v_vram = v_ram = v_cores = v_gpus = 0
     v_judges = v_live = 0
     v_machines = set()
@@ -1282,7 +1161,7 @@ def aggregate(store: dict, chain: dict | None = None) -> dict:
         # Read from the chain, not declared (see `_provenance.onchain`): `measured: false` carries no count.
         "onchain": chain,
         # The hardware of the identities that block saw present (see `present_hardware`).
-        "present_hardware": present_hardware(store, now, chain),
+        "present_hardware": present_hardware(store, now, chain, present_ids),
         # Staked sub-total: the same quantities, restricted to nodes whose identity exists in the
         # on-chain registry. This is the block public surfaces should display.
         "verified": {
@@ -1365,16 +1244,12 @@ def aggregate(store: dict, chain: dict | None = None) -> dict:
                          "`unreadable` = a floor is set and could not be read (`why`), nothing is left out and "
                          "`below_kit_min` is null, since an unreadable floor is not a floor of 0. The deadline "
                          "(DENDRA_KIT_DEADLINE) is not read: this list follows the floor alone.",
-            "onchain": "Read from the chain by this service, not declared by anyone. `registered` = miners in "
-                       "the on-chain registry (the same read as each row's `registered_onchain`). `present` = "
-                       "registered miners with at least one presence proof (MsgProveAvailability) the chain "
-                       "accepted at a height from `window_start` to `height`: the current availability window "
-                       "(`avail_epoch_blocks`, read on chain) or the previous one, the two windows the chain's "
-                       "draws accept. A miner registered within those two windows is drawable before its first "
-                       "proof; it is not counted here until it has proven. `measured: false` comes with `why` "
-                       "and no count: a reading that failed is not a zero, and neither is a search that could "
-                       "not be read whole (every transaction the index counts, within %d seconds). Read at most "
-                       "once every %g seconds." % (int(ONCHAIN_BUDGET_S), ONCHAIN_CACHE_S),
+            "onchain": "Read from the chain, not declared. `registered` is the registry size at `height`. "
+                       "`present` counts miners whose last proof epoch or registration height qualifies in the "
+                       "current or previous availability window (`avail_epoch_blocks`, beginning at `window_start` "
+                       "for the two windows together). Every keeper reading uses that same height. "
+                       "`measured: false` gives the reason an answer is unavailable, not a zero. "
+                       f"Read at most once every {ONCHAIN_CACHE_S:g} seconds.",
             "proven_elsewhere": "On-chain truth (jobs, slashes, VRF) is served by The Proof feed.",
         },
     }
@@ -1434,6 +1309,7 @@ MINER_ROUTE_ON = _switch("DENDRA_CAPACITY_MINER_ROUTE")
 # drops from the disk does not come back, and it waits for the last pay of the season.
 PRIVATE_ROWS = _switch("DENDRA_CAPACITY_PRIVATE_ROWS")
 REDUCED_STORE = _switch("DENDRA_CAPACITY_REDUCED_STORE")
+REQUIRE_SIGNED = _switch("DENDRA_CAPACITY_REQUIRE_SIGNED")
 _ROW_SALT = secrets.token_bytes(32)
 # Behind Caddy every POST arrives from the proxy's address, so a bucket keyed on the socket would be one bucket
 # for the whole network (`_client_ip`). The same variable as gateway.py::TRUST_PROXY: set to 1 only
@@ -1667,7 +1543,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith(MINER_ROUTE) and MINER_ROUTE_ON:
             self._miner(path[len(MINER_ROUTE):])
         elif path == "/health":
-            self._send(200, b'{"status":"ok"}')
+            body = b'{"status":"ok","require_signed":true}' if REQUIRE_SIGNED else b'{"status":"ok"}'
+            self._send(200, body)
         else:
             self._send(404, b'{"error":"not found"}')
 
@@ -1714,9 +1591,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, b'{"error":"bad json"}')
         if not rep:
             return self._send(400, b'{"error":"node_id required"}')
-        # The signature is optional and the deposit is never refused over it: it only
-        # changes what the report may assert. An unsigned report stays visible but cannot count as staked.
-        rep["_proven"] = proven = _proven_miner_of(self.headers, raw)
+        try:
+            rep["_proven"] = proven = _proven_miner_of(self.headers, raw)
+        except RegistryUnavailable:
+            return self._send(503, b'{"error":"operator registry unavailable"}')
+        if not proven:
+            if signed_attempt and not _rate_ok(ip):
+                return self._send(429, b'{"error":"rate limited"}')
+            if REQUIRE_SIGNED:
+                return self._send(403, b'{"error":"valid operator signature required"}')
         exact = rep
         if REDUCED_STORE:
             rep = _reduced(rep)
@@ -1728,8 +1611,6 @@ class Handler(BaseHTTPRequestHandler):
             if not _rate_ok("%s@%d:%d" % (proven, order[0], order[1]), _RATE_SIGNED, RATE_SIGNED_N):
                 return self._send(429, b'{"error":"rate limited"}')
             rep["_signed_height"], rep["_signed_sequence"] = order
-        elif signed_attempt and not _rate_ok(ip):
-            return self._send(429, b'{"error":"rate limited"}')
         # The storage key follows the proof, in a namespace the sender cannot spell (see storage_key): a
         # proven identity occupies one key, its own, and only a proof reaches that namespace.
         key = storage_key(rep)

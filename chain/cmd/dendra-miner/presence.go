@@ -1,15 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 	"github.com/DendraNetwork/dendra-network/chain/x/jobs/vrf"
 )
@@ -33,17 +35,21 @@ func availabilityWindow(epoch, blocks, deadline, height uint64, deadlineKnown, h
 	return state, &n
 }
 
-// presence is the daemon's presence turn, delegated to internal/presence since step 4 of G73. The daemon
-// keeps two decisions of its own, which the equivalence bench's sabotages name: whether a recorded proof is
-// on this chain (recordIncluded) and the kit flags of the proof (chain.go::proofFlags).
+// presence runs the daemon's proof after the upgrade reading is available.
 func (m *miner) presence() {
 	if m.prover == nil {
-		m.prover = m.newProver()
+		m.prover = m.newProver(nil)
+	}
+	if m.epochUnknown {
+		if m.prover.Note != nil {
+			m.prover.Note("presence", map[string]any{"at": time.Now().Unix(), "result": "not attempted", "why": "the chain upgrade could not be read"})
+		}
+		return
 	}
 	m.prover.Pass(time.Now(), false, m.proofFlags)
 }
 
-func (m *miner) newProver() *presence.Prover {
+func (m *miner) newProver(note func(string, map[string]any)) *presence.Prover {
 	gen := presence.Generator{Endpoint: m.engine.Endpoint, Model: m.engine.Model, Context: func() int { return m.engine.NumCtx }}
 	var generate interface {
 		Generate(string, int, time.Duration) (any, error)
@@ -55,7 +61,7 @@ func (m *miner) newProver() *presence.Prover {
 		return presence.ProbeGeneration(generate, presence.Bound(func(s string) { fmt.Println(s) }), time.Now)
 	}, m.engine.Embedding)}
 	return &presence.Prover{ID: m.id, Dir: m.dir, VSK: m.vsk, Chain: cliChain{&m.chain.Chain}, Probe: rec.Run, Prove: vrfProve,
-		Included: m.recordIncluded,
+		Note: note,
 		Hold: func() string {
 			if m.drain() {
 				return "draining"
@@ -76,35 +82,24 @@ func (g mockGenerator) Generate(prompt string, limit int, bound time.Duration) (
 // vrfProve is x/jobs/vrf.Prove on the raw key bytes the miner holds.
 func vrfProve(sk, alpha []byte) ([]byte, error) { return vrf.Prove(sk, alpha) }
 
-// presenceAllowed reads the registry: a miner the chain does not record proves nothing, a failed read never
-// invents a missing key, and an encryption key that differs from the anchored one stops the proof.
 func (m *miner) presenceAllowed() (bool, string) {
-	reg, err := m.chain.query("get-miner", m.id)
-	if err != nil {
-		return true, ""
-	}
-	if reg["absent"] == true {
-		return false, ""
-	}
-	if rec := obj(reg["miner"]); rec != nil {
-		key, _ := ecdh.X25519().NewPrivateKey(m.sk)
-		anchored := text(rec["enc_pubkey"])
-		if anchored != "" && anchored != hex.EncodeToString(key.PublicKey().Bytes()) {
-			return false, "the encryption key differs from the anchored one"
-		}
-	}
-	return true, ""
+	gate := proofGate(&m.chain.Chain, m.address, m.sk, m.vsk)
+	return gate.Allowed()
 }
 
-// recordIncluded is miner.py::_tx_on_chain for a recorded proof: true only for an accepted inclusion.
-func (m *miner) recordIncluded(hash string) bool {
-	if !hashPattern.MatchString(hash) {
-		return false
+func proofGate(c *chaincli.Chain, operator string, sk, vsk []byte) *presence.Gate {
+	g := &presence.Gate{Operator: operator, Read: func() identity.Registration { return identity.Registry(c, c.ID) }}
+	if key, err := ecdh.X25519().NewPrivateKey(sk); err == nil {
+		g.Local = hex.EncodeToString(key.PublicKey().Bytes())
 	}
-	tx, err := m.chain.read("query", "tx", hash, "--output", "json")
-	h, ok := zeroUint(tx, "height")
-	code, codeOK := zeroUint(tx, "code")
-	return err == nil && ok && h > 0 && codeOK && code == 0 && strings.EqualFold(text(tx["txhash"]), hash)
+	if len(vsk) == ed25519.PrivateKeySize {
+		key := ed25519.NewKeyFromSeed(vsk[:ed25519.SeedSize])
+		defer clear(key)
+		if bytes.Equal(key, vsk) {
+			g.VRF = hex.EncodeToString(key[ed25519.SeedSize:])
+		}
+	}
+	return g
 }
 
 // cliChain is presence.Chain over the chain CLI of the identity.

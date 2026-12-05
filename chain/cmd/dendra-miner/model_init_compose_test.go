@@ -38,7 +38,7 @@ const (
 // is held to the miner's judge model below.
 
 // modelInitImageTools are the tools of the engine's image (ubuntu) the shells may call, besides sh's builtins.
-var modelInitImageTools = []string{"sha256sum", "tr", "sleep", "cat", "sed", "grep", "head", "cut", "sort"}
+var modelInitImageTools = []string{"sha256sum", "tr", "sleep", "cat", "sed", "grep", "head", "cut", "sort", "mkdir", "mktemp", "mv", "rm"}
 
 // modelInitCompose is the shipped compose file, or DENDRA_KIT_COMPOSE (a mutated copy, for a sabotage).
 func modelInitCompose(t *testing.T) map[string]any {
@@ -432,15 +432,20 @@ func TestModelInitServiceShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env["OLLAMA_HOST"] != "http://ollama:11434" || !modelInitHas(modelInitDependsOn(svc), "ollama") {
-		t.Fatalf("model-init does not talk to the work engine: OLLAMA_HOST %q, depends_on %v", env["OLLAMA_HOST"], modelInitDependsOn(svc))
+	deps := modelInitDependsOn(svc)
+	if len(deps) != 1 {
+		t.Fatalf("model-init needs one engine, got %v", deps)
+	}
+	engine, err := composeInterpolate(deps[0], modelInitDotenv("mainnet", "text-8gb"))
+	if err != nil || engine != "ollama" || env["OLLAMA_HOST"] != "http://ollama:11434" {
+		t.Fatalf("model-init does not talk to the work engine: OLLAMA_HOST %q, depends_on %v (%v)", env["OLLAMA_HOST"], deps, err)
 	}
 	if env["DENDRA_NETWORK"] != "mainnet" || env["DENDRA_MODEL_ID"] != "text-8gb" {
 		t.Fatalf("the network and the model id do not reach the shell: %q %q", env["DENDRA_NETWORK"], env["DENDRA_MODEL_ID"])
 	}
 	store := env["DENDRA_ENGINE_STORE"]
-	if store == "" || !modelInitHas(modelInitVolumes(svc), "ollama-models:"+store+":ro") {
-		t.Fatalf("the work engine's store is not mounted read-only at DENDRA_ENGINE_STORE %q: %v", store, modelInitVolumes(svc))
+	if store == "" || !modelInitHas(modelInitVolumes(svc), "ollama-models:"+store) {
+		t.Fatalf("the work engine's store is not mounted at DENDRA_ENGINE_STORE %q: %v", store, modelInitVolumes(svc))
 	}
 	if _, err := modelInitEnv(svc, map[string]string{"DENDRA_NETWORK": "mainnet"}); err == nil || !strings.Contains(err.Error(), "refuses") {
 		t.Fatalf("compose starts model-init without DENDRA_MODEL_ID: %v", err)
@@ -533,6 +538,46 @@ func TestModelInitServesTheDecidedWeightsUnderTheID(t *testing.T) {
 	}
 	if got := c.w.engineModel("text-a"); got != c.hexA {
 		t.Fatalf("the engine serves text-a with the model layer %q, not the decided %s", got, c.hexA)
+	}
+}
+
+func TestModelInitRecordsOnlyNewManifests(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-a")
+	c.w.lib(c.tagA, c.hexA, c.srcA)
+	manifests := filepath.Join(c.w.store, "models", "manifests", "registry.ollama.ai")
+	receipts := filepath.Join(c.w.store, ".dendra-manifests")
+	// The operator already has the source tag. Only the alias is new.
+	tag := filepath.Join("ns", "model-a", "q4")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(manifests, tag)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(manifests, tag), []byte("operator model"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.run()
+	if c.code != 0 {
+		t.Fatal("model-init failed on the decided weights")
+	}
+	if _, err := os.Stat(filepath.Join(receipts, tag)); !os.IsNotExist(err) {
+		t.Fatalf("the existing tag acquired a receipt: %v", err)
+	}
+	alias := filepath.Join("library", "text-a", "latest")
+	manifest, err := os.ReadFile(filepath.Join(manifests, alias))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%x", sha256.Sum256(manifest))
+	receipt, err := os.ReadFile(filepath.Join(receipts, alias))
+	if err != nil || strings.TrimSpace(string(receipt)) != want {
+		t.Fatalf("new alias receipt = %q, %v, want %s", receipt, err, want)
+	}
+	if err := os.WriteFile(filepath.Join(receipts, alias), []byte(strings.Repeat("a", 64)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.run()
+	receipt, err = os.ReadFile(filepath.Join(receipts, alias))
+	if c.code != 0 || err != nil || string(receipt) != strings.Repeat("a", 64) {
+		t.Fatalf("reinstall changed the existing receipt: %q, %v", receipt, err)
 	}
 }
 
@@ -1022,5 +1067,14 @@ func TestJudgeModelInitOtherModel(t *testing.T) {
 	c.run()
 	if c.code != 0 || !c.w.called("pull mistral-nemo") {
 		t.Fatalf("exit %d, calls %q", c.code, c.w.calls())
+	}
+}
+
+func TestModelInitCPUJudgePullsOnlyEmbedder(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", defaultJudgeModel)
+	c.env["DENDRA_CPU_JUDGE"] = "1"
+	c.run()
+	if c.code != 0 || !c.w.called("pull "+c.embed) || c.w.called("pull "+defaultJudgeModel) || c.w.calledVerb("cp") {
+		t.Fatalf("CPU judge embedder init exit %d: %s", c.code, c.out)
 	}
 }

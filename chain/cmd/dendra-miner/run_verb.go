@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -35,7 +38,27 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
+
+// Keep RPC health independent of the optional disk reading in the node's own container.
+func init() { verbs["node-health-and-usage"] = nodeHealthAndUsage }
+
+func nodeHealthAndUsage(args []string) int {
+	health := verbs["node-health"](args)
+	if health != exitStopped {
+		return health
+	}
+	info, err := os.Stat("/run/dendra-observations/node-kib")
+	if err != nil || time.Since(info.ModTime()) >= 5*time.Minute {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, "/usr/local/bin/dendra-miner", "node-disk-usage").Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "node disk usage unavailable")
+		}
+	}
+	return health
+}
 
 // Exit codes of the verbs: three answers, never two (G73 section 1.2).
 const (
@@ -80,27 +103,21 @@ const (
 // one reader to the settings and removes its line here; the children never see these names (chaincli
 // builds their environment from a closed list).
 func legacyEnv(s *config.Settings, n *config.Network) map[string]string {
+	remote, _ := s.Nodes(n)
 	env := map[string]string{
 		config.ChainIDEnv:        n.ChainID,
-		config.NodeEnv:           n.Node,
+		config.NodeEnv:           remote,
 		config.RelayEnv:          n.Relay,
 		"OLLAMA_ENDPOINT":        s.Engine,
 		"DENDRA_EMBED_MODE":      deployedEmbedMode,
 		"DENDRA_EMBED_API_MODEL": deployedEmbedModel,
 	}
-	if s.Node != "" {
-		env[config.NodeEnv] = s.Node
-	}
-	if n.CapacityURL != "" {
-		env[config.CapacityURLEnv] = n.CapacityURL
-	}
+	env[config.CapacityURLEnv] = n.CapacityEndpoint()
 	if n.ConfigURL != "" {
 		env[config.ConfigURLEnv] = n.ConfigURL
 	}
 	// The hardware registry of the signed network file (hw_report_url, G107, R194), read by the hardware task.
-	if n.HWReportURL != "" {
-		env[config.HWReportURLEnv] = n.HWReportURL
-	}
+	env[config.HWReportURLEnv] = n.HWReportURL
 	// The minimum gas price of the signed network file (min_gas_price, G51), read by the daemon's paying
 	// transactions (chaincli.GasPrice): the same variable config.NetworkEnv sets for the other verbs. None declared
 	// sets none, which chaincli.GasPrice refuses outside the running testnet.
@@ -121,6 +138,15 @@ func legacyEnv(s *config.Settings, n *config.Network) map[string]string {
 
 // effectiveUID is the user `run` runs as; a variable so that a test can play root.
 var effectiveUID = os.Geteuid
+
+var localNodeStatus = chaincli.LocalStatus
+
+func minerNodes(remote, local, chainID string, log func(string)) *chaincli.NodeChoice {
+	if local == "" {
+		return nil
+	}
+	return &chaincli.NodeChoice{Local: local, Remote: remote, ChainID: chainID, Status: localNodeStatus, Log: log}
+}
 
 // healthKit is the health task's reading of the network-info file the network declares (config_url): every
 // kit.CheckEvery (miner.py::kit_status), the kit block of the state document, with the floor it holds this
@@ -169,7 +195,11 @@ func servedWish(s *config.Settings) models.Wish { return servedWishFor(s, s.Judg
 
 // servedWishFor is servedWish for a judge role that may be read after the settings: judgeOn is the role now.
 func servedWishFor(s *config.Settings, judgeOn bool) models.Wish {
-	return models.Wish{Work: append([]string{}, s.Models...), Embedder: deployedEmbedModel, Judge: judgeOn}
+	wish := models.Wish{Embedder: deployedEmbedModel, Judge: judgeOn}
+	if !s.CPUJudgeOnly() {
+		wish.Work = append([]string{}, s.Models...)
+	}
+	return wish
 }
 
 // servedWishNow is what the miner declares at this pass of the models: the judge when the setting is on, or when
@@ -222,13 +252,41 @@ func every(ctx context.Context, beat func(), period time.Duration, pass func()) 
 	}
 }
 
+func readMeshStatus(path string, enabled bool, now time.Time) map[string]any {
+	if !enabled {
+		return map[string]any{"process": "disabled", "inbound_status": "not measured"}
+	}
+	data, err := os.ReadFile(path)
+	var block map[string]any
+	if err != nil || json.Unmarshal(data, &block) != nil {
+		return map[string]any{"process": "awaiting node startup", "inbound_status": "not measured"}
+	}
+	checked, ok := block["checked_at"].(float64)
+	if !ok || checked > float64(now.Unix()+15) || checked <= float64(now.Unix()-180) {
+		return map[string]any{"process": "node report expired", "inbound_status": "not measured", "checked_at": checked}
+	}
+	if state, _ := block["inbound_status"].(string); state == "verified reachable" {
+		until, ok := block["proof_expires"].(float64)
+		if !ok || until <= float64(now.Unix()) {
+			block["inbound_status"] = "proof expired"
+		}
+	}
+	if _, tracked := block["announcement_status"]; tracked && block["address"] != nil {
+		if until, ok := block["announcement_expires"].(float64); !ok || until <= float64(now.Unix()) {
+			delete(block, "address")
+			block["announcement_status"] = "saved announcement expired"
+		}
+	}
+	return block
+}
+
 func runCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner run", flag.ContinueOnError)
 	conf := flags.String("config", config.DefaultPath, "settings file")
 	networks := flags.String("networks", config.NetworkDir, "directory of the kit's network files")
 	statusPath := flags.String("status", status.DefaultPath, "state document")
 	keydir := flags.String("keydir", identity.DefaultKeyDir, "identity keys directory")
-	given := flags.String("id", "", "the miner's key name (join.sh's MINER_ID); a dm1 identity resolved earlier wins")
+	given := flags.String("id", "", "the miner's key name (MINER_ID). A previously resolved dm1 identity takes precedence")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return exitRefused
 	}
@@ -268,11 +326,35 @@ func runCLI(args []string) int {
 		return refuse("identity", errors.New("no key name given (--id) and no identity resolved in "+*keydir))
 	}
 
+	if err := os.MkdirAll(*keydir, 0700); err != nil {
+		return refuse("key directory", err)
+	}
+	service, err := beginMinerRun(*keydir)
+	if err != nil {
+		return refuse("key directory", err)
+	}
+	defer service.release()
+	liveCapacityDir := env("DENDRA_LIVE_CAPACITY_DIR", *keydir)
+	if scope, _, on := telemetryTarget(n); on {
+		if err := refreshCapacity(scope, liveCapacityDir, s.Models[0]); err != nil {
+			fmt.Fprintln(os.Stderr, "initial capacity inventory could not be written")
+		}
+	}
+
 	// The confinement comes before any secret is read (modea/confine.py::apply_process_confinement at the
 	// daemon's start), and the serve guard before any key is created: a machine whose model runs on the
 	// CPU must not create an identity it cannot mine with.
 	confinement := confine.Apply(confine.MlockallRequested(os.Getenv))
-	switch serveGuard(selftest.Guard{Backend: "ollama", Endpoint: s.Engine, Model: s.Models[0], JudgeOn: s.Judge == "on", Wait: selftest.GuardWait}) {
+	if *conf == config.DefaultPath && *networks == config.NetworkDir {
+		if err := relay.ConfigureToken(relay.TokenFile, n.Relay); err != nil {
+			return refuse("relay token", err)
+		}
+	}
+	guard := selftest.Guard{Backend: "ollama", Endpoint: s.Engine, Model: s.Models[0], JudgeOn: s.Judge == "on", Wait: selftest.GuardWait}
+	if s.CPUJudgeOnly() {
+		guard.JudgeModel = judgerole.DefaultModel
+	}
+	switch serveGuard(guard) {
 	case selftest.GuardOK:
 	case selftest.GuardRefused:
 		return refuse("serve guard", errors.New("the served model runs on the CPU"))
@@ -281,12 +363,10 @@ func runCLI(args []string) int {
 		return exitUnproven
 	}
 
-	node := os.Getenv("DENDRA_NODE")
-	// The node of this machine, when the settings name one (R274): every call that names the network's node goes to
-	// it while it is synced, and to the network's node otherwise (chaincli.NodeChoice).
-	if s.LocalNode != "" {
-		chaincli.Choose(&chaincli.NodeChoice{Local: s.LocalNode, Remote: node, ChainID: n.ChainID, Log: func(l string) { fmt.Println(l) }})
-	}
+	node, local := s.Nodes(n)
+	nodes := minerNodes(node, local, n.ChainID, func(l string) { fmt.Println(l) })
+	chaincli.Choose(nodes)
+	defer chaincli.Choose(nil)
 	chainID, err := pinnedChain(n.ChainID, node)
 	if err != nil {
 		return refuse("chain", err)
@@ -304,16 +384,37 @@ func runCLI(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	board := status.NewBoard()
+	_ = board.Set("settings", s.Effective())
+	_ = board.Set("identity", map[string]any{"id": op.ID, "address": op.Address, "owner": op.Owner, "network_node": node})
+	publishNode := func() {
+		active := node
+		if nodes != nil {
+			active = nodes.Node()
+		}
+		_ = board.SetField("identity", "active_node", active)
+	}
 	// The owner mode waits for the owner's registration before it mines (miner.py::owner_wait).
 	var registered atomic.Bool
 	payout := payoutOf(s.Wallet, op.Owner, os.Stderr)
 	if op.Owner != "" {
-		w := &identity.OwnerWait{Chain: op.Chain, KeyDir: *keydir, ID: op.ID, Addr: op.Address, Owner: op.Owner, PayoutNamed: s.Wallet != "",
-			EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub, Payout: payout, StakeMax: ownerStakeCap(s), Log: os.Stderr}
+		w := &identity.OwnerWait{Role: registrationRole(s), Chain: op.Chain, KeyDir: *keydir, ID: op.ID, Addr: op.Address, Owner: op.Owner, PayoutNamed: s.Wallet != "",
+			Project: "dendra-miner-" + s.Network, EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub, Payout: payout, StakeMax: ownerStakeCap(s), Log: os.Stderr}
 		for {
-			if ok, _, _ := w.Pass(time.Now()); ok {
+			ok, reg, _ := w.Pass(time.Now())
+			if ok {
 				registered.Store(true)
 				break
+			}
+			state := map[string]string{identity.RegistryPresent: "mismatch", identity.RegistryAbsent: "pending", identity.RegistryUnread: "unread"}[reg.State]
+			_ = board.Set("registration", map[string]any{"state": state, "owner_wait": true})
+			publishNode()
+			doc, e := board.Document(nil, time.Now())
+			if e == nil {
+				e = status.Write(*statusPath, doc)
+			}
+			if e != nil {
+				fmt.Fprintln(os.Stderr, "owner status not written:", e)
 			}
 			select {
 			case <-ctx.Done():
@@ -323,30 +424,38 @@ func runCLI(args []string) int {
 		}
 	}
 
-	m, err := openMiner(op.ID, n.Relay, *keydir, "ollama")
+	m, err := openMinerForRole(op.ID, n.Relay, *keydir, "ollama", s.CPUJudgeOnly())
 	if err != nil {
 		return refuse("identity", err)
 	}
 	defer clear(m.sk)
 	defer clear(m.vsk)
 
-	board := status.NewBoard()
 	// The notes of the seat and of the epoch reading are fields of a block: the judge's (judge_memory,
 	// judge_declaration, as miner.py::_status_note writes them) or the presence's (chain_epoch,
 	// kit_cli, predates_plan).
 	note := noteInto(board)
+	m.prover = m.newProver(note)
 	log := func(line string) { fmt.Println(line) }
-	_ = board.Set("settings", s.Effective())
-	_ = board.Set("identity", map[string]any{"id": m.id, "address": m.address, "owner": op.Owner})
 	_ = board.Set("kit", map[string]any{"version": m.kit})
 	_ = board.Set("confinement", confinement)
 	judgeNote := map[string]any{"setting": s.Judge}
 	if s.Judge == "auto" {
-		judgeNote["unread"] = "the judge role is not read yet (internal/judgerole, join.sh's seat decision); no seat and no judge run"
+		judgeNote["unread"] = "the miner is waiting for the judge role before declaring a seat or starting the judge"
 	}
 	_ = board.Set("judge", judgeNote)
 	// A journal the daemon cannot read or write is jobs.journal_error until a read or a write of the same
 	// kind succeeds (miner.py::_clear_journal_error); C9 of the self-test reads it.
+	m.failureNote = func(f object) { _ = board.SetField("jobs", "last_failure", f) }
+	m.listingNote = func(requests int, err error) {
+		reading := map[string]any{"at": time.Now().Unix()}
+		if err != nil {
+			reading["error"] = err.Error()
+		} else {
+			reading["requests"] = requests
+		}
+		_ = board.SetField("jobs", "relay_poll", reading)
+	}
 	journalHeld := ""
 	m.journalNote = func(kind string, e *journalError) {
 		if e != nil {
@@ -370,6 +479,14 @@ func runCLI(args []string) int {
 	roles := newRoleGate()
 	sup := supervise.New()
 	tasks := []supervise.Task{
+		{Name: "peer-status", Run: func(ctx context.Context, beat func()) error {
+			return every(ctx, beat, time.Minute, func() { _ = board.Set("p2p", readMeshStatus("/data/mesh/status.json", local != "", time.Now())) })
+		}},
+		{Name: "hourly-health", Run: func(ctx context.Context, beat func()) error {
+			opts := selftest.Options{ID: m.id, Keydir: *keydir, StatusPath: *statusPath,
+				HeightWait: 30 * time.Second, Deadline: hourlyHealthPeriod / 2}
+			return runHourlyHealth(ctx, beat, s, n, nodes, roles, opts, log)
+		}},
 		{Name: "daemon", Core: true, Watchdog: daemonWatchdog, Run: func(ctx context.Context, beat func()) error {
 			for {
 				beat()
@@ -378,7 +495,10 @@ func runCLI(args []string) int {
 					bootstrapRound(boot, m, op.Chain, op.Enc.Pub, bootSigner, now, log)
 					_ = board.SetField("registration", "bootstrap_deposits", boot.Status())
 				}
-				if err := m.pass(); err != nil {
+				if s.CPUJudgeOnly() {
+					m.epochTick()
+					m.presence()
+				} else if err := m.pass(); err != nil {
 					fmt.Fprintln(os.Stderr, "miner pass:", err)
 				}
 				beat()
@@ -393,6 +513,7 @@ func runCLI(args []string) int {
 			for {
 				beat()
 				hk.tick(board, time.Now(), log)
+				publishNode()
 				d, err := board.Document(sup.States(), time.Now())
 				if err == nil {
 					err = status.Write(*statusPath, d)
@@ -496,6 +617,20 @@ func runCLI(args []string) int {
 			}
 		}
 	}})
+	if _, _, on := telemetryTarget(n); on {
+		m.engine.Telemetry = new(telemetry.Samples)
+		probe := processProbe{endpoint: m.engine.Endpoint, model: m.engine.Model,
+			source: "miner_settings", version: m.kit, samples: m.engine.Telemetry, chainRPC: node, healthFile: hourlyHealthPath(*statusPath)}
+		tasks = append(tasks, telemetryTask(n, *keydir, telemetry.Miner, operatorProof(&m.chain.Chain, m.address, *keydir), probe.collect, log))
+		if hasLocalTelemetryNode(local, n.Node) && os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR") != "" {
+			tasks = append(tasks, supervise.Task{Name: "node-enrollment", Run: func(ctx context.Context, beat func()) error {
+				beat()
+				enrollLocalObserver(ctx, n, *keydir, operatorProof(&m.chain.Chain, m.address, *keydir))
+				return nil
+			}})
+		}
+	}
+
 	// The signed capacity report, one sender (capacity_sender.py, S3 of the audit); its last round is the
 	// state document's capacity block.
 	tasks = append(tasks, supervise.Task{Name: "capacity", Run: func(ctx context.Context, beat func()) error {
@@ -503,15 +638,32 @@ func runCLI(args []string) int {
 		if err != nil {
 			return fmt.Errorf("capacity startup: %w", err)
 		}
+		if _, target, on := telemetryTarget(n); on {
+			post := d.Post
+			d.Post = func(_ string, body []byte, headers map[string]string) (int, string, string) {
+				return post(target+telemetry.CapacityPath, body, headers)
+			}
+		}
+
 		snd := &capacity.Sender{Asked: m.id, Keydir: *keydir, Status: env(capacity.StatusFileEnv, capacity.StatusFileDefault),
 			Env: environment(), Deps: d, Log: log}
-		delay := snd.First()
+		delay := time.Duration(0)
 		for {
 			beat()
 			select {
 			case <-ctx.Done():
 				return nil
 			case <-time.After(delay):
+			}
+			if scope, _, on := telemetryTarget(n); on {
+				// The installed inventory stays read-only. Sign the current snapshot with the identity from the key volume.
+				snd.Keydir = liveCapacityDir
+				snd.Asked = capacity.Identity(*keydir, m.id)
+				if err := refreshCapacity(scope, liveCapacityDir, s.Models[0]); err != nil {
+					_ = board.Set("capacity", map[string]any{"outcome": "inventory-write-failed", "at": time.Now().Unix()})
+					delay = time.Minute
+					continue
+				}
 			}
 			var res capacity.Result
 			res, delay = snd.Round()
@@ -522,8 +674,10 @@ func runCLI(args []string) int {
 	// (hwsend.Open). The reader, `probe --hw`, is a service of its own that holds no key (G67): this task
 	// reads only the file it writes in DENDRA_HW_DIR. Its last round is the hardware block.
 	tasks = append(tasks, supervise.Task{Name: "hardware", Run: func(ctx context.Context, beat func()) error {
-		snd := hwsend.Open(m.id, *keydir, &m.chain.Chain, m.address, environment(), log)
-		delay := snd.First()
+		env := environment()
+		env["DENDRA_NODE_ENABLED"] = strconv.FormatBool(local != "")
+		snd := hwsend.Open(m.id, *keydir, &m.chain.Chain, m.address, env, log)
+		delay := time.Duration(0)
 		for {
 			beat()
 			select {
@@ -550,14 +704,34 @@ func runCLI(args []string) int {
 	}
 	read := presence.Reader(cliChain{&m.chain.Chain})
 	open := func(role bool) judgeParts {
-		seat, watcher := openJudgeSeat(judgeSeatOptions{id: m.id, dir: *keydir, chain: &m.chain.Chain, role: role,
+		seat, watcher := openJudgeSeat(judgeSeatOptions{id: m.id, dir: *keydir, relay: n.Relay, chain: &m.chain.Chain, role: role,
 			epoch: &presence.Epoch{Run: read, Note: note, Log: log}, cli: &presence.KitCLI{Run: runAnswer, Note: note, Log: log},
 			memory: judgeMemory, judge: judge, note: note, log: log})
-		p := judgeParts{start: seat.Start, pass: func(now time.Time, registered bool) { seat.Pass(now, registered) }}
+		seat.HoldConfirmed = func(ticket string, height uint64) {
+			_ = board.SetField("judge", "update_hold", map[string]any{"ticket": ticket, "height": height})
+		}
+		withdraw := judgeWithdrawal{dir: os.TempDir(), read: func(id string) bool {
+			state, _, _ := judgeseat.ReadDeclaration(runAnswer, &presence.KitCLI{Run: runAnswer}, m.chain.NodeFlags(), id)
+			return state == judgeseat.Declared || state == judgeseat.NotDeclared
+		}}
+		p := judgeParts{start: seat.Start, pass: func(now time.Time, registered bool) {
+			if withdraw.turn(m.id, registered, &m.chain.Chain) {
+				return
+			}
+			seat.Pass(now, registered)
+		}}
 		if watcher != nil {
 			p.watch = watcher.Run
+			if s.CPUJudgeOnly() {
+				m.prover.Probe = judgeseat.Gated(m.prover.Probe, watcher.LoadGate)
+			}
 		}
 		return p
+	}
+	if s.CPUJudgeOnly() {
+		// Install the presence memory gate before the daemon and the seat start concurrently.
+		parts := open(true)
+		open = func(bool) judgeParts { return parts }
 	}
 	runJudge := func(ctx context.Context, beat func()) error {
 		w, err := openJudge(m.id, n.Relay, *keydir, judgeOptions{"", 0, deployedRevealGrace, 600, judgeDuration(60), judgeDuration(0), deployedAdjudicate})
@@ -567,6 +741,7 @@ func runCLI(args []string) int {
 		defer clear(w.sk)
 		judge.Started(w.model)
 		defer judge.Stopped()
+		defer startJudgeTelemetry(ctx, n, w, log)()
 		judgeseat.WaitModel(s.JudgeEngine, w.model, m.id, func() bool { return ctx.Err() == nil }, time.Sleep, log)
 		for {
 			beat()
@@ -583,6 +758,7 @@ func runCLI(args []string) int {
 	switch s.Judge {
 	case "on", "off":
 		roles.decide(judgerole.Role(s.Judge))
+		_ = board.Set("judge", judgeBlock(s.Judge, judgerole.Role(s.Judge), ""))
 		if err := judgerole.WriteRecord(recordPath, judgerole.Role(s.Judge), time.Now()); err != nil {
 			fmt.Fprintln(os.Stderr, "judge role record not written:", err)
 		}
@@ -599,6 +775,7 @@ func runCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "miner stopped:", err)
 		return exitFailed
 	}
+	service.acknowledgeStop()
 	return exitStopped
 }
 
@@ -607,9 +784,26 @@ func statusCLI(args []string) int {
 	path := flags.String("file", status.DefaultPath, "state document")
 	asJSON := flags.Bool("json", false, "print the state document")
 	health := flags.Bool("health", false, "exit 0 when the miner is healthy, 1 when not")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *asJSON == *health {
-		fmt.Fprintln(os.Stderr, "status takes exactly one of --json or --health")
+	hourly := flags.Bool("hourly", false, "print the last hourly health report")
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || (*asJSON && *health) || (*hourly && (*asJSON || *health)) {
+		fmt.Fprintln(os.Stderr, "status accepts one of --json, --health or --hourly")
 		return exitRefused
+	}
+	if *hourly {
+		raw, err := os.ReadFile(hourlyHealthPath(*path))
+		if err != nil {
+			if !os.IsNotExist(err) {
+				fmt.Fprintln(os.Stderr, "hourly health report unreadable:", err)
+			}
+			return exitUnproven
+		}
+		fmt.Println(string(raw))
+		return exitStopped
+	}
+	if !*asJSON && !*health {
+		if raw, err := os.ReadFile("/run/dendra-app/url"); err == nil {
+			fmt.Printf("Miner app: %s\n", strings.TrimSpace(string(raw)))
+		}
 	}
 	d, err := status.Read(*path)
 	if *health {
@@ -621,6 +815,33 @@ func statusCLI(args []string) int {
 			return exitFailed
 		}
 		return exitStopped
+	}
+	delivery := telemetry.ReadDelivery(env("DENDRA_TELEMETRY_STATUS_DIR", os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR")))
+	observations := map[string]json.RawMessage{}
+	if len(delivery) > 0 {
+		observations["telemetry"], _ = json.Marshal(delivery)
+	}
+	pod := os.Getenv("DENDRA_INVENTORY_CLOUD_POD") == "yes"
+	if pod {
+		for block, file := range map[string]string{"capacity": env(capacity.StatusFileEnv, capacity.StatusFileDefault), "hardware": env(hwsend.StatusFileEnv, hwsend.StatusFileDefault)} {
+			if b, readErr := os.ReadFile(file); readErr == nil && json.Valid(b) {
+				observations[block] = b
+			}
+		}
+	}
+	if len(observations) > 0 {
+		if d == nil {
+			d = &status.Document{Schema: status.Schema}
+		}
+		if d.Blocks == nil {
+			d.Blocks = map[string]json.RawMessage{}
+		}
+		for name, block := range observations {
+			d.Blocks[name] = block
+		}
+		if pod {
+			err = nil
+		}
 	}
 	if err != nil {
 		b, _ := json.Marshal(map[string]any{"schema": status.Schema, "unread": err.Error()})
@@ -634,14 +855,20 @@ func statusCLI(args []string) int {
 
 // laterVerbs are the verbs of the design that this version does not have; they answer "not measured".
 var laterVerbs = map[string]string{
-	"exit": "deploy/testnet-miner/exit-miner.sh drains and deletes a miner", "observe": "the observer mode is not written",
+	"observe": "the observer mode is not written",
 }
 
 // noteBlock is the block a note of the seat or of the epoch reading goes into, under its own name: judge_memory
 // and judge_declaration into the judge block, where selftest.JudgeMemoryKey and selftest.JudgeDeclarationKey
 // read them (C11, C12) as the host readers do, the rest (chain_epoch, kit_cli, predates_plan) into presence.
 func noteInto(b *status.Board) func(string, map[string]any) {
-	return func(name string, v map[string]any) { _ = b.SetField(noteBlock(name), name, v) }
+	return func(name string, v map[string]any) {
+		if name == "presence" {
+			_ = b.Set("presence", v)
+			return
+		}
+		_ = b.SetField(noteBlock(name), name, v)
+	}
 }
 
 func noteBlock(name string) string {
@@ -658,9 +885,8 @@ func bootstrapDue(registered bool, b *status.BootstrapDeposits, now time.Time) b
 }
 
 // bootstrapRound is one round of miner.py::_bootstrap_deposits: the encryption key goes to the relay
-// unless it differs from the key the chain anchors (identity.CheckEncKey), and the attestation is
-// "unavailable": modea/confine.py::signed_attestation measures the Python code, and the measured hash of
-// this binary is not defined yet, which the reference records as a build that cannot attest.
+// unless it differs from the key the chain anchors. The same operator signs the running
+// executable's digest and the relay's single-use challenge in a separate admission request.
 func bootstrapRound(b *status.BootstrapDeposits, m *miner, c *chaincli.Chain, pub string, s *relay.Signer, now time.Time, log func(string)) {
 	pending := b.Pending()
 	if slices.Contains(pending, "pub") {
@@ -678,8 +904,13 @@ func bootstrapRound(b *status.BootstrapDeposits, m *miner, c *chaincli.Chain, pu
 		}
 	}
 	if slices.Contains(pending, "attest") {
-		log("[daemon] attestation unavailable (the measured hash of the Go miner is not defined yet) -> continuing (best-effort)")
-		_ = b.Record("attest", "unavailable")
+		got, err := attestExecutable(m, s)
+		_ = b.Record("attest", got)
+		if err != nil {
+			log(fmt.Sprintf("[daemon] executable attestation for %s: %v", m.id, err))
+		} else {
+			log(fmt.Sprintf("[daemon] relay verified the executable measurement for %s", m.id))
+		}
 	}
 	b.CloseRound(now)
 	if !b.Complete() {
@@ -687,9 +918,30 @@ func bootstrapRound(b *status.BootstrapDeposits, m *miner, c *chaincli.Chain, pu
 	}
 }
 
-// registrationRole is the role the chain's required stake is read for: a miner, or a miner that is a judge as well
-// (judge=on), which holds the stake of both (dendrad query jobs required-stake both).
+func attestExecutable(m *miner, s *relay.Signer) (string, error) {
+	client := m.relayClient()
+	challenge := client.GetKind("admission", m.id)
+	session := wire.Text(challenge["session"])
+	nonce, err := hex.DecodeString(session)
+	if err != nil || len(nonce) != 32 {
+		return relay.Refused, fmt.Errorf("the relay did not return a valid session challenge")
+	}
+	hash, err := confine.ExecutableSHA256()
+	if err != nil {
+		return relay.Refused, err
+	}
+	body := wire.Object{"session": session, "sha256": hash}
+	if client.PutStatus("admission", m.id, body, m.kit, s) != relay.Stored {
+		return relay.Refused, fmt.Errorf("the relay did not accept the signed measurement")
+	}
+	return relay.Stored, nil
+}
+
+// registrationRole selects the chain's stake requirement for this identity.
 func registrationRole(s *config.Settings) string {
+	if s.CPUJudgeOnly() {
+		return identity.RoleJudge
+	}
 	if s.Judge == "on" {
 		return identity.RoleBoth
 	}

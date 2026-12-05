@@ -1,20 +1,31 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
 
 const quotaUnsaved = "quota state not saved"
 
+var errQuotaUnreadable = errors.New("unreadable quota checkpoint")
+
+var errQuotaUnverified = errors.New("migration of the active legacy quota is deferred")
+
 type quotaState struct {
 	mu      sync.Mutex
 	file    string
+	salt    []byte
 	day     string
 	glob    int64
 	ip      map[string]int64
@@ -27,10 +38,12 @@ type quotaState struct {
 	// what the questions reserved on `day` cost; inflight holds the reservations not yet
 	// settled, each with the day it was made; issued counts the trial tokens of the day per
 	// bucket and per IPv6 /48. budgetDay is the daily cap, 0 when the budget is off.
-	spent     int64
-	inflight  map[string]inflightRec
-	issued    map[string]int64
-	budgetDay int64
+	spent        int64
+	inflight     map[string]inflightRec
+	issued       map[string]int64
+	budgetDay    int64
+	resumeAt     time.Time // First UTC midnight clear of the unverified checkpoint's civil day.
+	classicUsage bool      // Active classic counters cannot be assigned to the budget's network prefixes.
 
 	// The questions in flight, per bucket and in all (memory only: they are HTTP requests).
 	busy    map[string]int
@@ -50,26 +63,35 @@ func newQuotaState(file string, freeDay, freeIP int64, logf func(string, ...any)
 // host's time zone.
 func today() string { return time.Now().UTC().Format("2006-01-02") }
 
-func (q *quotaState) today() string {
+func (q *quotaState) currentTime() time.Time {
 	if q.now == nil {
-		return today()
+		return time.Now()
 	}
-	return q.now().UTC().Format("2006-01-02")
+	return q.now()
 }
+
+func (q *quotaState) today() string { return q.currentTime().UTC().Format(time.DateOnly) }
 
 // roll starts a new day: the counters of the day are reset; the reservations in flight are
 // kept, each counting in the day it was made. The day only moves forward: a clock stepped back
 // over midnight keeps the later day's counters instead of opening a second budget for it when the
 // clock returns (money review A2); "2006-01-02" dates compare in order as strings, "" first.
 func (q *quotaState) roll() {
-	if d := q.today(); q.day < d {
+	now := q.currentTime()
+	if d := now.UTC().Format(time.DateOnly); q.day < d && !now.Before(q.resumeAt) {
 		q.day, q.glob, q.ip, q.open = d, 0, map[string]int64{}, map[string]int64{}
 		q.spent, q.issued = 0, map[string]int64{}
+		if !q.resumeAt.IsZero() {
+			q.chargeInterrupted()
+			q.resumeAt = time.Time{}
+		}
+		q.classicUsage = false
 		q.save()
 	}
 }
 
 type quotaFileDoc struct {
+	KeyID    string                 `json:"key_id,omitempty"`
 	Day      *string                `json:"day"`
 	Glob     *int64                 `json:"glob"`
 	IP       map[string]int64       `json:"ip"`
@@ -104,17 +126,83 @@ func validCounterJSON(raw json.RawMessage) bool {
 	return true
 }
 
-func (q *quotaState) load() {
-	if q.file == "" {
-		return
+func (q *quotaState) privateKey(value string) string {
+	mac := hmac.New(sha256.New, q.salt)
+	mac.Write([]byte(value))
+	return "ip-" + hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// The tag binds the counters to the same secret across restarts.
+func (q *quotaState) keyID() string {
+	if len(q.salt) == 0 {
+		return ""
 	}
+	return q.privateKey("Dendra quota key v1")
+}
+
+var legacyAccountPrefix = regexp.MustCompile(`^acct:[a-f0-9]{12}\|`)
+
+func (q *quotaState) migrateCounters(old map[string]int64, issued bool) map[string]int64 {
+	keyed := make(map[string]int64, len(old))
+	for key, count := range old {
+		prefix := legacyAccountPrefix.FindString(key)
+		if issued {
+			if strings.HasPrefix(key, "b:") || strings.HasPrefix(key, "n:") {
+				prefix = key[:2]
+			}
+		} else if strings.HasPrefix(key, "ip:") {
+			prefix = "ip:"
+		} else if id, ok := strings.CutPrefix(key, "tok:"); ok && reHex32.MatchString(id) {
+			keyed[key] = count
+			continue
+		}
+		value := key[len(prefix):]
+		// Python checkpoints may already contain the classic keyed address.
+		if digest, keyedAlready := strings.CutPrefix(value, "ip-"); !keyedAlready || !reHex32.MatchString(digest) {
+			value = q.privateKey(value)
+		}
+		keyed[prefix+value] = satAdd(keyed[prefix+value], count)
+	}
+	return keyed
+}
+
+// All historical keyed address forms end in this digest, after an optional namespace.
+var storedDigest = regexp.MustCompile(`(^|[|:])ip-[a-f0-9]{32}$`)
+
+func hasUnverifiedCounters(doc *quotaFileDoc) bool {
+	// The Python writer had no spending ledger. Its older files could hold
+	// clear addresses, or only a global count, under the same local date.
+	if doc.Spent == nil && *doc.Glob > 0 {
+		return true
+	}
+	for _, counters := range []map[string]int64{doc.IP, doc.Open, doc.Issued} {
+		for key, count := range counters {
+			if count > 0 && (doc.Spent == nil || storedDigest.MatchString(key)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A local date D west of UTC can include usage on D+1 UTC. That usage
+// counts for the whole UTC budget day, so the first safe reset is D+2.
+func (doc *quotaFileDoc) migrationTime() time.Time {
+	day, _ := time.Parse(time.DateOnly, *doc.Day) // validated by readDoc
+	return day.AddDate(0, 0, 2)
+}
+
+// readDoc validates the entire checkpoint before replacing any legacy keys.
+// An unverified active file is returned untouched with errQuotaUnverified:
+// offline migration stops, while the serving process can wait for rollover.
+func (q *quotaState) readDoc() (*quotaFileDoc, error) {
 	raw, err := os.ReadFile(q.file)
-	if os.IsNotExist(err) {
-		return
+	if err != nil {
+		return nil, err
 	}
 	var doc quotaFileDoc
 	var fields map[string]json.RawMessage
-	valid := err == nil && json.Unmarshal(raw, &doc) == nil && json.Unmarshal(raw, &fields) == nil
+	valid := json.Unmarshal(raw, &doc) == nil && json.Unmarshal(raw, &fields) == nil
 	if valid {
 		_, hasOpen := fields["open"]
 		if !hasOpen {
@@ -132,42 +220,103 @@ func (q *quotaState) load() {
 			valid = ledgerFieldsValid(fields, &doc)
 		}
 	}
+	if !valid {
+		return nil, errQuotaUnreadable
+	}
+	if _, tagged := fields["key_id"]; tagged && doc.KeyID != q.keyID() {
+		return nil, errors.New("the quota secret differs from the checkpoint")
+	}
+	if doc.KeyID == "" && len(q.salt) > 0 {
+		if hasUnverifiedCounters(&doc) {
+			now := q.currentTime()
+			if until := doc.migrationTime(); now.Before(until) {
+				return &doc, fmt.Errorf("%w until %s", errQuotaUnverified, until.Format(time.RFC3339))
+			}
+			// Bind only the new day's empty counters. In-flight records retain their own dates.
+			*doc.Day, *doc.Glob = now.UTC().Format(time.DateOnly), 0
+			doc.IP, doc.Open, doc.Issued = map[string]int64{}, map[string]int64{}, nil
+			doc.Spent = nil
+		}
+		doc.IP = q.migrateCounters(doc.IP, false)
+		doc.Open = q.migrateCounters(doc.Open, false)
+		doc.Issued = q.migrateCounters(doc.Issued, true)
+		doc.KeyID = q.keyID()
+		if !q.writeDoc(doc) {
+			return nil, errors.New("could not save the migrated quota")
+		}
+	}
+	return &doc, nil
+}
+
+func (q *quotaState) load() error {
+	if q.file == "" {
+		return nil
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if !valid {
+	doc, err := q.readDoc()
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if errors.Is(err, errQuotaUnreadable) {
 		q.day, q.glob = q.today(), q.freeDay
-		q.spent = q.budgetDay // the free budget closes until the next day, like the token quota
+		q.spent = q.budgetDay
 		q.logf("quota unreadable -> fail-closed. Repair %s, never remove it: removing it reopens the free budget of the whole day.", q.file)
-		return
+	}
+	if errors.Is(err, errQuotaUnverified) {
+		q.resumeAt = doc.migrationTime()
+		q.logf("%v", err)
+	} else if err != nil {
+		return err
+	} else {
+		q.resumeAt = time.Time{}
 	}
 	q.day, q.glob, q.ip, q.open = *doc.Day, *doc.Glob, doc.IP, doc.Open
-	q.loadLedger(&doc)
-	if q.day == q.today() {
+	q.loadLedger(doc)
+	q.classicUsage = q.glob > 0
+	for key, count := range q.ip {
+		if count > 0 && !strings.HasPrefix(key, "ip:") && !strings.HasPrefix(key, "tok:") {
+			q.classicUsage = true
+			break
+		}
+	}
+	if q.day >= q.today() {
 		for key, value := range q.open {
 			if value > 0 {
+				q.classicUsage = true
 				q.glob = maxInt64(q.glob, q.freeDay)
 				q.ip[key] = maxInt64(q.ip[key], q.freeIP)
 			}
 		}
 	}
 	q.open = map[string]int64{}
+	return nil
 }
 
 // Save the counters and open records together before acknowledging a reservation.
 func (q *quotaState) save() bool {
+	if !q.resumeAt.IsZero() {
+		return false
+	}
 	if q.file == "" {
 		return true
 	}
 	spent := q.spent
-	raw, err := json.Marshal(quotaFileDoc{Day: &q.day, Glob: &q.glob, IP: q.ip, Open: q.open,
+	return q.writeDoc(quotaFileDoc{KeyID: q.keyID(), Day: &q.day, Glob: &q.glob, IP: q.ip, Open: q.open,
 		Spent: &spent, Inflight: q.inflight, Issued: q.issued})
+}
+
+func (q *quotaState) writeDoc(doc quotaFileDoc) bool {
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		return false
 	}
 	tmp := q.file + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err == nil {
-		_, err = file.Write(raw)
+		if err = file.Chmod(0600); err == nil {
+			_, err = file.Write(raw)
+		}
 		if err == nil {
 			err = file.Sync()
 		}
@@ -198,6 +347,9 @@ func (q *quotaState) reserve(key string, est int64, ceiling ...bool) (bool, stri
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.roll()
+	if !q.resumeAt.IsZero() {
+		return false, "the saved quota cannot be verified until " + q.resumeAt.Format(time.RFC3339)
+	}
 	if quotaSumExceeds(q.glob, est, q.freeDay) {
 		return false, "global daily free-tier token quota reached"
 	}

@@ -39,7 +39,7 @@ var signedKinds = map[string]bool{
 }
 
 // The kinds whose key names its miner directly; the others name it after their last "__".
-var keyIsTheMiner = map[string]bool{"pub": true, "attest": true}
+var keyIsTheMiner = map[string]bool{"pub": true, "attest": true, "admission": true}
 
 // minerNamedByKey is the miner the key files this deposit under, or "" when the key names none.
 // An empty answer is a refusal upstream, never a pass: a binding that cannot be read cannot be

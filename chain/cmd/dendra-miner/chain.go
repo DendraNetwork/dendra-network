@@ -28,11 +28,10 @@ type chain struct{ chaincli.Chain }
 func command(input string, args ...string) (string, string, error) {
 	return chaincli.Command(input, args...)
 }
-func (c *chain) nodeFlags() []string                             { return c.NodeFlags() }
-func (c *chain) keyFlags() []string                              { return c.KeyFlags() }
-func (c *chain) input() string                                   { return c.Input() }
-func (c *chain) read(args ...string) (object, error)             { return c.Read(args...) }
-func (c *chain) query(sub string, pos ...string) (object, error) { return c.Query(sub, pos...) }
+func (c *chain) nodeFlags() []string                 { return c.NodeFlags() }
+func (c *chain) keyFlags() []string                  { return c.KeyFlags() }
+func (c *chain) input() string                       { return c.Input() }
+func (c *chain) read(args ...string) (object, error) { return c.Read(args...) }
 func (c *chain) tx(sub string, pos []string, flags []string) (string, error) {
 	return c.Tx(sub, pos, flags)
 }

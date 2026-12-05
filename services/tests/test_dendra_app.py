@@ -26,13 +26,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 _RUN, _WHICH, _SLEEP = subprocess.run, shutil.which, time.sleep
 
 # The subject can be pointed elsewhere (a mutated copy) with DENDRA_APP_DIR; by default it is the
-# shipped `deploy/app`, found by walking up from this file.
+# shipped `deploy/testnet-app`, found by walking up from this file.
 APP = os.environ.get("DENDRA_APP_DIR", "")
 if not APP:
     APP = os.path.dirname(os.path.abspath(__file__))
-    while APP != os.path.dirname(APP) and not os.path.isdir(os.path.join(APP, "deploy", "app")):
+    while APP != os.path.dirname(APP) and not os.path.isdir(os.path.join(APP, "deploy", "testnet-app")):
         APP = os.path.dirname(APP)
-    APP = os.path.join(APP, "deploy", "app")
+    # From a copy of prototype/ alone (the battery), the walk finds no deploy/: DENDRA_REPO names the tree.
+    if not os.path.isdir(os.path.join(APP, "deploy", "testnet-app")) and os.environ.get("DENDRA_REPO"):
+        APP = os.environ["DENDRA_REPO"]
+    APP = os.path.join(APP, "deploy", "testnet-app")
 sys.path.insert(0, APP)
 # Where the miner image's own code lives (WORKDIR /app in the image): the commands the application hands to
 # the miner container (`python3 -m modea.keyring ...`) are run from there by `in_container`.
@@ -187,7 +190,6 @@ def launched(tmp_path, monkeypatch):
     importlib.reload(A)
     import webbrowser
     handed = []
-    monkeypatch.setattr(A, "open_window", lambda base, page: False)
     monkeypatch.setattr(webbrowser, "open", lambda u, *a, **k: handed.append(u) or True)
     return A, run, handed
 
@@ -535,29 +537,19 @@ def test_a_slow_browser_lookup_is_not_cut_by_the_interrupt_the_bench_raises_for_
     assert A.launch_dir() == str(common / "dendra")
 
 
-def test_install_app_checks_webkit_not_only_gtk(tmp_path):
-    # GTK 3 alone is on most desktops: the script said nothing, and the application opened in the browser.
-    # The real python3 runs the script's check against a `gi` that has the `GIR` namespaces each case lists.
-    bin_dir, gi_dir, home = tmp_path / "bin", tmp_path / "fakegi" / "gi", tmp_path / "home"
-    for d in (bin_dir, gi_dir, home):
-        d.mkdir(parents=True)
-    (gi_dir / "__init__.py").write_text(NL.join([
-        "import os",
-        "HAVE = set(os.environ.get('FAKE_GI', '').split(','))",
-        "def require_version(ns, v):",
-        "    if f'{ns}-{v}' not in HAVE:",
-        "        raise ValueError(f'Namespace {ns} not available for version {v}')", ""]))
+def test_testnet_launcher_has_its_own_name(tmp_path):
+    bin_dir, home = tmp_path / "bin", tmp_path / "home"
+    bin_dir.mkdir()
+    home.mkdir()
     # A hermetic PATH: only the tools the script needs, so nothing of this machine answers in their place.
     os.symlink(sys.executable, bin_dir / "python3")
     for tool in ("mkdir", "chmod", "cp", "dirname", "cat"):
         os.symlink(_WHICH(tool), bin_dir / tool)
     script = os.path.join(APP, "install_app.sh")
-    for have, advised in (("Gtk-3.0", True), ("", True), ("Gtk-3.0,WebKit2-4.1", False), ("Gtk-3.0,WebKit2-4.0", False)):
-        r = _RUN([_WHICH("bash"), script], capture_output=True, text=True, timeout=60,
-                 env={"HOME": str(home), "PATH": str(bin_dir), "PYTHONPATH": str(tmp_path / "fakegi"), "FAKE_GI": have})
-        assert r.returncode == 0, r.stdout + r.stderr
-        assert ("gir1.2-webkit2-4.1" in r.stdout) is advised, (have, r.stdout)
-    assert (home / ".local" / "bin" / "dendra").is_file()
+    r = _RUN([_WHICH("bash"), script], capture_output=True, text=True, timeout=60,
+             env={"HOME": str(home), "PATH": str(bin_dir)})
+    assert r.returncode == 0
+    assert (home / ".local" / "bin" / "dendra-testnet").is_file()
 
 
 def test_without_a_kit_the_overview_says_how_to_install(app):
@@ -567,142 +559,21 @@ def test_without_a_kit_the_overview_says_how_to_install(app):
     # Both networks are named: the installer's default is not the one a mainnet newcomer wants.
     assert "bash deploy/install.sh --network mainnet --yes" in d["hint"]
     assert "bash deploy/install.sh --network testnet --yes" in d["hint"]
-    assert d["go"] == {"installs": [], "error": None}
+    assert "go" not in d
 
 
-def go_install(tmp_path, chain="dendra-mainnet-1", env=None, conf=("network=mainnet", "judge=on", "node=tcp://127.0.0.1:26657")):
-    """A directory as deploy/mainnet-miner/install.sh writes it: the .env of the compose project and, unless the
-    case gives none, the miner's settings file beside it."""
-    d = tmp_path / "go" / chain
-    d.mkdir(parents=True, exist_ok=True)
-    env = ("# written by install.sh", "DENDRA_NETWORK=mainnet", "DENDRA_MINER_ID=dm1go") if env is None else env
-    (d / ".env").write_text(NL.join(env) + NL)
-    if conf is not None:
-        (d / "dendra-miner.conf").write_text(NL.join(conf) + NL)
-    return d
-
-
-def go_docker(tmp_path, monkeypatch, lines=(("miner", "running", "Up 2 hours (healthy)"),), rc=0):
-    """A docker of the case, first on PATH: it records what it was asked and answers `lines`, tab separated."""
-    b = tmp_path / "go-bin"
-    b.mkdir(exist_ok=True)
-    log, out = tmp_path / "go-docker.log", tmp_path / "go-docker.out"
-    log.write_text("")
-    out.write_text("".join(chr(9).join(row) + NL for row in lines))
-    (b / "docker").write_text(NL.join(["#!/bin/sh", f'echo "$@" >> "{log}"', f'cat "{out}"', f"exit {rc}"]) + NL)
-    os.chmod(b / "docker", 0o755)
-    monkeypatch.setenv("PATH", str(b) + os.pathsep + os.environ.get("PATH", ""))
-    return log
-
-
-def test_a_machine_with_the_mainnet_miner_alone_is_shown_it_read_only(app, tmp_path, monkeypatch):
-    A, _ = app
-    go_install(tmp_path)
-    (tmp_path / "go" / "not-an-installation").mkdir()
-    log = go_docker(tmp_path, monkeypatch)
-    code, d = call(A, "/api/overview")
-    assert code == 200 and d["installed"] is False and d["go"]["error"] is None
-    # No installation is proposed over a miner that is there.
-    assert "install.sh" not in d["hint"] and "testnet kit only" in d["hint"]
-    (row,) = d["go"]["installs"]
-    assert (row["chain"], row["network"], row["judge"], row["node"], row["why"]) == (
-        "dendra-mainnet-1", "mainnet", True, "tcp://127.0.0.1:26657", "")
-    assert row["containers_error"] is None
-    assert row["containers"] == [{"service": "miner", "state": "running", "status": "Up 2 hours (healthy)"}]
-    commands = [c["cmd"] for c in row["commands"]]
-    assert "docker compose -p dendra-miner-mainnet logs -f miner" in commands
-    assert all(c.startswith("docker compose -p dendra-miner-mainnet ") for c in commands)
-    asked = log.read_text().splitlines()
-    assert asked and all(a.startswith("ps -a ") and "com.docker.compose.project=dendra-miner-mainnet" in a for a in asked)
-
-
-def test_a_mainnet_miner_that_cannot_be_read_is_not_shown_as_off_or_absent(app, tmp_path, monkeypatch):
-    A, _ = app
-    d_ = go_install(tmp_path, conf=None)
-    go_docker(tmp_path, monkeypatch, lines=(("Cannot connect to the Docker daemon",),), rc=1)
-    (row,) = call(A, "/api/overview")[1]["go"]["installs"]
-    assert row["judge"] is None and row["node"] is None and "dendra-miner.conf" in row["why"]
-    assert row["containers"] is None and "Cannot connect to the Docker daemon" in row["containers_error"]
-    # Settings that say nothing of the judge leave it unread; no node line means none is named, not unread.
-    (d_ / "dendra-miner.conf").write_text("network=mainnet" + NL)
-    (row,) = call(A, "/api/overview")[1]["go"]["installs"]
-    assert row["judge"] is None and row["node"] == ""
-    (d_ / "dendra-miner.conf").write_text("judge=off" + NL)
-    assert call(A, "/api/overview")[1]["go"]["installs"][0]["judge"] is False
-    # An answer of docker that is not the asked shape is not an empty list.
-    go_docker(tmp_path, monkeypatch, lines=(("something else",),))
-    (row,) = call(A, "/api/overview")[1]["go"]["installs"]
-    assert row["containers"] is None and row["containers_error"]
-
-
-def test_a_network_name_that_cannot_be_a_project_is_not_handed_to_docker(app, tmp_path, monkeypatch):
-    A, _ = app
-    log = go_docker(tmp_path, monkeypatch)
-    for env in (("DENDRA_MINER_ID=dm1go",), ("DENDRA_NETWORK=main net; reboot",), ("DENDRA_NETWORK=Mainnet",)):
-        go_install(tmp_path, env=env)
-        (row,) = call(A, "/api/overview")[1]["go"]["installs"]
-        assert row["network"] is None and row["why"] and row["containers"] is None and row["commands"] == [], env
-    assert log.read_text() == ""
-
-
-def test_a_directory_of_miners_that_cannot_be_listed_is_said(app, tmp_path):
-    A, _ = app
-    (tmp_path / "go").write_text("not a directory")
-    code, d = call(A, "/api/overview")
-    assert code == 200 and d["go"]["installs"] is None and "could not be listed" in d["go"]["error"]
-    assert "install.sh" not in d["hint"]
-
-
-def test_a_testnet_kit_and_a_mainnet_miner_are_both_shown(app, tmp_path, monkeypatch):
-    A, kit = app
-    go_install(tmp_path)
-    go_docker(tmp_path, monkeypatch)
-    (kit / ".env").write_text("DENDRA_MINER_ID=dm1abc" + NL)
-    no_docker(A, monkeypatch)
-    code, d = call(A, "/api/overview")
-    assert code == 200 and d["installed"] is True
-    assert [r["chain"] for r in d["go"]["installs"]] == ["dendra-mainnet-1"]
-
-
-GO_ROW = {"chain": "dendra-mainnet-1", "network": "mainnet", "judge": True, "node": "", "why": "",
-          "dir": "/opt/dendra-miner/dendra-mainnet-1", "containers_error": None,
-          "containers": [{"service": "miner", "state": "running", "status": "Up 2 hours"}],
-          "commands": [{"what": "Logs", "cmd": "docker compose -p dendra-miner-mainnet logs -f miner"}]}
-TESTNET_SECTIONS = ("dashSection", "cardsSection", "diagSection", "paySection", "alertSection", "statusCard")
-
-
-def test_the_page_shows_the_mainnet_miner_and_no_testnet_card_on_such_a_machine(app, tmp_path):
-    A, _ = app
-    reply = {"installed": False, "hint": "x", "go": {"installs": [GO_ROW], "error": None}}
-    ui = run_ui(tmp_path, {"/api/overview": [{"status": 200, "data": reply}]})
-    assert ui["hidden"]["goCard"] is False and ui["hidden"]["setup"] is True
-    assert all(ui["hidden"][s] is True for s in TESTNET_SECTIONS) and ui["hidden"]["payoutBanner"] is True
-    assert ui["text"]["state"] == "read only"
-    assert "starts, stops or changes nothing" in ui["text"]["goBanner"]
-    shown = " | ".join(ui["rows"]["goList"][0])
-    for part in ("dendra-mainnet-1", "mainnet", "Judge: on", "miner: running", "none named in its settings",
-                 "docker compose -p dendra-miner-mainnet logs -f miner"):
-        assert part in shown, (part, shown)
-    unread_row = dict(GO_ROW, judge=None, node=None, containers=None, containers_error="Docker did not answer: x",
-                      why="dendra-miner.conf could not be read")
-    ui = run_ui(tmp_path, {"/api/overview": [{"status": 200, "data": dict(reply, go={"installs": [unread_row], "error": None})}]})
-    shown = " | ".join(ui["rows"]["goList"][0])
-    assert "Judge: not read" in shown and "Docker did not answer: x" in shown and "dendra-miner.conf could not be read" in shown
-    assert "Judge: off" not in shown and "no miner container" not in shown
-
-
-def test_the_page_says_that_the_testnet_figures_are_not_the_mainnet_s(app, tmp_path):
-    A, _ = app
-    base = _page_overview(A)
-    ui = run_ui(tmp_path, {"/api/overview": [{"status": 200, "data": dict(base, go={"installs": [GO_ROW], "error": None})}]})
-    assert ui["hidden"]["goCard"] is False and "none of the figures below is about it" in ui["text"]["goBanner"]
-    ui = run_ui(tmp_path, {"/api/overview": [{"status": 200, "data": dict(base, go={"installs": [], "error": None})}]})
-    assert ui["hidden"]["goCard"] is True
-    ui = run_ui(tmp_path, {"/api/overview": [{"status": 200, "data": {"installed": False, "hint": "Run install.sh"}}]})
-    assert ui["hidden"]["goCard"] is True and ui["hidden"]["setup"] is False
-    ui = run_ui(tmp_path, {"/api/overview": [{"status": 200, "data": {"installed": False, "hint": "x",
-                                                                         "go": {"installs": None, "error": "/x could not be listed"}}}]})
-    assert ui["hidden"]["goCard"] is False and "/x could not be listed" in ui["text"]["goBanner"]
+def test_mainnet_slots_do_not_replace_the_testnet_setup_screen(tmp_path, monkeypatch):
+    A, _, _ = launched(tmp_path, monkeypatch)
+    root = tmp_path / "home" / "dendra-miner" / "dendra-mainnet-1"
+    for slot, directory in enumerate((root, root / "gpu" / "1")):
+        directory.mkdir(parents=True)
+        (directory / ".env").write_text(f"DENDRA_NETWORK=mainnet\nDENDRA_MINER_ID=card-{slot}\n")
+        (directory / "dendra-miner.conf").write_text("network=mainnet\njudge=off\n")
+    code, overview = A.Handler._overview(None)
+    assert code == 200 and overview["installed"] is False and "go" not in overview
+    ui = run_ui(tmp_path, {"/api/overview": [{"status": code, "data": overview}]})
+    assert ui["hidden"]["setup"] is False and ui["text"]["state"] == "not installed"
+    assert all("/api/go/" + verb not in A.ACTION_WORDS for verb in ("start", "stop", "restart"))
 
 
 def kept_phrase(A, monkeypatch, address="dendra1x", words=WORDS):
@@ -1689,7 +1560,7 @@ def test_the_self_test_s_advice_is_shown_apart_and_never_colours_the_verdict(app
     # apart with what changes them. A run whose checks are all ok stays "all checks ok".
     A, _ = app
     adv = [{"id": "A1", "name": "keys at rest", "measured": "the keyring is the test keyring",
-            "fix": "bash deploy/testnet-miner/encrypt-keys.sh"},
+            "fix": "dendra-miner keys plan"},
            {"id": "A3", "name": "Final Testnet Season payout", "measured": "no payout address is declared",
             "fix": "bash deploy/join.sh --payout-address dendra1..."}]
     doc = health_doc(rc=0)
@@ -1704,7 +1575,7 @@ def test_the_self_test_s_advice_is_shown_apart_and_never_colours_the_verdict(app
     t = ui["text"]
     assert t["healthState"] == "all checks ok" and ui["hidden"]["healthList"] is True
     assert ui["hidden"]["healthAdvice"] is False and "A1 keys at rest" in t["healthAdvice"]
-    assert "do: bash deploy/testnet-miner/encrypt-keys.sh" in t["healthAdvice"]
+    assert "do: dendra-miner keys plan" in t["healthAdvice"]
     # a document without advice shows none, and its absence is not an error
     h = A._health_from(health_doc(rc=0))
     assert h["advice"] == []
@@ -2734,7 +2605,7 @@ def scenarios(A):
                                 rows=ko("C11", "judge role (declared)", "mute seat: judge_worker.py is not running", "restart miner")),
          "red", ["judge_mute"], ["judge_worker.py is not running", "restart miner"]),
         ("capacity_report", facts_of(A, rows=ko("C8", "signed capacity report", "no line for m-bench in the registry",
-                                                "bash deploy/testnet-miner/publish-capacity.sh")),
+                                                "publish-capacity.sh, in the testnet kit")),
          "red", ["capacity_report"], ["no line for m-bench in the registry",
                                       "The season pays nothing to an identity without a signed capacity report",
                                       "publish-capacity.sh"]),
@@ -4180,7 +4051,7 @@ def test_the_earnings_under_the_judge_presence_set_are_read_without_the_floor_in
     assert (full["roles"]["days"], full["roles"]["of"]) == (4, 4) and full["roles"]["judge_udndr"] == 2 * R.JUDGE_ACTIVE_PER_DAY
 
 
-# --- The Windows browser (C11): deploy/app/open_windows.ps1 starts `dendra_app.py --windows` in WSL 2 ---
+# --- The Windows browser (C11): deploy/testnet-app/open_windows.ps1 starts `dendra_app.py --windows` in WSL 2 ---
 # What is real here: the application's main, its HTTP server on the loopback, the one-time token read from the
 # standard input, the /handoff route and the access page it removes. What is not: the PowerShell side (the page
 # it writes is made here with the same form), and WSL's forwarding of the port to Windows.
@@ -4446,14 +4317,9 @@ def test_open_windows_ps1_speaks_the_application_s_own_options():
     assert f'$ProofLabel = "{A.HANDOFF_PROOF_LABEL.decode()}"' in ps1 and "/handoff/proof" in ps1
     # the input is held open while the script runs: its end is what stops the application
     assert "$app.StandardInput.Close()" not in ps1 and "$app.StandardInput.Flush()" in ps1
-    # without -AppPath, the mainnet's clone when the distribution holds it (deploy/install.ps1 gives it its own
-    # directory), the testnet's default otherwise; a look that fails is refused. Played on Windows by
-    # dendra/onchain-staging/dendra_install_windows_net_suite.ps1 (case W1).
-    assert '[string]$AppPath = "dendra-network/deploy/app/dendra_app.py",' in ps1
-    assert 'if (-not $PSBoundParameters.ContainsKey("AppPath")) {' in ps1
-    assert '$mainApp = "dendra-network-mainnet/deploy/app/dendra_app.py"' in ps1
-    assert '--exec test -f $mainApp 2>$null\n  if ($LASTEXITCODE -eq 0) {\n    $AppPath = $mainApp\n' in ps1
-    assert "} elseif ($LASTEXITCODE -ne 1) {\n    Refuse " in ps1
+    assert '[string]$AppPath = "dendra-network/deploy/testnet-app/dendra_app.py",' in ps1
+    help_text = ps1.split("#>", 1)[0]
+    assert "~/dendra-network/deploy/testnet-app/dendra_app.py" in help_text
 
 
 _PROOF_NONCE = "00112233445566778899aabbccddeeff"
@@ -4990,7 +4856,7 @@ def test_the_diagnosis_reads_the_sender_s_round_the_seat_and_the_payout_record(a
     assert len(rnd) == 1 and rnd[0]["level"] == "red" and "DENDRA_CAPACITY_URL" in rnd[0]["fix"]
     # once the check itself is ko, the round is not said twice: the C8 line carries it
     rows = OK_CHECKS + [("C8", "signed capacity report", "ko", "no line for m-bench in the registry",
-                         "bash deploy/testnet-miner/publish-capacity.sh")]
+                         "publish-capacity.sh, in the testnet kit")]
     d = A.diagnosis_view(dash_facts(A, capacity=NOTSENT, rows=rows))
     assert not [p for p in d["problems"] if p["id"] == "capacity-round"]
     assert any(p["id"] == "capacity_report" and "no line for m-bench" in p["what"] for p in d["problems"])

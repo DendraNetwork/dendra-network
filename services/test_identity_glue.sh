@@ -82,7 +82,7 @@ check "CRLF stripped" "dm1teqlpyx9sctv4d954eejvz" "$(resolve "$D" "m-abc123")"
 echo
 echo "== A volume from an older kit: the file under its earlier name is still read =="
 D="$T/h"; mkdir -p "$D"
-echo dm1teqlpyx9sctv4d954eejvz > "$D/identite-resolue"   # the pre-rename name (French), data
+echo dm1teqlpyx9sctv4d954eejvz > "$D/identite-resolue"   # legacy identity filename
 : > "$D/dm1teqlpyx9sctv4d954eejvz.sk"
 check "old file name only -> workers follow dm1…" "dm1teqlpyx9sctv4d954eejvz" "$(resolve "$D" "m-abc123")"
 D="$T/i"; mkdir -p "$D"

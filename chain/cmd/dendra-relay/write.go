@@ -248,12 +248,12 @@ func clientAuthority(jobs JobRegistry, key, minerID string) (string, RegState, s
 // injected so the composition is testable on its own, with real keys and real signatures.
 type writeVerdict func(kind, key string, body []byte, minerID string, height uint64,
 	pub, sig []byte, registry MinerRegistry, jobs JobRegistry, head *uint64,
-	kitFloor int64, requireFeeRegistry bool) writeResult
+	kitFloor int64, requireFreshRegistry bool) writeResult
 
 // verifyWrite is that verdict. The signature verifier comes from the headers of the request (the
 // account and sequence it carries enter the rebuilt document). kitFloor of 0 means the floor is
-// dormant; requireFeeRegistry refuses a stale registry, a strictness the relay leaves off, since a
-// halted chain must not destroy audit evidence. A registry never read is refused either way:
+// dormant. Binary admission requires a fresh registry. Ordinary deposits can use the last known
+// registration while the chain is halted to preserve audit evidence. A registry never read is refused either way:
 // nothing can be attributed to anyone, and accepting then would mean running a relay without
 // attribution that nothing distinguishes from a healthy one. The pre guard, when given, stands
 // between attribution and the replay stage: it is where a signed request meets the checks of its
@@ -261,7 +261,7 @@ type writeVerdict func(kind, key string, body []byte, minerID string, height uin
 func (s *relay) verifyWrite(kind, key string, body []byte, minerID string, height uint64,
 	pub, sig []byte, verifySig func(pub, message, sigb []byte) bool,
 	registry MinerRegistry, jobs JobRegistry, head *uint64,
-	kitFloor int64, requireFeeRegistry bool, pre replayGuard) writeResult {
+	kitFloor int64, requireFreshRegistry bool, pre replayGuard) writeResult {
 
 	// (1) shape, before any cryptography.
 	if len(pub) != 33 {
@@ -316,7 +316,7 @@ func (s *relay) verifyWrite(kind, key string, body []byte, minerID string, heigh
 	}
 	res.role = role
 	res.regimeRegistry, res.hasRegime = regState, true
-	if requireFeeRegistry && regState != Fees {
+	if requireFreshRegistry && regState != Fees {
 		res.reason = reasonRegistryMute
 		res.detail = "registry not fresh while freshness is required by configuration"
 		return res
@@ -368,6 +368,6 @@ func (s *relay) verifyWrite(kind, key string, body []byte, minerID string, heigh
 		return res
 	}
 	res.accepted = true
-	res.replayRegime = v.regime
+	res.replayRegime, res.detail = v.regime, v.detail
 	return res
 }

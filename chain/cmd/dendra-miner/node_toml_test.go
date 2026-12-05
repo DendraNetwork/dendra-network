@@ -25,6 +25,7 @@ laddr = "tcp://0.0.0.0:26656"
 external_address = ""
 seeds = ""
 persistent_peers = ""
+pex = true
 allow_duplicate_ip = false
 
 [p2p.libp2p]

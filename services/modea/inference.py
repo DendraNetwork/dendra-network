@@ -142,6 +142,9 @@ class OllamaBackend:
                 raise
             raise requests.HTTPError(f"{e} (the engine said: {body})", response=getattr(e, "response", r)) from e
         j = r.json()
+        if os.environ.get("DENDRA_INVENTORY_CLOUD_POD") == "yes":
+            from modea.pod_usage import note_decode
+            note_decode(j.get("model"), j.get("eval_count"), j.get("eval_duration"))
         # The model's real token counts, so pricing is exact to the token.
         self.in_tok = int(j.get("prompt_eval_count", 0)) or max(1, len(prompt) // 4)
         self.out_tok = int(j.get("eval_count", 0)) or max(1, len(j.get("response", "")) // 4)

@@ -54,11 +54,14 @@ class _Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         st.connections.add(self.client_address[1])
         st.requests.append((u.path, qs))
+        st.heights.append(self.headers.get("x-cosmos-block-height"))
         status, doc = st.respond(u.path, qs)
         body = json.dumps(doc).encode() if not isinstance(doc, bytes) else doc
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for header, value in st.response_headers(qs):
+            self.send_header(header, value)
         self.end_headers()
         self.wfile.write(body)
         if st.drop_after > 0:        # closes the socket without telling the client: an idle drop
@@ -72,7 +75,8 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture()
 def node(monkeypatch):
     """A fabricated node. `respond(path, qs)` is replaced per case; REST and RPC share the one port."""
-    st = types.SimpleNamespace(requests=[], connections=set(), drop_after=0, spawned=[], routes={})
+    st = types.SimpleNamespace(requests=[], connections=set(), drop_after=0, spawned=[], routes={},
+                               heights=[], response_headers=lambda qs: [])
 
     def respond(path, qs):
         r = st.routes.get(path)
@@ -126,6 +130,29 @@ def test_the_listing_reader_runs_on_the_same_pages(node):
     rows = dc.list_jobs_full()
     assert [(r["id"], r["miner_id"], r["fee"]) for r in rows] == [("j1", "m1", 100), ("j2", "m2", 50)]
     assert node.spawned == []
+
+
+@pytest.mark.parametrize("second", ["42", None, "43", "42, 43"])
+def test_pinned_job_listing_requires_the_same_height_on_every_page(node, second):
+    _jobs_two_pages(node)
+    node.response_headers = lambda qs: (
+        [] if qs.get("pagination.key") and second is None
+        else [("Grpc-Metadata-X-Cosmos-Block-Height" if qs.get("pagination.key") else "x-cosmos-block-height",
+               second if qs.get("pagination.key") else "42")]
+    )
+    rows = dc.list_jobs_full(height=42)
+    if second == "42":
+        assert [row["id"] for row in rows] == ["j1", "j2"]
+    else:
+        assert rows is None
+    assert node.heights == ["42", "42"]
+
+
+def test_pinned_job_listing_refuses_a_reader_without_height_confirmation(node, monkeypatch):
+    monkeypatch.setenv("DENDRA_CHAIN_READ", "cli")
+    monkeypatch.setattr(dc, "read_json", lambda *a: {"job": [J1]})
+    assert dc.list_jobs_full(height=42) is None
+    assert not node.requests
 
 
 def test_a_failed_second_page_is_none_never_the_first_page(node):

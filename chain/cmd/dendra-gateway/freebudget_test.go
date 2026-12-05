@@ -76,7 +76,11 @@ func (s *freeStub) quickPriced(prompt string, fee, outAllow int64, client, model
 		return nil, err
 	}
 	escrow, actual := fee, fee
-	return &jobResult{JID: "job-free", Committee: []string{"m1"}, Answer: &answer, InTok: promptTokens(prompt), OutTok: 2,
+	served := modelID
+	if s.enforced {
+		served = model
+	}
+	return &jobResult{ServedModel: served, JID: "job-free", Committee: []string{"m1"}, Answer: &answer, InTok: promptTokens(prompt), OutTok: 2,
 		FeeEscrow: &escrow, FeeActual: &actual}, nil
 }
 
@@ -220,7 +224,7 @@ func TestFreeChatEndToEnd(t *testing.T) {
 	if meta["cost_udndr"] != float64(stub.fees[0]) || meta["gas_udndr"] != float64(1012) {
 		t.Errorf("the dendra block is %v", meta)
 	}
-	spent, todayHeld, held := g.quota.budgetState()
+	spent, todayHeld, held, _ := g.quota.budgetState()
 	if spent != stub.fees[0]+1012 || todayHeld != 0 || held != 0 {
 		t.Errorf("the ledger holds spent=%d todayHeld=%d held=%d, want %d 0 0", spent, todayHeld, held, stub.fees[0]+1012)
 	}
@@ -370,7 +374,7 @@ func TestFreeRefusalCodes(t *testing.T) {
 		if code, doc := askFree(g, tok, "text-8gb", ip); code != 502 || errCode(doc) != "upstream_error" {
 			t.Errorf("%d %v", code, doc)
 		}
-		spent, _, held := g.quota.budgetState()
+		spent, _, held, _ := g.quota.budgetState()
 		if spent != 1_000+600*4 || held != 0 {
 			t.Errorf("an unknown settlement spent %d (held %d), want the reservation 3400", spent, held)
 		}

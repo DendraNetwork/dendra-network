@@ -1,6 +1,12 @@
 package main
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+const setUpgradeInfo = "DENDRA_ALERT_UPGRADE_INFO"
 
 // A stop the owner planned is not a failure. The upgrade plan the owner wrote down (DENDRA_ALERT_PLAN_HEIGHT)
 // makes the node stop at the block before the plan height: the last block committed is plan-1, and the
@@ -35,9 +41,36 @@ func (a *app) stopPlanned(v chainView) (bool, string) {
 	if plan == 0 || !v.read || v.height != plan-1 {
 		return false, ""
 	}
-	if a.now().Unix()-v.movedAt >= int64(a.cfg.planGraceH)*3600 {
+	if age := a.now().Unix() - v.movedAt; age < 0 || age >= int64(a.cfg.planGraceH)*3600 {
 		return false, ""
 	}
 	return true, fmt.Sprintf("planned stop: the chain stands at height %d, the block before the plan height %d (counted as planned for %d h)",
 		v.height, plan, a.cfg.planGraceH)
+}
+
+// Between two five-minute polls the node can reach the upgrade and exit.
+// Its upgrade module writes the exact halt height to disk before exiting.
+// This evidence applies only while RPC is down, for the same bounded grace.
+func (a *app) haltView(st *alertState, rpcDown bool) chainView {
+	v := viewOf(st)
+	if !rpcDown || !a.cfg.mainnet || a.cfg.upgradeInfo == "" || a.cfg.planHeight == 0 || !v.read || v.height >= a.cfg.planHeight {
+		return v
+	}
+	f, err := os.Open(a.cfg.upgradeInfo)
+	if err != nil {
+		return v
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return v
+	}
+	var marker struct {
+		Name   string
+		Height int64
+	}
+	if err := json.NewDecoder(f).Decode(&marker); err != nil || marker.Name == "" || marker.Height != a.cfg.planHeight {
+		return v
+	}
+	return chainView{read: true, height: marker.Height - 1, movedAt: info.ModTime().Unix()}
 }

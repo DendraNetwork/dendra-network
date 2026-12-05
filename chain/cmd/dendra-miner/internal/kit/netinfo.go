@@ -3,7 +3,6 @@ package kit
 import (
 	"context"
 	"errors"
-	"io"
 	"math/big"
 	"net/http"
 	"regexp"
@@ -11,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
 // CheckEvery is how often the health task reads the kit the network publishes (miner.py::KIT_CHECK_S).
@@ -152,7 +153,7 @@ func Fetch(url string) (string, error) {
 	if resp.StatusCode >= 400 {
 		return "", &httpError{resp.StatusCode}
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	b, err := wire.ReadBounded(resp.Body, 65536)
 	if err != nil {
 		return "", err
 	}
@@ -169,7 +170,7 @@ func Banner(st Status, hint string) string {
 		return ""
 	}
 	if hint == "" {
-		hint = "dendra-updater raises the kit by itself; see its log"
+		hint = "run bash deploy/mainnet-miner/kit_update.sh or check the automatic update log if enabled"
 	}
 	version := "None"
 	if st.Version != nil {
@@ -178,8 +179,7 @@ func Banner(st Status, hint string) string {
 	lines := []string{"[daemon] Update available: kit " + *st.Latest + " is published, this machine runs kit " + version + ".",
 		"[daemon] Update: " + hint}
 	if st.Min != nil && *st.Min != "" && st.Deadline != nil && *st.Deadline != "" {
-		lines = append(lines, "[daemon] Update before "+*st.Deadline+": from then the network refuses kits below "+*st.Min+
-			" (the relay refuses their deposits, the faucet their grants, the season their pay).")
+		lines = append(lines, "[daemon] Update before "+*st.Deadline+": the network publishes minimum kit version "+*st.Min+" from that date.")
 	}
 	return strings.Join(lines, "\n")
 }

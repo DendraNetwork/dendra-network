@@ -242,6 +242,9 @@ func (s *relay) requestRefusal(key string) (string, string) {
 	// The attestation gate of a deposit runs after the write is authorised, which for a signature
 	// is after the digest is recorded; checked here as well, so an unattested miner leaves the
 	// message reusable.
+	if !s.binaryAssignment(mid) {
+		return reasonNotAttested, "binary admission required"
+	}
 	if s.cfg.attestRequire && !s.attestOK(mid) {
 		return reasonNotAttested, "miner not attested (DENDRA_ATTEST_REQUIRE)"
 	}

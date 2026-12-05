@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +15,11 @@ func TestHeartbeatUnreadWithoutDocker(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("DENDRA_KIT_UPDATE_HEARTBEAT_WAIT_S", "20")
 	waits := 0
-	r := &runner{waitFn: func(time.Duration) { waits++ }}
+	k := &kit{Dir: t.TempDir()}
+	if err := os.WriteFile(k.env(), []byte("DENDRA_NETWORK=mainnet\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{k: k, waitFn: func(time.Duration) { waits++ }}
 	if got := r.waitHeartbeat(0); got != "unread" {
 		t.Fatalf("without docker: %q, want unread", got)
 	}
@@ -67,6 +73,44 @@ func TestStatusWrittenSince(t *testing.T) {
 	} {
 		if got := statusWrittenSince([]byte(c.doc), 100); got != c.want {
 			t.Errorf("%s: %d, want %d", c.doc, got, c.want)
+		}
+	}
+}
+
+func TestHeartbeatOfInstalledNetwork(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("DENDRA_NETWORK=mainnet\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	docker := `#!/bin/sh
+case "$*" in
+"ps -q --filter label=com.docker.compose.project=dendra-miner-mainnet --filter label=com.docker.compose.service=miner") echo mainnet-cid ;;
+"exec mainnet-cid /usr/local/bin/dendra-miner status --json") echo '{"schema":1,"written_at":"2026-01-01T00:00:00Z"}' ;;
+*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(docker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("DENDRA_NETWORK", "testnet")
+	t.Setenv("DENDRA_KIT_UPDATE_HEARTBEAT_WAIT_S", "0")
+	r := &runner{k: &kit{Dir: dir}, waitFn: func(time.Duration) {}}
+	if got := r.waitHeartbeat(100); got != "fresh" {
+		t.Fatalf("mainnet heartbeat: %s", got)
+	}
+}
+
+func TestAmbiguousOrMissingNetworkRefusesThePass(t *testing.T) {
+	k := &kit{Dir: t.TempDir()}
+	t.Setenv("DENDRA_NETWORK", "mainnet")
+	for _, line := range []string{"", "DENDRA_NETWORK=", "DENDRA_NETWORK=unknown", "DENDRA_NETWORK=mainnet\nDENDRA_NETWORK=testnet"} {
+		if err := os.WriteFile(k.env(), []byte(line+"\nDENDRA_KIT_RERUN=bash ./deploy/join.sh --miner\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := &runner{k: k}
+		if result := r.underLock(); result.Code != codeRefused || result.Key != "network" {
+			t.Fatalf("invalid record %q: %+v", line, result)
 		}
 	}
 }

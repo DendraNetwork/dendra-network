@@ -29,6 +29,7 @@ public exposure; DENDRA_PROOF_HOST/PORT/CORS to adjust). Offline selftest: pytho
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
 import json
 import os
 import sys
@@ -73,43 +74,111 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from c3_gate import (DISPUTED_CLASSES, ORIGIN_CACHE_MAX_IDS, _unquotable, audit_class,  # noqa: E402
                      audit_partition, chain_moved, new_origin_cache, read_unwind_origin, rpc_reader,
                      state_markers)
+from modea import cosmos_addr  # noqa: E402
 
 
-def origin_partition(jobs, generator, gateway, height):
-    """The jobs by who asked for them, read from the `client` of each job in the listing.
+def origin_partition(jobs, generator, gateway, height, workload=None):
+    """Count requests by on-chain client and by the three known project signers.
 
-    `generator` is the address of the Final Testnet Season's request generator (the `generator` field of
-    the season service's status) and `gateway` the address of the public chat gateway; None when it was not
-    read. Three classes that must add up to the total: the generator's, the gateway's and every other
-    client's. Each count is taken by its own test on the listing, so the sum can fail: an address shared by
-    the two sources, or a listing that changed shape, makes `partition_ok` false, never a quiet total.
-    A class whose address was not read is null (not measured), and so is `other_clients`: without both
-    addresses nothing says what is left. `read_at_height` is the height of the reading the listing belongs to."""
-    total = len(jobs)
-
-    def addr(v):
-        return v if isinstance(v, str) and v else None
-    gen, gw = addr(generator), addr(gateway)
-    out = {"read_at_height": _known_height(height), "total": total, "season_generator": None, "chat_gateway": None,
-           "other_clients": None, "partition_ok": None, "unmeasured_reason": None}
-    if any("client" not in j for j in jobs):
-        out["unmeasured_reason"] = "a job row carries no client field"
+    The outside count requires all three distinct addresses and a client on every row.
+    The units are jobs and distinct signing addresses, which can belong to the same party.
+    """
+    sources = {"season_generator": generator, "chat_gateway": gateway, "project_workload": workload}
+    out = dict.fromkeys((*sources, "other_clients", "other_distinct_clients", "other_share_bps",
+                        "partition_ok", "unmeasured_reason"))
+    out.update(read_at_height=_known_height(height), total=len(jobs))
+    clients = [job.get("client") for job in jobs]
+    if any(not isinstance(client, str) or not client for client in clients):
+        out["unmeasured_reason"] = "a job row carries no client address"
         return out
-    clients = [j["client"] for j in jobs]
-    why = []
-    if gen is None:
-        why.append("the season generator's address was not read")
+    counts = Counter(clients)
+    known = {name: address for name, address in sources.items() if isinstance(address, str) and address}
+    for name, address in known.items():
+        out[name] = counts[address]
+    if len(known) < len(sources):
+        out["unmeasured_reason"] = "project address unavailable: " + ", ".join(name for name in sources if name not in known)
+    elif len(set(known.values())) != len(sources):
+        out.update(partition_ok=False, unmeasured_reason="project addresses overlap")
     else:
-        out["season_generator"] = sum(1 for c in clients if c == gen)
-    if gw is None:
-        why.append("the chat gateway's address is not set")
-    else:
-        out["chat_gateway"] = sum(1 for c in clients if c == gw)
-    if gen is not None and gw is not None:
-        out["other_clients"] = sum(1 for c in clients if c != gen and c != gw)
-        out["partition_ok"] = out["season_generator"] + out["chat_gateway"] + out["other_clients"] == total
-    out["unmeasured_reason"] = "; ".join(why) if why else None
+        outside = counts.keys() - set(known.values())
+        total_outside = sum(counts[client] for client in outside)
+        out.update(other_clients=total_outside, other_distinct_clients=len(outside), partition_ok=True,
+                   other_share_bps=total_outside * 10000 // len(jobs) if jobs else None)
     return out
+
+
+def _client_address(raw):
+    if not isinstance(raw, str):
+        return None
+    decoded = cosmos_addr.bech32_decode(raw)
+    if decoded is None or decoded[0] != "dendra":
+        return None
+    payload = cosmos_addr._convertbits(decoded[1], 5, 8, False)
+    return raw.lower() if payload is not None and len(payload) in (20, 32) else None
+
+
+def _project_payers(raw, gateway, workload, height):
+    """Read an ordered payer history. Each list starts with its active address."""
+    try:
+        roster = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(roster, dict) or set(roster) != {"chat", "workload", "through_height"}:
+        return None
+    through = roster["through_height"]
+    if type(through) is not int or through < height:
+        return None
+    chat, work = roster["chat"], roster["workload"]
+    if not isinstance(chat, list) or not chat or not isinstance(work, list) or not work:
+        return None
+    chat, work = list(map(_client_address, chat)), list(map(_client_address, work))
+    addresses = set(chat + work)
+    if None in addresses or len(addresses) != len(chat) + len(work):
+        return None
+    if chat[0] != gateway or work[0] != workload:
+        return None
+    return chat, work
+
+
+# Mainnet jobs start at "open" and the keeper appends these markers as they progress.
+DEMAND_JOB_MARKERS = frozenset({
+    "open", "paid", "settled", "optimistic", "disputed", "resolved", "adjudicated",
+    "clawed", "quorum", "vindicated", "finalized", "judgerevoked", "unwound", "expired", "refunded",
+})
+
+
+def external_demand(jobs, gateway, workload, height, payer_history):
+    """Partition settled jobs still in the listing by the declared project payer histories."""
+    out = {"read_at_height": height, "settled_jobs_listed": None, "project_chat_jobs": None,
+           "project_workload_jobs": None, "external_jobs": None, "external_clients": None,
+           "external_share_bps": None, "unmeasured_reason": None}
+    payers = {}
+    for row in jobs:
+        state = row.get("state")
+        marks = set(state.split("+")) if isinstance(state, str) else set()
+        if "open" not in marks or marks - DEMAND_JOB_MARKERS:
+            raise Unmeasured("a job row has an unreadable or unknown state")
+        # Adjudication records the same state after a refund and after a release.
+        if not marks.intersection(("paid", "settled")) or marks.intersection(
+                ("refunded", "unwound", "clawed", "adjudicated")):
+            continue
+        client = _client_address(row.get("client"))
+        if client is None:
+            return dict(out, unmeasured_reason="a settled job row has no readable client address")
+        payers[client] = payers.get(client, 0) + 1
+    gateway, workload = _client_address(gateway), _client_address(workload)
+    if gateway is None or workload is None or gateway == workload:
+        return dict(out, unmeasured_reason="two distinct project payer addresses are required")
+    project = _project_payers(payer_history, gateway, workload, height)
+    if project is None:
+        return dict(out, unmeasured_reason="the project payer history does not cover this listing")
+    chat = sum(payers.pop(payer, 0) for payer in project[0])
+    work = sum(payers.pop(payer, 0) for payer in project[1])
+    external = sum(payers.values())
+    total = chat + work + external
+    return dict(out, settled_jobs_listed=total, project_chat_jobs=chat, project_workload_jobs=work,
+                external_jobs=external, external_clients=len(payers),
+                external_share_bps=external * 10000 // total if total else None)
 
 
 VERDICT_SEP = "__verdict__"
@@ -297,7 +366,7 @@ def audit_outcomes(part, height):
 def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
                 prune_window_blocks=None, max_recent=10, block_epoch=None, now=None, unwind_origin=None,
                 chain_moved=False, season_generator=None, gateway_address=None, miners=None, commits=None,
-                audit_timing=None, read_at=None):
+                audit_timing=None, read_at=None, demand=None, workload_address=None, jobs_height=None):
     """The Proof payload (pure). `jobs` = list_jobs_full() (id/state/miner_id/fee/audit_*/slashes).
     `block_epoch` and `read_at` come from the same status read: the block's time and the epoch second
     the read was made. None for `read_at` means the status was read at `now`.
@@ -456,7 +525,9 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
         "held": held_out,
         # Who asked for the jobs, and how the work and the verdicts are spread (see `origin_partition` and
         # `transparency`). Each is read from the same listings as `jobs`, at `height`.
-        "origin": origin_partition(jobs, season_generator, gateway_address, height),
+        "origin": origin_partition(jobs, season_generator, gateway_address,
+                                   height if jobs_height is None else jobs_height, workload_address),
+        "external_demand": demand,
         "transparency": transparency(jobs, miners, commits, audit_timing, height),
         "slashes": {"events": len(slash_events), "total_udndr": slashed_total_u,
                     "recent": slash_events[-max_recent:]},
@@ -1504,17 +1575,17 @@ def _selftest():
           {"id": "o2", "state": "open", "miner_id": "m1", "client": "dendra1gen"},
           {"id": "o3", "state": "open", "miner_id": "m2", "client": "dendra1gw"},
           {"id": "o4", "state": "open", "miner_id": "m3", "client": "dendra1ext"},
-          {"id": "o5", "state": "open", "miner_id": "", "client": ""}]
-    og = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gw")["origin"]
+          {"id": "o5", "state": "open", "miner_id": "", "client": "dendra1other"}]
+    og = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gw", workload_address="dendra1work")["origin"]
     chk("origin: 2 generator + 1 gateway + 2 others = 5, partition_ok, read at height 77",
         og["season_generator"] == 2 and og["chat_gateway"] == 1 and og["other_clients"] == 2
         and og["partition_ok"] is True and og["total"] == 5 and og["read_at_height"] == 77
         and og["unmeasured_reason"] is None)
-    unread_h = build_proof(oj, {}, {}, None, season_generator="dendra1gen", gateway_address="dendra1gw")
+    unread_h = build_proof(oj, {}, {}, None, season_generator="dendra1gen", gateway_address="dendra1gw", workload_address="dendra1work")
     chk("origin and transparency: an unknown height reads null, never 0 (read_at_height 0 would pass for a reading)",
         unread_h["origin"]["read_at_height"] is None and unread_h["transparency"]["read_at_height"] is None
         and og["read_at_height"] == 77)
-    both = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gen")["origin"]
+    both = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gen", workload_address="dendra1work")["origin"]
     chk("origin: one address given to both sources double counts, the sum is not the total, partition_ok false",
         both["partition_ok"] is False)
     nogen = build_proof(oj, {}, {}, 77, gateway_address="dendra1gw")["origin"]
@@ -1598,6 +1669,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # GET /supply (G54): the circulating supply, each term read on the chain at one rendered height. The project pockets
 # come from the published genesis file named here, which must carry the chain_id the node serves; without it the
 # figure is `?` (circulating_supply.locked_accounts, ::genesis_chain_id).
+MAINNET = os.environ.get("DENDRA_PROOF_MAINNET") == "1"
 SUPPLY_GENESIS = os.environ.get("DENDRA_SUPPLY_GENESIS", "")
 _SUPPLY = {"service": None}
 _SUPPLY_LOCK = threading.Lock()
@@ -1685,11 +1757,13 @@ _NOW = time.time  # the clock a served payload is aged against; a bench replaces
 _ORIGIN_CACHE = new_origin_cache()
 _rpc_get = rpc_reader(RPC_URL)
 
-# Who asked for the jobs (`origin_partition`). The season generator's address is read from the season
-# service's status, field `generator`; the chat gateway's address is set by the operator, since no service
-# this feed can read publishes it. Either one unread leaves its counts null.
+# Who asked for the jobs (`origin_partition`). An active season provides its generator in status.
+# With the season closed the host supplies the address from the sealed rankings. The gateway and workload
+# addresses come from the signing keys checked by the host.
 SEASON_STATUS = os.environ.get("DENDRA_PROOF_SEASON_STATUS", "http://final-season:8093/final-season/v1/status")
+SEASON_GENERATOR = os.environ.get("DENDRA_PROOF_SEASON_GENERATOR", "")
 GATEWAY_ADDRESS = os.environ.get("DENDRA_PROOF_GATEWAY_ADDRESS", "")
+WORKLOAD_ADDRESS = os.environ.get("DENDRA_PROOF_WORKLOAD_ADDRESS", "")
 # Audits timed per refresh: each one costs a job read and an event search, so the median fills in over
 # several refreshes and says how many audits it covers.
 TIMING_BUDGET = int(os.environ.get("DENDRA_PROOF_TIMING_BUDGET", "12"))
@@ -1704,6 +1778,8 @@ _TIMING = {"height": 0, "done": {}, "skipped": set()}
 
 def _read_season_generator():
     """The generator's address from the season status, or None when the status could not be read or has none."""
+    if not SEASON_STATUS:
+        return SEASON_GENERATOR or None
     try:
         with urllib.request.urlopen(SEASON_STATUS, timeout=5) as r:
             g = json.loads(r.read(65536).decode())["generator"]
@@ -1714,14 +1790,15 @@ def _read_season_generator():
 
 def _read_miners():
     """[{id, operator}] or None when the registry could not be read."""
-    rows = dc.list_all("list-miner", "miner")
+    rows = dc.list_all("list-miner", "miner", **LIST_BOUNDS)
     if rows is None or any(not isinstance(m, dict) for m in rows):
         return None
     return [{"id": dc._g(m, "minerId", "miner_id"), "operator": dc._g(m, "operator")} for m in rows]
 
 
-COMMIT_PAGE = 500          # rows per page of a long read
-COMMIT_MAX_PAGES = 400     # as client.list_all: a longer listing is refused, not cut
+LIST_BOUNDS = {"max_pages": 24, "page_limit": 100, "t": 5} if MAINNET else {}
+COMMIT_PAGE = 100 if MAINNET else 500          # rows per page of a long read
+COMMIT_MAX_PAGES = 24 if MAINNET else 400     # as client.list_all: a longer listing is refused, not cut
 _COMMITS = new_commit_cache()
 
 
@@ -1737,7 +1814,7 @@ def _commit_query(limit, key=None, offset=None, count_total=False):
             q += f"&pagination.offset={offset}"
         if count_total:
             q += "&pagination.count_total=true"
-        return dc.rest_json(q, 180)
+        return dc.rest_json(q, 5 if MAINNET else 180)
     cmd = ["dendrad", "query", "jobs", "list-commit", "--page-limit", str(limit), "--output", "json", *dc._node()]
     if key:
         cmd += ["--page-key", key]
@@ -1827,7 +1904,11 @@ def _read_commits():
     """[{key, model_id}] or None when the commits could not be read. Only the rows the chain gained since
     the last build are read (`read_commits_by_increment`); the full listing is read again when the cache
     cannot be trusted, and every COMMIT_FULL_EVERY builds."""
-    rows, how = read_commits_by_increment(_COMMITS, _commit_total, _commit_row_at, _commit_rows_from,
+    def total():
+        n = _commit_total()
+        return None if MAINNET and n is not None and n > COMMIT_PAGE * COMMIT_MAX_PAGES else n
+
+    rows, how = read_commits_by_increment(_COMMITS, total, _commit_row_at, _commit_rows_from,
                                           COMMIT_WINDOW, COMMIT_PATCHES, COMMIT_FULL_EVERY)
     if how == "unread":
         sys.stderr.write("[the-proof] list-commit: unreadable, no commit figure this build\n")
@@ -1840,6 +1921,8 @@ def _read_audit_timing(jobs, height):
     `audits` counts them all and `timed` the ones whose two heights were read, so the reader sees how much
     of the set the median covers. The opening height is the job's `dispute_height` and the closing one the
     height of its resolution (final_season_chain.audit_resolution). Even counts take the lower middle."""
+    if TIMING_BUDGET == 0:
+        return None
     import final_season_chain as fsc
     ids = [j["id"] for j in jobs if audit_class(state_markers(j["state"])) in ("resolved_by_quorum",
                                                                               "resolved_by_adjudication")]
@@ -1875,6 +1958,21 @@ def _read_audit_timing(jobs, height):
             "median_blocks": timed[(len(timed) - 1) // 2] if timed else None}
 
 
+def _mainnet_jobs_head():
+    height, _, network = dc.head_with_network()
+    if network != "dendra" or _known_height(height) is None:
+        raise Unmeasured("RPC does not report a mainnet block height")
+    # REST and RPC may be configured independently. Check the listing's own node as well.
+    block = dc.rest_json(f"/cosmos/base/tendermint/v1beta1/blocks/{height}", 60)
+    try:
+        block_height, _, chain = cs.block_header(block)
+    except cs.Unread as err:
+        raise Unmeasured("REST mainnet block header unreadable") from err
+    if chain != "dendra" or block_height != height:
+        raise Unmeasured("REST block does not match the mainnet RPC height and chain")
+    return height
+
+
 def _read_inputs():
     """The chain reads `build_proof` needs. Raises `Unmeasured` when the job listing is unreadable:
     `dc.list_jobs_full()` answers None then, and None is not an empty network.
@@ -1884,15 +1982,25 @@ def _read_inputs():
     before the listing and after the event search, and the event search stops at the height read after
     the listing. When something moved, the reads are made once more; a second move publishes the
     partition as null with its reason, never as false."""
+    mainnet = MAINNET or os.environ.get("DENDRA_CHAIN_ID") == "dendra"
     for _attempt in range(2):
         before = dc.audit_deferred()
-        h_listed = dc.head()[0]
-        jobs = dc.list_jobs_full()
+        if mainnet:
+            h_listed = _mainnet_jobs_head()
+            jobs = dc.list_jobs_full(height=h_listed, **LIST_BOUNDS)
+        else:
+            h_listed = dc.head()[0]
+            jobs = dc.list_jobs_full(**LIST_BOUNDS)
         if jobs is None:
             raise Unmeasured("list-job unreadable or incomplete")
         # One status read yields both: pairing a height with a timestamp fetched separately would
         # produce the age of neither.
-        height, block_epoch = dc.head()
+        if mainnet:
+            height, block_epoch, network = dc.head_with_network()
+            if network != "dendra":
+                raise Unmeasured("RPC does not report the mainnet after the job listing")
+        else:
+            height, block_epoch = dc.head()
         # Taken once the status has answered, so the age it dates can only be overstated by the read itself.
         read_at = int(time.time())
         # None when the block events cannot be read -> the unwound classes and partition_ok are null
@@ -1903,9 +2011,17 @@ def _read_inputs():
         # Read again only after a move; an unread counter is reported as such, not retried here.
         if moved is not True:
             break
-    return {"jobs": jobs, "pools": dc.pools(), "seed_health": dc.committee_seed_health(),
+    demand = None
+    if mainnet:
+        demand = external_demand(jobs, GATEWAY_ADDRESS, WORKLOAD_ADDRESS, h_listed,
+                                 os.environ.get("DENDRA_PROOF_PROJECT_PAYERS"))
+    try:
+        pools = dc.pools()
+    except ValueError:
+        pools = None
+    return {"jobs": jobs, "pools": pools, "seed_health": dc.committee_seed_health(),
             "height": height, "block_epoch": block_epoch, "read_at": read_at, "deferred": deferred,
-            "unwind_origin": origin, "chain_moved": moved,
+            "unwind_origin": origin, "chain_moved": moved, "demand": demand,
             # same: "retained is not lost" is only measurable on a recent binary
             "held": dc.held_summary(),
             # age-warning threshold; None when the params are unreadable
@@ -1913,6 +2029,7 @@ def _read_inputs():
             # Each None when its read failed: the parts drawn from it are then null in the payload.
             "season_generator": _read_season_generator(),
             "gateway_address": GATEWAY_ADDRESS or None,
+            "workload_address": WORKLOAD_ADDRESS or None, "jobs_height": h_listed if mainnet else None,
             "miners": _read_miners(), "commits": _read_commits(),
             "audit_timing": _read_audit_timing(jobs, height)}
 
@@ -2005,7 +2122,7 @@ CORS_ORIGINS = cors_origins(CORS)
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 30      # a silent socket is dropped: the inherited None arms no deadline (as in the relay)
+    timeout = 5 if MAINNET else 30
 
     def _send(self, code, body):
         self.send_response(code)
@@ -2025,10 +2142,10 @@ class Handler(BaseHTTPRequestHandler):
             # Never builds: the builder thread publishes, a request reads the last payload.
             self._send(200, serve_body(_CACHE["payload"], _NOW()))
         elif self.path.split("?")[0] == "/supply":
-            code, body = supply_service().answer()
+            code, body = _BALANCES.answer("supply") if MAINNET else supply_service().answer()
             self._send(code, body)
         elif self.path.split("?")[0] == "/pockets":
-            code, body = pockets_service().answer()
+            code, body = _BALANCES.answer("pockets") if MAINNET else pockets_service().answer()
             self._send(code, body)
         elif self.path == "/health":
             self._send(200, b'{"status":"ok"}')
@@ -2039,10 +2156,83 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class OpeningBalances:
+    """Cache both answers from one pinned height, including failures."""
+
+    def __init__(self, get, genesis):
+        self.get, self.genesis = get, genesis
+        self.lock = threading.Lock()
+        self.until = 0
+        self.answers = {}
+
+    def answer(self, route):
+        with self.lock:
+            if time.monotonic() >= self.until:
+                self.answers = self.read()
+                self.until = time.monotonic() + SUPPLY_TTL_S
+            return self.answers[route]
+
+    def read(self):
+        # Both readers ask for the head, supply and many of the same balances.
+        # Remember failed shared reads too, so both answers describe the same attempt.
+        reads = {}
+        deadline = time.monotonic() + 12
+
+        def get(path, height=None):
+            key = path, height
+            if key not in reads:
+                try:
+                    if time.monotonic() >= deadline:
+                        raise cs.Unread("the balance read ran out of time")
+                    reads[key] = self.get(path, height)
+                except cs.Unread as error:
+                    reads[key] = error
+            value = reads[key]
+            if isinstance(value, cs.Unread):
+                raise value
+            return value
+
+        answers = {}
+        for route, reader, result in (("supply", cs.read_supply, "circulating_udndr"),
+                                      ("pockets", gp.read_pockets, "outside_pockets_udndr")):
+            doc = reader(get, self.genesis)
+            status = 200 if doc[result] != cs.UNREAD and not doc.get("unread") else 503
+            answers[route] = status, json.dumps(doc, allow_nan=False).encode()
+        return answers
+
+
+class BoundedHTTPServer(ThreadingHTTPServer):
+    """Limit the mainnet listener to eight requests in flight."""
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(8)
+        super().__init__(*args)
+
+    def verify_request(self, request, client_address):
+        return self.slots.acquire(blocking=False)
+
+    def process_request(self, request, client_address):
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
+_BALANCES = OpeningBalances(cs.make_get(dc.rest_base(), timeout=2), SUPPLY_GENESIS) if MAINNET else None
+
+
 def main():
     print(f"[the-proof] read-only facade on http://{HOST}:{PORT}/proof (refresh {REFRESH_S:g}s, chain {CHAIN_REFRESH_S:g}s; CORS {CORS or 'off'})")
     start_builder()
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    server = BoundedHTTPServer if MAINNET else ThreadingHTTPServer
+    server((HOST, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

@@ -122,7 +122,7 @@ func GasPrice(chainID, raw string) (string, error) {
 		if testnet {
 			return "", nil
 		}
-		return "", fmt.Errorf("%w: %s is not set for chain %q; outside the running testnet the price is required and never defaulted", ErrGasPrice, GasPriceEnv, chainID)
+		return "", fmt.Errorf("%w: %s is not set for chain %q, which requires a declared gas price", ErrGasPrice, GasPriceEnv, chainID)
 	}
 	m := gasPricePattern.FindStringSubmatch(raw)
 	if m == nil {
@@ -135,7 +135,7 @@ func GasPrice(chainID, raw string) (string, error) {
 		if testnet {
 			return "", nil
 		}
-		return "", fmt.Errorf("%w: %s %q is zero, refused outside the running testnet", ErrGasPrice, GasPriceEnv, raw)
+		return "", fmt.Errorf("%w: %s %q is zero, but chain %q requires a positive gas price", ErrGasPrice, GasPriceEnv, raw, chainID)
 	}
 	return raw, nil
 }
@@ -158,14 +158,20 @@ func lockFor(id string) *sync.Mutex {
 var ErrMessageRefused = errors.New("transaction refused before signing")
 
 // Tx signs one message, retrying a broadcast that reports a sequence mismatch.
+// Its callers infer the broadcast outcome from the returned output.
 func (c *Chain) Tx(sub string, pos []string, flags []string) (string, error) {
-	return c.TxRetry(sub, pos, flags, func(out string) bool {
+	out, err := c.TxRetry(sub, pos, flags, func(out string) bool {
 		return strings.Contains(out, "account sequence mismatch")
 	})
+	if _, failed := err.(*TxProcessError); failed {
+		err = nil
+	}
+	return out, err
 }
 
 // TxRetry signs one message, up to six times while retry says so. All transactions of one identity in
 // this process are serialized, so the daemon, the judge and presence never race for a sequence.
+// The final attempt's output remains available for checking the broadcast even on a TxProcessError.
 //
 // The fee (G51, R153): a work message goes out without a fee, and the first answer that is the ante's fee
 // refusal sends it once more at the gas price of GasPrice; any other message pays from its first attempt.
@@ -202,12 +208,12 @@ func (c *Chain) TxRetry(sub string, pos, flags []string, retry func(string) bool
 	lock := lockFor(c.ID)
 	lock.Lock()
 	defer lock.Unlock()
-	var out string
+	var out, stderr string
+	var runErr error
 	for attempt := 0; attempt < 6; attempt++ {
-		o, e, err := Command(c.Input(), argv(pay)...)
-		out = o
-		if err != nil {
-			out += e
+		out, stderr, runErr = Command(c.Input(), argv(pay)...)
+		if runErr != nil {
+			out += stderr
 		}
 		if !pay && insufficientFee(out) {
 			if priceErr != nil {
@@ -219,9 +225,12 @@ func (c *Chain) TxRetry(sub string, pos, flags []string, retry func(string) bool
 			}
 		}
 		if !retry(out) {
-			return out, nil
+			break
 		}
 		time.Sleep(time.Duration((1 + 0.8*float64(attempt)) * float64(time.Second)))
+	}
+	if runErr != nil {
+		return out, txProcessError(runErr, stderr)
 	}
 	return out, nil
 }
@@ -234,6 +243,11 @@ func Transaction(out string) (wire.Object, uint64, bool) {
 	}
 	code, ok := wire.ZeroUint(d, "code")
 	return d, code, ok && code <= 0xffffffff
+}
+
+// InMempoolCache identifies the SDK response for a transaction the node has already seen.
+func InMempoolCache(d wire.Object, code uint64) bool {
+	return (code == 19 && wire.Text(d["codespace"]) == "sdk") || strings.Contains(strings.ToLower(wire.Text(d["raw_log"])), "already in mempool cache")
 }
 
 // Fate waits for a broadcast that the mempool accepted to land in a block: its height, and whether it
@@ -249,8 +263,8 @@ func (c *Chain) Fate(out string) (uint64, bool) {
 		if err == nil && strings.EqualFold(wire.Text(r["txhash"]), hash) {
 			h, hok := wire.ZeroUint(r, "height")
 			rc, cok := wire.ZeroUint(r, "code")
-			if hok && h > 0 && h <= 0x7fffffffffffffff {
-				return h, cok && rc == 0
+			if hok && h > 0 && h <= 0x7fffffffffffffff && cok && rc <= 0xffffffff {
+				return h, rc == 0
 			}
 		}
 		time.Sleep(2 * time.Second)

@@ -5,8 +5,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
 // relayGet carries the relay token: a relay declared without TLS off this machine is refused by the transport rule
@@ -16,6 +19,13 @@ import (
 func TestJudgeRelayGetRefusesAClearRemoteRelay(t *testing.T) {
 	if os.Getenv("KIT_TLS_RELAYGET_CHILD") == "1" {
 		w := &judgeWorker{relay: "http://relay.example.invalid"}
+		path := filepath.Join(t.TempDir(), "relay-token")
+		if err := os.WriteFile(path, []byte("bench-token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := relay.ConfigureToken(path, w.relay); err != nil {
+			t.Fatal(err)
+		}
 		if d := w.relayGet("req", "job__m"); d != nil {
 			t.Fatalf("a clear remote relay answered %v", d)
 		}
@@ -28,7 +38,7 @@ func TestJudgeRelayGetRefusesAClearRemoteRelay(t *testing.T) {
 	}))
 	defer proxy.Close()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestJudgeRelayGetRefusesAClearRemoteRelay$", "-test.count=1")
-	cmd.Env = append(os.Environ(), "KIT_TLS_RELAYGET_CHILD=1", "DENDRA_RELAY_TOKEN=bench-token",
+	cmd.Env = append(os.Environ(), "KIT_TLS_RELAYGET_CHILD=1",
 		"HTTP_PROXY="+proxy.URL, "http_proxy="+proxy.URL, "NO_PROXY=", "no_proxy=")
 	out, err := cmd.CombinedOutput()
 	if n := hits.Load(); n != 0 {

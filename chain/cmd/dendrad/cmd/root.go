@@ -69,7 +69,13 @@ func NewRootCmd() *cobra.Command {
 			customAppTemplate, customAppConfig := initAppConfig()
 			customCMTConfig := initCometBFTConfig()
 
-			return server.InterceptConfigsPreRunHandler(cmd, customAppTemplate, customAppConfig, customCMTConfig)
+			if err := server.InterceptConfigsPreRunHandler(cmd, customAppTemplate, customAppConfig, customCMTConfig); err != nil {
+				return err
+			}
+			if cmd.Name() == "start" && os.Getenv("DENDRA_MESH") != "" {
+				prepareMeshAddress(server.GetServerContextFromCmd(cmd), cmd.Flags())
+			}
+			return nil
 		},
 	}
 

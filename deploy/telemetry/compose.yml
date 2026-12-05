@@ -1,0 +1,76 @@
+# Run the collector and database on a dedicated telemetry host.
+name: dendra-telemetry
+services:
+  database:
+    image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - synchronous_commit=remote_apply
+      - -c
+      - synchronous_standby_names=${DENDRA_TELEMETRY_SYNCHRONOUS_STANDBYS:?name a synchronous standby}
+      - -c
+      - log_min_messages=panic
+      - -c
+      - log_min_error_statement=panic
+    environment:
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD_FILE: /run/secrets/database_password
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 1g
+    stop_grace_period: 60s
+    volumes: ["telemetry-data:/var/lib/postgresql"]
+    secrets: [database_password]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "telemetry", "-d", "telemetry"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  collector:
+    image: ${DENDRA_TELEMETRY_IMAGE:?pin the private collector image by digest}
+    entrypoint: ["/usr/local/bin/dendra-telemetry"]
+    command: ["--listen", "0.0.0.0:8096", "serve"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    pids_limit: 96
+    mem_limit: 256m
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      DENDRA_TELEMETRY_NETWORK: ${DENDRA_TELEMETRY_NETWORK:?name the chain}
+      DENDRA_TELEMETRY_GENESIS: ${DENDRA_TELEMETRY_GENESIS:?pin the genesis digest}
+      DENDRA_TELEMETRY_CHAIN_REST: ${DENDRA_TELEMETRY_CHAIN_REST:?name the trusted HTTPS REST address}
+      DENDRA_TELEMETRY_PROXY: "${DENDRA_TELEMETRY_PROXY:-}"
+      DENDRA_TELEMETRY_REGIONS: "/regions/prefixes.csv"
+      DENDRA_TELEMETRY_DSN_FILE: /run/secrets/collector_dsn
+      DENDRA_TELEMETRY_SALT_FILE: /run/secrets/link_key
+    volumes:
+      - type: bind
+        source: ${DENDRA_TELEMETRY_REGIONS_FILE:-/dev/null}
+        target: /regions/prefixes.csv
+        read_only: true
+        bind: {create_host_path: false}
+    secrets: [collector_dsn, link_key]
+    ports: ["127.0.0.1:8096:8096"]
+    networks: [private, egress]
+volumes:
+  telemetry-data: {}
+secrets:
+  database_password:
+    file: ${DENDRA_TELEMETRY_SECRETS:?set the private secrets directory}/database-password
+  collector_dsn:
+    file: ${DENDRA_TELEMETRY_SECRETS:?set the private secrets directory}/collector-dsn
+  link_key:
+    file: ${DENDRA_TELEMETRY_SECRETS:?set the private secrets directory}/link-key
+networks:
+  private:
+    internal: true
+  egress: {}

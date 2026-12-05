@@ -29,7 +29,7 @@ func TestRelayThroughHTTPSFront(t *testing.T) {
 	c := &Client{URL: base, ID: "m1"}
 
 	// A deposit and its read, through the front: the body, its length and the route all reach the relay.
-	if _, status, err := Call("POST", c.URL+"/req/job__m1", []byte(`{"ct":"sealed"}`), Headers(), 15*time.Second, MaxItem); err != nil || status < 200 || status > 299 {
+	if _, status, err := Call("POST", c.URL+"/req/job__m1", []byte(`{"ct":"sealed"}`), Headers(c.URL), 15*time.Second, MaxItem); err != nil || status < 200 || status > 299 {
 		t.Fatalf("deposit through the front: status %d, %v", status, err)
 	}
 	if d := c.Get("job__m1"); d == nil || wire.Text(d["ct"]) != "sealed" {
@@ -44,7 +44,7 @@ func TestRelayThroughHTTPSFront(t *testing.T) {
 	// A deposit of the relay's own bound (1 MiB, config.go::maxBody) less its envelope: above a decimal megabyte, so a
 	// front that counted in MB would refuse what the relay stores.
 	big := `{"ct":"` + strings.Repeat("a", 1_040_000) + `"}`
-	if _, status, err := Call("POST", c.URL+"/req/job__m2", []byte(big), Headers(), 30*time.Second, MaxItem); err != nil || status < 200 || status > 299 {
+	if _, status, err := Call("POST", c.URL+"/req/job__m2", []byte(big), Headers(c.URL), 30*time.Second, MaxItem); err != nil || status < 200 || status > 299 {
 		t.Fatalf("a deposit of %d bytes through the front: status %d, %v", len(big), status, err)
 	}
 	if d := c.Get("job__m2"); d == nil || len(wire.Text(d["ct"])) != 1_040_000 {
@@ -53,7 +53,7 @@ func TestRelayThroughHTTPSFront(t *testing.T) {
 
 	// The transport rule is not loosened by the route: the same name over plain HTTP is refused before any dial.
 	clear := &Client{URL: "http://api.dendranetwork.com/relay", ID: "m1"}
-	if _, _, err := Call("GET", clear.URL+"/list", nil, Headers(), 5*time.Second, MaxItem); !errors.Is(err, wire.ErrClearRemote) {
+	if _, _, err := Call("GET", clear.URL+"/list", nil, Headers(clear.URL), 5*time.Second, MaxItem); !errors.Is(err, wire.ErrClearRemote) {
 		t.Fatalf("the relay over plain HTTP on a remote name: %v, want ErrClearRemote", err)
 	}
 }

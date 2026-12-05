@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -35,11 +36,51 @@ type Client struct {
 	URL, ID string
 }
 
-// Headers are the headers every relay call carries.
-func Headers() map[string]string {
+// TokenFile is the optional credential in the miner's read-only secrets mount.
+const TokenFile = "/run/dendra-secrets/relay-token"
+
+// The optional mounted token belongs to the relay in the signed declaration.
+var credential struct{ endpoint, token string }
+
+// ConfigureToken loads the credential for the signed endpoint before workers start.
+func ConfigureToken(path, endpoint string) error {
+	credential.endpoint, credential.token = "", ""
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return errors.New("relay token must be a private regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) || opened.Mode().Perm()&0o077 != 0 {
+		return errors.New("relay token file changed while opening")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(b) > 4096 {
+		return errors.New("relay token file unreadable or larger than 4096 bytes")
+	}
+	token := strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+	if token == "" || strings.IndexFunc(token, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+		return errors.New("relay token must contain one non-empty line of printable ASCII without spaces")
+	}
+	credential.endpoint, credential.token = strings.TrimRight(endpoint, "/"), token
+	return nil
+}
+
+// Headers adds the token only for the endpoint that supplied the signed relay address.
+func Headers(endpoint string) map[string]string {
 	h := map[string]string{}
-	if v := os.Getenv("DENDRA_RELAY_TOKEN"); v != "" {
-		h["X-Dendra-Token"] = v
+	if credential.token != "" && strings.TrimRight(endpoint, "/") == credential.endpoint {
+		h["X-Dendra-Token"] = credential.token
 	}
 	return h
 }
@@ -60,24 +101,47 @@ func Call(method, u string, body []byte, headers map[string]string, timeout time
 	return wire.NetworkJSON(method, u, body, headers, timeout, limit)
 }
 
-// Listing is the relay queue restricted to this identity, or nil when it cannot be read.
-func (c *Client) Listing() wire.Object {
+// readRelayObject reports only the operation's outcome. Relay bodies can contain private job data.
+func (c *Client) readRelayObject(path string, limit int64) (wire.Object, int, error) {
+	b, status, err := Call("GET", c.URL+path, nil, Headers(c.URL), 15*time.Second, limit)
+	if err != nil {
+		return nil, status, errors.New("relay transport failed")
+	}
+	if status < 200 || status >= 300 {
+		return nil, status, fmt.Errorf("relay returned HTTP %d", status)
+	}
+	d, err := wire.Parse(b)
+	if err != nil || len(d) == 0 {
+		return nil, status, errors.New("invalid relay JSON object")
+	}
+	return d, status, nil
+}
+
+func (c *Client) ReadListing() (wire.Object, error) {
 	suffix := "__" + c.ID
-	read := func(u string) (wire.Object, int, error) {
-		b, status, err := Call("GET", u, nil, Headers(), 15*time.Second, wire.MaxHTTPBody)
-		if err != nil || status >= 400 {
-			return nil, status, err
-		}
-		d, _ := wire.Parse(b)
-		return OnlyListing(d, suffix), status, nil
+	d, status, err := c.readRelayObject("/list?suffix="+url.QueryEscape(suffix), wire.MaxHTTPBody)
+	// Older relays may reject the suffix parameter. A busy relay gets one request per poll.
+	if status == 400 || status == 404 || status == 405 {
+		d, _, err = c.readRelayObject("/list", wire.MaxHTTPBody)
 	}
-	d, status, err := read(c.URL + "/list?suffix=" + url.QueryEscape(suffix))
-	if err != nil || status == 429 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
+	if _, ok := d["req"].([]any); !ok {
+		return nil, errors.New("missing request queue")
+	}
+	if _, ok := d["res"].([]any); !ok {
+		return nil, errors.New("missing response queue")
+	}
+	d = OnlyListing(d, suffix)
 	if d == nil {
-		d, _, _ = read(c.URL + "/list")
+		return nil, errors.New("invalid relay queue")
 	}
+	return d, nil
+}
+
+func (c *Client) Listing() wire.Object {
+	d, _ := c.ReadListing()
 	return d
 }
 
@@ -103,18 +167,47 @@ func OnlyListing(d wire.Object, suffix string) wire.Object {
 	return out
 }
 
+// ReadItem distinguishes a missing artifact from a failed read. The relay uses a separate
+// 404 envelope for unknown routes, which can also come from a misconfigured proxy.
+func ReadItem(endpoint, kind, key string) (wire.Object, int) {
+	b, status, err := Call("GET", strings.TrimRight(endpoint, "/")+"/"+kind+"/"+url.PathEscape(key), nil, Headers(endpoint), 10*time.Second, MaxItem)
+	if err != nil {
+		return nil, 0
+	}
+	doc, err := wire.Parse(b)
+	switch status {
+	case 404:
+		if err == nil && doc["error"] == "not found" {
+			return nil, 404
+		}
+	case 200:
+		if err == nil && doc != nil && doc["error"] == nil {
+			return doc, 200
+		}
+	case 401, 403:
+		return nil, status
+	}
+	return nil, 0
+}
+
 // Get reads one request, or nil.
 func (c *Client) Get(key string) wire.Object {
-	b, status, err := Call("GET", c.URL+"/req/"+url.PathEscape(key), nil, Headers(), 15*time.Second, MaxItem)
-	if err != nil || status >= 400 {
-		return nil
-	}
-	d, _ := wire.Parse(b)
+	d, _ := c.ReadRequest(key)
 	return d
+}
+
+func (c *Client) ReadRequest(key string) (wire.Object, error) {
+	d, _, err := c.readRelayObject("/req/"+url.PathEscape(key), MaxItem)
+	return d, err
 }
 
 // Put deposits one sealed response. It reports success only for a 2xx answer to a signed deposit.
 func (c *Client) Put(key string, body wire.Object, kit *uint64, s *Signer) bool {
+	return c.PutResponse(key, body, kit, s) == nil
+}
+
+// PutResponse keeps response bodies and signing material out of delivery diagnostics.
+func (c *Client) PutResponse(key string, body wire.Object, kit *uint64, s *Signer) error {
 	declared := wire.Object{}
 	for k, v := range body {
 		declared[k] = v
@@ -124,19 +217,24 @@ func (c *Client) Put(key string, body wire.Object, kit *uint64, s *Signer) bool 
 	}
 	b, err := json.Marshal(declared)
 	if err != nil {
-		return false
+		return errors.New("sealed response could not be encoded")
 	}
-	h := Headers()
+	h := Headers(c.URL)
 	signed, err := s.Sign("res", key, b)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "relay deposit not sent, signing failed:", err)
-		return false
+		return errors.New("sealed response signing failed")
 	}
 	for k, v := range signed {
 		h[k] = v
 	}
 	_, status, err := Call("POST", c.URL+"/res/"+url.PathEscape(key), b, h, 30*time.Second, MaxItem)
-	return err == nil && status >= 200 && status < 300
+	if err != nil {
+		return errors.New("sealed response transport failed")
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("sealed response deposit returned HTTP %d", status)
+	}
+	return nil
 }
 
 // CanonicalDigest is the hexadecimal digest of one relay write at height 0, the memo of the signed document.

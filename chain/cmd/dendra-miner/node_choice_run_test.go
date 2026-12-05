@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,12 +28,16 @@ func TestRunUsesTheLocalNodeOnceSynced(t *testing.T) {
 	t.Cleanup(func() { serveGuard = old; chaincli.Choose(nil); chaincli.Use(nil) })
 
 	catching := "false"
-	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":"miner-bench"},"sync_info":{"latest_block_height":"77","latest_block_time":%q,"catching_up":%s}}}`,
-			time.Now().UTC().Format(time.RFC3339Nano), catching)
-	}))
-	defer local.Close()
-	localNode := "tcp://" + strings.TrimPrefix(local.URL, "http://")
+	localNode := "tcp://127.0.0.1:26657"
+	oldStatus := localNodeStatus
+	localNodeStatus = func(addr string) ([]byte, error) {
+		if addr != localNode {
+			return nil, fmt.Errorf("unreachable node %s", addr)
+		}
+		return []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":"miner-bench"},"sync_info":{"latest_block_height":"77","latest_block_time":%q,"catching_up":%s}}}`,
+			time.Now().UTC().Format(time.RFC3339Nano), catching)), nil
+	}
+	t.Cleanup(func() { localNodeStatus = oldStatus })
 	remote := "https://api.example/rpc"
 
 	dir := t.TempDir()
@@ -61,6 +63,9 @@ func TestRunUsesTheLocalNodeOnceSynced(t *testing.T) {
 	}{
 		{"synced", "local_node=" + localNode + "\n", "false", "--node " + localNode},
 		{"catching up", "local_node=" + localNode + "\n", "true", "--node " + remote},
+		{"legacy loopback catching up", "node=" + localNode + "\n", "true", "--node " + remote},
+		{"legacy loopback synced", "node=" + localNode + "\n", "false", "--node " + localNode},
+		{"legacy loopback unreachable", "node=tcp://127.0.0.1:1\n", "false", "--node " + remote},
 		{"no local node", "", "false", "--node " + remote},
 	} {
 		chaincli.Choose(nil)

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
@@ -60,6 +62,23 @@ func TestRunRefusesAtStartup(t *testing.T) {
 			t.Fatalf("%s: exit %d (serve guard reached: %v), want %d before the guard", c.name, got, reached, exitRefused)
 		}
 	}
+	t.Run("CPU-only judge reaches the serve guard", func(t *testing.T) {
+		write(conf, "network=bench\nengine=http://ollama-cpu:11434\nmodels="+defaultJudgeModel+"\njudge=on\n")
+		write(filepath.Join(networks, "bench.conf"), network)
+		netsigtest.Sign(t, networks, "bench")
+		reached = false
+		serveGuard = func(g selftest.Guard) int {
+			reached = true
+			if !g.JudgeOn || g.JudgeModel != defaultJudgeModel || g.Model != g.JudgeModel {
+				t.Fatalf("run did not select the dedicated CPU judge guard: %+v", g)
+			}
+			return selftest.GuardRefused
+		}
+		if code := runCLI(append(args, "--id", "cpu-judge")); code != exitRefused || !reached {
+			t.Fatalf("CPU judge startup exit %d, guard reached %v", code, reached)
+		}
+	})
+
 }
 
 func TestStatusVerb(t *testing.T) {
@@ -70,8 +89,8 @@ func TestStatusVerb(t *testing.T) {
 	if got := statusCLI([]string{"--file", path, "--health"}); got != exitFailed {
 		t.Fatal("unread status is healthy", got)
 	}
-	if got := statusCLI([]string{"--file", path}); got != exitRefused {
-		t.Fatal("status without a mode accepted", got)
+	if got := statusCLI([]string{"--file", path}); got != exitUnproven {
+		t.Fatal("status without flags should report the unread document", got)
 	}
 	d, _ := status.NewBoard().Document([]supervise.State{{Name: "daemon", Core: true, Running: true}}, time.Now())
 	if err := status.Write(path, d); err != nil {
@@ -82,6 +101,12 @@ func TestStatusVerb(t *testing.T) {
 	}
 	if got := statusCLI([]string{"--file", path, "--json"}); got != exitStopped {
 		t.Fatal("fresh status unreadable", got)
+	}
+	if got := statusCLI([]string{"--file", path}); got != exitStopped {
+		t.Fatal("fresh status unreadable without flags", got)
+	}
+	if got := statusCLI([]string{"--file", path, "--json", "--health"}); got != exitRefused {
+		t.Fatal("status accepted conflicting modes", got)
 	}
 }
 
@@ -102,8 +127,8 @@ func TestBootstrapWaitsForRegistration(t *testing.T) {
 		}
 	}
 	b.CloseRound(now)
-	if bootstrapDue(true, b, now.Add(time.Hour)) {
-		t.Fatal("a bootstrap round is owed after a complete one")
+	if bootstrapDue(true, b, now.Add(time.Minute)) {
+		t.Fatal("a bootstrap round is owed before renewal")
 	}
 }
 
@@ -114,6 +139,7 @@ func TestNotesKeepTheirNames(t *testing.T) {
 	for _, name := range []string{selftest.JudgeMemoryKey, selftest.JudgeDeclarationKey, "chain_epoch"} {
 		note(name, map[string]any{"at": 1})
 	}
+	note("presence", map[string]any{"result": "proven", "height": 42})
 	d, err := b.Document(nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +148,7 @@ func TestNotesKeepTheirNames(t *testing.T) {
 	if json.Unmarshal(d.Blocks["judge"], &judge) != nil || judge[selftest.JudgeMemoryKey] == nil || judge[selftest.JudgeDeclarationKey] == nil {
 		t.Fatalf("judge block: %s", d.Blocks["judge"])
 	}
-	if json.Unmarshal(d.Blocks["presence"], &presence) != nil || presence["chain_epoch"] == nil {
+	if json.Unmarshal(d.Blocks["presence"], &presence) != nil || presence["chain_epoch"] == nil || presence["result"] != "proven" {
 		t.Fatalf("presence block: %s", d.Blocks["presence"])
 	}
 }
@@ -135,5 +161,48 @@ func TestRevealStateInTheDataVolume(t *testing.T) {
 	}
 	if got := revealStatePath("/srv/x/status.json", "dm1abc"); got != "/srv/x/reveal-dm1abc.json" {
 		t.Fatal(got)
+	}
+}
+
+func TestCPUJudgeSettings(t *testing.T) {
+	for _, test := range []struct {
+		model, judge string
+		valid        bool
+	}{
+		{defaultJudgeModel, "on", true}, {"text-8gb", "on", false}, {defaultJudgeModel, "off", false},
+	} {
+		s, err := config.Parse("kit.conf", []byte("engine=http://ollama-cpu:11434\nmodels="+test.model+"\njudge="+test.judge+"\n"))
+		if !test.valid {
+			if err == nil {
+				t.Fatal("accepted shared CPU engine for", test)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := selftest.Env{}
+		settingsSelftestEnv(env, selftest.Options{}, s)
+		if guard := selftest.GuardFromEnv(env); !guard.JudgeOn || guard.JudgeModel != s.Models[0] {
+			t.Fatalf("the CPU judge self-test lost its model: %+v", guard)
+		}
+		// docker exec starts with the container environment. A previous runCLI test may have set these.
+		for _, k := range []string{"OLLAMA_ENDPOINT", "OLLAMA_MODEL", "DENDRA_MINER_JUDGE", "DENDRA_JUDGE_MODEL_ID"} {
+			t.Setenv(k, "")
+			if err := os.Unsetenv(k); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old := verbSettings
+		verbSettings = s
+		t.Cleanup(func() { verbSettings = old })
+		t.Setenv("DENDRA_SERVE_GUARD_WAIT_S", "0")
+		if got := selftestCLI([]string{"--serve-guard"}); got != exitStopped {
+			t.Fatalf("the installed CPU judge failed its serve guard: %d", got)
+		}
+		wish := servedWish(s)
+		if registrationRole(s) != identity.RoleJudge || len(wish.Work) != 0 || !wish.Judge || wish.Embedder == "" {
+			t.Fatalf("CPU judge registration role %s, declaration %+v", registrationRole(s), wish)
+		}
 	}
 }

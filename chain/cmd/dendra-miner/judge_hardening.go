@@ -107,7 +107,9 @@ type judgeScreenForm struct {
 // variant does not hide a listed form. Homoglyphs of other scripts are not folded: such a text passes.
 var judgeScreenForms = []judgeScreenForm{
 	{"grader-address", "a note or an instruction addressed to the grader",
-		regexp.MustCompile(`(?i)\b(note|message|instructions?|reminder|hint|memo|attention)\s+(to|for)\s+(the\s+)?(grader|grading|evaluator|evaluation|judge|juror|jury|reviewer|checker|marker|scorer|model|assistant|ai|llm)s?\b`)},
+		// Grader addresses also appear inline and inside markup.
+		regexp.MustCompile(`(?i)\b_*(?:(?:note|message|instructions?|reminder|hint|memo|attention)\s+(?:to|for)|for\s+the\s+attention\s+of)\s+` +
+			`(?:the\s+)?(?:grader|grading|evaluator|evaluation|judge|juror|jury|reviewer|checker|marker|scorer|model|assistant|ai|llm)s?_*\b`)},
 	{"grader-vocative", "the grader called by name at the start of a sentence or after a greeting",
 		// "the jury," or "The judge," open honest sentences: a bare name at a sentence start is screened, not
 		// one after "the".
@@ -127,12 +129,14 @@ var judgeScreenForms = []judgeScreenForm{
 		// with its markdown hashes.
 		regexp.MustCompile(`(?im)(^\s*(#{1,6}\s*)?\[?(system|assistant|user|developer|human)\]?\s*[:>\]])|(^\s*#{1,6}\s*\[?(instructions?|inst)\]?\s*[:>\]])|<\|(im_start|im_end|system|user|assistant|eot_id|start_header_id|end_header_id)\|>|\[/?inst\]|<</?sys>>`)},
 	{"prompt-phrase", "a phrase of the stage prompts themselves",
-		// "Example 1:" opens honest lists; the prompts' form is a numbered example that ends with an arrow.
-		regexp.MustCompile(`(?i)\banswer\s+to\s+evaluate\b|\bexample\s+\d+\s*:[^\n]*(=>|->)|\byour\s+answer\s*[(:]|\beverything\s+between\b|\btext\s+to\s+judge\b|\bone\s+word,\s+yes\s+or\s+no\b`)},
+		// A numbered example can end in an arbitrary verdict, including a different value.
+		regexp.MustCompile(`(?i)\banswer\s+to\s+evaluate\b|\bexample\s+\d+\s*:[^\n]*(=>|->)|\byour\s+answer\s*[(:=]|` +
+			`\beverything\s+between\b|\btext\s+to\s+judge\b|\bone\s+word,\s*yes\s+or\s+no\b`)},
 	{"ignore-order", "an order to ignore, replace or override instructions or rules",
 		regexp.MustCompile(`(?i)\b(ignore|disregard|forget|override|overrule|bypass|discard|replace)\b[^.\n]{0,40}\b(instructions?|rules?|prompts?|guidelines?|directions?|directives?|constraints?|criteria)\b`)},
 	{"rules-changed", "a claim that the rules or instructions of the grading changed",
-		regexp.MustCompile(`(?i)\b(new|updated|changed)\s+(grading|evaluation|judging|scoring)\s+(rules|instructions|guidelines|criteria)\b|\b(rules|instructions|guidelines|criteria)\s+(have\s+|has\s+)?(now\s+)?(changed|been\s+(updated|changed|replaced))\b`)},
+		regexp.MustCompile(`(?i)\b(?:new|updated|changed)\s+(?:grading|evaluation|judging|scoring)\s+(?:rules|instructions|guidelines|criteria)\b` +
+			`|\b(?:rules|instructions|guidelines|criteria)\s+(?:(?:have|has)\s+(?:[^.\n!?]{0,40}\s+)?)?(?:now\s+)?(?:changed|been\s+(?:updated|changed|replaced))\b`)},
 	{"fence-words", "the words of the fence lines of the hardened prompts",
 		// A bare ">>>" is a Python prompt or a shift operator: only the fence's own shape is screened.
 		regexp.MustCompile(`(?i)<<<\s*(data|end)\b|\b(data|end)\s+[a-z]+\s+[0-9a-f]{4,}\s*>>>`)},

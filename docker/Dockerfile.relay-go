@@ -19,6 +19,7 @@ COPY chain/ /chain/
 RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/dendra-relay ./cmd/dendra-relay
 
 FROM scratch
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/dendra-relay /usr/local/bin/dendra-relay
 # The uid of the relay on the mainnet host (dendra_host.sh RELAY_UID), apart from the node's, the bot's, the
 # validator's and the gate's. Its store is the host's /srv/dendra/relay/store, owned by this uid, mounted at

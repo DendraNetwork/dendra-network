@@ -288,7 +288,7 @@ REST_URL_ENV = "DENDRA_REST_URL"     # overrides the base derived from DENDRA_NO
 RPC_URL_ENV = "DENDRA_RPC_URL"       # overrides the base derived from DENDRA_NODE, e.g. http://chain:26657
 _REST_PORT = 1317
 _RPC_PORT = 26657
-_MAX_BODY = 64 * 1024 * 1024         # a 500-row page is well under 1 MB; this only stops a runaway answer
+_MAX_BODY = 512 * 1024 if os.environ.get("DENDRA_PROOF_MAINNET") == "1" else 64 * 1024 * 1024         # a 500-row page is well under 1 MB; this only stops a runaway answer
 _JOBS = "/dendra/jobs/v1/"
 _LIST_PATHS = ("job", "miner", "commit", "beacon")
 _BANK_BALANCES = "/cosmos/bank/v1beta1/balances/"
@@ -382,7 +382,7 @@ def _read_capped(resp, deadline):
             raise _BodyTooLarge("answer larger than the cap")
 
 
-def _http_json(base, target, timeout):
+def _http_json(base, target, timeout, *, height=None):
     """GET `base + target` -> the JSON object it answers with, or None when it could not be read: no base,
     refused or reset connection, timeout, a status other than 200 (the gateway answers a failed query with
     an error status), a body that is not JSON or not an object. An empty object is a reading.
@@ -406,6 +406,9 @@ def _http_json(base, target, timeout):
         pool = _TLS.pool = {}
     key = (scheme, netloc)
     deadline = time.monotonic() + 3 * timeout
+    headers = {"Accept": "application/json"}
+    if height is not None:
+        headers["x-cosmos-block-height"] = str(height)
     for attempt in (0, 1):
         conn = pool.get(key)
         reused = conn is not None
@@ -417,7 +420,7 @@ def _http_json(base, target, timeout):
             if conn.sock is not None:
                 conn.sock.settimeout(timeout)
         try:
-            conn.request("GET", prefix + target, headers={"Accept": "application/json"})
+            conn.request("GET", prefix + target, headers=headers)
             resp = conn.getresponse()
             body = _read_capped(resp, deadline)
             status = resp.status
@@ -436,6 +439,12 @@ def _http_json(base, target, timeout):
     if status != 200:
         _note(f"{netloc}{target[:80]}: HTTP {status}")
         return None
+    if height is not None:
+        heights = (resp.headers.get_all("x-cosmos-block-height", []) +
+                   resp.headers.get_all("Grpc-Metadata-X-Cosmos-Block-Height", []))
+        if not heights or any(seen != str(height) for seen in heights):
+            _note(f"{netloc}{target[:80]}: response did not confirm block height {height}")
+            return None
     try:
         d = json.loads(body.decode("utf-8"))
     except ValueError:
@@ -447,8 +456,10 @@ def _http_json(base, target, timeout):
     return d
 
 
-def rest_json(target, t=20):
+def rest_json(target, t=20, *, height=None):
     """The JSON object the node's REST answers for `target` (a path with its query string), or None."""
+    if height is not None:
+        return _http_json(rest_base(), target, t, height=height)
     return _http_json(rest_base(), target, t)
 
 
@@ -498,7 +509,7 @@ def _jobs_doc(rest_path, sub, t=60):
     return d if isinstance(d, dict) else None
 
 
-def list_all(subcmd, field, t=60, max_pages=400):
+def list_all(subcmd, field, t=60, max_pages=400, page_limit=500, *, height=None):
     """Full list of a paginated `query jobs <subcmd>`, page after page.
 
     Why this exists. `dendrad query jobs list-job` without pagination stops at 100 entries:
@@ -520,21 +531,26 @@ def list_all(subcmd, field, t=60, max_pages=400):
     The pages come from the node's REST (`pagination.limit=500`, `pagination.key`) unless the CLI is forced
     (DENDRA_CHAIN_READ=cli) or REST has no route for `subcmd`. Both are judged by the same rules above: the
     gateway emits zero fields and a null `next_key` on the last page, and neither changes a verdict.
+    When pinned to a height, every page must come from REST and confirm that height.
     """
     out, key, pages = [], None, 0
     rest_path = _rest_list_path(subcmd) if _use_rest() else None
+    if height is not None and rest_path is None:
+        return None
     while pages < max_pages:
         if rest_path is not None:
-            q = f"{_JOBS}{rest_path}?pagination.limit=500"
+            q = f"{_JOBS}{rest_path}?pagination.limit={page_limit}"
             if key:
                 q += "&pagination.key=" + urllib.parse.quote(key, safe="")   # base64 holds + / =
-            d = rest_json(q, t)
+            d = rest_json(q, t, height=height) if height is not None else rest_json(q, t)
         else:
-            cmd = ["dendrad", "query", "jobs", subcmd, "--page-limit", "500", "--output", "json", *_node()]
+            cmd = ["dendrad", "query", "jobs", subcmd, "--page-limit", str(page_limit), "--output", "json", *_node()]
             if key:
                 cmd += ["--page-key", key]
             d = read_json(cmd, t)
         if d is None:
+            return None
+        if field == "job" and d.keys() - {field, field.capitalize(), "pagination"}:
             return None
         rows = d[field] if field in d else d.get(field.capitalize())
         if rows is None:                # absent (or null): the zero of a repeated field
@@ -714,7 +730,7 @@ def anchored_enc_pubkey(mid):
     return pub
 
 
-def list_jobs_full():
+def list_jobs_full(t=180, **listing_bounds):
     """All jobs [{id, state, miner_id, client, fee}] via `list-job` (query_job.go::ListJob), or None.
     Fields = proto Job (job.proto:10-14); tolerates snake_case and camelCase (gogoproto/JSON conventions).
     Consumed by exporter (strict-finality metric), points_indexer, the_proof.
@@ -725,7 +741,7 @@ def list_jobs_full():
     Handing it out for "the node did not answer" turns an outage into a clean network, on the reassuring
     side, in a form nothing downstream can tell apart. Each caller decides what not knowing means for
     it (keep its last snapshot, keep its gauges, refuse to answer); none may read it as zero."""
-    rows = list_all("list-job", "job", t=180)
+    rows = list_all("list-job", "job", t=t, **listing_bounds)
     if rows is None:
         sys.stderr.write("[client] list-job unreadable or incomplete -> None returned (not measured)\n")
         return None
@@ -839,14 +855,8 @@ def _block_epoch(sync):
         return None
 
 
-def head():
-    """(height, epoch of the last block) from a single status read.
-
-    Both come from one document on purpose. Asking twice would pair a height with the timestamp of a
-    different block, and the age computed from that pair would be the age of neither. It also matters
-    that the pair is what gets published: a height alone cannot tell a live chain from a stopped one --
-    `catching_up=false` is answered identically by both -- and the age is what separates them.
-    """
+def head_with_network():
+    """Read the height, block time and network from one status response."""
     if _use_rest():
         # 60 s as on the CLI path: a slow answer on a swapping host must not become an unread head.
         res = (rpc_json("/status", 60) or {}).get("result")
@@ -859,7 +869,15 @@ def head():
     h = _uint_field(s, "latest_block_height") if isinstance(s, dict) and "latest_block_height" in s else None
     if h is None:
         raise ValueError("status has no readable height")
-    return h, _block_epoch(s)
+    node = d.get("node_info", d.get("NodeInfo"))
+    network = node.get("network") if isinstance(node, dict) else None
+    return h, _block_epoch(s), network
+
+
+def head():
+    """(Height, epoch of the last block) from a single status read."""
+    h, epoch, _ = head_with_network()
+    return h, epoch
 
 
 def height():
@@ -1260,6 +1278,27 @@ def _open_job_flags(model):
     return ("--model-id", model)
 
 
+_OPENING_GUARDS = (
+    (r"job refused: [0-9]+ miner\(s\) serving model ",
+     "The opening pool lacks enough eligible miners serving the requested model and its embedding model."),
+    (r"job refused: [0-9]+ eligible miner\(s\) \(and present, when availability windows are armed\)",
+     "The opening pool lacks enough eligible audit participants for the required judge and embedding models."),
+    (r"fee [0-9]+ below the minimum job fee [0-9]+ of model ",
+     "The job fee is below the minimum for the requested model."),
+    ("fee too high for the optimistic Nash equilibrium: no miner that could be drawn stakes enough over its open jobs",
+     "The chain found no eligible miner that could cover this fee together with its open jobs. "
+     "This can mean an empty work pool, insufficient coverage, or an unreadable check."),
+)
+
+
+def _explain_open_refusal(reason, response):
+    log = response if isinstance(response, str) and response.lstrip().startswith("Error: rpc error: ") else reason
+    for pattern, message in _OPENING_GUARDS:
+        if re.search(r"(^|: |desc = )" + pattern, log):
+            return message
+    return reason
+
+
 def submit_job(prompt, fee, relay_url, client="alice", k=None, jid=None, max_out=0, model=None):
     """Opens a job (escrow), assigns the committee via the beacon, seals the prompt and POSTs to the relay.
     Returns {jid, committee, keys{mid:session_key}, prompt}. The `keys` must be kept
@@ -1271,11 +1310,10 @@ def submit_job(prompt, fee, relay_url, client="alice", k=None, jid=None, max_out
     if not _RE_JID.match(jid) or "__" in jid:   # safe jid before any dendrad call
         return {"error": "invalid jid (alphanumeric/underscore, no '__')", "escrow_submitted": False}
     open_flags = _open_job_flags(model)         # read before the escrow: a refusal here costs nothing
-    # The refusal is reported as the chain or the node wrote it (`raw_log`, else the code, else the output):
-    # a guessed cause would send the operator after the wrong fault.
-    opened, why = wait_tx_reason(tx_from(client, "open-job", jid, str(int(fee)), flags=open_flags))
+    response = tx_from(client, "open-job", jid, str(int(fee)), flags=open_flags)
+    opened, why = wait_tx_reason(response)
     if not opened:
-        return {"error": f"open-job (escrow) refused: {why}"}
+        return {"error": f"open-job (escrow) refused: {_explain_open_refusal(why, response)}"}
     # The committee is read from the chain; there is no local re-derivation left.
     # The query refuses while the seed is unrevealed, so its polling replaces wait_beacon and the
     # failure is loud - never a local fallback draw, which diverges from the chain in silence.

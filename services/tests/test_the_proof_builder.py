@@ -62,7 +62,13 @@ def outside(monkeypatch):
 
 
 @pytest.fixture()
-def proof(monkeypatch, outside):
+def job_readers():
+    dc = importlib.import_module("client")
+    return dc.list_jobs_full, dc.list_all
+
+
+@pytest.fixture()
+def proof(monkeypatch, outside, job_readers):
     tp = importlib.import_module("the_proof")
     # Every reader that could reach a node or another service is replaced, at both levels (the proof's own
     # readers and the client's REST/RPC/CLI ones), so the bench holds whatever DENDRA_NODE says in the shell.
@@ -251,6 +257,151 @@ class _Server:
     def close(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+
+def test_mainnet_demand_uses_settled_jobs_and_separates_project_clients(proof, monkeypatch):
+    from modea.cosmos_addr import bech32_encode
+
+    gateway, workload, outside, other = (bech32_encode("dendra", [i] * 32) for i in range(4))
+    monkeypatch.setattr(proof, "GATEWAY_ADDRESS", gateway)
+    monkeypatch.setattr(proof, "WORKLOAD_ADDRESS", workload)
+    monkeypatch.delenv("DENDRA_CHAIN_READ", raising=False)
+    monkeypatch.setenv("DENDRA_CHAIN_ID", "dendra")
+    monkeypatch.setenv("DENDRA_PROOF_PROJECT_PAYERS", json.dumps({
+        "chat": [gateway], "workload": [workload], "through_height": 9,
+    }))
+    monkeypatch.setattr(proof.dc, "rpc_json", lambda *a: _demand_status("dendra", 9))
+    monkeypatch.setattr(proof.dc, "rest_json", lambda *a: _demand_block("dendra", 9))
+    rows = [
+        {"id": str(i), "client": client, "state": state, "fee": 1}
+        for i, (client, state) in enumerate([
+            (gateway, "open+paid+finalized"), (workload, "open+settled"),
+            (outside, "open+paid"), (outside, "open+settled"),
+            (other, "open+paid+resolved+unwound"), (other, "open"),
+            (other, "open+expired+refunded"), (other, "open+paid+resolved+clawed"),
+        ])
+    ]
+    monkeypatch.setattr(proof.dc, "list_jobs_full", lambda **kw: rows)
+    server = _Server(proof.Handler)
+    try:
+        proof._refresh()
+        demand = server.get("/proof")["external_demand"]
+        assert demand == {"read_at_height": 9, "settled_jobs_listed": 4,
+                          "project_chat_jobs": 1, "project_workload_jobs": 1,
+                          "external_jobs": 2, "external_clients": 1,
+                          "external_share_bps": 5000, "unmeasured_reason": None}
+
+        for chat_address, work_address, listing, reason in [
+            (gateway, "", rows, "project payer"),
+            (gateway, gateway.upper(), rows, "project payer"),
+            (gateway, "malformed", rows, "project payer"),
+            (gateway, workload, rows + [{"id": "missing", "state": "open+paid"}], "client"),
+        ]:
+            monkeypatch.setattr(proof, "GATEWAY_ADDRESS", chat_address)
+            monkeypatch.setattr(proof, "WORKLOAD_ADDRESS", work_address)
+            monkeypatch.setattr(proof.dc, "list_jobs_full", lambda listing=listing, **kw: listing)
+            proof._refresh()
+            demand = server.get("/proof")["external_demand"]
+            assert demand["external_jobs"] is None
+            assert reason in demand["unmeasured_reason"]
+
+        monkeypatch.setattr(proof.dc, "list_jobs_full", lambda **kw: [])
+        proof._refresh()
+        demand = server.get("/proof")["external_demand"]
+        assert demand["external_jobs"] == demand["external_clients"] == 0
+        assert demand["external_share_bps"] is None
+
+        monkeypatch.setenv("DENDRA_CHAIN_ID", "dendra-testnet")
+        proof._refresh()
+        assert server.get("/proof")["external_demand"] is None
+    finally:
+        server.close()
+
+
+def _demand_status(chain, height):
+    return {"result": {"node_info": {"network": chain}, "sync_info": {"latest_block_height": str(height)}}}
+
+
+def _demand_block(chain, height):
+    return {"block": {"header": {"chain_id": chain, "height": str(height), "time": "2026-12-01T12:00:00Z"}}}
+
+
+@pytest.mark.parametrize("case", [
+    "adjudicated", "rotation", "expired_roster", "stale_active", "overlapping_roster",
+    "missing_roster", "malformed_roster", "read_error", "unknown_state", "missing_state",
+    "wrong_rpc_chain", "wrong_rpc_after", "wrong_rest_chain", "wrong_rest_height", "advanced_tip",
+])
+def test_mainnet_demand_checks_listing_and_payer_history(proof, monkeypatch, job_readers, case):
+    from modea.cosmos_addr import bech32_encode
+
+    retired, chat, workload = (bech32_encode("dendra", [i] * 32) for i in range(3))
+    mainnet = "dendra"
+    height = 10 if case == "expired_roster" else 9
+    rpc_chain = "dendra-testnet" if case == "wrong_rpc_chain" else mainnet
+    rpc_after = "dendra-testnet" if case == "wrong_rpc_after" else mainnet
+    rest_chain = "dendra-testnet" if case == "wrong_rest_chain" else mainnet
+    rest_height = height + 1 if case == "wrong_rest_height" else height
+    monkeypatch.delenv("DENDRA_CHAIN_READ", raising=False)
+    monkeypatch.setenv("DENDRA_CHAIN_ID", mainnet)
+    monkeypatch.setattr(proof, "GATEWAY_ADDRESS", retired if case == "stale_active" else chat)
+    monkeypatch.setattr(proof, "WORKLOAD_ADDRESS", workload)
+    roster = {"chat": [chat], "workload": [workload], "through_height": 9}
+    if case in {"rotation", "stale_active"}:
+        roster["chat"].append(retired)
+    if case == "overlapping_roster":
+        roster["chat"].append(workload)
+    if case != "missing_roster":
+        monkeypatch.setenv("DENDRA_PROOF_PROJECT_PAYERS", "{" if case == "malformed_roster" else json.dumps(roster))
+    else:
+        monkeypatch.delenv("DENDRA_PROOF_PROJECT_PAYERS", raising=False)
+    listing = {"job": [{"job_id": "j1", "client": retired, "state": "open+paid"}]}
+    if case == "adjudicated":
+        listing["job"][0]["state"] = "open+paid+optimistic+disputed+resolved+adjudicated"
+    if case == "unknown_state":
+        listing["job"][0]["state"] = "open+future"
+    if case == "missing_state":
+        del listing["job"][0]["state"]
+    if case == "read_error":
+        listing = {"code": 13, "message": "proxy error"}
+
+    after_height = height + (case == "advanced_tip")
+    statuses = iter((_demand_status(rpc_chain, height), _demand_status(rpc_after, after_height)))
+    monkeypatch.setattr(proof.dc, "rpc_json", lambda *a: next(statuses))
+    monkeypatch.setattr(proof.dc, "head", lambda: (after_height, None))
+    monkeypatch.setattr(proof.dc, "list_jobs_full", job_readers[0])
+    monkeypatch.setattr(proof.dc, "list_all", job_readers[1])
+    pages = []
+
+    def rest(path, t, **kw):
+        if path.startswith("/dendra/jobs/v1/job?"):
+            pages.append(kw.get("height"))
+            return listing
+        assert path.endswith(f"/blocks/{height}")
+        return _demand_block(rest_chain, rest_height)
+
+    monkeypatch.setattr(proof.dc, "rest_json", rest)
+    server = _Server(proof.Handler)
+    try:
+        proof._refresh()
+        doc = server.get("/proof")
+        if case in {"read_error", "unknown_state", "missing_state", "wrong_rpc_chain",
+                    "wrong_rpc_after", "wrong_rest_chain", "wrong_rest_height"}:
+            assert doc["refresh"]["current"] is False, doc["refresh"]
+        else:
+            assert doc["refresh"]["current"] is True, doc["refresh"]
+            demand = doc["external_demand"]
+            if case in {"expired_roster", "stale_active", "overlapping_roster", "missing_roster", "malformed_roster"}:
+                assert demand["external_jobs"] is None
+                assert "payer" in demand["unmeasured_reason"]
+            else:
+                expected_external = int(case == "advanced_tip")
+                assert demand["external_jobs"] == demand["external_clients"] == expected_external
+                assert demand["project_chat_jobs"] == int(case == "rotation")
+                assert demand["settled_jobs_listed"] == int(case != "adjudicated")
+            assert demand["read_at_height"] == height
+            assert pages == [height]
+    finally:
+        server.close()
 
 
 def test_a_request_never_starts_nor_waits_for_a_build(proof, monkeypatch):

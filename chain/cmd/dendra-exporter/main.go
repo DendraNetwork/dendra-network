@@ -37,7 +37,10 @@ func usage(w io.Writer) {
           <kit folder>/gpu/*/miner-health.last.json (repeatable, matched again at each scrape)
   -listen where /metrics is served (default 127.0.0.1:9478)
 
-At least one -file or -glob is required. The files are read at each scrape, never cached.
+  -cohort registered miner node counts from the hardware registry
+  -mesh   aggregate file from the P2P witness
+
+At least one -file, -glob, -mesh or -cohort is required. The files are read at each scrape, never cached.
 `)
 }
 
@@ -55,13 +58,15 @@ func (p pathList) Set(v string) error {
 
 // options holds what the command line asked for.
 type options struct {
+	cohort string
 	files  []string
 	globs  []string
 	listen string
+	mesh   string
 }
 
 // errNoSource is returned when neither -file nor -glob was given.
-var errNoSource = errors.New("at least one -file or -glob is required")
+var errNoSource = errors.New("at least one -file, -glob, -mesh or -cohort is required")
 
 // parseArgs reads the command line. A start with no report source, or with a glob pattern that
 // is malformed, is refused here, so a typo shows at start-up and not at the first scrape. What
@@ -71,13 +76,15 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 	fs := flag.NewFlagSet("dendra-exporter", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { usage(stderr) }
+	fs.StringVar(&o.cohort, "cohort", "", "registered miner node counts from the hardware registry")
+	fs.StringVar(&o.mesh, "mesh", "", "private witness aggregate file")
 	fs.StringVar(&o.listen, "listen", defaultListen, "address where /metrics is served")
 	fs.Var(pathList{vals: &o.files}, "file", "one report file, miner-health.last.json (repeatable)")
 	fs.Var(pathList{vals: &o.globs}, "glob", "a pattern matching one report file per slot (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
-	if len(o.files) == 0 && len(o.globs) == 0 {
+	if len(o.files) == 0 && len(o.globs) == 0 && o.mesh == "" && o.cohort == "" {
 		usage(stderr)
 		return options{}, errNoSource
 	}
@@ -92,6 +99,8 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 
 // exporter serves the metrics of one set of report files.
 type exporter struct {
+	cohort   string
+	mesh     string
 	files    []string
 	globs    []string
 	readErrs map[string]int64
@@ -136,6 +145,12 @@ func (e *exporter) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	slots := gather(e.expandPaths(), e.readErrs, e.logf)
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	io.WriteString(w, render(slots, e.readErrs))
+	if e.cohort != "" {
+		io.WriteString(w, cohortMetrics(e.cohort, time.Now().Unix()))
+	}
+	if e.mesh != "" {
+		io.WriteString(w, meshMetrics(e.mesh, time.Now().Unix()))
+	}
 }
 
 // newMux serves /metrics and nothing else: every other path answers 404.
@@ -157,7 +172,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s dendra-exporter: %s\n",
 			time.Now().UTC().Format("2006-01-02T15:04:05Z"), fmt.Sprintf(format, args...))
 	}
-	e := &exporter{files: o.files, globs: o.globs, readErrs: map[string]int64{}, logf: logf}
+	e := &exporter{cohort: o.cohort, mesh: o.mesh, files: o.files, globs: o.globs, readErrs: map[string]int64{}, logf: logf}
 	logf("serving /metrics on %s (%d file flag(s), %d glob flag(s))", o.listen, len(o.files), len(o.globs))
 	// The header timeout keeps a client that never finishes its request from holding a connection.
 	srv := &http.Server{Addr: o.listen, Handler: newMux(e), ReadHeaderTimeout: 10 * time.Second}

@@ -20,6 +20,10 @@
 - Include: a description, reproduction steps, affected component (chain module, gateway, miner, relay, judge, account service), and impact.
 - We aim to acknowledge within a few days. Coordinated disclosure is appreciated; we will credit reporters who wish to be credited.
 
+## Acknowledgements
+
+Thank you to darkmatter for privately reporting three issues fixed in v1.0.0.
+
 ## Scope
 
 In scope: the chain (`chain/`), including the Go services under `chain/cmd/` that the mainnet runs (gateway, relay, miner and judge, account service among them), the Python reference stack (`services/`), which the testnet kit runs and which holds the command-line client, and the deployment kits, desktop application and installer (`deploy/`, `docker/`).

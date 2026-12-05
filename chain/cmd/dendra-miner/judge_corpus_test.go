@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+
+	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
 // TestJudgeCorpusBridge runs the whole Go judge on one revealed audit, as the worker runs it: the switches read
@@ -60,8 +62,46 @@ func TestJudgeCorpusBridge(t *testing.T) {
 	e.model = text(d["judge_model"])
 	cfg := judgeConfigFromEnv()
 	f := e.calls(nil)
+	// The stage calibration uses the same calls, independent of the whole-answer reading.
+	if stage := text(d["stage"]); stage != "" {
+		q, ref, answer := text(d["q"]), text(d["ref"]), text(d["cand"])
+		var vote judgeTruth
+		switch stage {
+		case "coherence":
+			vote, err = f.coherent(answer)
+		case "relevance":
+			vote, err = f.relevant(q, answer)
+		case "same":
+			vote, err = f.compare(q, ref, answer)
+		case "multi":
+			vote, err = f.open(q)
+		default:
+			t.Fatalf("unknown calibration stage %q", stage)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		out["verdict"] = nil
+		if vote != judgeUnknown {
+			out["verdict"] = vote == judgeTrue
+		}
+		write()
+		return
+	}
 	fields := obj(d["fields"])
 	root := text(d["root"])
+	if delivered, ok := d["delivered"].(string); ok {
+		job, primary := text(d["job"]), text(d["primary"])
+		salt := text(obj(d["reveal"])["psalt"])
+		weights := text(fields["weights_hash"])
+		vector, err := e.reference.Embedding(delivered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root = jobstypes.EmbeddingHash(job, primary, weights, salt, vector)
+		fields["result"] = root
+		fields["answer_hash"] = jobstypes.AnswerHash(job, primary, weights, salt, []byte(delivered))
+	}
 	f.fields = func(string) (object, error) { return fields, nil }
 	f.root = func(string) (string, error) { return root, nil }
 	var limit *int

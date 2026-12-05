@@ -174,6 +174,9 @@ func (r *runner) underLock() *outcome {
 	if ref != nil {
 		return r.refuse(ref.Key, ref.Why)
 	}
+	if r.k.project() == "" {
+		return r.refuse("network", "the kit must record one DENDRA_NETWORK in its .env (mainnet or testnet).")
+	}
 	r.rr = rr
 	if rr.Note != "" {
 		r.say(rr.Note)

@@ -29,7 +29,7 @@ services:
     logging: *logging
     entrypoint: ["/bin/sh", "-c"]
     command: ["trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $$!; done"]
-    ports: ["26656:26656"]
+    ports: ["${DENDRA_P2P_PORT:-26656}:26656"]
     user: "65532:65532"
     read_only: true
     cap_drop: ["ALL"]
@@ -38,20 +38,24 @@ services:
     mem_limit: 32m
     restart: unless-stopped
 
-  # One-shot: asks the router to forward the peer port when DENDRA_UPNP=on (upnp_cli.go::upnpDecide), and writes what
+  # Checks the public address and router mapping every minute and writes what
   # it got for node-init. It needs the host's network: the search is a multicast on the local network, and the address
   # it asks the router to forward to is the host's. Off, or when Windows forwards the port (DENDRA_WINDOWS_PORT_FORWARD),
-  # it sends nothing at all and says so once. A failure is a line of its log and a result; it never stops the node.
+  # it skips the discovery request. A failure is a line of its log and a result; it never stops the node.
   # The forward it poses is kept in the kit's directory (DENDRA_UPNP_DIR, --trace), for upnp.sh remove.
   upnp:
-    image: "${DENDRA_MINER_GO_IMAGE:-dendra/miner-go:latest}"
+    image: "${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}"
     logging: *logging
     network_mode: host
-    command: ["upnp", "--out", "/data/hw/upnp.json", "--trace", "/data/trace/forward.json"]
+    command: ["upnp", "--watch", "--port", "${DENDRA_WAN_PORT:-26656}", "--out", "/data/hw/upnp.json", "--trace", "/data/trace/forward.json"]
     environment:
+      GOMAXPROCS: "4"
+      DENDRA_P2P_PORT: "${DENDRA_P2P_PORT:-26656}"
+      DENDRA_DISCOVER_ADDRESS: "${DENDRA_DISCOVER_ADDRESS:-on}"
       DENDRA_UPNP: "${DENDRA_UPNP:-off}"
       DENDRA_WINDOWS_PORT_FORWARD: "${DENDRA_WINDOWS_PORT_FORWARD:-}"
     volumes:
+      - "${DENDRA_UPNP_DIR:?}/../windows:/data/windows:ro"
       - "node-upnp:/data/hw"
       - "${DENDRA_UPNP_DIR:?the directory of the kept forward is not named (DENDRA_UPNP_DIR, written by install.sh in the .env)}:/data/trace"
     # The image's healthcheck reads the miner's state document, which this service never writes.
@@ -61,47 +65,55 @@ services:
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    # 16 threads for one Go process + 16 spare = 32 PIDs.
     pids_limit: 32
     mem_limit: 64m
-    restart: "no"
+    restart: unless-stopped
 
   # The node: node-init prepares its home (the declaration's genesis, checked by its sha256; a trust point TLS servers
   # on two hosts agree on, or else a replay from the genesis; the declaration's seeds; pruning, retention and snapshots), then becomes `dendrad start` on that
   # home (node_init.go::nodeInitCLI). It runs in the node's own container, so that a refusal of node-init stops the
-  # node only, never the miner. Its dendrad is the one of the miner's image, the binary the miner already runs.
+  # node only, never the miner. A governed halt can advance this service to a separate signed miner-go digest.
   node:
-    image: "${DENDRA_MINER_GO_IMAGE:-dendra/miner-go:latest}"
+    image: "${DENDRA_NODE_GO_IMAGE:-${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}}"
     logging: *logging
     network_mode: "service:node-net"
     depends_on:
       node-net:
         condition: service_started
-      upnp:
-        condition: service_completed_successfully
     command: ["node-init", "--home", "/data/state", "--upnp", "/data/hw/upnp.json", "--then-start"]
     environment:
+      GOMAXPROCS: "4"
       # The address the network dials, when this machine knows it (a public IPv4 or a DNS name, with its port); empty
       # takes the one the router gave through UPnP, or none.
+      DENDRA_MESH_STATUS: /data/mesh/status.json
+      DENDRA_LAN_PEERS: "${DENDRA_LAN_PEERS:-}"
+      DENDRA_P2P_RELAY: "${DENDRA_P2P_RELAY:-off}"
       DENDRA_EXTERNAL_ADDRESS: "${DENDRA_EXTERNAL_ADDRESS:-}"
       # nat: Windows forwards the port to WSL, every peer then comes from one address (allow_duplicate_ip).
       DENDRA_WINDOWS_PORT_FORWARD: "${DENDRA_WINDOWS_PORT_FORWARD:-}"
       # The Go runtime's soft bound, under the container's limit, so that the collector works before the kernel kills.
       GOMEMLIMIT: "2700MiB"
     volumes:
+      - "node-readings:/run/dendra-observations"
       # The node's home: its config, its genesis, its blocks and its state, two weeks of them.
+      - "mesh-status:/data/mesh"
       - "node-data:/data/state"
       - "node-upnp:/data/hw:ro"
       - "${DENDRA_MINER_CONF:?the settings file is not named (DENDRA_MINER_CONF, written by install.sh in the .env)}:/data/config/dendra-miner.conf:ro"
-    # The image's healthcheck reads the miner's state document, which this service never writes.
     healthcheck:
-      disable: true
+      test: ["CMD", "/usr/local/bin/dendra-miner", "${DENDRA_NODE_HEALTH_VERB:-node-health}"]
+      interval: 1m
+      timeout: 50s
+      start_period: 2m
     user: "65532:65532"
     read_only: true
     tmpfs: ["/tmp:size=64m"]
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
-    # Chosen bounds, not measured ones: room for the node's threads, and the memory of R274.
-    pids_limit: 512
+    # 64 threads for the node's network and storage work + 2 * 16 for node-init helpers
+    # or the healthcheck and its disk usage reader + 32 spare = 128 PIDs.
+    pids_limit: 128
     mem_limit: 3g
     # The node writes its stores on a stop: room for that before the kill.
     stop_grace_period: 60s
@@ -111,12 +123,46 @@ services:
   # them, are the ones of docker-compose.yml: compose merges the two files, and a list written again in both is
   # refused (security_opt items equal).
   miner:
+    volumes:
+      - "mesh-status:/data/mesh:ro"
     network_mode: "service:node-net"
     depends_on:
       node-net:
         condition: service_started
 
+  node-observer:
+    image: "${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}"
+    logging: *logging
+    command: ["observe-node", "--network", "${DENDRA_NETWORK:?name the network}"]
+    environment:
+      GOMAXPROCS: "4"
+    network_mode: "service:node-net"
+    depends_on:
+      node-net:
+        condition: service_started
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: 96m
+    # 16 threads for one Go process + 16 spare = 32 PIDs.
+    pids_limit: 32
+    volumes:
+      - "observer-data:/data/observer"
+      - "node-readings:/run/dendra-observations:ro"
+      - "telemetry-link:/data/telemetry-link"
+      - "hw-detail:/data/hw:ro"
+      - "/etc/os-release:/host/os-release:ro"
+
 volumes:
+  mesh-status:
+  node-readings:
+    name: dendra-${DENDRA_NETWORK}-node-readings
+  observer-data:
+    name: dendra-${DENDRA_NETWORK}-observer-data
   node-data:         # the node's home: nothing to back up, a new node starts again from a state sync
     name: dendra-${DENDRA_NETWORK}-node-data
   node-upnp:         # what the router answered: nothing to back up

@@ -1,0 +1,212 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
+)
+
+// The private driver supplies its durable job ID and the maximum amounts it reserved.
+// The gateway independently reads the floor. A different gateway version has no such route.
+const workloadPath = "/internal/workload/chat/completions"
+
+var workloadID = regexp.MustCompile("^w[0-9a-f]{32}$")
+
+type workloadReceipt struct {
+	Reopenings []workloadobs.SettlementReopening `json:"settlement_reopenings,omitempty"`
+
+	Model            string   `json:"model,omitempty"`
+	DebitUntil       int64    `json:"debit_until_height,omitempty"`
+	OpenUntil        int64    `json:"open_until_height,omitempty"`
+	OpeningUnknown   bool     `json:"opening_unknown,omitempty"`
+	Interrupted      bool     `json:"interrupted,omitempty"`
+	Hashes           []string `json:"debit_hashes,omitempty"`
+	UnknownBroadcast bool     `json:"unidentified_broadcast,omitempty"`
+
+	ChainCode       *int64     `json:"chain_code,omitempty"`
+	FirstTokenAt    *time.Time `json:"first_token_at,omitempty"`
+	InputTokens     *int64     `json:"input_tokens,omitempty"`
+	OutputTokens    *int64     `json:"output_tokens,omitempty"`
+	TokensPerSecond *float64   `json:"tokens_per_second,omitempty"`
+
+	NoDebit  bool       `json:"no_debit,omitempty"`
+	JobID    string     `json:"job_id"`
+	Refused  bool       `json:"opening_refused,omitempty"`
+	Unsent   bool       `json:"not_broadcast,omitempty"`
+	Message  string     `json:"message,omitempty"`
+	DrawTime *time.Time `json:"draw_observed_at,omitempty"`
+	Miner    string     `json:"miner_id,omitempty"`
+	Retries  *int       `json:"settlement_retries,omitempty"`
+}
+
+func (g *gateway) runWorkload(r *http.Request, msgs []chatMessage, model string, limit int64) (string, outcome, workloadReceipt) {
+	id := r.Header.Get("X-Dendra-Job")
+	receipt := workloadReceipt{JobID: id}
+	refuse := func(message string) (string, outcome, workloadReceipt) {
+		receipt.Refused, receipt.Unsent, receipt.Message = true, true, message
+		return "Opening refused", outcome{fail: &failureMark{http: 409, code: "opening_refused"}}, receipt
+	}
+	if limit < workloadbudget.MinOutputTokens || limit > workloadbudget.MaxOutputTokens {
+		return refuse("unsupported workload output limit")
+	}
+	fee, err := strconv.ParseInt(r.Header.Get("X-Dendra-Fee"), 10, 64)
+	if err != nil || fee <= 0 || fee > g.cfg.fee || r.Header.Get("X-Dendra-Gas") != strconv.FormatInt(g.cfg.gasReserve, 10) || !workloadID.MatchString(id) {
+		return refuse("invalid job ID, escrow or gas reservation")
+	}
+	engine, ok := g.jobs.(pricedRunner)
+	if !ok {
+		return refuse("workload engine unavailable")
+	}
+	enforced, err := engine.registryEnforced()
+	if err != nil || !enforced {
+		return refuse("the model registry is unavailable or disabled")
+	}
+	prompt := messagesToPrompt(msgs)
+	quote := func() (int64, error) {
+		models, err := engine.workModelInfo()
+		if err != nil {
+			return 0, errors.New("the registry floor is unavailable")
+		}
+		for _, m := range models {
+			quoted, priced := questionFee(promptTokens(prompt), limit, m)
+			if m.id == model && priced && quoted == fee && m.quoteHeight > 0 && m.quoteHeight < math.MaxInt64 {
+				return m.quoteHeight + 1, nil
+			}
+		}
+		return 0, errors.New("the reserved escrow differs from the active text model quote")
+	}
+	if _, err := quote(); err != nil {
+		return refuse(err.Error())
+	}
+	receipt.Model = model
+	meter := &txMeter{workloadID: id, openingQuote: quote}
+	meter.screen = g.workloadScreen(r)
+	if err := g.payer.reserveWorkload(meter, fee); err != nil {
+		return refuse(err.Error())
+	}
+	result, err := engine.quickPriced(prompt, fee, limit, g.cfg.paidClient, model, g.cfg.timeout, meter)
+	meter.updateReceipt(&receipt)
+	if errors.Is(err, errPrivateOutput) {
+		receipt.Message = err.Error()
+		return "Content refused", outcome{fail: &failureMark{http: 403, code: "illegal_content"}}, receipt
+	}
+	if errors.Is(err, errWaitingForAnswer) {
+		return "Waiting for primary answer", outcome{fail: &failureMark{http: 202, code: "waiting_result"}}, receipt
+	}
+	if err != nil {
+		var before *beforeEscrowError
+		if len(meter.records()) == 0 && errors.As(err, &before) {
+			return refuse(err.Error())
+		}
+		receipt.Message = err.Error()
+	} else if result != nil {
+		receipt.Message = result.Err
+		if receipt.Message == "" && result.Settle != nil && !result.Settle.Settled {
+			receipt.Message = result.Settle.Reason
+		}
+	}
+	if receipt.Refused {
+		return "Opening refused", outcome{fail: &failureMark{http: 409, code: "opening_refused"}}, receipt
+	}
+	if err != nil || result == nil || result.Answer == nil || result.Err != "" {
+		return "No workload answer", outcome{fail: &failureMark{http: 502, code: "no_result"}, res: result}, receipt
+	}
+	return *result.Answer, outcome{res: result}, receipt
+}
+
+func (meter *txMeter) updateReceipt(receipt *workloadReceipt) {
+	receipt.OpenUntil = meter.openUntil
+	receipt.DebitUntil = meter.debitUntil
+	receipt.FirstTokenAt, receipt.InputTokens, receipt.OutputTokens = meter.firstTokenAt, meter.inputTokens, meter.outputTokens
+	receipt.TokensPerSecond = meter.tokensPerSecond
+	receipt.DrawTime, receipt.Miner = meter.drawTime, meter.primary
+	settlements := 0
+	for _, rec := range meter.records() {
+		switch rec.class {
+		case txIncludedFailed, txIncludedOK, txUnknown:
+			if reTxHash.MatchString(rec.hash) {
+				if !slices.Contains(receipt.Hashes, rec.hash) {
+					receipt.Hashes = append(receipt.Hashes, rec.hash)
+				}
+			} else {
+				receipt.UnknownBroadcast = true
+			}
+		}
+		if rec.sub == "settle-semantic" && rec.class != txNotSent && rec.class != txCheckRefused {
+			settlements++
+		}
+		if rec.sub == "open-job" {
+			receipt.OpeningUnknown = rec.class == txUnknown
+			receipt.ChainCode = rec.code
+			receipt.Refused = rec.class == txNotSent || rec.class == txCheckRefused || rec.class == txIncludedFailed
+			receipt.Unsent = rec.class == txNotSent
+			receipt.NoDebit = rec.class == txCheckRefused
+		}
+	}
+	retries := max(0, settlements-1)
+	if meter.retryUntil > 0 {
+		retries = settlements
+	}
+	receipt.Retries = &retries
+}
+
+// A process that dies during a CLI call leaves the last possible debit height in
+// its journal. The signer holds the journal lock until every call has returned.
+func (m *txMeter) persistDeadline(home string) error {
+	intent := workloadReceipt{JobID: m.workloadID, Interrupted: true, OpenUntil: m.openUntil, DebitUntil: m.debitUntil, Message: "private gateway interrupted during dispatch"}
+	if m.delivery != nil {
+		reply, err := m.delivery.reply(m, intent)
+		if err != nil {
+			return err
+		}
+		return storeReply(filepath.Join(home, "workload-receipts", m.workloadID), reply)
+	}
+	body, err := json.Marshal(map[string]any{"workload": intent, "error": map[string]string{"code": "dispatch_interrupted"}})
+	if err != nil {
+		return err
+	}
+	return storeReply(filepath.Join(home, "workload-receipts", m.workloadID), workloadReply{410, body})
+}
+
+// Called with the account signing lock held on every simulation attempt. Journal
+// the latest possible debit before the CLI sees the corresponding timeout.
+func (c *chainClient) privateSigningDeadline(op string, m *txMeter) (int64, error) {
+	var deadline int64
+	switch op {
+	case "open-job":
+		quote, err := m.openingQuote()
+		if err != nil {
+			return 0, err
+		}
+		m.openUntil = quote
+		deadline = quote
+	case "settle-semantic":
+		if m.openUntil <= 1 || m.delivery == nil || m.delivery.Answer == "" {
+			return 0, errors.New("missing private settlement reservation")
+		}
+		height := answerHeight(c.currentRegistry())
+		if height <= 0 || height > math.MaxInt64-2 {
+			return 0, errors.New(workloadbudget.DeferredSettlement + "missing private settlement height")
+		}
+		deadline = height + workloadbudget.SettlementBlocks
+		if m.retryUntil > 0 {
+			if height >= m.retryUntil {
+				return 0, errors.New(workloadbudget.DeferredSettlement + "late settlement authorization has expired")
+			}
+			deadline = min(deadline, m.retryUntil)
+		}
+	default:
+		return 0, errors.New("unsupported private transaction")
+	}
+	m.debitUntil = max(m.openUntil, m.debitUntil, deadline)
+	return deadline, m.persistDeadline(c.cfg.homeDir)
+}

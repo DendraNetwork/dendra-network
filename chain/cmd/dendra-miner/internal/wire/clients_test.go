@@ -30,6 +30,7 @@ var clientsAllowed = map[string]string{
 	"internal/judgerole/read.go":    "EngineAnswers, a JSON request to the judge's engine /api/version: an engine is not a network address",
 	"engine.go":                     "httpJSON, main's name for wire.HTTPJSON, the engines' client: an engine is not a network address",
 	"judge_engine.go":               "httpJSON to the judge's engine: an engine is not a network address",
+	"hourly_health.go":              "alert_url is an operator webhook that can be on the LAN; its payload is the alert and check counts",
 	"upnp_cli.go":                   "the UPnP gateway of this machine's own network, plain HTTP as UPnP has it, held to the address that answered the search, no proxy, no redirect, no secret carried",
 }
 

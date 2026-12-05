@@ -211,7 +211,7 @@ func TestSenderCadence(t *testing.T) {
 	want := []struct {
 		outcome string
 		delay   time.Duration
-	}{{Refused, 300 * time.Second}, {Refused, 600 * time.Second}, {Unreachable, 1200 * time.Second}, {Sent, Period}, {Refused, 300 * time.Second}}
+	}{{Refused, 300 * time.Second}, {Refused, 600 * time.Second}, {Unreachable, 1200 * time.Second}, {Sent, time.Hour}, {Refused, 300 * time.Second}}
 	for i, w := range want {
 		r, delay := s.Round()
 		if r.Outcome() != w.outcome || delay != w.delay {

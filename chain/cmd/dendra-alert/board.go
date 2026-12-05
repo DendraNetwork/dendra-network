@@ -419,13 +419,13 @@ type boardView struct {
 func firingKeys(st *alertState, results []namedResult, unknown map[string]int, unknownN int) []string {
 	set := map[string]bool{}
 	for _, nr := range results {
-		if nr.res.Err != nil {
+		if nr.res.Err != nil || nr.res.paused {
 			for k, rec := range st.Alerts {
 				if rec.Check == nr.name {
 					set[k] = true
 				}
 			}
-			if unknown[nr.name] >= unknownN {
+			if !nr.res.paused && unknown[nr.name] >= unknownN {
 				set[nr.name+"-unreadable"] = true
 			}
 			continue
@@ -466,7 +466,12 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	wg.Add(3)
 	go func() { defer wg.Done(); capFeed, capErr = readFeed[capacityFeed](ctx, a, a.cfg.capacity) }()
 	go func() { defer wg.Done(); proof, proofErr = readFeed[proofFeed](ctx, a, a.cfg.proof) }()
-	go func() { defer wg.Done(); prog, progErr = readFeed[programmeFeed](ctx, a, a.cfg.programme+"/status") }()
+	go func() {
+		defer wg.Done()
+		if !a.cfg.mainnet {
+			prog, progErr = readFeed[programmeFeed](ctx, a, a.cfg.programme+"/status")
+		}
+	}()
 	wg.Wait()
 	var kits []kitCount
 	if capErr == nil {
@@ -501,6 +506,8 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	fromCheck := func(name string, show func(checkResult) string) string {
 		r, ran := byName[name]
 		switch {
+		case r.paused:
+			return r.Note
 		case !ran:
 			return "not checked (skipped)"
 		case r.Err != nil:
@@ -516,7 +523,7 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 		return show()
 	}
 
-	if r, ran := byName["blocks"]; ran && r.Err == nil {
+	if r, ran := byName["blocks"]; ran && r.Err == nil && r.fig.height > 0 {
 		b.height = fig{n: r.fig.height, ok: true}
 	}
 	add("Height", fromCheck("blocks", func(checkResult) string { return b.height.String() }))
@@ -597,35 +604,41 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	}))
 	add("Slashes", fromSource(proofErr, func() string { return within(slashes.null, slashes.v.Events.fig()).String() + mark }))
 
-	b.seasonDay = fromSource(progErr, func() string {
-		switch {
-		case prog.Ended.null:
-			return "?"
-		case prog.Ended.v:
-			return "ended"
-		}
-		return prog.Day.fig().String()
-	})
-	add("Season", fromSource(progErr, func() string {
-		switch {
-		case prog.Ended.null:
-			return "?"
-		case prog.Ended.v:
-			return "ended"
-		}
-		end := "?"
-		if t, err := time.Parse(time.RFC3339, prog.Rules.v.EndTime); err == nil && !prog.Rules.null {
-			end = t.UTC().Format("2006-01-02 15:04") + " UTC"
-		}
-		return "day " + prog.Day.fig().String() + ", ends " + end
-	}))
-	add("Ungraded days", fromSource(progErr, func() string {
-		if prog.Ungraded == nil {
-			return "?"
-		}
-		return a.ungradedLine(days)
-	}))
-	add("Payout cron", fromCheck("payout", func(r checkResult) string {
+	payoutLabel := "Payout cron"
+	if a.cfg.mainnet {
+		b.seasonDay = "not applicable"
+		payoutLabel = "Presence payout"
+	} else {
+		b.seasonDay = fromSource(progErr, func() string {
+			switch {
+			case prog.Ended.null:
+				return "?"
+			case prog.Ended.v:
+				return "ended"
+			}
+			return prog.Day.fig().String()
+		})
+		add("Season", fromSource(progErr, func() string {
+			switch {
+			case prog.Ended.null:
+				return "?"
+			case prog.Ended.v:
+				return "ended"
+			}
+			end := "?"
+			if t, err := time.Parse(time.RFC3339, prog.Rules.v.EndTime); err == nil && !prog.Rules.null {
+				end = t.UTC().Format("2006-01-02 15:04") + " UTC"
+			}
+			return "day " + prog.Day.fig().String() + ", ends " + end
+		}))
+		add("Ungraded days", fromSource(progErr, func() string {
+			if prog.Ungraded == nil {
+				return "?"
+			}
+			return a.ungradedLine(days)
+		}))
+	}
+	add(payoutLabel, fromCheck("payout", func(r checkResult) string {
 		if len(r.Findings) == 0 {
 			return "ok: " + r.Note
 		}

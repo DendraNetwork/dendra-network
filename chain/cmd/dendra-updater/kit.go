@@ -25,6 +25,33 @@ func (k *kit) stageDir() string {
 }
 func (k *kit) own() string { return filepath.Join(k.Dir, "updater") }
 
+// project reads the installer's plain network record. A duplicate is ambiguous even
+// when both lines agree. The original testnet compose has an unqualified name.
+func (k *kit) project() string {
+	data, err := os.ReadFile(k.env())
+	if err != nil {
+		return ""
+	}
+	var network string
+	for _, line := range strings.Split(string(data), "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "DENDRA_NETWORK=")
+		if !ok {
+			continue
+		}
+		if network != "" || (value != "testnet" && value != "mainnet") {
+			return ""
+		}
+		network = value
+	}
+	if network == "" {
+		return ""
+	}
+	if network == "testnet" && filepath.Clean(k.Dir) == filepath.Join(k.Repo, "deploy", "testnet-miner") {
+		return "dendra-miner"
+	}
+	return "dendra-miner-" + network
+}
+
 // val is kit_update.sh::kitval: the value of the first line KEY=, carriage returns dropped; "" when
 // the file or the key is absent.
 func (k *kit) val(key string) string {

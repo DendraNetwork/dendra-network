@@ -25,8 +25,9 @@ type fakeIGD struct {
 	http     *httptest.Server
 	searches atomic.Int32
 	requests atomic.Int32
-	location string // the `LOCATION` the responder answers; "" is the description of the server
-	external string // the address GetExternalIPAddress answers
+	location atomic.Value // the `LOCATION` the responder answers; "" is the description of the server
+	external string       // the address GetExternalIPAddress answers
+	owner    string
 	addFault int    // a UPnP error code AddPortMapping answers; 0 forwards
 	control  string // the controlURL of the description
 	added    atomic.Value
@@ -55,7 +56,7 @@ func newFakeIGD(t *testing.T) *fakeIGD {
 				continue
 			}
 			f.searches.Add(1)
-			loc := f.location
+			loc, _ := f.location.Load().(string)
 			if loc == "" {
 				loc = f.http.URL + "/desc.xml"
 			}
@@ -80,6 +81,14 @@ func (f *fakeIGD) serve(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		action := r.Header.Get("SOAPAction")
 		switch action {
+		case `"urn:schemas-upnp-org:service:WANIPConnection:1#GetSpecificPortMappingEntry"`:
+			if f.owner == "" {
+				w.WriteHeader(500)
+				fmt.Fprint(w, "<Fault><errorCode>714</errorCode></Fault>")
+				return
+			}
+			fmt.Fprintf(w, "<reply><NewInternalClient>%s</NewInternalClient><NewInternalPort>26656</NewInternalPort><NewPortMappingDescription>dendra node</NewPortMappingDescription></reply>", f.owner)
+
 		case `"urn:schemas-upnp-org:service:WANIPConnection:1#AddPortMapping"`:
 			if f.addFault != 0 {
 				w.WriteHeader(500)
@@ -119,7 +128,7 @@ func TestUPnPForwardsThePortAndReadsTheExternalAddress(t *testing.T) {
 	added, _ := f.added.Load().(string)
 	for _, want := range []string{"<NewExternalPort>26656</NewExternalPort>", "<NewInternalPort>26656</NewInternalPort>",
 		"<NewProtocol>TCP</NewProtocol>", "<NewInternalClient>" + testaddr.Host("192.168.1.0/24", 23) + "</NewInternalClient>", "<NewEnabled>1</NewEnabled>",
-		"<NewLeaseDuration>0</NewLeaseDuration>", `xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"`} {
+		"<NewLeaseDuration>300</NewLeaseDuration>", `xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"`} {
 		if !strings.Contains(added, want) {
 			t.Fatalf("the request lacks %s:\n%s", want, added)
 		}
@@ -162,7 +171,7 @@ func TestUPnPFailuresAreClearLines(t *testing.T) {
 		{"carrier NAT", func(f *fakeIGD, _ *upnpGateway) { f.external = testaddr.Host("100.72.1.0/24", 1) }, "not public"},
 		{"no external address", func(f *fakeIGD, _ *upnpGateway) { f.external = "" }, "not an IPv4 address"},
 		{"a control point on another host", func(f *fakeIGD, _ *upnpGateway) { f.control = "http://192.0.2.1/ctl/IPConn" }, "not an http address of the gateway"},
-		{"a description on another host", func(f *fakeIGD, _ *upnpGateway) { f.location = "http://192.0.2.1:80/desc.xml" }, "not an http address of the gateway"},
+		{"a description on another host", func(f *fakeIGD, _ *upnpGateway) { f.location.Store("http://192.0.2.1:80/desc.xml") }, "not an http address of the gateway"},
 		{"an answer from outside this network", func(_ *fakeIGD, g *upnpGateway) { g.allow = func(net.IP) bool { return false } }, "not an address of this network"},
 	} {
 		f := newFakeIGD(t)
@@ -211,5 +220,72 @@ func TestUPnPVerbWritesItsResult(t *testing.T) {
 	}
 	if !verbsWithoutNetwork["upnp"] || verbs["upnp"] == nil || verbs["node-init"] == nil || verbsWithoutNetwork["node-init"] {
 		t.Fatal("the verbs are not registered as their services run them")
+	}
+}
+
+func TestUPnPDistinctHostAndWANPorts(t *testing.T) {
+	f := newFakeIGD(t)
+	g := f.gateway()
+	result := upnpDecide(envOf(map[string]string{"DENDRA_UPNP": "on", "DENDRA_P2P_PORT": "27656"}), g, 28656)
+	if result.ExternalAddress != "203.0.113.9:28656" || g.posed == nil || g.posed.InternalPort != 27656 || !strings.Contains(f.added.Load().(string), "<NewInternalPort>27656</NewInternalPort>") {
+		t.Fatalf("unexpected mapping: %+v, %+v", result, g.posed)
+	}
+}
+
+func TestUPnPLeavesOtherRigMapping(t *testing.T) {
+	f := newFakeIGD(t)
+	f.owner = testaddr.Host("192.168.1.0/24", 24)
+	result := upnpDecide(envOf(map[string]string{"DENDRA_UPNP": "on"}), f.gateway(), 26656)
+	if result.State != upnpFailed || f.added.Load() != nil {
+		t.Fatalf("another rig's port was overwritten: %v", result)
+	}
+}
+
+func TestUPnPPrivilegedPorts(t *testing.T) {
+	for _, ports := range [][2]int{{1023, 26656}, {26656, 1023}} {
+		f := newFakeIGD(t)
+		r := upnpDecide(envOf(map[string]string{"DENDRA_UPNP": "on", "DENDRA_P2P_PORT": fmt.Sprint(ports[0])}), f.gateway(), ports[1])
+		if r.State != upnpFailed || f.searches.Load() != 0 {
+			t.Error("privileged port reached discovery", ports)
+		}
+	}
+}
+
+func TestUPnPCLIRefusesPrivilegedPorts(t *testing.T) {
+	t.Setenv("DENDRA_UPNP", "off")
+	out := filepath.Join(t.TempDir(), "candidate")
+	for _, tc := range []struct{ host, wan string }{{"1023", "1024"}, {"1024", "1023"}} {
+		t.Setenv("DENDRA_P2P_PORT", tc.host)
+		if rc := upnpCLI([]string{"--port", tc.wan, "--out", out}); rc != exitRefused {
+			t.Errorf("low port accepted by CLI: %v", tc)
+		}
+	}
+}
+
+func TestHostCandidateDiscoveryOrder(t *testing.T) {
+	previous := hostInterfaceAddrs
+	t.Cleanup(func() { hostInterfaceAddrs = previous })
+	interfaceIP := func(raw string) net.Addr {
+		ip, network, err := net.ParseCIDR(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		network.IP = ip
+		return network
+	}
+	addresses := []net.Addr{interfaceIP("2001:4860:1:2::20/64"), interfaceIP("2001:4860:1:2:211:22ff:fe33:4455/64")}
+	hostInterfaceAddrs = func() ([]net.Addr, error) { return addresses, nil }
+	env := map[string]string{"DENDRA_DISCOVER_ADDRESS": "on", "DENDRA_UPNP": "off"}
+	f := newFakeIGD(t)
+	if r := hostCandidate(envOf(env), f.gateway(), 26656, ""); r.ExternalAddress != "" {
+		t.Fatal("automatic IPv6 candidate selected")
+	}
+	addresses = append(addresses, interfaceIP("192.0.2.1/24"))
+	if r := hostCandidate(envOf(env), f.gateway(), 26656, ""); r.ExternalAddress != "192.0.2.1:26656" {
+		t.Fatal("direct IPv4 candidate missing")
+	}
+	env["DENDRA_UPNP"] = "on"
+	if r := hostCandidate(envOf(env), f.gateway(), 26656, ""); r.State != upnpMapped || r.ExternalAddress != "203.0.113.9:26656" {
+		t.Fatal("router mapping lost to interface candidate")
 	}
 }

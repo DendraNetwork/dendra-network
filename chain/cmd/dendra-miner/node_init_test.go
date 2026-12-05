@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/testaddr"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/mesh"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig/netsigtest"
 )
 
@@ -68,7 +70,8 @@ func newNIWorld(t *testing.T) *niWorld {
 
 func (w *niWorld) nodeHome() *nodeHome {
 	return &nodeHome{home: w.home, network: w.net, getenv: func(k string) string { return w.env[k] },
-		upnpFile: filepath.Join(w.home, "..", "upnp.json"), out: &w.out,
+		replayFloor: func() (uint64, error) { return 0, nil },
+		out:         &w.out,
 		get: func(url string, limit int64) ([]byte, error) {
 			w.gets = append(w.gets, url)
 			a, ok := w.answers[url]
@@ -144,8 +147,9 @@ func TestNodeInitPreparesAFreshHome(t *testing.T) {
 	}
 	has(t, w.read("config.toml"),
 		`seeds = "`+niSeedA+","+niSeedB+`"`,
-		`external_address = "198.51.100.4:26656"`,
+		`external_address = ""`,
 		`allow_duplicate_ip = false`,
+		`persistent_peers = "`+niSeedA+","+niSeedB+`"`,
 		`laddr = "tcp://127.0.0.1:26657"`,
 		`pprof_laddr = ""`,
 		`laddr = "tcp://0.0.0.0:26656"`,
@@ -156,6 +160,7 @@ func TestNodeInitPreparesAFreshHome(t *testing.T) {
 		`trust_hash = "`+niHashA+`"`,
 		`temp_dir = "`+filepath.Join(w.home, "statesync-tmp")+`"`)
 	has(t, w.read("app.toml"),
+		`address = "tcp://127.0.0.1:1317"`,
 		`minimum-gas-prices = "0.0025udndr"`,
 		`pruning = "custom"`,
 		`pruning-keep-recent = "241920"`,
@@ -163,7 +168,7 @@ func TestNodeInitPreparesAFreshHome(t *testing.T) {
 		`min-retain-blocks = 241920`,
 		`snapshot-interval = 500`,
 		`snapshot-keep-recent = 2`,
-		"[api]\nenable = false")
+		"[api]\nenable = true")
 	rec := w.read(nodeRecordName)
 	if !strings.Contains(rec, `"arrival": "state sync"`) || !strings.Contains(rec, `"trust_height": 49000`) || !strings.Contains(rec, sha(niGenesis)) {
 		t.Fatalf("record:\n%s", rec)
@@ -204,23 +209,10 @@ func TestNodeInitRerunChangesOnlyWhatTheSettingsChanged(t *testing.T) {
 	if err := w.run(); err != nil {
 		t.Fatal(err)
 	}
-	old, now := strings.Split(before["config.toml"], "\n"), strings.Split(w.read("config.toml"), "\n")
-	var diff []string
-	for i := range old {
-		if old[i] != now[i] {
-			diff = append(diff, now[i])
-		}
-	}
-	if len(old) != len(now) || strings.Join(diff, "|") != `external_address = "198.51.100.4:26656"|allow_duplicate_ip = true` {
-		t.Fatalf("changed lines: %q", diff)
-	}
-	for _, f := range files[1:] {
+	for _, f := range files {
 		if w.read(f) != before[f] {
-			t.Fatalf("%s changed with the settings", f)
+			t.Fatalf("unverified candidate changed %s", f)
 		}
-	}
-	if !strings.Contains(w.out.String(), "config.toml [p2p] allow_duplicate_ip: false -> true") {
-		t.Fatalf("the change was not said:\n%s", w.out.String())
 	}
 }
 
@@ -439,10 +431,10 @@ func TestNodeInitRefusesAnUndeclaredNode(t *testing.T) {
 	has(t, w.read("app.toml"), `minimum-gas-prices = "0udndr"`)
 }
 
-// The address the node gives its peers: the environment's when it is public, else the gateway's the upnp verb read,
-// else none; an address peers cannot dial is never given, and never stops the node.
+// Candidates are available to the witness client while the prepared home has no public address.
 func TestNodeInitExternalAddress(t *testing.T) {
 	writeUPnP := func(w *niWorld, body string) {
+		body = strings.Replace(body, "{", fmt.Sprintf("{\"checked_at\":%d,", time.Now().Unix()), 1)
 		if err := os.WriteFile(filepath.Join(w.home, "..", "upnp.json"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -456,7 +448,7 @@ func TestNodeInitExternalAddress(t *testing.T) {
 		{"a carrier-NAT address", testaddr.Host("100.64.3.0/24", 2) + ":26656", "", ""},
 		{"the edge of carrier NAT, which is public", testaddr.Host("100.128.0.0/24", 1) + ":26656", "", testaddr.Host("100.128.0.0/24", 1) + ":26656"},
 		{"a loopback", "127.0.0.1:26656", "", ""},
-		{"an IPv6 address", "[2001:db8::1]:26656", "", ""},
+		{"an IPv6 address", "[2606:4700:4700::1111]:26656", "", "[2606:4700:4700::1111]:26656"},
 		{"no port", "198.51.100.4", "", ""},
 		{"a port out of range", "198.51.100.4:70000", "", ""},
 		{"the gateway's address", "", `{"state":"mapped","external_address":"203.0.113.9:26656"}`, "203.0.113.9:26656"},
@@ -479,10 +471,13 @@ func TestNodeInitExternalAddress(t *testing.T) {
 		if err := w.run(); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		has(t, w.read("config.toml"), `external_address = "`+c.want+`"`)
-		if c.want == "" && !strings.Contains(w.out.String(), "dialled by none") {
-			t.Fatalf("%s: no address, not said:\n%s", c.name, w.out.String())
+		t.Setenv("DENDRA_EXTERNAL_ADDRESS", c.env)
+		t.Setenv("DENDRA_ROUTER_RESULT", filepath.Join(w.home, "..", "upnp.json"))
+		if got := mesh.Candidate(time.Now()); got != c.want {
+			t.Errorf("%s: candidate %q want %q", c.name, got, c.want)
 		}
+		has(t, w.read("config.toml"), `external_address = ""`)
+
 	}
 }
 
@@ -536,6 +531,22 @@ func TestNodeInitCLIStartsTheNode(t *testing.T) {
 		!strings.Contains(env, "GOMEMLIMIT=2700MiB") || strings.Contains(env, "secret-") || !strings.Contains(env, "PATH=") {
 		t.Fatalf("started %s %q with\n%s", gotBin, gotArgv, env)
 	}
+	recordPath := filepath.Join(w.home, "config", nodeRecordName)
+	rec, err := readNodeRecord(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SnapshotFloor = 200
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(recordPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if rc := nodeInitCLI(append(args, "--then-start")); rc != exitStopped || !strings.HasSuffix(strings.Join(gotArgv, " "), "--min-snapshot-height 200") {
+		t.Fatal("the snapshot floor did not reach dendrad")
+	}
 	for _, bad := range [][]string{
 		{"--config", conf, "--networks", networks},
 		{"--config", conf, "--networks", networks, "--home", "relative/node"},
@@ -551,5 +562,60 @@ func TestNodeInitCLIStartsTheNode(t *testing.T) {
 	defer func() { effectiveUID = oldUID }()
 	if rc := nodeInitCLI(append(args, "--then-start")); rc != exitRefused {
 		t.Fatalf("as root: exit %d", rc)
+	}
+}
+
+func TestNodeRejectsStaleMapping(t *testing.T) {
+	w := newNIWorld(t)
+	path := filepath.Join(w.home, "..", "upnp.json")
+	t.Setenv("DENDRA_EXTERNAL_ADDRESS", "")
+	t.Setenv("DENDRA_ROUTER_RESULT", path)
+	for _, at := range []int64{0, time.Now().Add(-4 * time.Minute).Unix(), time.Now().Add(time.Hour).Unix()} {
+		data := fmt.Sprintf(`{"state":"mapped","external_address":"203.0.113.1:26656","checked_at":%d}`, at)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := mesh.Candidate(time.Now()); got != "" {
+			t.Fatal("stale address announced", got)
+		}
+	}
+}
+func TestStatusRequiresCurrentProof(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status")
+	now := time.Unix(1000, 0)
+	if got := readMeshStatus(path, false, now)["process"]; got != "disabled" {
+		t.Fatal(got)
+	}
+	for _, tc := range []struct {
+		at, expires int
+		want        string
+	}{{700, 5000, "not measured"}, {990, 999, "proof expired"}, {990, 1100, "verified reachable"}} {
+		data := fmt.Sprintf(`{"process":"running","inbound_status":"verified reachable","checked_at":%d,"proof_expires":%d}`, tc.at, tc.expires)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := readMeshStatus(path, true, now)["inbound_status"]; got != tc.want {
+			t.Fatal("proof status", got, tc.want)
+		}
+	}
+}
+func TestMeshStatusWithdrawsExpiredAnnouncement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	data := `{"process":"running","inbound_status":"proof expired","address":"203.0.113.7:26656","checked_at":1000,"announcement_status":"saved callback","announcement_expires":1010}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeshStatus(path, true, time.Unix(1009, 0))["address"]; got != "203.0.113.7:26656" {
+		t.Fatalf("current announcement %v", got)
+	}
+	block := readMeshStatus(path, true, time.Unix(1010, 0))
+	if block["address"] != nil || block["announcement_status"] != "saved announcement expired" {
+		t.Fatalf("expired announcement: %v", block)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(data, `,"announcement_expires":1010`, "", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readMeshStatus(path, true, time.Unix(1009, 0))["address"]; got != nil {
+		t.Fatalf("announcement without a deadline: %v", got)
 	}
 }

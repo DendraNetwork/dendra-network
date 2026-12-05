@@ -27,7 +27,7 @@ def test_the_forms_that_DO_NOT_ARM(value):
     assert public_enabled(value) is False
 
 
-# "oui" is the French yes, kept as a case: the vocabulary is closed, a yes in another language is refused.
+# Only the documented spellings are accepted. This case rejects the French word for yes.
 @pytest.mark.parametrize("value", ["2", "-1", "oui", "ture", "yes please", "True!", "enabled"])
 def test_an_UNEXPECTED_value_refuses_instead_of_falling_back_to_permissive(value):
     """The point of the module. Folding the unknown onto the permissive default would turn a typo into a

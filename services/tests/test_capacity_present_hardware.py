@@ -2,7 +2,7 @@
 """What the network holds now: the hardware of the identities the chain saw present, and its theoretical TFLOPS.
 
 A report stays live for a day, so the `verified` totals still hold a machine that left this morning. The block
-`present_hardware` sums only the live signed reports whose identity has a presence proof in the current window.
+`present_hardware` sums only the live signed reports whose identity meets the keeper's presence rule at the block being served.
 Its TFLOPS come from the exact card names, which are never published, and only rounded totals leave.
 The shipped `_clean` and `aggregate` are driven in-process, the readers stubbed. The subject can be pointed at a
 mutated copy (DENDRA_CAPACITY_SERVER_FILE) so a harness can show each case turns red.
@@ -32,7 +32,8 @@ GB = 1024
 
 
 def _report(mid, gpu="NVIDIA GeForce RTX 4090", machine=None, share=None, count=1, vram=24576, ram=65536, cores=16, age=0):
-    body = {"node_id": "n-" + mid, "machine": machine or "machine" + mid, "backend": "gpu", "gpu": gpu, "gpu_count": count,
+    body = {"node_id": "n-" + mid, "machine": machine or "machine" + mid,
+            "backend": "gpu" if gpu else "cpu", "gpu": gpu, "gpu_count": count if gpu else 0,
             "vram_mb": vram, "ram_mb": ram, "cpu_cores": cores, "tier": 3, "model": "mistral-nemo", "can_judge": False,
             "judge_backend": "none", "miner_ids": [mid]}
     if share:
@@ -49,8 +50,14 @@ def _crowd(n, **kw):
 
 def _aggregate(monkeypatch, reports, present, chain=CHAIN):
     monkeypatch.setattr(cs, "_onchain_miner_ids", lambda: {r["_proven"] for r in reports})
-    monkeypatch.setitem(cs._ONCHAIN, "present_ids", present)
-    return cs.aggregate({cs.storage_key(r): r for r in reports}, chain)
+    chain = cs.PresenceSnapshot(chain, present)
+    store = {cs.storage_key(r): r for r in reports}
+    if cs.REDUCED_STORE:
+        monkeypatch.setattr(cs, "_CARD_NAMES", {})
+        for key, report in store.items():
+            cs._keep_card_name(key, report)
+        store = {key: cs._reduced(report) for key, report in store.items()}
+    return cs.aggregate(store, chain)
 
 
 def _block(monkeypatch, reports, present=None, chain=CHAIN):
@@ -124,10 +131,10 @@ def test_one_report_cannot_write_the_totals(monkeypatch):
     assert b["ram_total_mb"] <= 1024 * GB and b["cpu_cores_total"] <= 256  # what `_public_row` already bounds
 
 
-def test_a_card_outside_the_table_is_counted_apart_and_adds_nothing(monkeypatch):
+def test_incomplete_catalogue_withholds_the_total(monkeypatch):
     reports = _crowd(4) + [_report("c%d" % i, gpu="NVIDIA Future 9000") for i in range(6)]
     b = _block(monkeypatch, reports)
-    assert b["tflops_total"] == _down(4 * RTX4090, cs.TFLOPS_STEP)
+    assert b["tflops_total"] is None
     assert b["cards_not_in_table"] == 5  # rounded down to a multiple of five
 
 
@@ -154,7 +161,7 @@ def test_absent_slots_do_not_come_back_through_the_card_count(monkeypatch):
 
 def test_extra_cards_outside_the_table_are_counted_apart(monkeypatch):
     b = _block(monkeypatch, _crowd(4, gpu="") + [_report("a", gpu="NVIDIA Future 9000", count=5)])
-    assert b["cards_not_in_table"] == 5 and b["tflops_total"] == 0
+    assert b["cards_not_in_table"] == 5 and b["tflops_total"] is None
 
 
 def test_a_report_without_a_card_is_neither_a_card_nor_outside_the_table(monkeypatch):
@@ -168,12 +175,12 @@ def test_a_failed_chain_reading_measures_nothing(monkeypatch):
     ids = {r["_proven"] for r in reports}
     for chain, present in (({"measured": False, "why": "x"}, ids), (CHAIN, None), ({}, ids)):
         monkeypatch.setattr(cs, "_onchain_miner_ids", lambda: ids)
-        monkeypatch.setitem(cs._ONCHAIN, "present_ids", present)
+        chain = cs.PresenceSnapshot(chain, present)
         assert cs.aggregate({cs.storage_key(r): r for r in reports}, chain)["present_hardware"] == {"measured": False}
 
 
 def test_nobody_present_is_a_measured_zero(monkeypatch):
-    b = _block(monkeypatch, _crowd(6), set())
+    b = _block(monkeypatch, _crowd(6), set(), dict(CHAIN, present=0))
     assert b["measured"] is True and b["vram_total_mb"] == 0 and b["tflops_total"] == 0
 
 
@@ -189,15 +196,6 @@ def test_no_exact_name_leaves(monkeypatch):
     doc = _aggregate(monkeypatch, _crowd(6), {"crowd%d" % i for i in range(6)})
     assert "GeForce" not in json.dumps(doc["present_hardware"])
     assert "GeForce" not in json.dumps(doc["nodes"])
-
-
-def test_the_chain_reading_keeps_who_is_present_for_this_block(monkeypatch):
-    monkeypatch.setitem(cs._ONCHAIN, "present_ids", {"stale"})
-    monkeypatch.setitem(cs._ONCHAIN, "block", None)
-    monkeypatch.setitem(cs._ONCHAIN, "t", 0.0)
-    monkeypatch.setattr(cs, "_read_onchain", lambda: {"measured": False, "why": "x"})
-    cs.onchain_block()
-    assert cs._ONCHAIN["present_ids"] is None
 
 
 # The figures themselves: cores x clock x 2, against the numbers read on the date the table gives.
@@ -264,3 +262,19 @@ def test_every_row_names_its_source():
         assert source.startswith("https://"), name
         assert 8 <= cores <= 60000 and 0.2 <= ghz <= 4, name
     assert gpu_tflops.READ_ON == "2026-11-06"
+
+
+def test_catalogue_coverage_before_rounding(monkeypatch):
+    for known in (0, 4, 5):
+        reports = _crowd(known) + [_report("unknown%d" % i, gpu="NVIDIA Future 9000") for i in range(5 - known)]
+        block = _block(monkeypatch, reports)
+        assert block["measured"] and block["cards_not_in_table"] == (5 if known == 0 else 0)
+        expected = _down(5 * RTX4090, cs.TFLOPS_STEP) if known == 5 else None
+        assert block["tflops_total"] == expected
+
+
+def test_reported_gpu_without_a_name_withholds_tflops(monkeypatch):
+    nameless = _report("unnamed", gpu="")
+    nameless.update(backend="gpu", gpu_count=1)
+    block = _block(monkeypatch, _crowd(4) + [nameless])
+    assert block["measured"] and block["tflops_total"] is None

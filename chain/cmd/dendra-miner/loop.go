@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
@@ -44,6 +45,8 @@ type miner struct {
 	// journalNote hears every read and write of the commitment journal a pass makes: e is nil when it
 	// succeeded (run_verb.go writes the failures into the state document, as jobs.journal_error).
 	journalNote func(kind string, e *journalError)
+	listingNote func(int, error)
+	failureNote func(object)
 	// serving is the serve gate's verdict on the work model (serve_gate.go): a job is taken only on a model served.
 	serving serving
 }
@@ -66,6 +69,10 @@ func (m *miner) noteJournal(kind string, e *journalError) {
 }
 
 func openMiner(id, relay, dir, backend string) (*miner, error) {
+	return openMinerForRole(id, relay, dir, backend, false)
+}
+
+func openMinerForRole(id, relay, dir, backend string, cpuJudge bool) (*miner, error) {
 	if backend != "ollama" && backend != "mock" {
 		return nil, errors.New("unsupported backend")
 	}
@@ -130,10 +137,10 @@ func openMiner(id, relay, dir, backend string) (*miner, error) {
 		return nil, errors.New("sentence-transformers embedding is outside this port")
 	}
 	judgeEndpoint := strings.TrimRight(strings.TrimSpace(os.Getenv("DENDRA_JUDGE_ENDPOINT")), "/")
-	if judgeEndpoint != "" && strings.TrimRight(strings.TrimSpace(m.engine.Endpoint), "/") == judgeEndpoint {
+	if !cpuJudge && judgeEndpoint != "" && strings.TrimRight(strings.TrimSpace(m.engine.Endpoint), "/") == judgeEndpoint {
 		clear(sk)
 		clear(vsk)
-		return nil, errors.New("a judge engine requires the later memory guard port")
+		return nil, errors.New("a shared engine requires the CPU-only judge settings")
 	}
 	m.kit = kit.Version(env("DENDRA_KIT_VERSION_FILE", kit.VersionFile))
 	if m.kit == nil {
@@ -180,11 +187,13 @@ func (m *miner) failures() object {
 	}
 	return d
 }
-func (m *miner) writeFailures(d object) {
+func (m *miner) writeFailures(d object) error {
 	b, _ := json.Marshal(d)
 	if err := privateWrite(filepath.Join(m.dir, failuresName), append(b, '\n')); err != nil {
 		fmt.Fprintln(os.Stderr, "failure schedule not saved")
+		return err
 	}
+	return nil
 }
 func failureDue(d object) bool {
 	if d["abandoned"] == true {
@@ -193,33 +202,58 @@ func failureDue(d object) bool {
 	n, err := strconv.ParseFloat(fmt.Sprint(d["next_at"]), 64)
 	return err != nil || float64(time.Now().UnixMilli())/1000 >= n
 }
-func (m *miner) fail(d object, key, kind, why string, counted bool, sealed object) {
+func (m *miner) fail(d object, key, kind, why string, counted bool, retryData object) error {
 	e := obj(d[key])
+	repeated := text(e["kind"]) == kind && text(e["why"]) == why
+	wasAbandoned := e["abandoned"] == true
+	first := obj(e["first_failure"])
+	if first == nil && text(e["why"]) != "" {
+		first = object{"at": e["last_at"], "kind": e["kind"], "why": e["why"]}
+	}
+	// The attempt limit covers the whole job, including failures recorded by an older kit.
+	count, _ := pythonInt(e["counted"])
 	if text(e["kind"]) != kind {
-		e = object{"kind": kind, "failures": 0, "counted": 0}
+		e = object{"kind": kind}
 	}
 	n, _ := pythonInt(e["failures"])
 	n++
 	e["failures"] = n
-	count, _ := pythonInt(e["counted"])
 	if counted {
 		count++
 	}
 	e["counted"] = count
 	pauses := []float64{60, 300, 1800}
+	if kind == "serve" || kind == "fetch" || kind == "anchor" {
+		pauses = []float64{3, 9, 30}
+	}
 	pause := pauses[min(n-1, 2)]
 	now := float64(time.Now().UnixMilli()) / 1000
 	e["last_at"] = now
 	e["next_at"] = now + pause
 	e["why"] = why
-	if sealed != nil {
-		e["sealed"] = sealed
+	if first == nil {
+		first = object{"at": now, "kind": kind, "why": why}
 	}
-	if kind == "inference" && count >= int(positiveEnv("DENDRA_JOB_MAX_ATTEMPTS", 3)) {
+	e["first_failure"] = first
+	for field, value := range retryData {
+		e[field] = value
+	}
+	if counted && count >= int(positiveEnv("DENDRA_JOB_MAX_ATTEMPTS", 3)) {
 		e["abandoned"] = true
 	}
+	if kind == "expired" {
+		fmt.Fprintf(os.Stderr, "job %s: %s\n", key, why)
+	} else if e["abandoned"] == true {
+		fmt.Fprintf(os.Stderr, "job %s refused after %d counted failures: %s\n", key, count, why)
+	} else {
+		fmt.Fprintf(os.Stderr, "job %s: %s (attempt %d, retry in %.0fs)\n", key, why, n, pause)
+	}
 	d[key] = e
-	m.writeFailures(d)
+	err := m.writeFailures(d)
+	if m.failureNote != nil && (!repeated || wasAbandoned != (e["abandoned"] == true)) {
+		m.failureNote(object{"job": key, "at": now, "stage": kind, "reason": why, "attempts": n, "refused": e["abandoned"] == true, "first_failure": first})
+	}
+	return err
 }
 func (m *miner) drain() bool {
 	_, err := os.Lstat(filepath.Join(m.dir, "drain"))
@@ -312,36 +346,184 @@ func (m *miner) anchoredNow(key string, e object) (string, []string) {
 }
 
 func (m *miner) anchor(key string, e object, tries int) bool {
+	return m.anchorFailure(key, e, tries) == ""
+}
+
+func (m *miner) anchorFailure(key string, e object, tries int) string {
 	// G154: the hash of the embedding on a chain that reads the answer hash, nothing when no answer flag can go there
 	// (crypto.go::miner.anchoredResult). The result and the flag come from one reading.
 	commit, answer := m.anchoredNow(key, e)
 	if commit == "" {
-		return false
+		return "cannot construct a compatible commitment"
 	}
 	pc := text(e["pcommit"])
 	if pc == "" {
 		pc = commit
 	}
 	if m.chain.matches(key, commit) {
-		return true
+		return ""
 	}
+	reason := "commit inclusion not confirmed"
 	for n := 0; n < tries; n++ {
 		// The kit is this process's, never the journal's: a replay after an update declares the new kit.
-		out, _ := m.chain.tx("create-commit", []string{key, pc, commit, "infer"}, append(journalFlagsWith(e, answer), presence.CommitKitFlags(m.kit)...))
+		out, err := m.chain.tx("create-commit", []string{key, pc, commit, "infer"}, append(journalFlagsWith(e, answer), presence.CommitKitFlags(m.kit)...))
+		doc, code, read := transaction(out)
+		switch {
+		case read && code != 0 && !chaincli.InMempoolCache(doc, code):
+			reason = fmt.Sprintf("commit refused (code %d)", code)
+		case errors.Is(err, chaincli.ErrMessageRefused):
+			reason = "commit not broadcast: local transaction settings refused"
+		case err != nil || !read:
+			reason = "commit broadcast could not be verified"
+		default:
+			reason = "commit inclusion not confirmed"
+		}
 		height, accepted := m.chain.fate(out)
 		if tries > 1 {
 			time.Sleep(2 * time.Second)
 		}
 		if (tries > 1 || (accepted && height > 0)) && m.chain.matches(key, commit) {
-			return true
+			return ""
 		}
 	}
-	return false
+	return reason
 }
+func (m *miner) savePending(key string, journal, fails object) error {
+	if err := m.writeJournal(journal); err != nil {
+		je := &journalError{Kind: "write", Path: filepath.Join(m.dir, journalName), Err: err}
+		m.noteJournal("write", je)
+		m.fail(fails, key, "journal", "commitment journal write failed", false, nil)
+		return je
+	}
+	m.noteJournal("write", nil)
+	return nil
+}
+
+// Use the original computation time for the whole delivery, across retries and restarts.
+// For an older entry without a timestamp, recover the job time or persist the first observation.
+func (m *miner) expireDelivery(key string, e, journal, fails object, now time.Time) (bool, error) {
+	stamp, _ := uintValue(e["ts"])
+	if stamp == 0 || stamp > uint64(now.Unix()) {
+		stamp = uint64(now.Unix())
+		if parts := jobMS.FindStringSubmatch(strings.TrimSuffix(key, "__"+m.id)); parts != nil {
+			ms, _ := strconv.ParseUint(parts[1], 10, 64)
+			stamp = min(stamp, ms/1000)
+		}
+		e["ts"] = stamp
+		if err := m.savePending(key, journal, fails); err != nil {
+			return false, err
+		}
+	}
+	const week = 7 * 24 * 60 * 60
+	retention := max(float64(week), positiveEnv("DENDRA_RELAY_RETENTION", week))
+	if float64(now.Unix()-int64(stamp)) <= retention {
+		return false, nil
+	}
+	// Record the terminal failure before removing the only durable copy of the pending answer.
+	if obj(fails[key])["kind"] != "expired" {
+		if err := m.fail(fails, key, "expired", "delivery retry window expired", false, object{"abandoned": true}); err != nil {
+			return false, err
+		}
+	}
+	delete(journal, key)
+	return true, m.savePending(key, journal, fails)
+}
+
+// deliver resumes a computed answer from the journal, including after the request leaves the relay.
+func (m *miner) deliver(key string, e, journal, fails object, responseListed bool) error {
+	fe := obj(fails[key])
+	body := obj(e["sealed"])
+	if body == nil {
+		body = obj(fe["sealed"])
+	}
+	deposited := e["deposited"] == true
+	if !deposited && responseListed {
+		if body == nil {
+			deposited = true
+		} else {
+			// A previous POST may have reached the relay before the miner recorded its receipt.
+			stored := m.relayClient().GetKind("res", key)
+			deposited = text(body["nonce"]) != "" && text(stored["nonce"]) == text(body["nonce"]) && text(stored["ct"]) == text(body["ct"])
+		}
+	}
+	if !failureDue(fe) {
+		if !deposited {
+			return nil
+		}
+		expected, _ := m.anchoredNow(key, e)
+		if !m.chain.matches(key, expected) {
+			return nil
+		}
+	} else {
+		if !deposited {
+			if obj(e["sealed"]) == nil {
+				e["sealed"] = body
+				if err := m.savePending(key, journal, fails); err != nil {
+					return err
+				}
+			}
+			if err := m.relayClient().PutResponse(key, body, m.kit, m.relaySigner()); err != nil {
+				m.fail(fails, key, "deposit", err.Error(), false, object{"sealed": body})
+				return nil
+			}
+		}
+		if e["deposited"] != true {
+			e["deposited"] = true
+			delete(e, "sealed")
+			if err := m.savePending(key, journal, fails); err != nil {
+				return err
+			}
+		}
+		if why := m.anchorFailure(key, e, 1); why != "" {
+			m.fail(fails, key, "anchor", why, false, nil)
+			return nil
+		}
+	}
+	delete(journal, key)
+	if err := m.savePending(key, journal, fails); err != nil {
+		return err
+	}
+	m.done[key] = true
+	if _, ok := fails[key]; ok {
+		delete(fails, key)
+		m.writeFailures(fails)
+	}
+	return nil
+}
+
+func (m *miner) readyForRequest() string {
+	if m.drain() {
+		return "miner is draining"
+	}
+	if !m.serves() {
+		return "model or weights refused by the registry gate"
+	}
+	if m.engine.Name == "ollama" {
+		loaded, _, _ := judgeseat.ModelLoaded(m.engine.Endpoint, m.engine.Model)
+		if loaded == nil {
+			return "work engine is unavailable"
+		}
+		if !*loaded {
+			if m.engine.Load() {
+				loaded, _, _ = judgeseat.ModelLoaded(m.engine.Endpoint, m.engine.Model)
+			}
+			if loaded != nil && *loaded {
+				return ""
+			}
+			return "work model is not loaded"
+		}
+	}
+	return ""
+}
+
 func (m *miner) pass() error {
 	m.epochTick()
 	m.presence()
-	lst := m.listing()
+	lst, listingErr := m.relayClient().ReadListing()
+	mine := newest(lst["req"], "__"+m.id)
+	if m.listingNote != nil {
+		m.listingNote(len(mine), listingErr)
+	}
 	journal, err := m.journal()
 	if err != nil {
 		je := &journalError{Kind: "read", Path: m.journalPath(), Err: err}
@@ -350,16 +532,104 @@ func (m *miner) pass() error {
 	}
 	m.noteJournal("read", nil)
 	fails := m.failures()
-	mine := newest(lst["req"], "__"+m.id)
-	if len(lst) > 0 {
-		listed := map[string]bool{}
-		for _, k := range mine {
-			listed[k] = true
+	responses := map[string]bool{}
+	for _, key := range newest(lst["res"], "__"+m.id) {
+		responses[key] = true
+	}
+	listed := map[string]bool{}
+	for _, key := range mine {
+		listed[key] = true
+	}
+	// A listed key may disappear from the next index while its envelope is still readable.
+	// Limit direct fetches to the request age budget, measured from its last listing.
+	suffix := "__" + m.id
+	var pending []string
+	for key, entry := range fails {
+		f := obj(entry)
+		seen, _ := uintValue(f["listed_at"])
+		if listingErr == nil && !listed[key] && journal[key] == nil && strings.HasSuffix(key, suffix) && text(f["kind"]) == "fetch" &&
+			seen > 0 && time.Since(time.Unix(int64(seen), 0)).Seconds() <= positiveEnv("DENDRA_REQUEST_MAX_AGE_S", 600) {
+			pending = append(pending, key)
 		}
+	}
+	// Pending commitments outlive both relay listings and process restarts.
+	for key := range journal {
+		if !listed[key] && strings.HasSuffix(key, suffix) {
+			pending = append(pending, key)
+		}
+	}
+	sort.Strings(pending)
+	for _, key := range append(pending, mine...) {
+		if !safeKey.MatchString(key) || m.done[key] {
+			continue
+		}
+		e := obj(journal[key])
+		fe := obj(fails[key])
+		if len(e) > 0 {
+			expired, err := m.expireDelivery(key, e, journal, fails, time.Now())
+			if err != nil {
+				return err
+			}
+			if expired {
+				continue
+			}
+		}
+		if len(e) > 0 && (responses[key] || e["deposited"] == true || obj(e["sealed"]) != nil || obj(fe["sealed"]) != nil) {
+			if err := m.deliver(key, e, journal, fails, responses[key]); err != nil {
+				return err
+			}
+			continue
+		}
+		if listingErr != nil || responses[key] || !failureDue(fe) {
+			continue
+		}
+		jid := strings.TrimSuffix(key, "__"+m.id)
+		if len(e) == 0 && m.stale(jid) {
+			continue
+		}
+		if why := m.readyForRequest(); why != "" {
+			m.fail(fails, key, "serve", why, false, nil)
+			continue
+		}
+		m.presence()
+		req, err := m.relayClient().ReadRequest(key)
+		if err != nil {
+			var observation object
+			if listed[key] {
+				observation = object{"listed_at": time.Now().Unix()}
+			}
+			m.fail(fails, key, "fetch", err.Error(), false, observation)
+			continue
+		}
+		if m.model != "" && m.whash == "" && time.Since(m.weightsAt) >= 300*time.Second {
+			m.readWeights()
+		}
+		weights := m.commitWeights()
+		body, commit, pc, ah, err := m.handle(jid, req, weights)
+		if err != nil {
+			stage := jobStageError{"seal", "could not seal the response"}
+			errors.As(err, &stage)
+			counted := (stage.stage == "generation" || stage.stage == "embedding") && m.engine.Probe()
+			m.fail(fails, key, stage.stage, stage.reason, counted, nil)
+			continue
+		}
+		e = m.journalEntry(commit, pc, weights, ah)
+		e["sealed"] = body
+		journal[key] = e
+		if err := m.savePending(key, journal, fails); err != nil {
+			return err
+		}
+		if err := m.deliver(key, e, journal, fails, false); err != nil {
+			return err
+		}
+	}
+	// Preserve a vanished request's last failure for incident diagnosis. Only a successful poll can retire it.
+	if listingErr == nil {
 		changed := false
-		for k := range fails {
-			if !listed[k] {
-				delete(fails, k)
+		for key, entry := range fails {
+			last, _ := strconv.ParseFloat(fmt.Sprint(obj(entry)["last_at"]), 64)
+			if !listed[key] && journal[key] == nil && time.Now().Unix()-int64(last) > 86400 {
+				delete(fails, key)
 				changed = true
 			}
 		}
@@ -367,108 +637,5 @@ func (m *miner) pass() error {
 			m.writeFailures(fails)
 		}
 	}
-	ress := map[string]bool{}
-	rs, _ := lst["res"].([]any)
-	for _, v := range rs {
-		if s, ok := v.(string); ok {
-			ress[s] = true
-		}
-	}
-	for _, key := range mine {
-		e := obj(journal[key])
-		fe := obj(fails[key])
-		if m.done[key] || (ress[key] && len(e) == 0) {
-			continue
-		}
-		if len(e) > 0 && ress[key] {
-			if text(fe["kind"]) == "anchor" && !failureDue(fe) {
-				if anchored, _ := m.anchoredNow(key, e); !m.chain.matches(key, anchored) {
-					continue
-				}
-			}
-			if m.anchor(key, e, 1) {
-				delete(journal, key)
-				_ = m.writeJournal(journal)
-				if _, ok := fails[key]; ok {
-					delete(fails, key)
-					m.writeFailures(fails)
-				}
-				m.done[key] = true
-			} else {
-				m.fail(fails, key, "anchor", "transaction not confirmed", false, nil)
-			}
-			continue
-		}
-		if len(e) > 0 && text(fe["kind"]) == "deposit" && obj(fe["sealed"]) != nil {
-			if !failureDue(fe) {
-				continue
-			}
-			sealed := obj(fe["sealed"])
-			if m.put(key, sealed) {
-				delete(fails, key)
-				m.writeFailures(fails)
-			} else {
-				m.fail(fails, key, "deposit", "the relay refused the sealed response", false, sealed)
-			}
-			continue
-		}
-		if !safeKey.MatchString(key) || !failureDue(fe) {
-			continue
-		}
-		jid := strings.TrimSuffix(key, "__"+m.id)
-		if len(e) == 0 && m.stale(jid) {
-			continue
-		}
-		if m.drain() || !m.serves() {
-			continue
-		}
-		m.presence()
-		req := m.get(key)
-		if len(req) == 0 {
-			continue
-		}
-		// Bad relay envelopes are isolated before inference, so another job can still run.
-		valid := true
-		for _, f := range []string{"client_eph_pk", "nonce", "ct"} {
-			if _, err := hex.DecodeString(text(req[f])); err != nil || text(req[f]) == "" {
-				valid = false
-			}
-		}
-		if !valid {
-			continue
-		}
-		// The weights are read before the inference: the answer hash and the commit's --weights-hash name the same.
-		if m.model != "" && m.whash == "" && time.Since(m.weightsAt) >= 300*time.Second {
-			m.readWeights()
-		}
-		whash := m.commitWeights()
-		body, commit, pc, ah, err := m.handle(jid, req, whash)
-		if err != nil {
-			counted := m.engine.Probe()
-			m.fail(fails, key, "inference", "inference failed", counted, nil)
-			continue
-		}
-		if _, ok := fails[key]; ok {
-			delete(fails, key)
-			m.writeFailures(fails)
-		}
-		e = m.journalEntry(commit, pc, whash, ah)
-		journal[key] = e
-		if err := m.writeJournal(journal); err != nil {
-			je := &journalError{Kind: "write", Path: filepath.Join(m.dir, journalName), Err: err}
-			m.noteJournal("write", je)
-			return je
-		}
-		m.noteJournal("write", nil)
-		if !m.put(key, body) {
-			m.fail(fails, key, "deposit", "the relay refused the sealed response", false, body)
-			continue
-		}
-		if m.anchor(key, e, 3) {
-			m.done[key] = true
-			delete(journal, key)
-			_ = m.writeJournal(journal)
-		}
-	}
-	return nil
+	return listingErr
 }

@@ -21,5 +21,9 @@ func (t *Task) Pass(now time.Time) {
 		t.Prover.at = now
 	}
 	t.Epoch.Tick(now, first)
+	if t.Epoch.State == EpochUnknown {
+		t.Prover.note(map[string]any{"at": now.Unix(), "result": "not attempted", "why": t.Epoch.Why})
+		return
+	}
 	t.Prover.Pass(now, first, func() []string { return KitFlags(t.Prover.ID, t.Epoch, t.CLI, t.Kit) })
 }

@@ -53,8 +53,8 @@ func modelFixes(endpoint, embedModel string) (string, string) {
 		return where + "read its logs and its model list (ollama list) where it runs",
 			where + "pull " + em + " into it where it runs (ollama pull)"
 	}
-	return "docker compose -p dendra-miner logs --tail 50 " + svc + "; docker compose -p dendra-miner exec " + svc + " ollama list",
-		"docker compose -p dendra-miner exec " + svc + " ollama pull " + embedModel
+	return SLOT0Compose + "logs --tail 50 " + svc + "; " + SLOT0Compose + "exec " + svc + " ollama list",
+		"check the model-init logs and review the pinned model settings with bash deploy/mainnet-miner/install.sh --network mainnet"
 }
 
 // judgeEndpoint is modea/judge.py::judge_endpoint: DENDRA_JUDGE_ENDPOINT, else OLLAMA_ENDPOINT, else the default.
@@ -113,7 +113,7 @@ func c7Model(ctx context.Context, c *Ctx) Result {
 	if e.EmbedModel == "" {
 		return result(id, name, KO, "DENDRA_EMBED_API_MODEL is empty",
 			"every answer is embedded before it is committed (DENDRA_EMBED_MODE=backend); a backend that cannot embed fails the job",
-			"re-run deploy/join.sh: it writes the embedding model into the kit's .env")
+			"check the pinned embedding model settings with bash deploy/mainnet-miner/install.sh --network mainnet")
 	}
 	t1 := time.Now()
 	v, err := e.Embedding("availability probe")

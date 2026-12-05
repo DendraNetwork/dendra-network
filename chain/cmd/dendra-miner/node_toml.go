@@ -13,7 +13,7 @@ type tomlSet struct{ section, key, value string }
 
 var (
 	tomlKeyLine     = regexp.MustCompile(`^(\s*)([A-Za-z0-9_.-]+)\s*=\s*(.*?)\s*$`)
-	tomlSafeString  = regexp.MustCompile(`^[A-Za-z0-9.:,@/_~-]*$`)
+	tomlSafeString  = regexp.MustCompile(`^[A-Za-z0-9.:,@/_~\[\]-]*$`)
 	tomlSectionLine = regexp.MustCompile(`^\s*(\[\[?)\s*([A-Za-z0-9_.-]+)\s*(\]\]?)\s*(#.*)?$`)
 )
 

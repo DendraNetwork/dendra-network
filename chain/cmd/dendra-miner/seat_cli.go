@@ -26,15 +26,15 @@ func init() {
 // judgeSeatOptions are what the seat takes from the process that opened the identity: its chain signer, the
 // epoch reader and the kit's CLI it shares with the presence task, the judge role, and the channels.
 type judgeSeatOptions struct {
-	id, dir string
-	chain   *chaincli.Chain
-	role    bool
-	epoch   *presence.Epoch
-	cli     *presence.KitCLI
-	memory  *judgeseat.Memory
-	judge   *judgeseat.Judge
-	note    func(string, map[string]any)
-	log     func(string)
+	id, dir, relay string
+	chain          *chaincli.Chain
+	role           bool
+	epoch          *presence.Epoch
+	cli            *presence.KitCLI
+	memory         *judgeseat.Memory
+	judge          *judgeseat.Judge
+	note           func(string, map[string]any)
+	log            func(string)
 }
 
 // openJudgeSeat opens the judge's seat of one identity already opened (its chain signer: the closed list of
@@ -60,6 +60,7 @@ func openJudgeSeat(o judgeSeatOptions) (*judgeseat.Task, *judgeseat.Watcher) {
 		gate = mw.LoadGate
 	}
 	seat := &judgeseat.Seat{ID: o.id, Chain: cliChain{o.chain}, CLI: o.cli, Note: o.note, Log: o.log,
+		Relay: func() (judgeseat.Ready, string) { return judgeseat.RelayReady(o.relay) },
 		Ready: func() (judgeseat.Ready, string) {
 			return judgeseat.AnswerReady(gate, o.judge.Model, named, judgeseat.JudgeEndpoint(getenv))
 		}}
@@ -119,7 +120,7 @@ func seatCLI(args []string) int {
 	if *model != "" {
 		judge.Started(*model)
 	}
-	t, _ := openJudgeSeat(judgeSeatOptions{id: *id, dir: *dir, chain: &c.Chain, role: *role,
+	t, _ := openJudgeSeat(judgeSeatOptions{id: *id, dir: *dir, relay: os.Getenv("DENDRA_RELAY"), chain: &c.Chain, role: *role,
 		epoch: &presence.Epoch{Run: runAnswer, Note: note, Log: log}, cli: &presence.KitCLI{Run: runAnswer, Note: note, Log: log},
 		memory: &judgeseat.Memory{}, judge: judge, note: note, log: log})
 	in := bufio.NewScanner(os.Stdin)

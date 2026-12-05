@@ -129,17 +129,19 @@ func (e Env) judgeOn() bool { return e.Get("DENDRA_MINER_JUDGE", "0") == "1" }
 // Options are the flags of a run (miner_selftest.py::parse_args).
 type Options struct {
 	// Only names the checks to run; nil runs every check, an empty set runs none.
-	Only         map[string]bool
-	Quick        bool
-	Write        bool
-	NoWrite      bool
-	Deadline     time.Duration
-	ReferenceRPC string
-	CapacityURL  string
-	NodeID       string
-	ID           string
-	Keydir       string
-	HeightWait   time.Duration
+	Only            map[string]bool
+	Quick           bool
+	Write           bool
+	NoWrite         bool
+	Deadline        time.Duration
+	ReferenceRPC    string
+	CapacityURL     string
+	PrivateCapacity bool
+	NodeID          string
+	InventoryError  string
+	ID              string
+	Keydir          string
+	HeightWait      time.Duration
 	// StatusPath is the state document, the daemon's heartbeat of the Python reference.
 	StatusPath string
 	Compose    string
@@ -170,6 +172,9 @@ type Ctx struct {
 	doc     *status.Document
 	docWhy  string
 	docRead bool
+
+	judgeOnce sync.Once
+	judge     judgeDetail
 }
 
 type reading struct {
@@ -225,18 +230,12 @@ func (c *Ctx) heartbeat() (*status.Document, string) {
 type check func(ctx context.Context, c *Ctx) Result
 
 var checks = map[string]check{
-	"C1": c1RPC, "C2": c2Sync, "C3": notPorted("C3", "this version does not check the keyring states and the VRF key"),
+	"C1": c1RPC, "C2": c2Sync, "C3": c3Registration,
 	"C4": c4Presence,
 	"C5": c5Queue, "C6": c6Write, "C7": c7Model, "C8": c8Capacity, "C9": c9Processes,
-	"C10": notPorted("C10", "this version does not check the judge's own model and engine reading"),
-	"C11": notPorted("C11", "this version does not check the declared judge role"),
+	"C10": c10JudgeEngine,
+	"C11": c11JudgeRole,
 	"C12": c12JudgeMemory,
-}
-
-func notPorted(id, why string) check {
-	return func(context.Context, *Ctx) Result {
-		return result(id, Names[id], Unmeasured, "not ported to Go yet", why, "")
-	}
 }
 
 // crash is what a Python check raises outside its readers: the run reports it unmeasured, as
@@ -277,6 +276,10 @@ func run(parent context.Context, opts Options, env Env, now func() time.Time, ta
 		if opts.Only != nil && !opts.Only[id] {
 			continue
 		}
+		if (id == "C10" || id == "C11" || id == "C12") && env["DENDRA_MINER_JUDGE"] == "?" {
+			results = append(results, result(id, Names[id], Unmeasured, "the judge role is unread", "", ""))
+			continue
+		}
 		if why := skipWhy(id, opts, env); why != "" {
 			skipped = append(skipped, Skipped{id, why})
 			continue
@@ -295,7 +298,7 @@ func run(parent context.Context, opts Options, env Env, now func() time.Time, ta
 		GeneratedEpoch: t.Unix(), MinerID: c.MID, IdentitySource: c.MIDSource, RC: Aggregate(results),
 		Summary: map[string]int{OK: cn[OK], KO: cn[KO], Unmeasured: cn[Unmeasured], "checks": len(results)},
 		Skipped: nonNil(skipped), Checks: nonNilResults(results), Advice: []any{},
-		AdviceUnread: "this version gives no advice (keys at rest, recovery phrase, season payout)"}
+		AdviceUnread: "key storage, recovery phrase and payout settings were not checked"}
 }
 
 func nonNil(s []Skipped) []Skipped {
@@ -391,12 +394,11 @@ func identityOf(opts Options, env Env) (string, string) {
 }
 
 // SLOT0Compose is the command that reaches slot 0's compose project, in the fixes the report prints.
-const SLOT0Compose = "docker compose -p dendra-miner "
+const SLOT0Compose = "docker compose -p dendra-miner-mainnet "
 
 const (
 	slot0NewIDFix = ", or join under a new identity: deploy/join.sh --id <new-id>"
-	slotKKeyFix   = " of this slot (its own miner-keys volume), from that identity's 24-word recovery phrase; " +
-		"deploy/join.sh --id names slot 0 only"
+	slotKKeyFix   = " of this slot (its own miner-keys volume), from that identity's 24-word recovery phrase"
 )
 
 // Retarget replaces slot 0's compose command by prefix in every text of the report

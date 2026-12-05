@@ -44,7 +44,7 @@ case " $* " in *" --dry-run "*)
   # As client/tx/factory.go::getSimPK: --gas auto looks the key up by a name the dry run does not have.
   case " $* " in *" --gas auto "*) echo "Error: .info: key not found" >&2; exit 1 ;; esac
   case "$GW_TX" in
-    simrefused) echo 'Error: rpc error: code = Unknown desc = job already exists: unknown request' >&2; exit 1 ;;
+    simrefused) echo "${GW_SIM_REFUSAL:-Error: rpc error: code = Unknown desc = job already exists: unknown request}" >&2; exit 1 ;;
     dear)       echo 'gas estimate: 10000000' >&2 ;;
     noestimate) echo 'nothing to say' >&2 ;;
     *)          echo "gas estimate: ${GW_GAS:-91234}" >&2 ;;

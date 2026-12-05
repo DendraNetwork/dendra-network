@@ -51,12 +51,19 @@ RUN ( CGO_ENABLED=0 go build -trimpath -buildvcs=false \
 RUN ( CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-vrf ./cmd/dendra-vrf ) \
     || ( echo "dendra-vrf build failed -> check ./cmd/dendra-vrf in chain"; exit 1 )
 
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-miner ./cmd/dendra-miner
+
 # --- Stage 2: node runtime ---
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+RUN install -d -m 1777 /run/dendra-observations
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl coreutils jq \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=chainbuild /go/bin/dendrad /usr/local/bin/dendrad
 COPY --from=chainbuild /go/bin/dendra-vrf /usr/local/bin/dendra-vrf
+COPY --from=chainbuild /go/bin/dendra-miner /usr/local/bin/dendra-miner
+COPY deploy/networks/*.conf deploy/networks/*.conf.sig /app/networks/
+COPY docker/RELEASE_SIGNERS /app/RELEASE_SIGNERS
+RUN install -d -o 65532 -g 65532 /data/hw
 COPY docker/node-join.sh /node-join.sh
 RUN chmod +x /node-join.sh
 EXPOSE 26656 26657 1317

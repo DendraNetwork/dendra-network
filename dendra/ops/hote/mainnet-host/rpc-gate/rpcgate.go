@@ -215,7 +215,9 @@ func (g *gate) forward(w http.ResponseWriter, ctx context.Context, method, url s
 		w.Header().Set("Content-Type", ct)
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // refuse answers in JSON-RPC form, so a client reads the reason as it reads any RPC error.

@@ -11,9 +11,17 @@
 # The card goes to the engine. The judge's engine (ollama-cpu) never gets it: it runs on the CPU by design and hides
 # the card (CUDA_VISIBLE_DEVICES in docker-compose.yml). The miner's serve guard refuses a model that runs entirely on
 # the CPU (chain/cmd/dendra-miner/internal/selftest/guard.go), so without this file the engine serves nothing.
-# count: all gives the engine every card of the machine; one miner identity per card is not part of this kit.
+# The shared engine gets all cards. The installer uses docker-compose.card.yml for individual identities.
 services:
   ollama:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: ["gpu"] }]
+  # The hardware reader uses the same reservation to see all cards.
+  hw-reader:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "utility"
     deploy:
       resources:
         reservations:

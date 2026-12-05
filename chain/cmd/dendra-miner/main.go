@@ -10,7 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
 var safeKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
@@ -21,16 +23,19 @@ func env(name, fallback string) string { return config.Env(name, fallback) }
 // parallel never edit the same lines of main.go.
 var verbs = map[string]func([]string) int{}
 
-// verbsWithoutNetwork are the verbs that read no declared network: `run` resolves its own from its flags
+// verbsWithoutNetwork are the verbs that read no declared network: `run` and `exit` resolve their own from their flags
 // (run_verb.go::runCLI), `status` and `reading` read the state document and the judge state only, and
 // `probe` runs in the hw-reader container, which has neither a settings file nor a network; `fit` reads the
 // cards and the model registry (through --node or DENDRA_NODE, never the declared network), or a catalog file the
 // operator names.
-var verbsWithoutNetwork = map[string]bool{"run": true, "status": true, "reading": true, "probe": true, "fit": true}
+var verbsWithoutNetwork = map[string]bool{"run": true, "exit": true, "status": true, "reading": true, "inventory": true, "node-disk-usage": true, "probe": true, "fit": true, "observe-node": true}
 
 // The settings file and the network declarations a verb started on its own reads; variables so that a test
 // can point them at a fabricated tree.
 var settingsForVerbs, networksForVerbs = config.DefaultPath, config.NetworkDir
+
+var verbSettings *config.Settings
+var verbNodes *chaincli.NodeChoice
 
 // applyNetwork sets, for every other verb, the environment its readers take the network from, out of the
 // declaration the settings file names (config.NetworkEnv): a `docker exec` of `keys` or `selftest` in the
@@ -39,19 +44,31 @@ func applyNetwork(verb string) error {
 	if verbsWithoutNetwork[verb] {
 		return nil
 	}
-	env, err := config.NetworkEnv(settingsForVerbs, networksForVerbs, os.Getenv)
+	network, err := config.ResolveVerbNetwork(settingsForVerbs, networksForVerbs, os.Getenv)
 	if err != nil {
 		return err
 	}
-	for k, v := range env {
+	if network.DeclaredRelay != "" && networksForVerbs == config.NetworkDir {
+		if err := relay.ConfigureToken(relay.TokenFile, network.DeclaredRelay); err != nil {
+			return err
+		}
+	}
+	for k, v := range network.Env {
 		if err := os.Setenv(k, v); err != nil {
 			return err
 		}
 	}
+	verbSettings = network.Settings
+	verbNodes = minerNodes(os.Getenv(config.NodeEnv), network.LocalNode, os.Getenv(config.ChainIDEnv), nil)
+	chaincli.Choose(verbNodes)
 	return nil
 }
 
 func main() {
+	if os.Getenv("DENDRA_RELAY_TOKEN") != "" {
+		fmt.Fprintln(os.Stderr, "refused: DENDRA_RELAY_TOKEN is set; mount a private relay-token file in the kit secrets directory")
+		os.Exit(exitRefused)
+	}
 	verb := ""
 	if len(os.Args) > 1 {
 		verb = os.Args[1]
@@ -104,6 +121,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "invalid resolved identity")
 		os.Exit(2)
 	}
+	service, err := beginMinerRun(*dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "miner startup:", err)
+		os.Exit(exitRefused)
+	}
+	defer service.release()
 	m, err := openMiner(*id, *relay, *dir, *backend)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -123,6 +146,7 @@ func main() {
 		}
 		select {
 		case <-stop:
+			service.acknowledgeStop()
 			return
 		case <-time.After(time.Duration(*poll * float64(time.Second))):
 		}

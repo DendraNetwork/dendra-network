@@ -190,31 +190,6 @@ def test_the_page_stops_on_an_answer_that_is_not_its_dendra_s(app, tmp_path):
     assert all(h["headers"].get("X-Dendra-Session") == "" for h in ui["heads"]) and sorted(ui["cleared"]) == [1, 2, 3, 4]
 
 
-def test_the_native_window_gets_in_by_the_handoff_and_never_by_a_url(tmp_path, monkeypatch, capsys):
-    # The window used to load http://127.0.0.1:P/#t=<session token>, a URL its history keeps. It now loads the
-    # access page in-process, with a one-time token that /handoff spends.
-    from test_dendra_app import handoff, launched
-    import re
-    import urllib.parse
-    A, run, handed = launched(tmp_path, monkeypatch)
-    seen = {}
-
-    def window(base, page):
-        seen.update(base=base, page=page, token=A.APP.token)
-        once = re.search('name="t" value="([A-Za-z0-9_-]{43})"', page)
-        seen["handoff"] = handoff(A, urllib.parse.urlencode({"t": once.group(1) if once else ""}).encode())
-        seen["again"] = handoff(A, urllib.parse.urlencode({"t": once.group(1) if once else ""}).encode())[0]
-        return True
-    monkeypatch.setattr(A, "open_window", window)
-    assert A.main([]) == 0
-    assert seen["base"] == f"http://127.0.0.1:{A.APP.port}/" and "#" not in seen["base"]
-    assert seen["token"] not in seen["page"] and "/handoff" in seen["page"]
-    code, body, headers = seen["handoff"]
-    assert code == 200 and seen["again"] == 401 and headers["Set-Cookie"].startswith(A.SESSION_COOKIE)
-    assert handed == [] and not (run / "dendra").exists() and seen["token"] not in capsys.readouterr().out
-
-
-# --- R73: the confirmation code ---
 def test_the_recovery_words_need_a_code_printed_outside_the_page(app, monkeypatch):
     A, _ = app
     read = []
@@ -412,8 +387,9 @@ def test_the_code_gate_refuses_and_runs_nothing(app, monkeypatch):
 
 
 def test_a_launch_with_no_terminal_and_no_window_shows_no_code_and_says_how(tmp_path, monkeypatch, capsys):
-    # Started from the applications menu (install_app.sh writes Terminal=false) without the native window, the
-    # code went to the session's log, and the page sent the owner to a terminal that does not exist.
+    # Started from the applications menu (install_app.sh writes Terminal=false), the code went to the session's
+    # log, and the page sent the owner to a terminal that does not exist. The testnet application has no window
+    # of its own any more (deploy/testnet-app/dendra_app.py::NO_CODE_SINK): it names the command to type.
     from test_dendra_app import launched
     A, run, handed = launched(tmp_path, monkeypatch)
     seen = {}
@@ -428,10 +404,10 @@ def test_a_launch_with_no_terminal_and_no_window_shows_no_code_and_says_how(tmp_
     monkeypatch.setattr(A.time, "sleep", while_running)
     assert A.main([]) == 0 and len(handed) == 1
     status, body = seen["menu"]
-    assert status == 409 and "start Dendra from a terminal by typing dendra" in body["error"], body
+    assert status == 409 and "Open a terminal and run dendra-testnet" in body["error"], body
     assert seen["lines"] == [] and "confirmation code for" not in capsys.readouterr().out
     # the page shows 300 characters of it (ui/index.html, askCode): the sentence ends on the page as it is written
-    assert len("no code: " + body["error"]) <= 300 and body["error"].endswith("for its own window"), len(body["error"])
+    assert len("no code: " + body["error"]) <= 300 and body["error"].endswith("changing the payout address."), len(body["error"])
 
     class Tty(io.StringIO):
         def isatty(self):

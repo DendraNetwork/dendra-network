@@ -196,30 +196,59 @@ fi
 
 SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 REPO="$(cd "$SELF/.." 2>/dev/null && pwd)"
-# Repository root, validated by a marker, never inferred on its own.
-# `$0` is "deploy/join.sh" only when the script is run as a file. Read from a pipe
-# (`tr -d '\r' < deploy/join.sh | bash -s -- --validator`, the form the runbooks recommend to strip
-# CRLF), `$0` is "bash": `dirname` returns ".", SELF becomes the current directory, and the `..`
-# climbs one level too far. The script would then look for `<parent>/deploy/testnet-node`, which does
-# not exist, and die on "docker compose up failed", a message that says nothing about the real
-# problem. So the root is verified by the presence of the kit, and searched upwards from the CWD when
-# the computation is wrong. `DENDRA_REPO` still takes precedence.
-if [ -n "${DENDRA_REPO:-}" ] && [ -d "$DENDRA_REPO/deploy/testnet-node" ]; then
+# A piped command has no script path. Search upward from its working directory in that case.
+join_repo_root(){ [ -r "$1/deploy/join.sh" ] || [ -d "$1/deploy/testnet-node" ]; }
+if [ -n "${DENDRA_REPO:-}" ] && join_repo_root "$DENDRA_REPO"; then
   REPO="$DENDRA_REPO"
-elif [ ! -d "$REPO/deploy/testnet-node" ]; then
+elif ! join_repo_root "$REPO"; then
   _d="$PWD"
   while [ "$_d" != "/" ] && [ -n "$_d" ]; do
-    if [ -d "$_d/deploy/testnet-node" ]; then REPO="$_d"; break; fi
+    if join_repo_root "$_d"; then REPO="$_d"; break; fi
     _d="$(dirname "$_d")"
   done
 fi
-[ -d "$REPO/deploy/testnet-node" ] || { echo "[join] FATAL: repository root not found (try: export DENDRA_REPO=/path/to/Dendra)"; refusal_link install; exit 1; }
+join_repo_root "$REPO" || { echo "[join] FATAL: repository root not found (try: export DENDRA_REPO=/path/to/Dendra)"; refusal_link install; exit 1; }
 MINER_KIT="$REPO/deploy/testnet-miner"
 NODE_KIT="$REPO/deploy/testnet-node"
+if [ -r "$REPO/deploy/node-kit/docker-compose.yml" ] &&
+   { [ ! -L "$NODE_KIT/docker-compose.yml" ] || [ ! -r "$NODE_KIT/docker-compose.yml" ]; }; then
+  NODE_KIT="$REPO/deploy/node-kit"
+fi
+if [ "${DENDRA_JOIN_LIB:-0}" != 1 ] && [ "$ROLE" != validator ] &&
+   { [ ! -r "$MINER_KIT/docker-compose.yml" ] || [ ! -r "$MINER_KIT/kit_update.sh" ]; }; then
+  printf '[join] The testnet miner kit has been retired. Use deploy/install.sh for mainnet mining.\n' >&2
+  refusal_link install
+  exit 2
+fi
 
 say(){ printf '%s\n' "$*"; }
 die(){ printf '[join] FATAL: %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; exit 1; }
 warn(){ printf '[join] WARN: %s\n' "$*"; }
+
+node_settings_file(){
+  local current="$NODE_KIT/.env" legacy="$REPO/deploy/testnet-node/.env"
+  if [ "$current" != "$legacy" ] && [ ! -e "$current" ] && [ ! -L "$current" ] &&
+     { [ -e "$legacy" ] || [ -L "$legacy" ]; }; then
+    printf '%s\n' "$legacy"
+  else
+    printf '%s\n' "$current"
+  fi
+}
+
+# Verify the old settings in place, then copy them before Compose reads the new directory.
+migrate_node_settings(){
+  local source target="$NODE_KIT/.env" draft
+  source="$(node_settings_file)"
+  [ "$source" != "$target" ] || return 0
+  [ -f "$source" ] && [ -r "$source" ] || return 1
+  draft="$(mktemp "$NODE_KIT/.env.migrate.XXXXXX")" || return 1
+  if ! cat -- "$source" > "$draft" || ! ln -T -- "$draft" "$target"; then
+    rm -f -- "$draft"
+    return 1
+  fi
+  rm -f -- "$draft"
+  say "  [i] Copied node settings from $source to $target."
+}
 
 # ---------------------------------------------------------------- the network this clone joins
 # One clone joins one network: its kits' .env files, its compose projects and its node volume are that network's.
@@ -228,9 +257,12 @@ warn(){ printf '[join] WARN: %s\n' "$*"; }
 # kit's .env; `testnet` for kits set up before networks were named (a node kit's .env without that line, or a
 # miner kit's .env, which only the testnet ever wrote); empty for a clone that joined nothing yet.
 recorded_network(){
-  local v=""
-  if [ -f "$NODE_KIT/.env" ]; then
-    v="$(sed -n 's/^DENDRA_NETWORK=//p' "$NODE_KIT/.env" 2>/dev/null | tail -1 | tr -d '\r[:space:]')"
+  local v settings
+  settings="$(node_settings_file)"
+  if [ -e "$settings" ] || [ -L "$settings" ]; then
+    [ -f "$settings" ] && [ -r "$settings" ] || return 1
+    v="$(sed -n 's/^DENDRA_NETWORK=//p' "$settings")" || return 1
+    v="$(printf '%s\n' "$v" | tail -1 | tr -d '\r[:space:]')"
     printf '%s' "${v:-testnet}"; return 0
   fi
   [ -f "$MINER_KIT/.env" ] && printf testnet
@@ -245,13 +277,16 @@ recorded_network(){
 # deploy/install.ps1 and deploy/install.sh do.
 resolve_network(){
   local rec why drc=0 lib="$REPO/deploy/networks/declaration.sh"
-  rec="$(recorded_network)"
+  rec="$(recorded_network)" || {
+    printf '[join] Cannot read node settings in %s. Nothing was changed.\n' "$(node_settings_file)" >&2
+    refusal_link install; exit 2
+  }
   NETWORK=""
   if [ -n "$NETWORK_OPT" ]; then
     NETWORK="$NETWORK_OPT"; NETWORK_FROM=option
     if [ -n "$rec" ] && [ "$rec" != "$NETWORK" ]; then
       printf '[join] --network %s refused: the kits of this clone joined network %s (%s). One clone joins one network: its .env files, its compose projects and its node volume are that network'"'"'s. Join %s from another clone (bash deploy/install.sh --network %s puts it in a directory of its own). Nothing was changed.\n' \
-        "$NETWORK" "$rec" "$NODE_KIT/.env" "$NETWORK" "$NETWORK" >&2
+        "$NETWORK" "$rec" "$(node_settings_file)" "$NETWORK" "$NETWORK" >&2
       refusal_link install; exit 2
     fi
   elif [ -n "$rec" ]; then
@@ -286,10 +321,10 @@ resolve_network(){
   # keys volume, named for no network, which a miner of a second network would share with the testnet's. Every
   # other network mines with the Go miner, whose project and volumes carry the network's name.
   if [ "$ROLE" = miner ] && [ "$NETWORK" != testnet ]; then
-    [ "$NETWORK_FROM" != default ] || printf '[join] no --network given: %s is declared, so it is the network taken by default (--network testnet names the testnet).
-' "$NETWORK" >&2
-    printf '[join] a miner of network %s is refused here: the miner kit of this clone (%s, compose project dendra-miner, volume miner-keys) belongs to the testnet, and a second network would share its keys. The miner of %s is the Go miner: bash deploy/mainnet-miner/install.sh --network %s --model <id> --judge on|off. This file joins %s as a validator (--validator). Nothing was changed.\n' \
-      "$NETWORK" "$MINER_KIT" "$NETWORK" "$NETWORK" "$NETWORK" >&2
+    printf '[join] To install a miner on %s, run bash deploy/mainnet-miner/install.sh --network %s with your wallet and installation options.\n' \
+      "$NETWORK" "$NETWORK" >&2
+    printf '[join] To join %s as a validator, add --validator to this script. Nothing was changed.\n' \
+      "$NETWORK" >&2
     refusal_link install; exit 2
   fi
   # The node of another network than the testnet gets a compose project of its own, hence a volume of its own
@@ -298,7 +333,7 @@ resolve_network(){
   # kit's .env) is kept. Exported before anything reads the project, so that every compose call of this run,
   # node_volume_state's included, answers for this network's node.
   if [ "$NETWORK" != testnet ] && [ -z "${DENDRA_PROJECT:-}" ]; then
-    DENDRA_PROJECT="$(sed -n 's/^DENDRA_PROJECT=//p' "$NODE_KIT/.env" 2>/dev/null | tail -1 | tr -d '\r[:space:]')"
+    DENDRA_PROJECT="$(sed -n 's/^DENDRA_PROJECT=//p' "$(node_settings_file)" 2>/dev/null | tail -1 | tr -d '\r[:space:]')"
     DENDRA_PROJECT="${DENDRA_PROJECT:-dendra-node-$NETWORK}"
     export DENDRA_PROJECT
   fi
@@ -362,12 +397,12 @@ miner_secrets_dir(){
 }
 
 # secrets_dir_ok <dir> -> 0 when <dir> may hold the passphrase; otherwise prints why and returns 1. The check
-# is deploy/testnet-miner/passphrase-dir.sh, the one copy encrypt-keys.sh and uninstall.sh source too: an
+# is deploy/shared/passphrase-dir.sh, the one copy encrypt-keys.sh and uninstall.sh source too: an
 # absolute plain path compose reads as written, outside this clone, and a directory of its own -- never /,
 # $HOME or a directory above it, nor one that already holds something else, since the kit sets it 0700 and
 # uninstall --delete-keys removes the passphrase from it. A check that cannot be loaded refuses: no default.
 secrets_dir_ok(){
-  local lib="$REPO/deploy/testnet-miner/passphrase-dir.sh"
+  local lib="$REPO/deploy/shared/passphrase-dir.sh"
   if ! declare -F dendra_secrets_dir_check >/dev/null 2>&1; then
     [ -r "$lib" ] || { echo "the check of that directory ($lib) is missing from this clone"; return 1; }
     . "$lib" || { echo "the check of that directory ($lib) could not be loaded"; return 1; }
@@ -585,8 +620,8 @@ if [ -n "${CONFIG_URL:-}" ] && _load_config_url "$CONFIG_URL" $_CU_SOFT; then
   :
 elif [ -f "$MINER_KIT/.env" ] && [ "$ROLE" = miner ]; then
   say "[join] config from $MINER_KIT/.env"
-elif [ -f "$NODE_KIT/.env" ] && [ "$ROLE" = validator ]; then
-  say "[join] config from $NODE_KIT/.env"
+elif [ "$ROLE" = validator ] && [ -f "$(node_settings_file)" ]; then
+  say "[join] config from $(node_settings_file)"
 fi
 # The chain the config names is the chain the network's declaration names (check_network_chain_id), before
 # anything below reads the config. Library mode resolves no network (see resolve_network).
@@ -872,7 +907,7 @@ ollama_image(){
 engine_kit_note(){
   [ -f "$MINER_KIT/.env" ] || return 0
   printf '       A miner kit is already installed here (%s/.env), and this refusal does not stop it. The testnet runs\n' "$MINER_KIT" >&2
-  printf '       no mining model on the CPU: if it serves one, first read  bash deploy/testnet-miner/exit-miner.sh --help\n' >&2
+  printf '       no mining model on the CPU: if it serves one, first read  exit-miner.sh --help of the testnet kit\n' >&2
   printf '       (a registered miner stopped too early can be slashed), then stop it with  docker compose -p dendra-miner stop\n' >&2
   return 0
 }
@@ -939,7 +974,8 @@ check_prereqs(){
       || { [ -f "$MINER_KIT/.env" ]; } \
       || die "missing config: provide CONFIG_URL=<network-info.txt> (recommended) or fill $MINER_KIT/.env"
   else
-    { [ -n "${GENESIS_URL:-}" ]; } || { [ -f "$NODE_KIT/.env" ]; } \
+    [ -r "$NODE_KIT/docker-compose.yml" ] || die "the node kit is missing $NODE_KIT/docker-compose.yml"
+    { [ -n "${GENESIS_URL:-}" ]; } || { [ -f "$(node_settings_file)" ]; } \
       || die "missing config: provide CONFIG_URL=<network-info.txt> (GENESIS_URL/SHA256/SEEDS) or fill $NODE_KIT/.env"
   fi
   # NVIDIA GPU: a card Docker can use mines on it; without one, engine_decide applies the testnet's CPU rule
@@ -1010,14 +1046,14 @@ check_prereqs(){
     if [ -z "$jfree" ]; then
       if [ "$JUDGE_DEFAULTED" = 1 ] && [ "$jfirst" = 1 ]; then
         JUDGE=0; JUDGE_DEFAULTED=0
-        say "  [i] judge: none. Free disk where the judge model lands was not measured (${jpath:-docker info named no data root}), and the seat the default gives is not taken on an unread floor (DENDRA_MIN_DISK_GB_JUDGE, ${jfloor} GB). The miner runs; bash deploy/testnet-miner/judge.sh on seats it once the disk is read."
+        say "  [i] judge: none. Free disk where the judge model lands was not measured (${jpath:-docker info named no data root}), and the seat the default gives is not taken on an unread floor (DENDRA_MIN_DISK_GB_JUDGE, ${jfloor} GB). The miner runs; judge.sh on, in the testnet kit, seats it once the disk is read."
       else
         warn "free disk where the judge model lands not measured (${jpath:-docker info named no data root}): it is the large pull of this kit."
       fi
     elif [ "$jfree" -lt "$jfloor" ] 2>/dev/null; then
       if [ "$JUDGE_DEFAULTED" = 1 ] && [ "$jfirst" = 1 ]; then
         JUDGE=0; JUDGE_DEFAULTED=0
-        say "  [i] judge: none. Free disk ${jfree}G under $jpath is below the judge floor of ${jfloor} GB (DENDRA_MIN_DISK_GB_JUDGE, deploy/install.sh), so the seat the default gives is not taken: the judge model ($(_pick_judge_model), $(judge_model_size_note)) would land there. The miner runs; free space, then bash deploy/testnet-miner/judge.sh on."
+        say "  [i] judge: none. Free disk ${jfree}G under $jpath is below the judge floor of ${jfloor} GB (DENDRA_MIN_DISK_GB_JUDGE, deploy/install.sh), so the seat the default gives is not taken: the judge model ($(_pick_judge_model), $(judge_model_size_note)) would land there. The miner runs; free space, then run judge.sh on in the testnet kit."
       else
         warn "free disk ${jfree}G under $jpath is below the judge floor of ${jfloor} GB (DENDRA_MIN_DISK_GB_JUDGE, deploy/install.sh): the judge model is pulled there, next to the node's volume, unless it is there already. Free space first."
       fi
@@ -1337,14 +1373,14 @@ kit_update_hint_prepare(){
 }
 
 # tree_plans -> TREE_PLANS (space-separated), TREE_PLANS_STATE (read|none|unreadable) and TREE_PLANS_WHY: the upgrade
-# plans this tree's binary applies, read by the tree's own reader (deploy/testnet-miner/kit_update.sh --plans, which
+# plans this tree's binary applies, read by the tree's own reader (deploy/shared/upgrade-plans.sh, which
 # reads `upgradePlans` of chain/app/upgrades.go and moves nothing). Read once per run.
 tree_plans(){
   local out
   [ -n "${TREE_PLANS_STATE:-}" ] && return 0
-  TREE_PLANS=""; TREE_PLANS_STATE=unreadable; TREE_PLANS_WHY="deploy/testnet-miner/kit_update.sh, the plan reader of this tree, is not in it"
-  [ -r "$REPO/deploy/testnet-miner/kit_update.sh" ] || return 0
-  out="$(bash "$REPO/deploy/testnet-miner/kit_update.sh" --plans "$REPO" 2>/dev/null)"
+  TREE_PLANS=""; TREE_PLANS_STATE=unreadable; TREE_PLANS_WHY="deploy/shared/upgrade-plans.sh, the plan reader of this tree, is not in it"
+  [ -r "$REPO/deploy/shared/upgrade-plans.sh" ] || return 0
+  out="$(bash "$REPO/deploy/shared/upgrade-plans.sh" "$REPO" 2>/dev/null)"
   TREE_PLANS_STATE="$(printf '%s\n' "$out" | sed -n 's/^plans_state=//p' | head -1)"
   TREE_PLANS="$(printf '%s\n' "$out" | sed -n 's/^plans=//p' | head -1)"
   TREE_PLANS_WHY="$(printf '%s\n' "$out" | sed -n 's/^plans_why=//p' | head -1)"
@@ -1891,7 +1927,7 @@ SIGNERS_SHA_RECORD=""
 signers_record_env(){
   case "$ROLE" in
     miner) printf '%s' "$MINER_KIT/.env" ;;
-    validator) printf '%s' "$NODE_KIT/.env" ;;
+    validator) node_settings_file ;;
   esac
 }
 # signers_key_lines <file> -> "principal keytype key" per entry: the key starts at the first field that names a
@@ -1942,7 +1978,12 @@ verify_release_signers(){
   SIGNERS_SHA_RECORD=""
   [ -r "$f" ] && have="$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)"
   renv="$(signers_record_env)"
-  [ -n "$renv" ] && [ -f "$renv" ] && rec="$(sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' "$renv" 2>/dev/null | head -1 | tr -d '\r')"
+  if [ -e "$renv" ] || [ -L "$renv" ]; then
+    [ -f "$renv" ] && [ -r "$renv" ] &&
+      rec="$(sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' "$renv")" ||
+      die "cannot read the kit settings in $renv to check the recorded release signers"
+    rec="$(printf '%s\n' "$rec" | head -1 | tr -d '\r')"
+  fi
   fps="$(signers_fingerprints "$f" 2>/dev/null)"
   if [ -z "$have" ]; then
     if [ -n "$rec" ] && [ "$ACCEPT_NEW_SIGNERS" != 1 ]; then
@@ -2296,7 +2337,7 @@ judge_survey_apply(){
         elif [ "$JUDGE" = 1 ] && [ "$JUDGE_DEFAULTED" = 1 ] && [ "$first" = 1 ]; then
           JUDGE=0; JUDGE_DEFAULTED=0
           say "  [i] judge: none. $( [ "$JS_MODE" = unknown ] && printf 'The survey could not read the memory of this machine' || printf 'There is no room for the judge model on this machine as measured' ): $why."
-          say "      The seat the default gives is not taken; the miner runs. Free memory, then: bash deploy/testnet-miner/judge.sh on"
+          say "      The seat the default gives is not taken; the miner runs. Free memory, then run judge.sh on in the testnet kit"
         elif [ "$JUDGE" = 1 ]; then
           say "  [i] judge: kept, on demand ($JS_MODE as measured): the judge's check before each load abstains while the room is not there."
         fi ;;
@@ -2859,7 +2900,7 @@ write_slot_override(){
 # The judge's mode, limits and run-time settings (judge_survey_apply, JUDGE_SURVEY_KEYS and JUDGE_OPERATOR_KEYS) are
 # carried too: slot 0's judge serves every slot, and a slot that kept its own copy would decide under other settings
 # and send other options to the same engine, which then reloads the model at each change of caller.
-SLOT_CARRIED_KEYS="DENDRA_NODE DENDRA_CAPACITY_URL CONFIG_URL DENDRA_RELAY DENDRA_RELAY_TOKEN FAUCET DENDRA_EMBED_MODE DENDRA_EMBED_API_MODEL DENDRA_MINER_STAKE DENDRA_FINAL_SEASON_URL DENDRA_PAYOUT_ADDRESS DENDRA_PAYOUT_LOCK DENDRA_SECRETS_DIR DENDRA_MINER_IMAGE DENDRA_FAUCET_POW_MAX_S DENDRA_REGISTER_RETRY_S DENDRA_PRESENCE_PROBE_S DENDRA_SERVE_GUARD_WAIT_S DENDRA_JOB_MAX_ATTEMPTS DENDRA_REQUEST_MAX_AGE_S DENDRA_JUDGE_TIMEOUT_S DENDRA_JUDGE_DIVERGENCE_SLASH DENDRA_JUDGE_ABSTAIN_VOTE DENDRA_JUDGE_MODEL_ID DENDRA_JUDGE_MODEL_OVERRIDE DENDRA_KIT_UPDATE DENDRA_JUDGE_MODE DENDRA_JUDGE_HOST_KIND DENDRA_JUDGE_MEM_LIMIT_MB DENDRA_JUDGE_HEADROOM_MB DENDRA_JUDGE_KEEPALIVE DENDRA_JUDGE_ONDEMAND_KEEPALIVE DENDRA_MEMWATCH_PERIOD_S DENDRA_MEMWATCH_PSI_SOME_PCT DENDRA_MEMWATCH_PROMOTE_AFTER_S"
+SLOT_CARRIED_KEYS="DENDRA_NETWORK DENDRA_NODE DENDRA_CAPACITY_URL CONFIG_URL DENDRA_RELAY DENDRA_RELAY_TOKEN FAUCET DENDRA_EMBED_MODE DENDRA_EMBED_API_MODEL DENDRA_MINER_STAKE DENDRA_FINAL_SEASON_URL DENDRA_PAYOUT_ADDRESS DENDRA_PAYOUT_LOCK DENDRA_SECRETS_DIR DENDRA_MINER_IMAGE DENDRA_FAUCET_POW_MAX_S DENDRA_REGISTER_RETRY_S DENDRA_PRESENCE_PROBE_S DENDRA_SERVE_GUARD_WAIT_S DENDRA_JOB_MAX_ATTEMPTS DENDRA_REQUEST_MAX_AGE_S DENDRA_JUDGE_TIMEOUT_S DENDRA_JUDGE_DIVERGENCE_SLASH DENDRA_JUDGE_ABSTAIN_VOTE DENDRA_JUDGE_MODEL_ID DENDRA_JUDGE_MODEL_OVERRIDE DENDRA_KIT_UPDATE DENDRA_JUDGE_MODE DENDRA_JUDGE_HOST_KIND DENDRA_JUDGE_MEM_LIMIT_MB DENDRA_JUDGE_HEADROOM_MB DENDRA_JUDGE_KEEPALIVE DENDRA_JUDGE_ONDEMAND_KEEPALIVE DENDRA_MEMWATCH_PERIOD_S DENDRA_MEMWATCH_PSI_SOME_PCT DENDRA_MEMWATCH_PROMOTE_AFTER_S"
 SLOT_NOT_CARRIED_KEYS="COMPOSE_PROFILES DENDRA_SLOT_RETIRED DENDRA_SERVE_ENDPOINT DENDRA_SERVE_MODEL_ID DENDRA_CPU_KEEP_ALIVE DENDRA_CPU_NUM_PARALLEL"
 
 # write_slot_env <k> -> gpu/<k>/.env, derived from slot 0's .env as it stands after slot 0 started. 0600 from
@@ -3265,7 +3306,7 @@ capacity_url(){
   printf '%s' "$u"
 }
 
-# cron_add_line <marker> <line> <what> [<detail>]: one writer for the three hourly jobs of this file. The
+# cron_add_line <marker> <line> <what> [<detail>] [<obsolete job pattern>]: the writer for scheduled jobs. The
 # crontab is read, compared, then written whole, and an unread table is never written. Piping
 # `crontab -l 2>/dev/null` into `crontab -` does not do that: a table that fails to read for any reason other
 # than "no crontab" (a permission, a broken spool) goes in as nothing, and `crontab -` replaces every job of
@@ -3274,7 +3315,7 @@ capacity_url(){
 # presence means the job is already there. 0 when the line is in the table (already, or written now), 1 when
 # it is not, and then the line to add is printed.
 cron_add_line(){
-  local mark="$1" line="$2" what="$3" detail="${4:-}" d
+  local mark="$1" line="$2" what="$3" detail="${4:-}" obsolete="${5:-}" entry d
   d="$(mktemp -d)" || { say "  [!] no temporary directory: the crontab is left as it is. Add this line yourself:  $line"; return 1; }
   if crontab -l > "$d/tab" 2> "$d/err"; then :
   elif grep -qi 'no crontab' "$d/err" 2>/dev/null; then : > "$d/tab"
@@ -3283,13 +3324,22 @@ cron_add_line(){
     say "      Add this line yourself:  $line"
     rm -rf "$d"; return 1
   fi
-  if grep -qF -- "$mark" "$d/tab"; then
+  if [ -n "$obsolete" ]; then
+    while IFS= read -r entry || [ -n "$entry" ]; do
+      # shellcheck disable=SC2053  # $obsolete is a glob pattern on purpose: an entry that matches it is dropped
+      [[ "$entry" == $obsolete ]] || printf '%s\n' "$entry"
+    done < "$d/tab" > "$d/new"
+  else
+    cp "$d/tab" "$d/new"
+  fi
+  if grep -qF -- "$mark" "$d/new" && cmp -s "$d/tab" "$d/new"; then
     say "  [OK] $what already scheduled (crontab)"
     rm -rf "$d"; return 0
   fi
-  cp "$d/tab" "$d/new"
-  [ -s "$d/new" ] && [ -n "$(tail -c1 "$d/new")" ] && printf '\n' >> "$d/new"
-  printf '%s\n' "$line" >> "$d/new"
+  if ! grep -qF -- "$mark" "$d/new"; then
+    [ -s "$d/new" ] && [ -n "$(tail -c1 "$d/new")" ] && printf '\n' >> "$d/new"
+    printf '%s\n' "$line" >> "$d/new"
+  fi
   if crontab "$d/new" 2>/dev/null; then
     say "  [OK] $what scheduled (crontab${detail:+, $detail})"
     rm -rf "$d"; return 0
@@ -3345,7 +3395,7 @@ VH_SCRIPT="$REPO/deploy/validator_health.sh"
 # exist" stays answerable at a glance, months later, by someone who has forgotten this install.
 # Only the validator role gets it: a miner has no validator to be jailed.
 install_health_cron(){
-  local alert="$NODE_KIT/validator-health.ALERT"
+  local alert="$NODE_KIT/validator-health.ALERT" obsolete=""
   local log_cmd="bash $VH_SCRIPT --cron $alert"
   [ -n "${DENDRA_NODE:-}" ] && log_cmd="DENDRA_NODE=$DENDRA_NODE $log_cmd"
   say ""
@@ -3359,7 +3409,15 @@ install_health_cron(){
   }
   # `bash -lc` for the same reason as the capacity cron: cron runs with a minimal PATH and this check
   # needs curl and python3/jq resolved the way the operator's shell resolves them.
-  cron_add_line "validator_health.sh" "43 * * * * bash -lc '$log_cmd'" "hourly jail watch" "minute 43" \
+  case "$VH_SCRIPT$alert${DENDRA_NODE:-}" in
+    *[!A-Za-z0-9/._:@,-]*)
+      say "  [!] This path or node address needs quoting in cron. Schedule the watch yourself: $log_cmd"
+      return 0 ;;
+  esac
+  if [ "$NODE_KIT" = "$REPO/deploy/node-kit" ]; then
+    obsolete="43 \* \* \* \* bash -lc '?(DENDRA_NODE=* )bash $VH_SCRIPT --cron $REPO/deploy/testnet-node/validator-health.ALERT'"
+  fi
+  cron_add_line "bash $VH_SCRIPT --cron $alert'" "43 * * * * bash -lc '$log_cmd'" "hourly jail watch" "minute 43" "$obsolete" \
     || say "      Without it a jail can sit unnoticed for days."
 }
 
@@ -3449,7 +3507,7 @@ validator_health_notice(){
   # commands it prints name the repository path rather than the temporary one it is running from.
   local _t; _t="$(mktemp)"
   tr -d '\r' < "$VH_SCRIPT" > "$_t" 2>/dev/null
-  DENDRA_HEALTH_CMD="bash $VH_SCRIPT" bash "$_t" 2>&1 | sed 's/^/  | /'
+  DENDRA_HEALTH_REPO="$REPO" DENDRA_HEALTH_CMD="bash $VH_SCRIPT" bash "$_t" 2>&1 | sed 's/^/  | /'
   rm -f "$_t"
   say ""
   say "  A validator has not bonded yet at this point, so the report above says so and stops there."
@@ -4533,6 +4591,7 @@ EOF
   write_judge_env
   # The update instruction and the re-run of this run, written or kept .env alike: read by the hourly watch.
   persist_kit_update
+  if [ -f "$MINER_KIT/.env" ]; then _miner_env_set DENDRA_NETWORK "$NETWORK"; fi
   # The daily automatic update, scheduled from the re-run just recorded (or unscheduled: DENDRA_AUTO_UPDATE=0).
   install_kit_update_cron
   warn_model_registry
@@ -4741,6 +4800,8 @@ print(calendar.timegm(tuple(int(x) for x in m.groups())+(0,0,0)))
 ' 2>/dev/null || printf '?\n'
       ;;
     jq)
+      # `[.]` and not a backslash escape: jq 1.8 refuses one it does not know inside a string literal, and
+      # the whole branch then answered `?`.
       # The fractional seconds are stripped before conversion: `fromdateiso8601` rejects
       # `...:26.772062712Z` and would raise, i.e. yield `?`, on a readable document.
       printf '%s' "$raw" | jq -r '
@@ -4748,7 +4809,7 @@ print(calendar.timegm(tuple(int(x) for x in m.groups())+(0,0,0)))
         | ($d.sync_info // $d.SyncInfo) as $s
         | if ($s|type)!="object" or (($s.latest_block_time // "")|type)!="string"
              or ($s.latest_block_time // "")=="" then "?"
-          else (try (($s.latest_block_time|sub("\.[0-9]+";"")|sub("[+-][0-9]{2}:[0-9]{2}$";"Z")
+          else (try (($s.latest_block_time|sub("[.][0-9]+";"")|sub("[+-][0-9]{2}:[0-9]{2}$";"Z")
                      |(if endswith("Z") then . else .+"Z" end))|fromdateiso8601|tostring)
                 catch "?")
           end' 2>/dev/null || printf '?\n'
@@ -6539,6 +6600,7 @@ node_moniker(){
 # same node, configured exactly the same way. Duplicating the sequence would let the two copies drift,
 # and the miner's copy, the one almost every operator runs, would be the one nobody re-reads.
 start_local_node(){
+  migrate_node_settings || die "the node settings could not be copied to $NODE_KIT/.env"
   # The node kit's .env is authoritative, so it is read before anything is required.
   # `check_prereqs` accepts the mere existence of `$NODE_KIT/.env` as valid configuration, and
   # `verify_genesis_info` states that "the node kit enforces its own". Both hold only if the values in
@@ -6817,7 +6879,7 @@ run_validator(){
   _jail_params_cmds
   say ""
   start_local_node
-  cat <<'EOF'
+  sed "s#deploy/testnet-node#${NODE_KIT#"$REPO"/}#g" <<'EOF'
   ------------------------------------------------------------------
   Becoming a validator means locking up stake (a deliberate action).
   join.sh never bonds silently.
@@ -6835,7 +6897,7 @@ run_validator(){
            dendrad keys add validator --keyring-backend test
     2. Fund the address: external joiner -> faucet/channel; operator bootstrap -> send from the genesis
        node's 'validator' key (keep stake distribution <2/3: the faucet is not enough).
-    3. Bond (create-validator) — SDK 0.50+ = validator.json file, see deploy/testnet-node/README.md.
+    3. Bond (create-validator) — SDK 0.50+ = validator.json file, see the chain SDK documentation.
     4. Anchor your VRF key. Without it your node produces blocks and contributes nothing to the seed,
        and the seed gates every audit draw, so nothing gets verified and no held payment is released.
        Docker node: pipe the script into the container (it has dendrad + dendra-vrf + the keyring):

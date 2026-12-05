@@ -1,62 +1,39 @@
 #!/usr/bin/env bash
-# install_app.sh -- put the Dendra application in this user's applications menu (Linux).
-#
-# What it writes, and nothing else (all under $HOME, no root needed):
-#   ~/.local/bin/dendra                          a two-line launcher for deploy/app/dendra_app.py
-#   ~/.local/share/applications/dendra.desktop   the menu entry
-#   ~/.local/share/icons/hicolor/scalable/apps/dendra.svg
-# It installs no system package. A native window needs python3-gi and WebKit2GTK; without them the
-# application opens in the default browser instead, and this script says which packages give the window.
-#
-# Usage:  bash deploy/app/install_app.sh            # install or update the entry
-#         bash deploy/app/install_app.sh --remove   # remove the three files
-set -u
-HERE="$(cd "$(dirname "$0")" && pwd)"
-BIN="$HOME/.local/bin/dendra"
-DESK="$HOME/.local/share/applications/dendra.desktop"
-ICON="$HOME/.local/share/icons/hicolor/scalable/apps/dendra.svg"
-
-if [ "${1:-}" = "--remove" ]; then
-  rm -f "$BIN" "$DESK" "$ICON"
-  echo "[app] removed the launcher, the menu entry and the icon."
-  exit 0
-fi
-command -v python3 >/dev/null 2>&1 || { echo "[app] refused: python3 is required."; exit 2; }
-[ -f "$HERE/dendra_app.py" ] || { echo "[app] refused: $HERE/dendra_app.py is missing."; exit 2; }
-
-mkdir -p "$(dirname "$BIN")" "$(dirname "$DESK")" "$(dirname "$ICON")"
-# The launcher names the application by its absolute path in this clone: moving the clone means
-# running this script again, which it says rather than pointing at a file that is gone.
-cat > "$BIN" <<EOF
+# Install the browser entry for this user's mainnet installation.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd -P)"
+root="${1:-$HOME/dendra-miner/dendra}"
+[[ $root =~ ^/[a-zA-Z0-9._/-]+$ && -r "$root/.env" ]] || { echo "Mainnet installation unreadable." >&2; exit 1; }
+bin="$HOME/.local/bin/dendra"; desk="$HOME/.local/share/applications/dendra.desktop"
+icon="$HOME/.local/share/icons/hicolor/scalable/apps/dendra.svg"
+mkdir -p "$(dirname "$bin")"
+tmp="$(mktemp "$bin.XXXXXX")"; trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp" <<LAUNCH
 #!/bin/sh
-exec python3 "$HERE/dendra_app.py" "\$@"
-EOF
-chmod 755 "$BIN"
-cp "$HERE/dendra.svg" "$ICON"
-cat > "$DESK" <<EOF
+# Dendra mainnet browser launcher
+root='$root'
+case "\${1:-}" in
+ --token) exec cat "\$root/app/access-token" ;;
+ --fingerprint) exec cat "\$root/app/fingerprint" ;;
+ --local-url) exec cat "\$root/app-public/local-url" ;;
+ --url) exec cat "\$root/app-public/url" ;;
+ '') url="\$(cat "\$root/app-public/url")" || exit 1
+     case "\$url" in https://*:47860) exec xdg-open "\$url" ;; *) exit 1 ;; esac ;;
+ *) exit 2 ;;
+esac
+LAUNCH
+chmod 755 "$tmp"; mv -fT -- "$tmp" "$bin"
+if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -f "$desk" ] || compgen -G "/usr/share/xsessions/*.desktop" >/dev/null || compgen -G "/usr/share/wayland-sessions/*.desktop" >/dev/null; then
+  mkdir -p "$(dirname "$desk")" "$(dirname "$icon")"
+  install -m 644 "$here/dendra.svg" "$icon"
+  cat > "$desk" <<MENU
 [Desktop Entry]
 Type=Application
 Name=Dendra
-Comment=Run and watch your Dendra miner
-Exec=$BIN
+Comment=Open your mainnet miner
+Exec="$bin"
 Icon=dendra
 Terminal=false
 Categories=Network;Utility;
-EOF
-chmod 644 "$DESK"
-command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$DESK")" >/dev/null 2>&1
-echo "[app] Dendra is in your applications menu (launcher: $BIN)."
-# The same test as `open_window` in dendra_app.py: GTK 3 alone is on most desktops, and without WebKit2
-# the application silently opens in the browser instead.
-if ! python3 - >/dev/null 2>&1 <<'PY'
-import gi
-gi.require_version("Gtk", "3.0")
-try:
-    gi.require_version("WebKit2", "4.1")
-except ValueError:
-    gi.require_version("WebKit2", "4.0")
-PY
-then
-  echo "[app] It will open in your browser. For its own window: sudo apt install python3-gi gir1.2-webkit2-4.1"
+MENU
 fi
-case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "[app] Note: $HOME/.local/bin is not in PATH; the menu entry works anyway." ;; esac

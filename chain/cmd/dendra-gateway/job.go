@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"math/big"
 	"reflect"
 	"sort"
@@ -28,15 +29,18 @@ const (
 
 // Unknown keeps an unread confirmation separate from a readable unpaid job.
 type settleOut struct {
-	Settled bool
-	Unknown bool
-	Reason  string
+	sequenceRefused bool
+	Settled         bool
+	Unknown         bool
+	Reason          string
 }
 
 // jobResult is everything one completed (or refused) job carries back to the gateway. The
 // zero values are the fields the flat rate leaves out; the response builder reads it with
 // that in mind.
 type jobResult struct {
+	screened     bool // The private runner accepts the output before arranging payment.
+	ServedModel  string
 	BeforeEscrow bool
 	Err          string // the submit refused; the message is for the operator, never the client
 	JID          string
@@ -85,6 +89,7 @@ type beforeEscrowError struct{ error }
 // submission is a job that opened: its id, the committee, the session keys (kept to open the
 // answers), and the members the sealed prompt never reached.
 type submission struct {
+	servedModel string
 	jid         string
 	committee   []string
 	keys        map[string][]byte
@@ -128,6 +133,9 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		// random suffix so that the second is never refused in the block as a duplicate.
 		jid += "x" + randHex(4)
 	}
+	if len(meter) > 0 && meter[0] != nil && meter[0].workloadID != "" {
+		jid = meter[0].workloadID
+	}
 	if !reJID.MatchString(jid) || strings.Contains(jid, "__") {
 		return nil, &submitError{"invalid jid (alphanumeric/underscore, no '__')"}
 	}
@@ -135,10 +143,11 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 	if len(meter) > 0 {
 		m = meter[0]
 	}
-	if err := n.chain.openJobMetered(jid, fee, client, model, m); err != nil {
-		// openJob already states the refusal as the chain or the node wrote it.
+	served, err := n.chain.openJobModel(jid, fee, client, model, m)
+	if err != nil {
+		// Keep the opening guard and whether the transaction was sent.
 		var before *beforeEscrowError
-		if errors.As(err, &before) {
+		if errors.As(err, &before) || openingRefusal(err) != nil {
 			return nil, err
 		}
 		return nil, &submitError{err.Error()}
@@ -150,6 +159,11 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 			return nil, err
 		}
 		return nil, &submitError{err.Error()}
+	}
+	if m != nil && m.workloadID != "" && len(comm) > 0 {
+		at := time.Now().UTC()
+		m.drawTime = &at
+		m.primary = comm[0]
 	}
 	// The keys are read now, never remembered: an operator replaces a leaked key, and a prompt
 	// sealed to the key it replaced is one its miner cannot open.
@@ -233,12 +247,12 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		n.logf("job %s: %d/%d committee member(s) were never handed the prompt -> %s",
 			jid, len(undelivered), len(comm), strings.Join(undelivered, ", "))
 	}
-	return &submission{jid: jid, committee: comm, keys: keys, beacon: beacon, undelivered: undelivered}, nil
+	return &submission{servedModel: served, jid: jid, committee: comm, keys: keys, beacon: beacon, undelivered: undelivered}, nil
 }
 
 // jobResults opens the answers available at the relay. A missing or undecryptable answer is
 // nil: the poll decides on what is really there.
-func (n *networkJobs) jobResults(sub *submission) map[string]*string {
+func (n *networkJobs) jobResults(sub *submission, private ...*txMeter) map[string]*string {
 	out := map[string]*string{}
 	for _, mid := range sub.committee {
 		out[mid] = nil
@@ -256,20 +270,23 @@ func (n *networkJobs) jobResults(sub *submission) map[string]*string {
 			continue
 		}
 		out[mid] = &text
+		if len(private) > 0 && private[0] != nil && mid == private[0].primary && text != "" {
+			private[0].observePrimary(r)
+		}
 	}
 	return out
 }
 
 // waitResults polls until every member's answer is in, or the deadline passes. A committee
 // member that never answers is a fact the caller reads in the result, never an error.
-func (n *networkJobs) waitResults(sub *submission, timeoutS int) map[string]*string {
+func (n *networkJobs) waitResults(sub *submission, timeoutS int, private ...*txMeter) map[string]*string {
 	deadline := time.Now().Add(time.Duration(timeoutS) * time.Second)
 	results := map[string]*string{}
 	if timeoutS <= 0 {
 		return results
 	}
 	for {
-		results = n.jobResults(sub)
+		results = n.jobResults(sub, private...)
 		all := true
 		for _, mid := range sub.committee {
 			if results[mid] == nil {
@@ -344,7 +361,7 @@ func median(a []int64) int64 {
 // the deadline holds. The threshold is mode-aware: in optimistic mode only the primary
 // commits, so a threshold set on the full committee would expire on every job for nothing.
 func (c *chainClient) settleWhenReady(jid string, reward int64, committee []string, client string) (*settleOut, error) {
-	return c.settleWhenReadyMetered(jid, reward, committee, client, nil, 0)
+	return c.settleWhenReadyMetered(jid, reward, committee, client, nil, workloadbudget.MaxSettlements)
 }
 
 // settleWhenReadyMetered is settleWhenReady that records its broadcasts in the meter and sends
@@ -374,7 +391,7 @@ func (c *chainClient) settleWhenReadyMetered(jid string, reward int64, committee
 			if err != nil {
 				return nil, err
 			}
-			if s.Settled {
+			if s.Settled || c.cfg.workloadGate && s.Unknown {
 				return s, nil
 			}
 			last = s
@@ -404,7 +421,7 @@ func (n *networkJobs) quick(prompt string, fee, reward int64, client, model stri
 		return nil, err
 	}
 	return &jobResult{
-		JID: sub.jid, Committee: sub.committee, Results: results,
+		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results,
 		Answer: canonicalAnswer(sub.committee, results), Settle: s, Beacon: sub.beacon,
 	}, nil
 }
@@ -448,14 +465,14 @@ func (n *networkJobs) quickMetered(prompt string, base, perToken, outAllow int64
 	feeActual := feeMax
 	feeEscrow := feeMax
 	return &jobResult{
-		JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
+		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
 		Beacon: sub.beacon, InTok: inTok, OutTok: outTok, Truncated: truncated,
 		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual,
 	}, nil
 }
 
 // freeSettleTries bounds the settlements one free question sends (settleWhenReadyMetered).
-const freeSettleTries = 3
+const freeSettleTries = workloadbudget.PricedSettlements
 
 // quickPriced runs one free question at a fixed escrow, the registry price of the question
 // (pricing.go::questionFee), and records every broadcast in the meter. The chain pays the whole
@@ -466,10 +483,31 @@ func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, mo
 	if mode < 0 {
 		return nil, &beforeEscrowError{errors.New("verification mode could not be read")}
 	}
+	// In optimistic mode the opening simulation runs the chain's full work draw eligibility check.
+	if meter != nil && meter.workloadID != "" && mode != 1 {
+		return nil, &beforeEscrowError{errors.New("the opening simulation cannot certify a drawable primary in this verification mode")}
+	}
 	k := n.chain.submitCommitteeK()
 	sub, err := n.submitJob(prompt, fee, client, model, k, outAllow, meter)
 	if err != nil {
 		return submitRefused(err)
+	}
+	if meter != nil && meter.workloadID != "" {
+		if len(sub.committee) == 0 {
+			return nil, errors.New("missing private primary")
+		}
+		pending := pendingResult{
+			Job: sub.jid, Model: model, Primary: sub.committee[0], Key: sub.keys[sub.committee[0]],
+			Input: promptTokens(prompt), Limit: outAllow, Fee: fee, OpenUntil: meter.openUntil,
+			DrawTime: meter.drawTime, Committee: sub.committee, Beacon: sub.beacon,
+		}
+		meter.updateReceipt(&pending.Opening)
+		if err := pending.save(n.cfg.homeDir); err != nil {
+			return nil, err
+		}
+		primary := pending.submission()
+		result := n.waitResults(primary, timeoutS, meter)
+		return n.finishPrivate(&pending, result[primary.committee[0]], client, meter)
 	}
 	results := n.waitResults(sub, timeoutS)
 	answer := canonicalAnswer(sub.committee, results)
@@ -491,7 +529,7 @@ func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, mo
 	feeActual := fee
 	feeEscrow := fee
 	return &jobResult{
-		JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
+		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
 		Beacon: sub.beacon, InTok: inTok, OutTok: outTok, Truncated: truncated,
 		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual,
 	}, nil
@@ -579,6 +617,9 @@ func (g *gateway) runDendra(msgs []chatMessage, model, ip, acct string) (string,
 			return "[Dendra] " + refused.msg,
 				outcome{fail: &failureMark{http: 400, code: "model_not_accepted"}, errName: errTypeName(err)}
 		}
+		if refused := openingRefusal(err); refused != nil {
+			return "[Dendra] " + refused.message, outcome{fail: &failureMark{http: 502, code: refused.code}}
+		}
 		// No raw error reaches the client.
 		return "[Dendra] the network could not process the request (please retry).",
 			outcome{fail: &failureMark{http: 502, code: "upstream_error"}, errName: errTypeName(err)}
@@ -656,18 +697,28 @@ func (g *gateway) freePrice(engine pricedRunner, model string, inTok, outAllow i
 			return 0, &failureMark{http: 400, code: "model_not_free"}, "[Free tier] this model has no price the free tier can pay: choose another model."
 		}
 	} else {
-		total := new(big.Int).Mul(big.NewInt(g.cfg.perToken), big.NewInt(inTok+outAllow))
-		total.Add(total, big.NewInt(g.cfg.baseFee))
-		if !total.IsInt64() || total.Int64() <= 0 {
+		var ok bool
+		if fee, ok = g.legacyFreeFee(inTok, outAllow); !ok {
 			return 0, &failureMark{http: 400, code: "model_not_free"}, "[Free tier] the price of this question cannot be computed."
 		}
-		fee = total.Int64()
 	}
 	if fee <= 0 || fee > g.cfg.freeMaxFee {
 		return 0, &failureMark{http: 400, code: "model_not_free"},
 			"[Free tier] a question on this model costs more than the free tier pays for one: choose another model."
 	}
 	return fee, nil, ""
+}
+
+func (g *gateway) legacyFreeFee(inTok, outAllow int64) (int64, bool) {
+	total := new(big.Int).Mul(big.NewInt(g.cfg.perToken), big.NewInt(inTok+outAllow))
+	total.Add(total, big.NewInt(g.cfg.baseFee))
+	return total.Int64(), total.IsInt64() && total.Sign() > 0
+}
+
+func (g *gateway) freeReservation(fee int64) (int64, bool) {
+	reservation := new(big.Int).Mul(big.NewInt(g.cfg.gasReserve), big.NewInt(1+freeSettleTries))
+	reservation.Add(reservation, big.NewInt(fee))
+	return reservation.Int64(), reservation.IsInt64() && reservation.Sign() > 0
 }
 
 func infoIDs(infos []modelInfo) []string {
@@ -693,16 +744,15 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, out
 	if fail != nil {
 		return msg, outcome{fail: fail}
 	}
-	reservation := new(big.Int).Mul(big.NewInt(g.cfg.gasReserve), big.NewInt(1+freeSettleTries))
-	reservation.Add(reservation, big.NewInt(fee))
-	if !reservation.IsInt64() {
+	reservation, ok := g.freeReservation(fee)
+	if !ok {
 		return "[Free tier] the price of this question cannot be computed.", outcome{fail: &failureMark{http: 400, code: "model_not_free"}}
 	}
 	ask := questionAsk{
 		id:      "q" + randHex(8),
 		buckets: []string{"ip:" + bucket, "tok:" + tokenID},
 		tokens:  inTok + outAllow,
-		udndr:   reservation.Int64(),
+		udndr:   reservation,
 	}
 	lim := freeLimits{maxInflight: g.cfg.freeMaxInflight, maxInflightIP: g.cfg.freeMaxInflightIP}
 	if fail, msg := g.quota.admit(ask, lim, func() (int64, error) { return engine.balanceUdndr(g.gwAddr) }); fail != nil {
@@ -713,6 +763,11 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, out
 	recs := meter.records()
 	spent, paid := questionSpend(recs, fee, g.cfg.gasReserve, ask.udndr)
 	g.quota.release(ask, spent, !paid)
+	if spent > 0 {
+		g.status.mu.Lock()
+		g.status.at = time.Time{}
+		g.status.mu.Unlock()
+	}
 	var gas int64
 	for _, rec := range recs {
 		if rec.fee > g.cfg.gasReserve {
@@ -735,6 +790,9 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, out
 		if refused, ok := modelRefusal(err); ok {
 			return "[Dendra] " + refused.msg,
 				outcome{fail: &failureMark{http: 400, code: "model_not_accepted"}, errName: errTypeName(err)}
+		}
+		if refused := openingRefusal(err); refused != nil {
+			return "[Dendra] " + refused.message, outcome{fail: &failureMark{http: 502, code: refused.code}}
 		}
 		return "[Dendra] the network could not process the request (please retry).",
 			outcome{fail: &failureMark{http: 502, code: "upstream_error"}, errName: errTypeName(err)}

@@ -21,6 +21,7 @@ type Seat struct {
 	Chain presence.Chain
 	CLI   *presence.KitCLI
 	// Ready says whether this machine's judge can answer an audit now (AnswerReady).
+	Relay func() (Ready, string)
 	Ready func() (Ready, string)
 	Note  func(name string, v map[string]any)
 	Log   func(string)
@@ -31,6 +32,9 @@ type Seat struct {
 	returnSaid string
 	returned   *record
 	pending    *record
+	// A repeated exclusion backs off while the probes look healthy.
+	outage       bool
+	heldInterval time.Duration
 }
 
 // Wake makes the next turn read at once: the drain or the epoch changed (JudgeSeat.wake).
@@ -82,6 +86,16 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		return ""
 	}
 	if !registered {
+		// A node outage also makes the registration task report false. Read the
+		// declaration before attributing the hold to the node or clearing it.
+		if s.returned != nil && !now.Before(s.nextAt) {
+			state, _, _ := ReadDeclaration(s.run, s.CLI, s.Chain.NodeFlags(), s.ID)
+			s.nextAt = now.Add(TurnEvery)
+			if state == ReadUnknown {
+				s.outage = true
+				s.delayHeldProbe(now)
+			}
+		}
 		s.note(clock(), with(map[string]any{"state": "not_sent", "why": "the chain does not record this miner with this key as operator"}))
 		return ""
 	}
@@ -104,6 +118,10 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		return ""
 	}
 	read := state == Declared || state == NotDeclared
+	if !read && s.returned != nil {
+		s.outage = true
+		s.delayHeldProbe(now)
+	}
 	if s.pending != nil && read {
 		s.adopt(state, fields)
 	}
@@ -120,10 +138,16 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		s.log(fmt.Sprintf("[daemon] %s: the chain %s Judge role %s%s", s.ID, held, roleWord, tail))
 	}
 	act := Action(acting, roleOn, draining, registered, state)
+	if act == "true" {
+		if ready, why := s.relayReady(); ready != ReadyYes {
+			s.note(clock(), with(map[string]any{"state": state, "read": fields.doc(), "sent": nil, "why": why}))
+			return ""
+		}
+	}
 	var back map[string]any
 	// Action already answered "false" for a declared judge whose role is off or that is draining.
 	if act == "" && state == Declared {
-		act, back = s.ret(acting, roleOn, draining, registered, state, fields)
+		act, back = s.ret(now, acting, roleOn, draining, registered, state, fields)
 	}
 	n := with(map[string]any{"state": state, "read": fields.doc(), "why": why, "sent": nil})
 	if back != nil {
@@ -143,6 +167,8 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		if act == "true" {
 			s.readSaid = Declared
 		}
+		s.outage, s.heldInterval = false, 0
+		s.returned = nil
 		if back != nil {
 			s.returned = &record{h, fields.LastVerdictHeight}
 			s.returnSaid = ""
@@ -184,15 +210,29 @@ func (s *Seat) adopt(state string, f *Fields) {
 	s.pending = nil
 	if state == Declared && f != nil && f.DeclaredHeight > p.height {
 		s.returned = &record{f.DeclaredHeight, p.lastVerdict}
+		s.outage, s.heldInterval = false, 0
 		s.log(fmt.Sprintf("[daemon] %s: the declare-judge true whose fate was not read landed: the chain dates this judge's declaration at height %d.", s.ID, f.DeclaredHeight))
 	}
+}
+
+func (s *Seat) relayReady() (Ready, string) {
+	if s.Relay == nil {
+		return ReadyUnknown, "the relay address is unknown"
+	}
+	return s.Relay()
+}
+
+// delayHeldProbe bounds the time to observe recovery even during an extended outage.
+func (s *Seat) delayHeldProbe(now time.Time) {
+	s.heldInterval = max(TurnEvery, min(6*TurnEvery, 2*s.heldInterval))
+	s.nextAt = now.Add(s.heldInterval)
 }
 
 // ret is JudgeSeat._return: ("true" or "", the `exclusion` note) for a declared judge Action sends nothing
 // about. Exclusion on the chain's limits and height, then the readiness of the judge, then ReturnAction; the
 // limits, the height and the judge are read only when the step before them asks for it. Each outcome is logged
 // once, until it changes.
-func (s *Seat) ret(acting string, roleOn, draining, registered bool, state string, f *Fields) (string, map[string]any) {
+func (s *Seat) ret(now time.Time, acting string, roleOn, draining, registered bool, state string, f *Fields) (string, map[string]any) {
 	node := s.Chain.NodeFlags()
 	limits, lwhy := ReadLimits(s.run, node)
 	var height *int64
@@ -214,9 +254,15 @@ func (s *Seat) ret(acting string, roleOn, draining, registered bool, state strin
 	turn := int(TurnEvery.Seconds())
 	switch word {
 	case ExclusionNone:
+		s.outage, s.heldInterval = false, 0
 		s.returnSaid = ""
 		return "", note
 	case ExclusionUnknown:
+		if s.returned != nil {
+			s.outage = true
+			s.delayHeldProbe(now)
+			turn = int(s.heldInterval.Seconds())
+		}
 		s.sayOnce(word+":"+cause, fmt.Sprintf("[daemon] %s: whether the chain still draws this judge is not known (%s): no new declaration is sent on that. Read again in %d s. Said once until it changes.", s.ID, ewhy, turn))
 		note["why"] = "whether the chain still draws this judge is not known: " + ewhy
 		return "", note
@@ -226,15 +272,23 @@ func (s *Seat) ret(acting string, roleOn, draining, registered bool, state strin
 	// declaration it holds, keeper/judge.go::recordMissedDraws).
 	r := s.returned
 	missed := f.MissedDraws
-	if r != nil && f.DeclaredHeight == r.height && f.LastVerdictHeight == r.lastVerdict && missed > 0 {
-		note["judge"], note["judge_why"] = "held", ""
-		note["why"] = fmt.Sprintf("%s, after this daemon declared it again at height %d, seated since on %d concluded audit(s) without an answer: not declared again by this process", ewhy, r.height, missed)
-		s.sayOnce(word+":held", fmt.Sprintf("[daemon] %s: the chain no longer draws this judge (%s). This daemon declared it again at height %d, and since then it was seated on %d concluded audit(s) and answered none, so this process does not declare it again: what keeps it silent is not what this daemon reads (the judge worker, the judge engine and the memory guard). Find the cause in the judge worker's lines of this container's log and in bash deploy/testnet-miner/judge.sh status, then restart the miner's container (the Restart of the Dendra app's Miner card): the new process declares the judge again once it can answer. Said once until it changes.", s.ID, ewhy, r.height, missed))
-		return "", note
+	held := r != nil && f.DeclaredHeight == r.height && f.LastVerdictHeight == r.lastVerdict && missed > 0
+	ready, rwhy := s.relayReady()
+	if ready == ReadyYes {
+		ready, rwhy = ReadyUnknown, "no readiness reading is wired"
+		if s.Ready != nil {
+			ready, rwhy = s.Ready()
+		}
 	}
-	ready, rwhy := ReadyUnknown, "no readiness reading is wired"
-	if s.Ready != nil {
-		ready, rwhy = s.Ready()
+	if held && (ready != ReadyYes || (!s.outage && s.heldInterval < 6*TurnEvery)) {
+		if ready != ReadyYes {
+			s.outage = true
+		}
+		s.delayHeldProbe(now)
+		note["judge"], note["judge_why"] = "held", rwhy
+		note["why"] = "the judge missed another draw and will retry after the readiness backoff"
+		s.sayOnce(word+":held:"+ready.word(), fmt.Sprintf("[daemon] %s: judge declaration held (%s). Readiness will be checked again in %s.", s.ID, rwhy, s.heldInterval))
+		return "", note
 	}
 	act := ReturnAction(acting, roleOn, draining, registered, state, word, ready, false)
 	note["judge"], note["judge_why"] = ready.word(), rwhy

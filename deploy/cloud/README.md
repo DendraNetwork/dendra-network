@@ -1,139 +1,111 @@
-# Mining on a rented GPU pod (RunPod, Vast)
+# Mine on a rented GPU pod
 
-A rented pod runs **one container** and gives you no Docker of your own, so the miner kit's compose
-file (`deploy/testnet-miner`, three services) cannot run there. This folder describes the image made for
-that case: **`dendra-miner-cloud`**, Ollama and the miner in one container, started by
-[`docker/cloud-start.sh`](../../docker/cloud-start.sh) and built by
-[`docker/Dockerfile.cloud`](../../docker/Dockerfile.cloud).
+Use the mainnet cloud image on a RunPod, Vast or octa.space rental that supports a custom Linux/amd64 image, an NVIDIA GPU and a detachable persistent volume. Ollama and the Go miner run in the same container. The miner uses the signed mainnet declaration in the image and makes outbound connections. Leave inbound ports closed.
 
-What the pod runs, and what it does not:
+## Choose the image on your own computer
 
-- **a miner only.** No judge: judging needs the RAM `deploy/hw_probe.sh` asks for (`MOE_CPU_MIN_RAM_MB`)
-  and a second Ollama instance on the CPU, on a machine billed by the hour. Judging is for a machine you
-  keep running (`deploy/install.sh`, `deploy/join.sh --judge`). Like any miner started without `--judge`,
-  the pod declares no judge, and the chain draws only declared judges into a jury
-  (`chain/x/jobs/keeper/judge.go::eligibleAsJudgeAt`), so the pod is drawn into none.
-- **no node of its own.** It reads the chain from the network's public RPC, exactly as
-  `deploy/join.sh --remote-rpc` does, and checks the network the same way (below).
-- **no inbound port.** The miner only dials out — to the relay, the RPC and the faucet. Expose nothing.
-- **linux/amd64 only**, like the miner image it is built on: an NVIDIA pod.
+The v1.0.1 cloud image was built for the retired testnet. Choose a mainnet pod release that has passed the pod rehearsal. Its release assets include `cloud-image.txt`, `SHA256SUMS` and `SHA256SUMS.sig`.
 
-## The image
+From a trusted Dendra checkout on your computer, use the kit's `dendra-updater` on your PATH. If needed, build the binary with the Go toolchain named in the checkout. The public checkout places the Go sources under `chain/`.
 
-Use the value that [`docker/CLOUD_IMAGE`](../../docker/CLOUD_IMAGE) names on the main branch of this
-repository — a **digest** (`ghcr.io/dendranetwork/dendra-miner-cloud@sha256:…`), never a tag: a tag can
-be moved after the fact, a digest names the bytes a release built. When that file carries no value line,
-no cloud image is published for the current tree.
+```bash
+mkdir -p "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$PATH"
+(cd chain && go build -o "$HOME/.local/bin/dendra-updater" ./cmd/dendra-updater)
+```
 
-## The settings (environment variables)
+Set `TAG` to the release tag you selected. Refresh the signed revocations and read the consensus epoch from the signed network declaration's HTTPS service. Run these commands in Bash from the checkout root.
 
-| Variable | | What it is |
-|---|---|---|
-| `DENDRA_PAYOUT_ADDRESS` | **required** | The **public** `dendra1…` address of a key that is **not** on the pod: where the Final Testnet Season pays this miner. Never a recovery phrase, never a private key — a value that looks like either is refused, and not printed. |
-| `CONFIG_URL` | optional | The `network-info.txt` of the network to join. Empty: the public network's, as `deploy/install.sh` names it. |
-| `DENDRA_WORKSPACE` | optional | Where the persistent volume is mounted. Default `/workspace`. |
-| `DENDRA_MODEL_ID` | optional | Imposes the model. Empty: `deploy/hw_probe.sh` sizes it to the card, as on any miner. |
-| `DENDRA_ACCEPT_EPHEMERAL=1` | opt-out | Start without a persistent volume, accepting that the miner's key, identity and stake are lost with the pod's disk. |
-| `DENDRA_ALLOW_IDLE_GPUS=1` | opt-out | Start on a pod with more than one GPU. One miner serves one card, and the network pays a miner, not a card. |
+```bash
+set -euo pipefail
+git fetch --no-tags origin 'refs/tags/revoke-*:refs/tags/revoke-*'
+dendra-updater network verify --kit "$PWD" deploy/networks/mainnet.conf
+info=$(sed -n 's/^config_url=//p' deploy/networks/mainnet.conf)
+epoch=$(curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 30 --max-filesize 65536 "$info" |
+    tr -d '\r' | sed -n 's/^CONSENSUS_EPOCH=//p')
+[[ $epoch =~ ^[1-9][0-9]*$ ]]
+bash deploy/cloud/provider-update.sh verify "${TAG:?set the mainnet pod release tag}" "$epoch"
+```
 
-## RunPod
+Copy the complete `ghcr.io/dendranetwork/dendra-miner-cloud@sha256:…` printed by the verifier into the provider's image field. The signed release checksum list authenticates the file containing that digest.
 
-- **Container image**: the digest above.
-- **Volume**: a volume disk (or a network volume) **mounted at `/workspace`**. RunPod keeps that disk
-  across a stop and a restart and deletes it with the pod; the container disk does not survive a stop.
-- **Environment variables**: `DENDRA_PAYOUT_ADDRESS`, and whichever optional ones you need.
-- **GPU count**: 1. **Exposed ports**: none.
-- Leave the start command empty: the image's own entry point is the miner.
+## Start the rental
 
-## Vast
+1. Select one NVIDIA GPU. Attach a persistent local ext2/3/4, XFS or Btrfs volume that the provider can reattach to a replacement container. Choose single-host attachment. The entry point refuses network, FUSE, ephemeral and unrecognized filesystem types. A local filesystem on a block device reports the same type even if the provider can attach that device to multiple hosts. Record its volume ID. Mount it at `/workspace`, or set `DENDRA_WORKSPACE` to its absolute mount point.
+2. Set **`DENDRA_PAYOUT_ADDRESS`** to the public `dendra1…` address of a wallet you control off the rental. Keep the wallet's recovery words on your own computer.
+3. By default the miner sizes its model from the card and the mainnet registry. To select a model yourself, set `DENDRA_MODEL_ID` to a work model that fits, for example `text-8gb`. On a multi-GPU offer, expose one card or explicitly allow the other cards to sit idle with `DENDRA_ALLOW_IDLE_GPUS=1`.
+4. Select the image's default entry point and user. Disable any SSH or notebook launch mode that replaces the entry point. The initial root process prepares the volume, then switches to UID 65532 before opening keys or starting Ollama. On a provider with an on-start command, use `exec /opt/dendra/docker/cloud-start.sh`. End the rental in the provider console when finished.
+5. The first start downloads and verifies the mainnet model and embedder. Allow time and disk space for both. The Go miner checks that the work model is on the GPU. The pod creates its work key and waits for the owner to register it. The owner pays the registration stake and fee. The operator account also needs funds to exist on chain.
 
-- **Image**: the digest above. Vast offers several launch modes; the image's entry point runs in the
-  **entrypoint** mode. In the SSH or Jupyter modes the provider may start its own process instead — then
-  run `/opt/dendra/docker/cloud-start.sh` from the instance's on-start script, with the same variables.
-  Check which one your template uses before relying on it. Started that way, the script is not the
-  container's first process: when it stops, it stops the miner and Ollama, and **the instance keeps
-  running, and billing**, until you stop it from Vast's console (the log says so).
-- **Storage**: mount a volume and point `DENDRA_WORKSPACE` at it, or `/workspace` if that is where it is
-  mounted. The pod refuses to start on a directory that is not a mounted volume, or that is mounted on a
-  filesystem that does not outlive the pod (`tmpfs`, `ramfs`, the container's own `overlay`), unless
-  `DENDRA_ACCEPT_EPHEMERAL=1`.
-- **One GPU**, no open port.
+The address in `DENDRA_PAYOUT_ADDRESS` is both the owner and the beneficiary. Only the owner can change the payout or withdraw the stake. The provider can read the pod's work key and its passphrase on the attached volume and can act as the miner. Keep the owner key on your own computer. Back up the entire `dendra-mainnet/` directory privately, including the keyring, passphrase, encryption and VRF keys, and state. A local file lock prevents a second concurrent start on the same host. Use one live pod per volume.
 
-## What the pod does when it starts
+### Sign the registration on your own computer
 
-Every refusal comes **before** anything starts, so a refused pod downloads nothing and registers nothing:
+1. Read the identity and operator address with `dendra-miner keys address /data/keys` as UID 65532. Download the unsigned `/data/keys/owner-create-miner.json` through the provider console. The miner log reports the stake and fee. Check both against the current chain terms on your trusted node. If the operator has no account, open it with a small transfer to the verified operator address.
+2. On your computer, inspect the full transaction before signing. It must contain exactly one `MsgCreateMiner` for the expected identity, operator, encryption key and VRF key. Both `creator` and `payout_address` must equal your wallet address. Check the stake, fee, gas and transaction options. Use your own trusted node for the chain ID, owner account number and sequence. Sign with your local owner key using the release's `dendrad tx sign`, then broadcast the signed file through that node. Confirm inclusion with code zero.
+3. A restart with the same volume resumes an existing owner registration. If it has expired, review and sign the new request. An active miner created by a previous wallet-mode image keeps its original on-chain creator. Moving it to owner mode requires the owner's new registration and a separate volume. Account for the old miner's stake and outstanding work before retiring it.
 
-1. the payout address is checked with the miner's own rule (`final_season_address.py::payable_address`):
-   an address one character off, or a module account, is refused rather than paid to nobody; on a
-   restart, an address that is one of the keys the pod's own keyring holds is refused too;
-2. the volume must be a mounted one, on a filesystem that outlives the pod (or the opt-out set);
-3. one GPU (or the opt-out set);
-4. the network is checked by `deploy/join.sh`'s own functions, sourced from the image: the genesis the
-   network serves must be the one `docker/GENESIS_SHA256` names in the image, its consensus epoch must
-   match, and a kit older than the network's is reported, with the update path of a pod. These are the
-   checks `join.sh --remote-rpc` makes, from the same code. They prove which genesis this is; they do
-   not prove who runs the RPC you read — that is what running your own node buys, and a pod does not.
+After reviewing the unsigned file, use your trusted checkout and local keyring for the following commands. Set `OWNER` to your public owner address. Read the owner's current account number and sequence from the query and set `ACCOUNT_NUMBER` and `SEQUENCE` accordingly.
 
-Then it starts Ollama **on 127.0.0.1**, downloads the model and the embedder into the volume (once: the
-volume keeps them; the pod is billed while it downloads — the size of each model is written next to its
-tag in `deploy/testnet-miner/docker-compose.yml`), and starts the miner. The miner funds itself at the
-faucet, registers, and **declares the payout address with a lock**. Until the miner's record shows that
-declaration, the pod's log repeats **`payout not declared`** with the reason it knows of; a declaration
-the programme accepted **without** the lock is reported as **`not locked`** at each check, and stays unlocked,
-since the programme locks only an identity's first declaration. `locked` is what the programme named by the network's settings answered: when
-those settings are read over plain HTTP, nothing authenticates which programme that was, and the
-programme's published evidence (`evidence/day-<N>.jsonl`) is where a filed lock can be checked.
+```bash
+RPC=$(sed -n 's/^node=//p' deploy/networks/mainnet.conf)
+CHAIN_ID=$(sed -n 's/^chain_id=//p' deploy/networks/mainnet.conf)
+dendrad query auth account "$OWNER" --node "$RPC" -o json
+dendrad tx sign owner-create-miner.json --from "$OWNER" --chain-id "$CHAIN_ID" --offline \
+  --account-number "${ACCOUNT_NUMBER:?}" --sequence "${SEQUENCE:?}" --output-document owner-signed.json
+dendrad tx broadcast owner-signed.json --node "$RPC" -o json
+```
 
-If Ollama or the miner stops, everything the image started stops, and so does its entry point (exit code
-1): run as the container's entry point, that ends the pod, so that it is not billed while serving nothing.
-Started from an on-start script instead (Vast, above), it does not end the instance. Lines
-`DENDRA_CLOUD_STATE=…` and `DENDRA_CLOUD_PAYOUT=…` say the same in a form a script reads.
+## Check the registration and payment
 
-Exit codes: `0` stopped on request · `1` a process died or a step failed · `2` refused, reason named ·
-`3` something needed to decide could not be read.
+In the provider’s root terminal, run the following after startup. Record the identity, operator address and chain transaction hash in your own log.
 
-## The keys on a machine you rent
+```bash
+as_miner() { setpriv --reuid=65532 --regid=65532 --clear-groups "$@"; }
+as_miner dendra-miner keys address /data/keys
+as_miner dendra-miner reading registration
+as_miner dendra-miner status --health
+cat /data/keys/availability-last.json
+```
 
-The key that **signs** the miner's work lives on the pod's volume, unencrypted, and **the host can read it**.
-Treat it as disposable: it holds the stake the faucet gave it, nothing else, and nothing else should be
-sent to it. What the season **pays** goes to the payout address, whose key is not on the pod.
+From your own computer, set `MID`, `OPERATOR`, `WALLET` and `PROOF_TX` to those public values. Read independently through a trusted, synced mainnet node.
 
-The **lock** is what keeps a copy of the pod's key from changing that address afterwards: once the
-programme has filed a locked declaration for this miner, it refuses any other address for it. Two
-consequences, both deliberate:
+```bash
+RPC=$(sed -n 's/^node=//p' deploy/networks/mainnet.conf)
+q() { dendrad query "$@" --node "$RPC" -o json; }
+q jobs get-miner "$MID" | jq '.miner | {miner_id,operator,creator,payout_address,enc_pubkey,vrf_pubkey,stake}'
+q tx "$PROOF_TX" | jq '{height,code,messages:.tx.body.messages}'
+q bank balances "$WALLET"
+q bank balances "$OPERATOR"
+```
 
-- **check the address before the first start.** A locked address cannot be changed, by you either. The
-  pod's own key is never locked: the miner refuses to, and the pod refuses to start again with it;
-- the lock protects the declaration the pod makes **first**. A host acting with the pod's key before the
-  miner has registered and declared could lock its own address — the same host could also take the stake.
-  Rent from a provider you are willing to trust with a disposable key.
+Check that `operator` is the pod’s address and both `creator` and `payout_address` are your wallet address. A proven availability receipt must resolve to an included, successful `MsgProveAvailability` for that identity. For a paid job, record the assigned primary, commit and settlement. Once the chain releases the pay, compare the wallet and operator balances at the blocks on either side of the payout. Account for other activity and fees at those heights.
 
-## Updating
+```bash
+q jobs assigned-committee "$JOB"
+q jobs get-commit "${JOB}__${MID}"
+q jobs get-job "$JOB"
+for addr in "$WALLET" "$OPERATOR"; do
+    q bank balances "$addr" --height "$((PAY_HEIGHT - 1))"
+    q bank balances "$addr" --height "$PAY_HEIGHT"
+done
+```
 
-The pod compares its kit with the network's **when it starts** (step 4 above), and only then: a pod that
-was started before the network published a newer kit keeps running without saying so. To compare while it
-runs, read the network's `KIT_VERSION` in the `network-info.txt` the pod was given, and the pod's own in a
-terminal of the pod: `cat /opt/dendra/docker/KIT_VERSION`. To update, redeploy the pod with the digest
-`docker/CLOUD_IMAGE` names; the volume keeps the miner's identity, stake and models.
+## Replace the image
 
-A pod runs no hourly health check, and its container healthcheck (`miner_selftest.py --heartbeat`) says
-only that the miner's loop is alive. The self-test can be run by hand in a terminal of the pod,
-`python3 /app/miner_selftest.py --quick`, as a reading: it changes nothing, and it does not promise a
-reading of every check on a pod, which runs no compose kit. A pod does not judge: it declares no judge, so
-the chain draws it into no jury.
+Record the running release tag, digest, volume ID and miner identity. Verify the next release, stop the old container, and redeploy from its verified digest with the **same volume ID**, mount point and owner address. Check the running digest, a fresh heartbeat, and the on-chain creator, operator, payout, encryption key and VRF key. Before a manual rollback, refresh the signed revocations and epoch as above and run `verify` again for the previous tag. Redeploy only if its verified digest matches the saved digest, then repeat the health checks.
 
-## Leaving the network, and ending a rental
+For a provider with a control API, run the controller on a machine outside the rental. Supply an executable adapter for a single pod. Its credentials stay on that machine.
 
-`deploy/testnet-miner/exit-miner.sh` drives the compose kit, which a pod does not run, and stopping the
-miner inside a pod stops the pod: leaving the network from a pod is **not automated** in this image. A pod
-ended without leaving keeps its registration on chain, with the stake on the pod's key. After
-`miner_prune_blocks` without a commit the chain evicts it (`miner_vitality.go::pruneInactiveMiners`), and
-never while the miner still carries an open
-obligation. On eviction the stake is refunded to the key that registered the miner: the pod's key, which
-lives on the pod's volume — a volume deleted with the rental takes that key with it.
+| Adapter call | Required behavior |
+|---|---|
+| `current` | Read the running container's immutable image reference from the provider. Print that reference alone. |
+| `replace REF` | Stop the old container, attach its original volume and settings to the replacement, and wait for the provider to report the deployment. Serialize outstanding replacements at the provider, including a request whose connection timed out. Repeating the request must be safe. |
+| `healthy REF` | Wait for that running digest. Verify a heartbeat written after the replacement started, a healthy miner and the expected registration and payout on chain. Print the registered `dm1…` alone. Return a failure if the observations disagree or time out. |
 
-## The faucet
+```bash
+bash deploy/cloud/provider-update.sh apply "$ADAPTER" "$STATE_DIR" "$TAG" "$epoch" "$RUNNING_TAG"
+bash deploy/cloud/provider-update.sh recover "$ADAPTER" "$STATE_DIR" "$epoch"
+```
 
-The miner funds its registration at the network's faucet, which pays a limited number of times per IP
-address. On a host whose pods share one public address, the faucet can refuse a new pod: the miner's log
-names the faucet's answer, and the pod's log keeps saying `payout not declared` while it waits.
+Set `RUNNING_TAG` to the release of the healthy running digest. Before apply or recovery, refresh the revocations in the trusted checkout and obtain the current consensus epoch as above. Give each pod a persistent controller state directory. Run `recover` on controller restart. If a provider call still holds the lock, retry recovery when the call finishes. Before replacing the container, `apply` checks the running digest against its signed release and records its tag, digest and identity there. A failed candidate or a handled interruption triggers rollback. A power loss leaves the journal for recovery on the next invocation. Every rollback verifies the saved tag with `image-pin` at the supplied epoch and checks its digest before calling the adapter. A failed verification preserves the journal. For a two-line journal from an older controller, supply the independently recorded previous release tag as the last argument to `recover`. Recovery checks the restored digest and the miner's identity before clearing the journal. Keep the rental volume until you have backed up the keys and accounted for any outstanding work and stake.

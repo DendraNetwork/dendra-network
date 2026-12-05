@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +19,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/mesh"
 )
 
 func init() { verbs["node-init"] = nodeInitCLI }
@@ -64,20 +65,22 @@ type nodeRecord struct {
 	ChainID       string      `json:"chain_id"`
 	GenesisSHA256 string      `json:"genesis_sha256"`
 	Arrival       string      `json:"arrival"`
+	SnapshotFloor uint64      `json:"snapshot_floor,omitempty"`
 	Trust         *trustPoint `json:"trust,omitempty"`
 }
 
 // nodeHome is one run of node-init: what it reads, and the functions that reach outside, which a bench replaces.
 type nodeHome struct {
-	home     string
-	network  *config.Network
-	getenv   func(string) string
-	upnpFile string
+	home    string
+	network *config.Network
+	getenv  func(string) string
 	// get reads one https URL, at most limit bytes of it.
 	get func(url string, limit int64) ([]byte, error)
 	// initHome writes a new home's configuration and keys (`dendrad init`).
-	initHome func(home, chainID string) error
-	out      io.Writer
+	snapshotFloor uint64
+	replayFloor   func() (uint64, error)
+	initHome      func(home, chainID string) error
+	out           io.Writer
 }
 
 func (h *nodeHome) say(format string, a ...any) { fmt.Fprintf(h.out, "[node-init] "+format+"\n", a...) }
@@ -96,7 +99,7 @@ func prepareNodeHome(h *nodeHome) error {
 	if n.GenesisURL == "" || n.GenesisSHA256 == "" {
 		return fmt.Errorf("the network file of %s declares no genesis (genesis_url, genesis_sha256): no node can start from it", n.Name)
 	}
-	if len(n.Seeds) == 0 {
+	if len(n.Seeds) == 0 && len(n.PersistentPeers) == 0 {
 		return fmt.Errorf("the network file of %s declares no seeds: the node would have nobody to dial", n.Name)
 	}
 	// The home is written into the node's configuration (the state sync's temp_dir): a path TOML takes unescaped.
@@ -110,13 +113,11 @@ func prepareNodeHome(h *nodeHome) error {
 	if price == "" {
 		price = "0udndr"
 	}
-	external := h.externalAddress()
-	forward := h.getenv("DENDRA_WINDOWS_PORT_FORWARD")
-	switch forward {
-	case "", "nat", "mirrored":
-	default:
-		h.say("DENDRA_WINDOWS_PORT_FORWARD=%q is neither nat nor mirrored: read as absent", forward)
-		forward = ""
+
+	persistent := n.PersistentPeers
+	if len(persistent) == 0 {
+		// Older signed declarations list the public full node only under seeds.
+		persistent = n.Seeds
 	}
 	cfg := filepath.Join(h.home, "config")
 	recordPath := filepath.Join(cfg, nodeRecordName)
@@ -133,6 +134,7 @@ func prepareNodeHome(h *nodeHome) error {
 		return err
 	}
 
+	h.snapshotFloor = rec.SnapshotFloor
 	tmp := filepath.Join(h.home, "statesync-tmp")
 	if err := os.MkdirAll(tmp, 0o700); err != nil {
 		return err
@@ -150,8 +152,10 @@ func prepareNodeHome(h *nodeHome) error {
 	sets := []tomlSet{
 		{"p2p", "laddr", str("tcp://0.0.0.0:" + strconv.Itoa(nodeP2PPort))},
 		{"p2p", "seeds", str(strings.Join(n.Seeds, ","))},
-		{"p2p", "external_address", str(external)},
-		{"p2p", "allow_duplicate_ip", tomlBool(forward == "nat")},
+		{"p2p", "external_address", str("")},
+		{"p2p", "allow_duplicate_ip", tomlBool(false)},
+		{"p2p", "pex", tomlBool(true)},
+		{"p2p", "persistent_peers", str(strings.Join(persistent, ","))},
 		{"rpc", "laddr", str(nodeRPC)},
 		// No profiler: the SDK's template listens on localhost:6060, which every process of the node's network
 		// namespace reaches, and its heap dumps carry the node's p2p key (review A F3).
@@ -177,6 +181,8 @@ func prepareNodeHome(h *nodeHome) error {
 		{"", "min-retain-blocks", tomlInt(nodeKeptBlocks)},
 		{"state-sync", "snapshot-interval", tomlInt(nodeSnapshotInterval)},
 		{"state-sync", "snapshot-keep-recent", tomlInt(nodeSnapshotKeep)},
+		{"api", "enable", "true"},
+		{"api", "address", str("tcp://127.0.0.1:1317")},
 	}
 	if bad != nil {
 		return bad
@@ -218,6 +224,19 @@ func (h *nodeHome) prepareOnce(cfg string) (*nodeRecord, error) {
 		return nil, fmt.Errorf("%w: the trust point of the state sync: %s; nothing is written, the next start asks again", errTransient, why)
 	default:
 		return nil, fmt.Errorf("the trust point of the state sync is refused: %s; nothing is written", why)
+	}
+	floor, err := h.replayFloor()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errTransient, err)
+	}
+	if floor > 0 && (tp == nil || tp.Height < floor) {
+		return nil, fmt.Errorf("%w: this image needs state sync from block %d or later; wait for two declared RPC hosts to agree on a post-upgrade trust point, or replay with the earlier signed release through the halt", errTransient, floor)
+	}
+	rec.SnapshotFloor = floor
+	if floor > 0 {
+		if err := h.checkPublishedSnapshot(floor); err != nil {
+			return nil, fmt.Errorf("%w: %v", errTransient, err)
+		}
 	}
 	genesis, err := h.get(n.GenesisURL, wire.MaxHTTPBody)
 	if err != nil {
@@ -322,75 +341,11 @@ func genesisChainID(b []byte) string {
 	return d.ChainID
 }
 
-// externalAddress is the address the node gives its peers: DENDRA_EXTERNAL_ADDRESS when it is set and a public
-// address, else the gateway's external address the upnp verb read, else none. An address peers cannot dial is never
-// given (peers store and gossip what a node says), and it never stops the node: the node then dials out and is
-// dialled by nobody, and that is logged.
-func (h *nodeHome) externalAddress() string {
-	if v := h.getenv("DENDRA_EXTERNAL_ADDRESS"); v != "" {
-		if why := publicP2PAddress(v); why != "" {
-			h.say("DENDRA_EXTERNAL_ADDRESS=%q is not given to peers: %s", v, why)
-		} else {
-			return v
-		}
-	}
-	if h.upnpFile != "" {
-		if r, ok := readUPnPResult(h.upnpFile); ok && r.State == upnpMapped {
-			if why := publicP2PAddress(r.ExternalAddress); why == "" {
-				return r.ExternalAddress
-			}
-		}
-	}
-	h.say("no external address: this node dials its peers and is dialled by none (port %d is not known to be open)", nodeP2PPort)
-	return ""
-}
-
-var dnsName = regexp.MustCompile(`^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`)
-
-// cgnat is the shared address space of carrier-grade NAT (RFC 6598): it looks routable and nobody outside can dial it.
-var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
-
-// publicP2PAddress answers "" when v is an address peers can dial: <IPv4 or DNS name>:<port>, the IPv4 neither
-// private, loopback, link-local, carrier-NAT, unspecified nor multicast. It answers why not otherwise.
-func publicP2PAddress(v string) string {
-	host, port, err := net.SplitHostPort(v)
-	if err != nil {
-		return "not host:port"
-	}
-	if p, e := strconv.Atoi(port); e != nil || p < 1 || p > 65535 || !digitsOnlyPort(port) {
-		return "no port from 1 to 65535"
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		ip4 := ip.To4()
-		if ip4 == nil {
-			return "an IPv6 address, which the kit does not give its peers"
-		}
-		if !publicIPv4(ip4) {
-			return "a private, loopback, link-local, carrier-NAT (100.64.0.0/10) or unspecified address, which peers cannot dial"
-		}
-		return ""
-	}
-	if !dnsName.MatchString(host) || len(host) > 253 {
-		return "neither an IPv4 address nor a DNS name"
-	}
-	return ""
-}
+func publicP2PAddress(v string) string { return mesh.PublicP2PAddress(v) }
 
 func publicIPv4(ip net.IP) bool {
-	return !(ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast() ||
-		cgnat.Contains(ip) || ip[0] == 0 || ip.Equal(net.IPv4bcast))
-}
-
-func digitsOnlyPort(s string) bool {
-	if s == "" || (len(s) > 1 && s[0] == '0') {
-		return false
-	}
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
+	addr, ok := netip.AddrFromSlice(ip)
+	return ok && mesh.PublicIP(addr)
 }
 
 // httpsGet reads one https URL for node-init: held to the transport rule (wire.NetworkJSON), no redirect, at most
@@ -429,6 +384,13 @@ func dendradInit(home, chainID string) error {
 // prepares the node's home (prepareNodeHome) and, with --then-start, replaces itself with `dendrad start` on that
 // home, so that the node's container prepares its home at every start, and a refusal there stops the node alone:
 // the miner keeps the network's node (chaincli.NodeChoice).
+func recordStartupRefusal(err error) {
+	if path := os.Getenv("DENDRA_MESH_STATUS"); path != "" {
+		data, _ := json.Marshal(map[string]any{"process": "startup refused", "inbound_status": "not measured", "checked_at": time.Now().Unix(), "reason": err.Error()})
+		_ = wire.PrivateWrite(path, data)
+	}
+}
+
 func nodeInitCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner node-init", flag.ContinueOnError)
 	conf := flags.String("config", config.DefaultPath, "settings file")
@@ -446,16 +408,18 @@ func nodeInitCLI(args []string) int {
 	}
 	s, err := config.Load(*conf)
 	if err != nil {
+		recordStartupRefusal(err)
 		fmt.Fprintln(os.Stderr, "node-init refused: settings:", err)
 		return exitRefused
 	}
 	n, err := config.LoadNetwork(*networks, s.Network)
 	if err != nil {
+		recordStartupRefusal(err)
 		fmt.Fprintln(os.Stderr, "node-init refused: network:", err)
 		return exitRefused
 	}
-	h := &nodeHome{home: *home, network: n, getenv: os.Getenv, upnpFile: *upnp, get: httpsGet(trustTimeout),
-		initHome: dendradInit, out: os.Stdout}
+	h := &nodeHome{home: *home, network: n, getenv: os.Getenv, get: httpsGet(trustTimeout),
+		replayFloor: func() (uint64, error) { return imageReplayFloor(n.Node) }, initHome: dendradInit, out: os.Stdout}
 	// The genesis is larger than a status document and may come over a slow line: its own bound in time.
 	genesisGet, trustGet := httpsGet(genesisTimeout), h.get
 	h.get = func(url string, limit int64) ([]byte, error) {
@@ -465,6 +429,7 @@ func nodeInitCLI(args []string) int {
 		return trustGet(url, limit)
 	}
 	if err := prepareNodeHome(h); err != nil {
+		recordStartupRefusal(err)
 		fmt.Fprintln(os.Stderr, "node-init refused:", err)
 		if errors.Is(err, errTransient) {
 			return exitFailed
@@ -479,7 +444,20 @@ func nodeInitCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "node-init: dendrad:", err)
 		return exitFailed
 	}
-	if err := startNode(r.Bin, []string{"dendrad", "start", "--home", *home}, nodeEnv(os.Getenv)); err != nil {
+	argv := []string{"dendrad", "start", "--home", *home}
+	if h.snapshotFloor > 0 {
+		argv = append(argv, "--min-snapshot-height", strconv.FormatUint(h.snapshotFloor, 10))
+	}
+	env := nodeEnv(os.Getenv)
+	env = append(env, "DENDRA_MESH=on", "DENDRA_MESH_WITNESSES="+strings.Join(n.Witnesses, ","))
+	if os.Getenv("DENDRA_MESH_STATUS") != "" {
+		env = append(env, "DENDRA_MESH_STATUS="+os.Getenv("DENDRA_MESH_STATUS"))
+	}
+	env = append(env, "CHAIN_ID="+n.ChainID, "DENDRA_EXTERNAL_ADDRESS="+h.getenv("DENDRA_EXTERNAL_ADDRESS"))
+	if *upnp != "" {
+		env = append(env, "DENDRA_ROUTER_RESULT="+*upnp)
+	}
+	if err := startNode(r.Bin, argv, env); err != nil {
 		fmt.Fprintln(os.Stderr, "node-init: dendrad start:", err)
 		return exitFailed
 	}
@@ -491,7 +469,7 @@ func nodeInitCLI(args []string) int {
 // before the container's limit is met.
 func nodeEnv(getenv func(string) string) []string {
 	env := chaincli.ChildEnv()
-	for _, k := range []string{"GOMEMLIMIT", "GOGC"} {
+	for _, k := range []string{"GOMEMLIMIT", "GOGC", "DENDRA_LAN_PEERS", "DENDRA_P2P_RELAY"} {
 		if v := getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}

@@ -1,53 +1,47 @@
-// Command dendra-workload (built from chain/cmd/dendra-accounts/client) is the project's own client (decision R272 7): from the first block it sends useful work to
-// the network, so that the miners have jobs to serve and the first epoch's presence has work behind it.
-//
-// What it sends: one question at a time, every DENDRA_WORKLOAD_INTERVAL_SECONDS, taken in turn from a fixed list
-// of test questions in English (prompts.json), each with a short expected answer. It sends them to a gateway of
-// its own in paid mode (dendra/ops/hote/mainnet-host/accounts/workload.yml), which signs the jobs with the project's
-// client key and pays the miners as any client does. Each answer is written to a file of the day with whether it
-// holds the expected text: a running test of the network's answers, and data kept for the project.
-//
-// What stops it, read from the chain and never from its own count: the client key's balance, read before each
-// question. Three stops, each a setting whose default is the owner's decision (R276, the constants below):
-//   - the floor, DENDRA_WORKLOAD_FLOOR_UDNDR: below it nothing is sent until the key is funded (a line beginning
-//     with alert:);
-//   - the day's budget, DENDRA_WORKLOAD_DAY_BUDGET_UDNDR: once the day's spend reaches it, the next question goes on
-//     the next UTC day;
-//   - the total cap, DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR: once the spend of every day together reaches it, nothing is
-//     sent again until the owner raises it.
-//
-// The spend is the fall of the balance between two reads; a rise (a funding, a refund above the day's highest
-// balance) is never counted as a negative spend (workload.decide). It also never sends more than maxQuestionsPerDay
-// questions a day. A spend can pass a budget by one question at most.
+// Command dendra-workload runs the private paid workload of the project.
 package main
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	_ "embed"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
+	"math"
+	prng "math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/credfile"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
+	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
+	_ "github.com/lib/pq"
 )
 
 const (
 	// minInterval is the shortest pause between two questions the service accepts.
-	minInterval = 60 * time.Second
+	minInterval = time.Second
 	// maxQuestionsPerDay bounds the questions of one UTC day, whatever the interval.
-	maxQuestionsPerDay = 1440
+	maxQuestionsPerDay  = 1440
+	hardQuestionsPerDay = 86400 * workloadbudget.MaxConcurrency
 	// maxTokens bounds each answer: a test answer is short.
 	maxTokens = 256
 	// askTimeout bounds one question, opening, answer and settlement included.
@@ -56,20 +50,20 @@ const (
 	maxAnswerBytes = 1 << 20
 )
 
-// The owner's decision of 2026-11-25 (R276), the defaults of the settings of the same name: about 144 questions a
-// day, at most 5 DNDR a day, 30 DNDR in all, the key funded with 30 DNDR. The floor is this service's own choice,
-// the service key's floor (0.1 DNDR): what is left once the total is nearly spent, never a reserve.
-const (
-	defaultIntervalSeconds  int64 = 600
-	defaultDayBudgetUdndr   int64 = 5000000
-	defaultTotalBudgetUdndr int64 = 30000000
-	defaultFloorUdndr       int64 = 100000
-)
+const defaultIntervalSeconds int64 = 600
 
 //go:embed prompts.json
 var promptsJSON []byte
 
+//go:embed network_questions.json
+var networkQuestionsJSON []byte
+
+// A NUL between JSON documents makes file boundaries unambiguous in the corpus digest.
+var questionSets = [][]byte{promptsJSON, networkQuestionsJSON}
+var corpusVersion = fmt.Sprintf("%x", sha256.Sum256(bytes.Join(questionSets, []byte{0})))
+
 type prompt struct {
+	Family string `json:"family"`
 	ID     string `json:"id"`
 	Prompt string `json:"prompt"`
 	Expect string `json:"expect"`
@@ -77,16 +71,20 @@ type prompt struct {
 
 func loadPrompts() ([]prompt, error) {
 	var ps []prompt
-	if err := json.Unmarshal(promptsJSON, &ps); err != nil {
-		return nil, fmt.Errorf("prompts.json: %v", err)
+	for _, data := range questionSets {
+		var rows []prompt
+		if err := json.Unmarshal(data, &rows); err != nil {
+			return nil, fmt.Errorf("invalid workload question set: %w", err)
+		}
+		ps = append(ps, rows...)
 	}
 	if len(ps) == 0 {
-		return nil, errors.New("prompts.json holds no question")
+		return nil, errors.New("the workload corpus holds no questions")
 	}
 	seen := map[string]bool{}
 	for _, p := range ps {
-		if p.ID == "" || p.Prompt == "" || p.Expect == "" || seen[p.ID] {
-			return nil, fmt.Errorf("prompts.json: question %q is incomplete or repeated", p.ID)
+		if p.Family == "" || p.ID == "" || p.Prompt == "" || p.Expect == "" || seen[p.ID] {
+			return nil, fmt.Errorf("workload question %q is incomplete or repeated", p.ID)
 		}
 		seen[p.ID] = true
 	}
@@ -94,16 +92,22 @@ func loadPrompts() ([]prompt, error) {
 }
 
 type config struct {
-	gateway   string
-	apiKey    string
-	address   string
-	rest      string
-	interval  time.Duration
-	dayBudget int64
-	total     int64
-	floor     int64
-	dataDir   string
-	model     string
+	concurrency, questionLimit int
+	minTokens, maxTokens       int64
+	unservedBlocks             int64 // Retain validation of the legacy operator setting.
+	approval, approvalPath     string
+	gateway                    string
+	apiKey                     string
+	address                    string
+	rest                       string
+	interval                   time.Duration
+	jobMax                     int64
+	dayBudget                  int64
+	total                      int64
+	floor                      int64
+	dataDir                    string
+	fee, gas                   int64
+	rpc, network, relay        string
 }
 
 func loadConfig(env func(string) string) (config, error) {
@@ -161,78 +165,92 @@ func loadConfig(env func(string) string) (config, error) {
 	if err != nil {
 		return c, err
 	}
-	if c.interval = time.Duration(secs) * time.Second; c.interval < minInterval {
-		return c, fmt.Errorf("DENDRA_WORKLOAD_INTERVAL_SECONDS=%d is below %d", secs, int(minInterval.Seconds()))
+	bounded := func(name string, fallback, lower, limit int64) (int64, error) {
+		n, err := whole(name, fallback)
+		if err != nil || n < lower || n > limit {
+			return 0, fmt.Errorf("%s must be between %d and %d", name, lower, limit)
+		}
+		return n, nil
 	}
-	if c.dayBudget, err = whole("DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", defaultDayBudgetUdndr); err != nil {
+	minimum, err := bounded("DENDRA_WORKLOAD_MIN_INTERVAL_SECONDS", int64(minInterval/time.Second), 1, 86400)
+	if err != nil {
 		return c, err
 	}
-	if c.total, err = whole("DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", defaultTotalBudgetUdndr); err != nil {
+	if secs < minimum || secs > 86400 {
+		return c, fmt.Errorf("interval must be between %d and 86400 seconds", minimum)
+	}
+	c.interval = time.Duration(secs) * time.Second
+	workers, err := bounded("DENDRA_WORKLOAD_CONCURRENCY", 1, 1, workloadbudget.MaxConcurrency)
+	if err != nil {
 		return c, err
 	}
-	if c.dayBudget > c.total {
-		return c, fmt.Errorf("DENDRA_WORKLOAD_DAY_BUDGET_UDNDR=%d is above DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR=%d", c.dayBudget, c.total)
+	c.concurrency = int(workers)
+	if c.unservedBlocks, err = bounded("DENDRA_WORKLOAD_UNSERVED_BLOCKS", 120, 1, 100000); err != nil {
+		return c, err
 	}
-	if c.floor, err = whole("DENDRA_WORKLOAD_FLOOR_UDNDR", defaultFloorUdndr); err != nil {
+	questions, err := bounded("DENDRA_WORKLOAD_MAX_QUESTIONS_PER_DAY", maxQuestionsPerDay, 1, hardQuestionsPerDay)
+	if err != nil {
+		return c, err
+	}
+	c.questionLimit = int(questions)
+	if c.maxTokens, err = bounded("DENDRA_WORKLOAD_MAX_TOKENS", maxTokens, workloadbudget.MinOutputTokens, workloadbudget.MaxOutputTokens); err != nil {
+		return c, err
+	}
+	if c.minTokens, err = bounded("DENDRA_WORKLOAD_MIN_TOKENS", min(maxTokens, c.maxTokens), workloadbudget.MinOutputTokens, c.maxTokens); err != nil {
+		return c, err
+	}
+	if c.dayBudget, err = whole("DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", 0); err != nil {
+		return c, err
+	}
+	if c.total, err = whole("DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", 0); err != nil {
+		return c, err
+	}
+	if c.dayBudget < 1 || c.total < 1 || c.dayBudget > workloadbudget.DailyLimit || c.total > workloadbudget.LifetimeLimit {
+		return c, errors.New("set workload daily and lifetime budgets within the R293 limits")
+	}
+	if c.fee, err = whole("DENDRA_FEE", 0); err != nil || c.fee == 0 {
+		return c, errors.New("set a positive workload escrow ceiling")
+	}
+	if c.gas, err = whole("DENDRA_GAS_RESERVE_UDNDR", 0); err != nil || c.gas == 0 || c.gas > (math.MaxInt64-c.fee)/(1+workloadbudget.PricedSettlements) {
+		return c, errors.New("invalid or overflowing workload gas reserve")
+	}
+	c.jobMax = c.fee + c.gas*(1+workloadbudget.PricedSettlements)
+	if c.floor, err = bounded("DENDRA_WORKLOAD_FLOOR_UDNDR", 0, workloadbudget.MinimumFloor, math.MaxInt64); err != nil {
 		return c, err
 	}
 	if c.dataDir, err = need("DENDRA_WORKLOAD_DATA_DIR"); err != nil {
 		return c, err
 	}
-	c.model = strings.TrimSpace(env("DENDRA_WORKLOAD_MODEL"))
+	c.approvalPath = "/run/workload-day-budget"
+	if c.approval, err = need("DENDRA_WORKLOAD_APPROVAL"); err != nil {
+		return c, err
+	}
+	c.relay = strings.TrimRight(strings.TrimSpace(env("DENDRA_WORKLOAD_RELAY")), "/")
+	if c.relay != "" {
+		u, err := url.Parse(c.relay)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return c, errors.New("DENDRA_WORKLOAD_RELAY must be an HTTP endpoint")
+		}
+	}
+	c.rpc = strings.TrimRight(strings.TrimSpace(env("DENDRA_WORKLOAD_RPC")), "/")
+	if u, err := url.Parse(c.rpc); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return c, errors.New("DENDRA_WORKLOAD_RPC must be an HTTP endpoint")
+	}
 	return c, nil
 }
 
-// state is what survives a restart. DayStart is the highest balance of the day so far, DayCarried what the day spent
-// before a funding raised it, Spent what every closed day spent, Last the balance of the last read.
-type state struct {
-	Day        string `json:"day"`
-	DayStart   int64  `json:"day_start_udndr"`
-	DayCarried int64  `json:"day_carried_udndr"`
-	Spent      int64  `json:"spent_udndr"`
-	Last       int64  `json:"last_udndr"`
-	Questions  int    `json:"questions"`
-	Next       int    `json:"next"`
-}
-
-func fall(from, to int64) int64 {
-	if from > to {
-		return from - to
-	}
-	return 0
-}
-
-func loadState(path string) (state, error) {
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return state{}, nil
-	}
-	if err != nil {
-		return state{}, err
-	}
-	var s state
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return state{}, fmt.Errorf("%s is not valid JSON (%v): it is never read as empty", path, err)
-	}
-	return s, nil
-}
-
-func saveState(path string, s state) error {
-	raw, _ := json.Marshal(s)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
 type workload struct {
-	cfg     config
-	prompts []prompt
-	http    *http.Client
-	now     func() time.Time
-	logf    func(string, ...any)
-	said    string
+	historyReader workloadbudget.Reader
+	mu            sync.Mutex
+	cfg           config
+	prompts       []prompt
+	http          *http.Client
+	now           func() time.Time
+	logf          func(string, ...any)
+	refundCursor  string
+	lastInventory string
+	said          string
+	put           func(context.Context, *workloadobs.Job) error
 }
 
 // readBalance reads the client key's udndr balance from the node's REST. Anything that is not a whole number is an
@@ -248,7 +266,10 @@ func (w *workload) readBalance(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("the balance cannot be read: %v", err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil || len(body) > 64<<10 {
+		return 0, errors.New("incomplete or oversized balance response")
+	}
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("the balance answer is HTTP %d", resp.StatusCode)
 	}
@@ -261,171 +282,390 @@ func (w *workload) readBalance(ctx context.Context) (int64, error) {
 	if json.Unmarshal(body, &doc) != nil || doc.Balance == nil || doc.Balance.Denom != "udndr" {
 		return 0, errors.New("the balance answer holds no udndr balance")
 	}
-	n, ok := new(big.Int).SetString(doc.Balance.Amount, 10)
-	if !ok || n.Sign() < 0 || !n.IsInt64() {
+	n, err := strconv.ParseInt(doc.Balance.Amount, 10, 64)
+	if err != nil || n < 0 || strconv.FormatInt(n, 10) != doc.Balance.Amount {
 		return 0, fmt.Errorf("the balance %q is not a whole number of udndr", doc.Balance.Amount)
 	}
-	return n.Int64(), nil
-}
-
-// decide says whether a question may go now, and why not. It updates the day in the state.
-func (w *workload) decide(s *state, bal int64) string {
-	day := w.now().UTC().Format("2006-01-02")
-	if s.Day != day {
-		if s.Day != "" {
-			// The day that closes adds what it spent up to its last read.
-			s.Spent += s.DayCarried + fall(s.DayStart, s.Last)
-		}
-		*s = state{Day: day, DayStart: bal, Spent: s.Spent, Last: bal, Next: s.Next}
-	}
-	if bal > s.DayStart {
-		// A funding during the day: what the day spent up to the last read is carried, and the day counts on from the
-		// higher balance, so a funding never forgives a spend nor grows the day's budget.
-		s.DayCarried += fall(s.DayStart, s.Last)
-		s.DayStart = bal
-	}
-	s.Last = bal
-	daySpent := s.DayCarried + s.DayStart - bal
-	switch {
-	case bal < w.cfg.floor:
-		return fmt.Sprintf("alert: the client key %s holds %s, below its floor of %s: no question is sent until it is funded",
-			w.cfg.address, dndr(bal), dndr(w.cfg.floor))
-	case s.Spent+daySpent >= w.cfg.total:
-		return fmt.Sprintf("alert: the total budget of %s is spent (%s): no question is sent until the owner raises DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR",
-			dndr(w.cfg.total), dndr(s.Spent+daySpent))
-	case daySpent >= w.cfg.dayBudget:
-		return fmt.Sprintf("the day's budget of %s is spent (%s): the next question goes on the next UTC day",
-			dndr(w.cfg.dayBudget), dndr(daySpent))
-	case s.Questions >= maxQuestionsPerDay:
-		return fmt.Sprintf("the day's %d questions are sent", maxQuestionsPerDay)
-	}
-	return ""
+	return n, nil
 }
 
 type answerLine struct {
-	Time     string `json:"time"`
-	ID       string `json:"id"`
-	Model    string `json:"model,omitempty"`
-	Answer   string `json:"answer,omitempty"`
-	Expect   string `json:"expect"`
-	Match    bool   `json:"match"`
-	Error    string `json:"error,omitempty"`
-	JobID    string `json:"job_id,omitempty"`
-	MinerID  string `json:"miner_id,omitempty"`
-	CostUdnr *int64 `json:"cost_udndr,omitempty"`
+	Occurrence string `json:"occurrence,omitempty"`
+	Time       string `json:"time"`
+	ID         string `json:"id"`
+	Model      string `json:"model,omitempty"`
+	Answer     string `json:"answer,omitempty"`
+	Expect     string `json:"expect"`
+	Match      bool   `json:"match"`
+	Error      string `json:"error,omitempty"`
+	JobID      string `json:"job_id,omitempty"`
+	MinerID    string `json:"miner_id,omitempty"`
+	CostUdnr   *int64 `json:"cost_udndr,omitempty"`
 }
 
-// ask sends one question to the gateway and returns the line written for it.
-func (w *workload) ask(ctx context.Context, p prompt) answerLine {
-	line := answerLine{Time: w.now().UTC().Format(time.RFC3339), ID: p.ID, Expect: p.Expect}
-	body := map[string]any{"messages": []map[string]string{{"role": "user", "content": p.Prompt}}, "max_tokens": maxTokens}
-	if w.cfg.model != "" {
-		body["model"] = w.cfg.model
+// The private gateway echoes the durable reservation ID. An inconclusive HTTP
+// attempt can be archived separately from the reply later read from its journal.
+func archivedJob(j *workloadobs.Job, reservedAt time.Time, reportedCost *int64) *answerLine {
+	line := &answerLine{Occurrence: j.JobID, Time: reservedAt.UTC().Format(time.RFC3339),
+		ID: j.ID, Expect: j.Expect, Model: j.Model, MinerID: j.MinerID, Error: j.Error, CostUdnr: reportedCost}
+	if j.GatewayReceipt {
+		line.JobID = j.JobID
+	} else {
+		line.Occurrence += "-attempt"
 	}
-	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.cfg.gateway+"/v1/chat/completions", bytes.NewReader(raw))
-	if err != nil {
-		line.Error = err.Error()
-		return line
+	if j.Answer != nil {
+		line.Answer = *j.Answer
 	}
-	req.Header.Set("Authorization", "Bearer "+w.cfg.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := w.http.Do(req)
-	if err != nil {
-		line.Error = "the gateway did not answer: " + strings.ReplaceAll(err.Error(), w.cfg.apiKey, "<key>")
-		return line
-	}
-	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes))
-	var doc struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-		Dendra *struct {
-			JobID     string  `json:"job_id"`
-			MinerID   *string `json:"miner_id"`
-			CostUdndr *int64  `json:"cost_udndr"`
-		} `json:"dendra"`
-		Error any `json:"error"`
-	}
-	if json.Unmarshal(out, &doc) != nil {
-		line.Error = fmt.Sprintf("HTTP %d, an answer that is not JSON", resp.StatusCode)
-		return line
-	}
-	if resp.StatusCode != http.StatusOK || len(doc.Choices) == 0 {
-		line.Error = fmt.Sprintf("HTTP %d: %v", resp.StatusCode, doc.Error)
-		return line
-	}
-	line.Model = doc.Model
-	line.Answer = doc.Choices[0].Message.Content
-	line.Match = strings.Contains(strings.ToLower(line.Answer), strings.ToLower(p.Expect))
-	if doc.Dendra != nil {
-		line.JobID, line.CostUdnr = doc.Dendra.JobID, doc.Dendra.CostUdndr
-		if doc.Dendra.MinerID != nil {
-			line.MinerID = *doc.Dendra.MinerID
-		}
+	if j.Match != nil {
+		line.Match = *j.Match
 	}
 	return line
 }
 
-func (w *workload) record(line answerLine) error {
-	day := w.now().UTC().Format("2006-01-02")
-	f, err := os.OpenFile(filepath.Join(w.cfg.dataDir, "answers-"+day+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
+// A seed and its selected question travel together through crash recovery.
+func drawPrompt(ps []prompt, seed int64) prompt {
+	r := prng.New(prng.NewPCG(uint64(seed), 1))
+	var families []string
+	pool := map[string][]prompt{}
+	for _, p := range ps {
+		if _, seen := pool[p.Family]; !seen {
+			families = append(families, p.Family)
+		}
+		pool[p.Family] = append(pool[p.Family], p)
 	}
-	defer f.Close()
-	raw, _ := json.Marshal(line)
-	_, err = f.Write(append(raw, '\n'))
-	return err
+	family := pool[families[r.IntN(len(families))]]
+	return family[r.IntN(len(family))]
 }
+
+type workAdapter interface {
+	send(context.Context, *workload, *workloadobs.Job) *int64
+}
+
+var adapters = map[string]workAdapter{"text": textAdapter{}}
 
 // step is one turn of the loop: read the balance, decide, and send at most one question. It returns whether a
 // question was sent.
 func (w *workload) step(ctx context.Context) (bool, error) {
-	path := filepath.Join(w.cfg.dataDir, "state.json")
-	s, err := loadState(path)
+	lock, err := lockData(w.cfg.dataDir)
 	if err != nil {
 		return false, err
+	}
+	defer lock.Close()
+	return w.stepLocked(ctx, 0)
+}
+
+// One goroutine owns each slot. All slots share the checkpoint lock through admission.
+func (w *workload) stepLocked(ctx context.Context, slot int) (sent bool, e error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	path := filepath.Join(w.cfg.dataDir, "state.json")
+	s, err := loadWorker(path, slot)
+	if err != nil {
+		reason := map[string]any{"time": w.now().UTC(), "reason": err.Error()}
+		return false, errors.Join(err, writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), reason))
+	}
+	status := runStatus{Time: w.now().UTC(), DayBudget: w.cfg.dayBudget, TotalBudget: w.cfg.total}
+	status.Pending = s.Pending
+	turnJob := s.Active
+	defer func() {
+		status.Time = w.now().UTC()
+		status.Pending = s.Pending
+		status.SettlementReopenings = map[string][]workloadobs.SettlementReopening{}
+		if turnJob != nil && len(turnJob.Reopenings) != 0 {
+			status.SettlementReopenings[turnJob.JobID] = turnJob.Reopenings
+		}
+		status.SettlementHolds = map[string]string{}
+		for _, worker := range s.Slots {
+			if worker.Active != nil && len(worker.Active.Reopenings) != 0 {
+				status.SettlementReopenings[worker.Pending] = worker.Active.Reopenings
+			}
+			if worker.SettlementHold != "" && worker.Pending != "" {
+				status.SettlementHolds[worker.Pending] = worker.SettlementHold
+			}
+		}
+		if s.SettlementHold != "" && s.Pending != "" {
+			status.SettlementHolds[s.Pending] = s.SettlementHold
+		}
+		status.Spent = s.Spent
+		status.DaySpent = s.DaySpent
+		if e != nil {
+			status.Reason = e.Error()
+		}
+		if err := writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), status); e == nil && err != nil {
+			e = err
+		}
+	}()
+	if s.Address != w.cfg.address {
+		return false, errors.New("budget belongs to a different signer")
+	}
+	if s.DayBudget != w.cfg.dayBudget || s.TotalBudget != w.cfg.total {
+		if s.DayBudget == 0 && s.TotalBudget == 0 {
+			w.logf("initial recorded budgets: daily %s, lifetime %s", dndr(w.cfg.dayBudget), dndr(w.cfg.total))
+		} else {
+			w.logf("budget configuration: daily %s -> %s, lifetime %s -> %s", dndr(s.DayBudget), dndr(w.cfg.dayBudget), dndr(s.TotalBudget), dndr(w.cfg.total))
+		}
+		s.DayBudget, s.TotalBudget = w.cfg.dayBudget, w.cfg.total
+	}
+	if s.Unarchived != nil {
+		return false, finishArchive(path, &s)
 	}
 	bctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	bal, err := w.readBalance(bctx)
 	cancel()
 	if err != nil {
-		w.say("no question: " + err.Error())
+		status.Reason = err.Error()
+		w.say(status.Reason)
 		return false, nil
 	}
-	why := w.decide(&s, bal)
-	if why != "" {
-		if err := saveState(path, s); err != nil {
-			return false, err
-		}
-		w.say(why)
-		return false, nil
+	day := w.now().UTC().Format(time.DateOnly)
+	if day < s.Day {
+		return false, errors.New("UTC date moved backwards")
 	}
-	p := w.prompts[s.Next%len(w.prompts)]
-	s.Next = (s.Next + 1) % len(w.prompts)
-	s.Questions++
-	// Counted before it is sent: a crash in the middle of a question counts it, never sends one more.
-	if err := saveState(path, s); err != nil {
+	h, err := w.debits(ctx, day, s.Pending)
+	if err != nil {
 		return false, err
 	}
-	actx, cancel := context.WithTimeout(ctx, askTimeout)
-	line := w.ask(actx, p)
-	cancel()
-	if err := w.record(line); err != nil {
-		w.logf("the answer of %s cannot be written: %v", p.ID, err)
+	oldDay := s.Day
+	if err = w.reconcileRefunds(ctx, &s, &h); err != nil {
+		return false, err
 	}
-	if line.Error != "" {
-		w.logf("question %s: %s", p.ID, line.Error)
-	} else {
-		w.logf("question %s answered (match %v, job %s)", p.ID, line.Match, line.JobID)
+	if s.Active != nil {
+		sentSettlement, err := w.retryPrimary(ctx, &s, h, bal, path)
+		if err != nil {
+			return false, err
+		}
+		if sentSettlement {
+			// The gateway waits for inclusion. Its fee may already be indexed this turn.
+			h, err = w.debits(ctx, day, s.Pending)
+			if err != nil {
+				return false, err
+			}
+			if err = w.reconcileRefunds(ctx, &s, &h); err != nil {
+				return false, err
+			}
+		}
+		if err := w.reconcile(ctx, &s, h); err != nil {
+			return false, err
+		}
 	}
+	if err = s.observe(day, h); err != nil {
+		return false, err
+	}
+	if s.Version >= 3 {
+		s.Version = 5
+	}
+	if day > oldDay {
+		s.Use = nil
+		s.LastRefused = ""
+	}
+	if err = saveState(path, s); err != nil {
+		return false, err
+	}
+	if err = w.declareUnserved(ctx, &s, h, bal, path); err != nil {
+		return false, err
+	}
+	if s.Unarchived != nil {
+		if err = finishArchive(path, &s); err != nil {
+			return false, err
+		}
+	}
+	if s.Ack != "" {
+		res, err := w.receiptRequest(ctx, "ack", s.Ack, s.Journal)
+		if err != nil {
+			return false, err
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 {
+			return false, errors.New("private receipt cleanup needs reconciliation")
+		}
+		s.Ack = ""
+		if err = saveState(path, s); err != nil {
+			return false, err
+		}
+	}
+	stop := func(why string) (bool, error) { status.Reason = why; w.say(why); return false, nil }
+	overhead := w.cfg.jobMax - w.cfg.fee
+	if s.Pending != "" && s.SettlementHold != "" {
+		return stop(fmt.Sprintf("job %s: %s", s.Pending, s.SettlementHold))
+	}
+	if why := w.decide(&s, bal, overhead+1); why != "" {
+		return stop(why)
+	}
+	if slot >= w.cfg.concurrency {
+		return stop("worker retired")
+	}
+	readCtx, done := context.WithTimeout(ctx, 30*time.Second)
+	defer done()
+	models, height, err := w.catalog(readCtx)
+	if err != nil {
+		return false, err
+	}
+	status.Models = models
+	var summary []string
+	for _, m := range models {
+		reason := m.Reason
+		if reason == "" {
+			reason = "available for simulation"
+		}
+		summary = append(summary, fmt.Sprintf("%s/%s: %d serving, %s", m.Class, m.ID, len(m.Miners), reason))
+	}
+	inventory := strings.Join(summary, ", ")
+	if w.lastInventory != inventory {
+		w.logf("registry: %s", inventory)
+		w.lastInventory = inventory
+	}
+	var entropy [24]byte
+	if _, err = rand.Read(entropy[:]); err != nil {
+		return false, err
+	}
+	seed := int64(binary.BigEndian.Uint64(entropy[:8]))
+	p := drawPrompt(w.prompts, seed)
+	limit := w.cfg.minTokens + prng.New(prng.NewPCG(uint64(seed), 2)).Int64N(w.cfg.maxTokens-w.cfg.minTokens+1)
+	input := workloadbudget.PromptTokens("User: " + p.Prompt + "\nAssistant:")
+	for i := range models {
+		if models[i].Reason == "" {
+			m := &models[i]
+			fee, ok := workloadbudget.QuestionFee(input, limit, m.Floor, m.priceIn, m.priceOut)
+			if !ok || fee > w.cfg.fee {
+				m.Reason = "unavailable price or quote above escrow ceiling"
+				continue
+			}
+			m.Fee = fee
+			models[i].Reason = w.decide(&s, bal, models[i].Fee+overhead)
+		}
+	}
+	// Start after the last refused model when several candidates have equal usage.
+	for i, m := range models {
+		if m.ID == s.LastRefused {
+			models = slices.Concat(models[i+1:], models[:i+1])
+			break
+		}
+	}
+	m, shares := choose(models, s.Use, w.cfg.dayBudget, overhead, day)
+	status.Classes = shares
+	if m == nil {
+		return stop("no affordable served model with a workload adapter")
+	}
+	limitWorkers, err := w.workerLimit(readCtx, height, models)
+	if err != nil {
+		return stop("cannot verify active miners: " + err.Error())
+	}
+	occupied := 0
+	for _, other := range s.Slots {
+		if other.Pending != "" {
+			occupied++
+		}
+	}
+	if occupied >= limitWorkers {
+		return stop("all available workers are occupied")
+	}
+	if why := w.decide(&s, bal, m.Fee+overhead); why != "" {
+		return stop(why)
+	}
+	generation, err := w.journalID(ctx)
+	if err != nil {
+		return false, err
+	}
+	s.Journal = generation
+	j := &workloadobs.Job{BudgetDay: day, MaxTokens: limit, Time: w.now().UTC(), Corpus: corpusVersion, Journal: generation, JobID: "w" + hex.EncodeToString(entropy[8:]), Class: m.Class, Model: m.ID, Servers: len(m.Miners),
+		ID: p.ID, Family: p.Family, Seed: seed, Prompt: p.Prompt, Expect: p.Expect, PromptChars: utf8.RuneCountInString(p.Prompt), Fee: m.Fee, Stages: map[string]workloadobs.Stage{}}
+	if err = w.cfg.checkApproval(); err != nil {
+		return false, err
+	}
+	if w.now().UTC().Format(time.DateOnly) != day {
+		return stop("UTC day changed during admission")
+	}
+	if err = w.put(ctx, j); err != nil {
+		return false, err
+	}
+	w.measureRPC(ctx, j)
+	if err = w.cfg.checkApproval(); err != nil {
+		return false, err
+	}
+	if w.now().UTC().Format(time.DateOnly) != day {
+		return stop("UTC day changed before dispatch")
+	}
+	if s.Use == nil {
+		s.Use = map[string]usage{}
+	}
+	u := s.Use[m.ID]
+	s.AwaitingReply = true
+	s.QuotaHeld = true
+	u.Reserved += m.Fee + overhead
+	s.Use[m.ID] = u
+	s.Pending = j.JobID
+	s.Active = j
+	s.Reservation = m.Fee + overhead
+	s.Version = 5
+	status.Pending = s.Pending
+	status.Reason = "waiting for the private gateway"
+	if err = writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), status); err != nil {
+		return false, err
+	}
+	if err = saveState(path, s); err != nil {
+		return false, err
+	}
+	// The reservation is durable. Release the checkpoint while the primary works.
+	reservedAt := j.Time
+	w.mu.Unlock()
+	actx, cancelJob := context.WithTimeout(ctx, askTimeout)
+	reportedCost := adapters[m.Kind].send(actx, w, j)
+	cancelJob()
+	w.mu.Lock()
+	line := archivedJob(j, reservedAt, reportedCost)
+	s, err = loadWorker(path, slot)
+	if err != nil {
+		return true, errors.Join(err, archiveAnswer(w.cfg.dataDir, *line))
+	}
+	if s.Pending != j.JobID {
+		return true, errors.Join(errors.New("worker reservation changed during dispatch"), archiveAnswer(w.cfg.dataDir, *line))
+	}
+	s.Active = j
+	s.AwaitingReply = !j.GatewayReceipt
+	s.Unarchived = line
+	if j.OpeningRefused == nil || !*j.OpeningRefused {
+		s.countQuestion()
+	}
+	if err = saveState(path, s); err != nil {
+		return true, errors.Join(fmt.Errorf("cannot checkpoint the reply: %w", err), archiveAnswer(w.cfg.dataDir, *line))
+	}
+	if err = finishArchive(path, &s); err != nil {
+		return true, err
+	}
+	certified := j.GatewayReceipt && (j.NotBroadcast || j.NoDebit) && len(j.Hashes) == 0 && !j.UnknownBroadcast
+	if certified {
+		cost := int64(0)
+		j.Cost = &cost
+	}
+	if err = w.put(ctx, j); err != nil {
+		return !certified, err
+	}
+	status.Reason = "waiting for indexed receipts"
+	if certified {
+		s.finishSlot(0, true)
+		if err = saveState(path, s); err != nil {
+			return false, err
+		}
+		status.Reason = j.Error
+	}
+	w.logf("job %s class %s model %s question %s seed %d: %s", j.JobID, j.Class, j.Model, j.ID, seed, status.Reason)
 	w.said = ""
-	return true, nil
+	return !certified, nil
+}
+
+type runStatus struct {
+	SettlementReopenings map[string][]workloadobs.SettlementReopening `json:"settlement_reopenings,omitempty"`
+
+	SettlementHolds map[string]string      `json:"settlement_holds,omitempty"`
+	Time            time.Time              `json:"time"`
+	Reason          string                 `json:"reason"`
+	Pending         string                 `json:"pending,omitempty"`
+	DayBudget       int64                  `json:"day_budget_udndr"`
+	TotalBudget     int64                  `json:"total_budget_udndr"`
+	DaySpent        int64                  `json:"day_spent_udndr"`
+	Spent           int64                  `json:"spent_udndr"`
+	Models          []candidate            `json:"models,omitempty"`
+	Classes         map[string]*allocation `json:"classes,omitempty"`
 }
 
 // say logs a reason once, and again only when it changes.
@@ -436,8 +676,41 @@ func (w *workload) say(why string) {
 	}
 }
 
+// A paid POST must never be replayed at a redirect destination.
+func workloadHTTP(transport http.RoundTripper) *http.Client {
+	return &http.Client{Transport: transport, Timeout: askTimeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+// version is stamped by the release build.
+var version = "dev"
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("dendra-workload", version)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--check-funds" {
+		if err := checkFunds(os.Args[2:], os.Getenv("DENDRA_WORKLOAD_REST")); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--ready" {
+		if _, err := os.Stat("/tmp/workload-ready"); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	logger := log.New(os.Stderr, "dendra-workload ", log.LstdFlags|log.LUTC)
+	if len(os.Args) >= 2 && os.Args[1] == "--recover-archive" {
+		if err := recoverArchive(os.Getenv("DENDRA_WORKLOAD_DATA_DIR"), os.Args[2:]); err != nil {
+			logger.Fatal(err)
+		}
+		return
+	}
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		logger.Printf("refusing to start: %v", err)
@@ -452,16 +725,87 @@ func main() {
 		logger.Printf("refusing to start: %v", err)
 		os.Exit(2)
 	}
-	w := &workload{cfg: cfg, prompts: ps, http: &http.Client{Timeout: askTimeout}, now: time.Now, logf: logger.Printf}
-	logger.Printf("client key %s, one question every %s, day budget %s, total budget %s, floor %s, at most %d a day, %d questions",
-		cfg.address, cfg.interval, dndr(cfg.dayBudget), dndr(cfg.total), dndr(cfg.floor), maxQuestionsPerDay, len(ps))
-	for {
-		if _, err := w.step(context.Background()); err != nil {
-			logger.Printf("stopping: %v", err)
-			os.Exit(1)
-		}
-		time.Sleep(cfg.interval)
+	w := &workload{cfg: cfg, prompts: ps, http: workloadHTTP(nil), now: time.Now, logf: logger.Printf}
+	scope := telemetry.Scope{Network: os.Getenv("DENDRA_TELEMETRY_NETWORK"), Genesis: os.Getenv("DENDRA_TELEMETRY_GENESIS")}
+	w.cfg.network = scope.Network
+	if !scope.Valid() {
+		logger.Fatal("invalid private telemetry scope")
 	}
+	dsn, set, err := credfile.Read(os.Getenv, "DENDRA_WORKLOAD_DSN")
+	if err != nil || !set {
+		logger.Fatal("private workload database connection file required")
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		logger.Fatal("invalid private database connection")
+	}
+	defer db.Close()
+	w.put = func(ctx context.Context, j *workloadobs.Job) error {
+		write, done := context.WithTimeout(ctx, 10*time.Second)
+		defer done()
+		if err := workloadobs.Save(write, db, scope, j); err != nil {
+			return errors.New("private workload storage unavailable")
+		}
+		return nil
+	}
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "--init-state" {
+			logger.Fatal("expected --init-state or no arguments")
+		}
+		if err := w.initialize(context.Background()); err != nil {
+			logger.Fatal(err)
+		}
+		return
+	}
+	logger.Printf("client key %s, %d workers at interval %s, daily budget %s, lifetime budget %s, balance floor %s, daily question limit %d", cfg.address, cfg.concurrency, cfg.interval, dndr(cfg.dayBudget), dndr(cfg.total), dndr(cfg.floor), cfg.questionLimit)
+	lock, err := lockData(cfg.dataDir)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	defer lock.Close()
+	if err := os.Remove("/tmp/workload-ready"); err != nil && !os.IsNotExist(err) {
+		logger.Fatal(err)
+	}
+	s, err := loadState(filepath.Join(cfg.dataDir, "state.json"))
+	if err != nil {
+		logger.Fatal(err)
+	}
+	if s.Address != cfg.address {
+		logger.Fatal("budget belongs to a different signer")
+	}
+	if err := finishWorkerArchives(filepath.Join(cfg.dataDir, "state.json"), s); err != nil {
+		logger.Fatal(err)
+	}
+	if _, err = w.readBalance(context.Background()); err != nil {
+		logger.Fatal(err)
+	}
+	initial, err := w.debits(context.Background(), time.Now().UTC().Format(time.DateOnly), s.Pending)
+	if err != nil || initial.head < 1 {
+		logger.Fatalf("unavailable initial debit history or height: %v", err)
+	}
+	if err = cfg.checkApproval(); err != nil {
+		logger.Fatal(err)
+	}
+	if err = os.WriteFile("/tmp/workload-ready", []byte("ready\n"), 0600); err != nil {
+		logger.Fatal(err)
+	}
+	go w.follow(db, scope, initial.head)
+	workers := cfg.concurrency
+	for slot := range s.Slots {
+		workers = max(workers, slot+1)
+	}
+	var group sync.WaitGroup
+	for slot := 0; slot < workers; slot++ {
+		group.Go(func() {
+			for {
+				if _, err := w.stepLocked(context.Background(), slot); err != nil {
+					logger.Printf("worker %d paused: %v", slot, err)
+				}
+				time.Sleep(cfg.interval)
+			}
+		})
+	}
+	group.Wait()
 }
 
 // dndr writes an amount in DNDR first, the udndr in brackets (the owner's rule): 100000 is "0.1 DNDR (100000 udndr)".

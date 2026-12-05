@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/x/chaintime"
@@ -14,10 +15,8 @@ import (
 // chaintime.TargetBlockSeconds. CometBFT does not enforce it: the real interval comes from node configuration and the
 // network, so the two numbers can drift apart with no test failing.
 //
-// The check reports and does not judge. It never fires: it states the measured interval, the assumed one and their
-// ratio, on the board and in the status. What to do with a ratio is the owner's call (the drift guard of G92 builds
-// on this reading). It stays in the note while the node answers; a node that cannot be read is an error like for any
-// check, except at a stop the owner planned.
+// A positive tolerance enables private drift alerts. A measurement spanning a
+// configured upgrade includes its downtime and is reported without an alert.
 
 // intervalReading is one measurement set beside the assumption.
 type intervalReading struct {
@@ -54,8 +53,18 @@ func (a *app) checkInterval(ctx context.Context, v chainView) checkResult {
 	}
 	r := intervalReading{measured: c.Interval, assumed: assumed, blocks: c.Blocks, from: c.FromHeight, to: c.Height.n}
 	note := r.text()
+	result := checkResult{Note: note, fig: checkFigures{interval: r.short()}}
 	if p := a.cfg.planHeight; p > 0 && r.from < p && p <= r.to {
-		note += fmt.Sprintf("; the window holds the stop at the plan height %d, whose downtime lengthens the mean", p)
+		result.Note += fmt.Sprintf("; the window holds the stop at the plan height %d, whose downtime lengthens the mean", p)
+		return result
 	}
-	return checkResult{Note: note, fig: checkFigures{interval: r.short()}}
+	if pct := a.cfg.tolerancePct; pct > 0 && !planned {
+		deviation := math.Abs(r.measured.Seconds()-float64(assumed)) * 100
+		if deviation > float64(pct)*float64(assumed) {
+			result.Findings = []finding{{Key: "interval-drift", Fingerprint: "outside tolerance",
+				Text: fmt.Sprintf("The measured block interval is outside the %d%% tolerance: %s.", pct, r.short()),
+				Read: "dendra-alert status"}}
+		}
+	}
+	return result
 }

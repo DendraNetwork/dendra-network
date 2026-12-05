@@ -62,7 +62,7 @@ func NewMemWatch(conf Settings, now float64, settingsError string) *MemWatch {
 	case conf.Ceiling == ModeOnDemand:
 		m.modeWhy = "the survey's ceiling is on demand"
 	default:
-		m.modeWhy = "no ceiling written by join.sh (DENDRA_JUDGE_MODE): on demand"
+		m.modeWhy = "the judge runs on demand because DENDRA_JUDGE_MODE is unset"
 	}
 	m.modeSince = int64(now)
 	return m

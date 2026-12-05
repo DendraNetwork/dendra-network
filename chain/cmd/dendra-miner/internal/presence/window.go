@@ -9,7 +9,6 @@
 package presence
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -43,7 +42,7 @@ func Window(epoch, blocks int64, deadline, height *int64) (string, *int64) {
 	if *deadline == 0 {
 		return Open, &next
 	}
-	if *height > epoch*blocks+*deadline {
+	if *height-epoch*blocks > *deadline {
 		return Closed, &next
 	}
 	return Open, &next
@@ -58,56 +57,9 @@ func floorDiv(a, b int64) int64 {
 	return q
 }
 
-// falsy is Python's truth test on a decoded JSON value: the `or 0` of the reference.
-func falsy(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return true
-	case bool:
-		return !x
-	case string:
-		return x == ""
-	case json.Number:
-		f, err := strconv.ParseFloat(string(x), 64)
-		return err == nil && f == 0
-	case []any:
-		return len(x) == 0
-	case map[string]any:
-		return len(x) == 0
-	}
-	return false
-}
-
-// pyInt is Python's int(v or 0) on a decoded JSON value: ok false where Python raises.
-func pyInt(v any) (int64, bool) {
-	if falsy(v) {
-		return 0, true
-	}
-	switch v.(type) {
-	case []any, map[string]any:
-		return 0, false
-	}
-	if s, isText := v.(string); isText {
-		// int() on text takes digits with an optional sign and surrounding spaces, never a fraction.
-		t := strings.TrimSpace(s)
-		n, err := strconv.ParseInt(strings.ReplaceAll(t, "_", ""), 10, 64)
-		if err != nil || strings.HasPrefix(t, "_") || strings.HasSuffix(t, "_") || strings.Contains(t, "__") {
-			return 0, false
-		}
-		return n, true
-	}
-	if num, isNumber := v.(json.Number); isNumber {
-		if n, err := strconv.ParseInt(string(num), 10, 64); err == nil {
-			return n, true
-		}
-		f, err := strconv.ParseFloat(string(num), 64)
-		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f >= 1<<63 || f < -1<<63 {
-			return 0, false
-		}
-		return int64(f), true
-	}
-	n, err := wire.PythonInt(v)
-	return int64(n), err == nil
+func windowNumber(d wire.Object, field string) (int64, bool) {
+	n, ok := wire.ZeroUint(d, field)
+	return int64(n), ok && n <= math.MaxInt64
 }
 
 // heightOf is miner.py::_chain_height on a `dendrad status` answer: int(sync_info.latest_block_height),
@@ -124,19 +76,8 @@ func heightOf(out string) *int64 {
 	if si == nil {
 		return nil
 	}
-	v, ok := si["latest_block_height"]
-	if !ok || v == nil {
-		return nil
-	}
-	switch v.(type) {
-	case []any, map[string]any:
-		return nil
-	}
-	if s, isText := v.(string); isText && strings.TrimSpace(s) == "" {
-		return nil
-	}
-	n, ok := pyInt(v)
-	if !ok {
+	n, ok := windowNumber(si, "latest_block_height")
+	if !ok || n <= 0 {
 		return nil
 	}
 	return &n
@@ -153,7 +94,7 @@ func deadlineOf(out string) *int64 {
 	if p == nil {
 		return nil
 	}
-	n, ok := pyInt(p["avail_deadline_blocks"])
+	n, ok := windowNumber(p, "avail_deadline_blocks")
 	if !ok {
 		return nil
 	}

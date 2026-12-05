@@ -53,7 +53,7 @@ func MemTotalMB(root string) *int64 {
 // EngineShareUnseen is why the survey of a container is unknown when its meminfo is read: join.sh runs the survey on
 // the host, where Docker gives the judge engine's share (hw_probe.sh::_sv_dendra, 0 with the engine stopped), and
 // the room it computes can come out impossible, which keeps a first seat out (judge_survey_apply).
-const EngineShareUnseen = "the judge engine's share of the memory is not visible from this container, and the survey join.sh runs on the host measures it and can find no room for the judge: a first seat waits for that reading, a seat already taken is kept"
+const EngineShareUnseen = "this container cannot measure the judge engine's share of memory. A first seat waits for the host's reading. An existing seat is kept"
 
 // ReadSurvey is the part of `hw_probe.sh --judge-survey` a miner container can run. It sees neither the judge
 // engine's share (that is Docker's) nor the Windows side of a WSL machine, so it never measures a room: unknown,
@@ -84,7 +84,7 @@ func ReadSurvey(root string) (Survey, string) {
 // A path that cannot be read is unread too.
 func DiskGB(root, path string) (*int64, string) {
 	if hw.IsWSL(root) {
-		return nil, "under WSL join.sh reads the Windows drive, which this container does not see"
+		return nil, "this container cannot measure free space on the Windows drive under WSL"
 	}
 	if path == "" {
 		return nil, "no judge model volume is named (DENDRA_JUDGE_MODELS_DIR)"

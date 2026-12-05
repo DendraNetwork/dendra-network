@@ -77,13 +77,12 @@
 # config_url, takes the image the release signs, writes its settings under $HOME/dendra-miner/<chain id>/ and starts
 # the compose project dendra-miner-<network>. This file prepares the host and places the clone as for the testnet,
 # then hands over to it with --yes (join.sh refuses a miner of another network). A validator of any network still
-# hands over to join.sh, whose node kit serves every network. The Go miner's installer takes what this file relays:
-# --model (required, the served model id: the Go miner refuses models=auto), the judge seat stated (--judge is
-# --judge on, --no-judge or --miner is --judge off: the automatic seat is not ported, G103), --owner (required: one
-# miner, one wallet, R257; the wallet that owns the miner and is paid) and --stake-max (the stake cap in udndr;
-# without it the miner refuses every stake). Its switches --owner-signs, --no-auto-stake, --no-node, --no-upnp and
-# --no-gpu go on as they are. The options of the testnet kit (--gpus,
-# --payout-address, --payout-lock, --after-upgrade, --miner-image-file) are refused there, and --model and
+# hands over to join.sh, whose node kit serves every network. The signed miner kit selects the model
+# from the cards and the judge seat from RAM. An explicit --judge, --no-judge or --miner sets the seat.
+# --owner names the wallet that receives the miner's income. --stake-max sets the optional stake cap.
+# The --owner-signs, --no-auto-stake, --no-node, --no-upnp, --no-gpu and --no-auto-update switches
+# reach the signed installer. Both kits accept --gpus. Testnet options (--payout-address, --payout-lock,
+# --after-upgrade, --miner-image-file) are refused there, and --model and
 # --stake-max anywhere else, before anything changes. CONFIG_URL, when set, must be the declared network-info file:
 # the Go miner's installer reads the declaration's, and the release tag is chosen with the same file.
 #
@@ -220,7 +219,7 @@
 #   DENDRA_REF       the release tag to clone and stay on (as --ref; the flag wins)
 #   DENDRA_FRESH_CLONE  the token install.ps1 wrote into the marker of the clone it made (see "A clone made by
 #                    install.ps1"); without a marker that carries it, the token changes nothing
-#   DENDRA_INSTALL_RESULT_FILE  a file that receives the word of the last action (planned, joined,
+#   DENDRA_INSTALL_RESULT_FILE  a file that receives the word of the last applied action (joined,
 #                    join_unmeasured, join_refused, join_failed, refused, failed): how the HiveOS package tells
 #                    the two exit 3 apart
 #   DENDRA_MIN_DISK_GB / DENDRA_MIN_DISK_GB_JUDGE / DENDRA_MIN_RAM_MB   refusal floors, see below
@@ -319,7 +318,8 @@ esac; done
 GPUS_SPEC_RE='^(all|[0-9]+(,[0-9]+)*|GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*)$'
 if [ -n "$GPUS" ]; then
   [[ $GPUS =~ $GPUS_SPEC_RE ]] \
-    || { echo "[install] --gpus $GPUS is not all, a list of card indices (0,2) or a list of card UUIDs (GPU-...). Nothing was changed."; refusal_link need; exit 2; }
+    || { echo "[install] --gpus is not all, a list of card indices (0,2) or a list of card UUIDs (GPU-...). Nothing was changed."; refusal_link need; exit 2; }
+  [ "$NO_GPU" = 0 ] || { echo "[install] Choose either --gpus or --no-gpu. Nothing was changed."; refusal_link need; exit 2; }
   [ "$ROLE" != validator ] || { echo "[install] --gpus runs one miner identity per card; a validator is one node. Nothing was changed."; refusal_link need; exit 2; }
 fi
 # The upgrade plan (see the header): the alphabet join.sh applies, judged on the whole value like GPUS_SPEC_RE.
@@ -332,28 +332,6 @@ say(){ printf '%s\n' "$*"; }
 warn(){ printf '  [!] %s\n' "$*"; }
 refuse(){ printf '  [refused] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; }
 unmeasurable(){ printf '  [?] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; exit 3; }
-# The model class of this machine's cards (R213), from the smallest card's total memory in MiB, with the thresholds
-# of deploy/hw_probe.sh (sites/miner/hardware/tiers.json, min_vram_mb). Sets CARD_CLASS and CARD_MIN_MB; returns 1,
-# with CARD_CLASS empty, when nvidia-smi fails, a total is no number, or the smallest card is under 8 GB.
-card_class(){
-  local rows mb min="" _i _u _p _rest
-  CARD_CLASS=""; CARD_MIN_MB=""
-  rows="$(PATH="$PATH:/usr/lib/wsl/lib:/usr/local/nvidia/bin:/opt/nvidia/bin" nvidia-smi --query-gpu=index,uuid,pci.bus_id,memory.total,memory.free,name --format=csv,noheader,nounits 2>/dev/null)" || return 1
-  [ -n "$rows" ] || return 1
-  while IFS=, read -r _i _u _p mb _rest; do
-    mb="${mb// /}"
-    [[ $mb =~ ^[0-9]{1,7}$ ]] || return 1
-    { [ -z "$min" ] || [ "$mb" -lt "$min" ]; } && min="$mb"
-  done <<< "$rows"
-  [ -n "$min" ] || return 1
-  CARD_MIN_MB="$min"
-  if   [ "$min" -ge 48170 ]; then CARD_CLASS=text-48gb
-  elif [ "$min" -ge 32113 ]; then CARD_CLASS=text-32gb
-  elif [ "$min" -ge 24085 ]; then CARD_CLASS=text-24gb
-  elif [ "$min" -ge 12043 ]; then CARD_CLASS=text-12gb
-  elif [ "$min" -ge 8029 ];  then CARD_CLASS=text-8gb
-  else return 1; fi
-}
 case "$AUTO_UPDATE" in 0|1) : ;; *) refuse "DENDRA_AUTO_UPDATE must be 0 or 1 (got: $AUTO_UPDATE). Nothing was changed."; exit 2;; esac
 case "$PAYOUT_LOCK" in 0|1) : ;; *) refuse "DENDRA_PAYOUT_LOCK must be 0 or 1 (got: $PAYOUT_LOCK). Nothing was changed."; exit 2;; esac
 [ "$ROLE" = validator ] && [ "$PAYOUT_LOCK" = 1 ] && { refuse "--payout-lock applies to a miner, not to --validator. Nothing was changed."; exit 2; }
@@ -382,9 +360,19 @@ esac
 # clone_network <directory>: the network the clone there recorded, read as deploy/join.sh::recorded_network reads it
 # (the node kit's .env, testnet when it names none; else a miner kit's .env, the testnet); nothing when it joined
 # nothing; 1 when the record cannot be read.
+clone_node_settings(){
+  local legacy="$1/deploy/testnet-node" current="$1/deploy/node-kit"
+  if { [ -e "$current/.env" ] || [ -L "$current/.env" ]; } &&
+     { [ ! -L "$legacy/docker-compose.yml" ] || [ ! -r "$legacy/docker-compose.yml" ]; }; then
+    printf '%s\n' "$current/.env"
+  else
+    printf '%s\n' "$legacy/.env"
+  fi
+}
 clone_network(){
-  local f="$1/deploy/testnet-node/.env" v
-  if [ -e "$f" ]; then
+  local f v
+  f="$(clone_node_settings "$1")"
+  if [ -e "$f" ] || [ -L "$f" ]; then
     [ -f "$f" ] && [ -r "$f" ] || return 1
     v="$(sed -n 's/^DENDRA_NETWORK=//p' "$f")" || return 1
     v="$(printf '%s\n' "$v" | tail -1 | tr -d '\r[:space:]')"
@@ -441,21 +429,21 @@ CONFIG_URL="${CONFIG_URL:-$NET_CONFIG_URL}"
 # the Go miner's installer for a miner of another network. Its options are judged here, before anything changes:
 # they reach the command string the handover runs (as_docker), and an option the other kit would drop is refused.
 if [ "$NETWORK" != testnet ] && [ "$ROLE" != validator ]; then HANDOVER="go-miner"; else HANDOVER="join"; fi
+TESTNET_MINER_KIT="retired"
+if [ "$TESTNET_MINER_KIT" = retired ] && [ "$NETWORK" = testnet ] && [ "$ROLE" != validator ]; then
+  refuse "The testnet miner kit has been retired. Use --network mainnet to install a miner. Nothing was changed."
+  exit 2
+fi
 GO_JUDGE=""; GO_ARGS=""
 if [ "$HANDOVER" = go-miner ]; then
   [ "$NETWORK_FROM" != default ] || say "  [i] no --network given: network $NETWORK is declared, so it is the one taken by default (--network testnet names the testnet)." >&2
   # The model id, the stake cap and the owner with the expressions deploy/mainnet-miner/install.sh applies to them:
   # its refusal would otherwise come after Docker, the toolkit, the docker group and the clone.
-  # Without --model, the model is the class of the card (R213: one model per card memory), read here and relayed
-  # named, since the Go miner refuses models=auto. With several cards, the smallest one's, so that the model fits on
-  # each. A total that is no number, or no card of 8 GB or more, gives no class: the model stays to be named.
-  if [ -z "$MODEL" ]; then
-    card_class && MODEL="$CARD_CLASS"
-    [ -z "$MODEL" ] || say "  [i] no --model given: $MODEL, the model of this machine's card (smallest card: $CARD_MIN_MB MiB)." >&2
+  # The signed kit's table selects the model after handover. Older callers may still pass a model id.
+  if [ -n "$MODEL" ]; then
+    [ "$MODEL" != auto ] || { refuse "--model auto is refused. Omit --model to select from the card. Nothing was changed."; exit 2; }
+    [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || { refuse "--model needs a single model id. Nothing was changed."; exit 2; }
   fi
-  [ -n "$MODEL" ] || { refuse "--model is required for the Go miner of network $NETWORK when no NVIDIA card of 8 GB or more is read: the served model id (the Go miner refuses models=auto). Nothing was changed."; exit 2; }
-  [ "$MODEL" != auto ] || { refuse "--model auto is refused: the Go miner of network $NETWORK needs the served model named. Nothing was changed."; exit 2; }
-  [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || { refuse "--model $(printf '%s' "$MODEL" | LC_ALL=C tr -cd 'A-Za-z0-9._:/-' | cut -c1-60) is not a model id (one id, letters, digits and ._:/-). Nothing was changed."; exit 2; }
   if [ -n "$STAKE_MAX" ] && [ "$STAKE_MAX" != auto ] && ! [[ $STAKE_MAX =~ ^(0|[1-9][0-9]{0,19})$ ]]; then
     refuse "--stake-max $(printf '%s' "$STAKE_MAX" | LC_ALL=C tr -cd 'A-Za-z0-9' | cut -c1-24) is not a whole number of udndr, nor auto. Nothing was changed."; exit 2
   fi
@@ -465,11 +453,12 @@ if [ "$HANDOVER" = go-miner ]; then
     refuse "--stake-max $STAKE_MAX does not fit in 64 bits. Nothing was changed."; exit 2
   fi
   if [ -n "$OWNER" ] && ! [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38,90}$ ]]; then
-    refuse "--owner $(printf '%s' "$OWNER" | LC_ALL=C tr -cd 'A-Za-z0-9' | cut -c1-100) is not a dendra1 address of the form the Go miner's installer takes (dendra1 and 38 to 90 bech32 characters). Nothing was changed."; exit 2
+    refuse "--owner is not a dendra1 address of the form the Go miner's installer takes (dendra1 and 38 to 90 bech32 characters). Nothing was changed."; exit 2
   fi
   # Without --judge or --no-judge, the seat follows the system memory: on when the judge and the node fit together
   # (29 GB, NODE_JUDGE_MIN_MB of deploy/mainnet-miner/install.sh), off below, so that the node stays on. A memory
   # that cannot be read decides nothing: the seat stays to be stated.
+  ROLE_REQUESTED="$ROLE_GIVEN"
   if [ "$ROLE_GIVEN" != 1 ]; then
     _ram_kb="$(awk '$1 == "MemTotal:" && $3 == "kB" && $2 ~ /^[0-9]+$/ && length($2) <= 12 { print $2; exit }' "${DENDRA_MEMINFO:-/proc/meminfo}" 2>/dev/null)"
     if [ -n "$_ram_kb" ]; then
@@ -479,7 +468,7 @@ if [ "$HANDOVER" = go-miner ]; then
     fi
   fi
   [ "$ROLE_GIVEN" = 1 ] || { refuse "on network $NETWORK the judge seat is stated when the memory cannot be read: --judge (the Go miner's judge=on) or --no-judge (judge=off). Nothing was changed."; exit 2; }
-  for _opt in "--gpus:$GPUS" "--payout-address:$PAYOUT" "--after-upgrade:$AFTER_UPGRADE" "--miner-image-file:$PKG_PIN_FILE" "--payout-lock:$( [ "$PAYOUT_LOCK" = 1 ] && printf 1 )"; do
+  for _opt in "--payout-address:$PAYOUT" "--after-upgrade:$AFTER_UPGRADE" "--miner-image-file:$PKG_PIN_FILE" "--payout-lock:$( [ "$PAYOUT_LOCK" = 1 ] && printf 1 )"; do
     [ -z "${_opt#*:}" ] || { refuse "${_opt%%:*} is an option of the testnet kit (join.sh): the Go miner of network $NETWORK does not take it. Nothing was changed."; exit 2; }
   done
   [ "$CONFIG_URL" = "$NET_CONFIG_URL" ] || { refuse "CONFIG_URL ($CONFIG_URL) is not the network-info file network $NETWORK declares ($NET_CONFIG_URL): the Go miner's installer reads the declaration's, and the release tag is chosen with the same file. Nothing was changed."; exit 2; }
@@ -487,7 +476,19 @@ if [ "$HANDOVER" = go-miner ]; then
   # Docker, the toolkit and the clone. A new wallet is made on a terminal by that installer itself (--wallet new).
   [ -n "$OWNER" ] || { refuse "--owner dendra1... is required for the Go miner of network $NETWORK (one miner, one wallet): the wallet that owns the miner and is paid its income, made on your own computer (the site's wallet), or on this terminal with bash deploy/mainnet-miner/install.sh --wallet new. Nothing was changed."; exit 2; }
   if [ "$ROLE" = judge ]; then GO_JUDGE=on; else GO_JUDGE=off; fi
-  GO_ARGS="--network $NETWORK --model $MODEL --judge $GO_JUDGE"
+  GO_ARGS="--network $NETWORK"
+  saved_slots=""
+  if [ -e "$HOME/dendra-miner/$NET_CHAIN_ID/.env" ]; then
+    saved_slots="$(sed -n 's/^DENDRA_SLOT_CARDS=//p' "$HOME/dendra-miner/$NET_CHAIN_ID/.env")" || { refuse "Cannot read the installed card list."; exit 2; }
+    if [ -n "$saved_slots" ]; then
+      [[ $saved_slots =~ ^GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*$ ]] || { refuse "The installed card list is unreadable."; exit 2; }
+      IFS=, read -ra installed_cards <<< "$saved_slots"
+    fi
+  fi
+  [ -z "$GPUS" ] || GO_ARGS="$GO_ARGS --gpus $GPUS"
+  [ -z "$MODEL" ] || GO_ARGS="$GO_ARGS --model $MODEL"
+  [ "$ROLE_REQUESTED" != 1 ] || GO_ARGS="$GO_ARGS --judge $GO_JUDGE"
+  [ "$AUTO_UPDATE" != 0 ] || GO_ARGS="$GO_ARGS --no-auto-update"
   # The owner's form is checked below (letters and digits only), with join.sh's rule, before any change.
   [ -n "$OWNER" ] && GO_ARGS="$GO_ARGS --owner $OWNER"
   [ -n "$STAKE_MAX" ] && GO_ARGS="$GO_ARGS --stake-max $STAKE_MAX"
@@ -517,6 +518,16 @@ WSL_HOST_MOUNT="${DENDRA_WSL_HOST_MOUNT:-/mnt/c}"
 # passed on: fresh_handover_read below does not take it for one either.
 FRESH_TOKEN_RE='^[0-9a-f]{32}$'
 GO_ENV=""
+for key in DENDRA_P2P_PORT DENDRA_WAN_PORT; do
+  value="${!key:-}"
+  [ -n "$value" ] || continue
+  [[ $value =~ ^[1-9][0-9]{0,4}$ ]] && [ "$value" -ge 1024 ] && [ "$value" -le 65535 ] || { refuse "$key is not a valid TCP port"; exit 2; }
+  GO_ENV="$GO_ENV $key='$value'"
+done
+if [ -n "${DENDRA_EXTERNAL_ADDRESS:-}" ]; then
+  [[ $DENDRA_EXTERNAL_ADDRESS =~ ^([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\]):([1-9][0-9]{0,4})$ ]] && [ "${BASH_REMATCH[2]}" -ge 1024 ] && [ "${BASH_REMATCH[2]}" -le 65535 ] || { refuse "invalid external peer address"; exit 2; }
+  GO_ENV="$GO_ENV DENDRA_EXTERNAL_ADDRESS='$DENDRA_EXTERNAL_ADDRESS'"
+fi
 if [ "$HANDOVER" = go-miner ]; then
   case "${DENDRA_WINDOWS_PORT_FORWARD:-}" in
     ''|nat|mirrored) ;;
@@ -525,8 +536,16 @@ if [ "$HANDOVER" = go-miner ]; then
   if [ -n "${DENDRA_WSL_HOST_MOUNT:-}" ] && ! [[ $DENDRA_WSL_HOST_MOUNT =~ ^/[A-Za-z0-9._/-]*$ ]]; then
     refuse "DENDRA_WSL_HOST_MOUNT holds a character this file does not pass on (letters, digits and ._/- only). Nothing was changed."; exit 2
   fi
-  GO_ENV="CONFIG_URL='$CONFIG_URL'"
+  if [ -n "${DENDRA_CONTAINERD_ROOT:-}" ] && ! [[ $DENDRA_CONTAINERD_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    refuse "DENDRA_CONTAINERD_ROOT must be an absolute path using letters, digits and ._/-. Nothing was changed."; exit 2
+  fi
+  GO_ENV="CONFIG_URL='$CONFIG_URL'$GO_ENV"
   [ -z "${DENDRA_WSL_HOST_MOUNT:-}" ] || GO_ENV="$GO_ENV DENDRA_WSL_HOST_MOUNT='$DENDRA_WSL_HOST_MOUNT'"
+  [ -z "${DENDRA_CONTAINERD_ROOT:-}" ] || GO_ENV="$GO_ENV DENDRA_CONTAINERD_ROOT='$DENDRA_CONTAINERD_ROOT'"
+  if [ -n "${DENDRA_APP_LAN+x}" ]; then
+    [[ -z "$DENDRA_APP_LAN" || "$DENDRA_APP_LAN" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$ ]] || { refuse "the Windows app address must be private"; exit 2; }
+    GO_ENV="$GO_ENV DENDRA_APP_LAN='$DENDRA_APP_LAN'"
+  fi
   if [ -n "${DENDRA_FRESH_CLONE:-}" ] && [[ $DENDRA_FRESH_CLONE =~ $FRESH_TOKEN_RE ]]; then GO_ENV="$GO_ENV DENDRA_FRESH_CLONE='$DENDRA_FRESH_CLONE'"; fi
   [ -z "${DENDRA_WINDOWS_PORT_FORWARD:-}" ] || GO_ENV="$GO_ENV DENDRA_WINDOWS_PORT_FORWARD='$DENDRA_WINDOWS_PORT_FORWARD'"
 fi
@@ -540,6 +559,14 @@ SYSROOT="${DENDRA_SYSROOT:-}"
 # refused up front instead.
 MIN_DISK_GB="${DENDRA_MIN_DISK_GB:-12}"
 MIN_DISK_GB_JUDGE="${DENDRA_MIN_DISK_GB_JUDGE:-32}"
+if ! [[ $MIN_DISK_GB =~ ^[1-9][0-9]{0,8}$ && $MIN_DISK_GB_JUDGE =~ ^[1-9][0-9]{0,8}$ ]]; then
+  refuse "DENDRA_MIN_DISK_GB and DENDRA_MIN_DISK_GB_JUDGE must be positive whole numbers of GiB."
+  exit 2
+fi
+if [ "$HANDOVER" = go-miner ]; then
+  [ -z "${DENDRA_MIN_DISK_GB:-}" ] || GO_ENV="$GO_ENV DENDRA_MIN_DISK_GB=$MIN_DISK_GB"
+  [ -z "${DENDRA_MIN_DISK_GB_JUDGE:-}" ] || GO_ENV="$GO_ENV DENDRA_MIN_DISK_GB_JUDGE=$MIN_DISK_GB_JUDGE"
+fi
 MIN_RAM_MB="${DENDRA_MIN_RAM_MB:-4000}"
 WARN_RAM_MB=8000
 # The hardware probe asked whether this host can judge: the one shipped next to this file, never one
@@ -734,7 +761,9 @@ clone_epoch_gate(){
   cmd="CONFIG_URL=$(inst_word "$CONFIG_URL") DENDRA_DIR=$(inst_word "$DENDRA_DIR") bash $(inst_word "$0")"
   for a in "${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}"; do cmd="$cmd $(inst_word "$a")"; done
   EG_STATE=read; EG_CE=""; EG_NE=""
-  [ -n "$t" ] || epoch_gate_tags "$ce"
+  if [ -z "$t" ] && [ "$YES" = 1 ] && [ "$CHECK" != 1 ]; then
+    epoch_gate_tags "$ce"
+  fi
   if [ "$EG_STATE" != read ]; then
     [ "${1:-}" = summary ] && summary "$CLONE" role_unmeasured
     unmeasurable "the clone in $DENDRA_DIR follows newer network rules than $CONFIG_URL declares, and no release tag names the commit it holds (${head:-unread}). Origin's release tags were not read ($EG_WHY), so the release that keeps it on those rules cannot be named, and without --ref this file never moves a clone to earlier network rules. Nothing was changed. Run this same command again once origin answers: $cmd"
@@ -751,6 +780,8 @@ clone_epoch_gate(){
     say "         join.sh, run from that tree, then asks the chain: while the network declares the older rules it stops and"
     say "         prints the next command, the same join with --after-upgrade and the plan's name when the chain answers that"
     say "         plan applied or this kit's node stands at its halt, and otherwise the release the network declares."
+  elif [ "$YES" != 1 ] || [ "$CHECK" = 1 ]; then
+    say "         No release tag names the commit this clone holds (${head:-unread}). Run with --yes and without --check to look up the release of this clone's rules."
   elif [ -n "$EG_NE" ]; then
     say "         No release tag names the commit this clone holds (${head:-unread}), and no release tag origin publishes"
     say "         runs the rules of this clone: that tree was never released. $EG_NE is the newest release of the rules"
@@ -842,8 +873,10 @@ else
 fi
 # WSL comes in two generations and only the second runs Docker: a WSL 1 kernel string names
 # Microsoft without WSL2, and nothing this file could install would make a daemon start there.
-WSL=0; grep -qi microsoft "$PROC_VERSION" 2>/dev/null && WSL=1
-if [ "$WSL" = 1 ] && ! grep -q 'WSL2' "$PROC_VERSION" 2>/dev/null; then
+KERNEL_VERSION="$(cat "$PROC_VERSION" 2>/dev/null)" && [ -n "$KERNEL_VERSION" ] ||
+  unmeasurable "the host type could not be read (?). The disk under Docker cannot be chosen."
+WSL=0; [[ ${KERNEL_VERSION,,} == *microsoft* ]] && WSL=1
+if [ "$WSL" = 1 ] && [[ $KERNEL_VERSION != *WSL2* ]]; then
   refuse "this distribution runs under WSL 1, where Docker cannot run. From Windows: wsl --set-version <distribution> 2, then run this file again."
   exit 2
 fi
@@ -886,18 +919,39 @@ fi
 # size (a terabyte by default), not the space left on the Windows drive that holds it; the reading
 # that matters there is the host drive's. When neither figure can be read, the floor cannot be
 # judged and this file says so instead of skipping the check.
+# WSL exposes a Windows drive as drvfs or as 9p with the drvfs attach name.
+windows_drive_mount(){
+  local path="$1" row fs source options drive
+  [ -d "$path" ] && row="$(findmnt -rn -M "$path" -o FSTYPE,SOURCE,OPTIONS 2>/dev/null)" &&
+    [[ $row != *$'\n'* ]] && read -r fs source options <<< "$row" || return 1
+  case "$fs" in
+    drvfs) ;;
+    9p) [[ ",$options," == *,aname=drvfs[\;,]* ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  drive="${path:5:1}"
+  [[ $path != /mnt/[a-zA-Z] || ${source,,} == "${drive,,}:"* ]]
+}
+
 DOCKER_ROOT=/var/lib/docker
 if [ "$DAEMON" = up ]; then
-  _dr="$(dk info --format '{{.DockerRootDir}}' 2>/dev/null)"; [ -n "$_dr" ] && DOCKER_ROOT="$_dr"
+  _dr="$(dk info --format '{{.DockerRootDir}}' 2>/dev/null)" && [[ $_dr == /* && $_dr != *$'\n'* ]] ||
+    unmeasurable "Docker's data root could not be read (?)."
+  DOCKER_ROOT="$_dr"
 fi
 if [ "$WSL" = 1 ]; then
   _disk_path="$WSL_HOST_MOUNT"; DISK_NOTE="(Windows drive under $WSL_HOST_MOUNT)"
-  [ -d "$_disk_path" ] || unmeasurable "under WSL the free space is the Windows drive's, and $WSL_HOST_MOUNT is not mounted: it cannot be measured from here."
+  windows_drive_mount "$_disk_path" ||
+    unmeasurable "$WSL_HOST_MOUNT is not a readable Windows drive mount under WSL: free space cannot be measured (?)."
 else
-  _disk_path="$DOCKER_ROOT"; [ -d "$_disk_path" ] || _disk_path="/"; DISK_NOTE=""
+  _disk_path="$DOCKER_ROOT"; DISK_NOTE=""
+  if [ "$DAEMON" != up ] && [ ! -d "$_disk_path" ]; then _disk_path="/"; fi
 fi
-DISK_GB="$(df -BG --output=avail "$_disk_path" 2>/dev/null | tail -1 | tr -dc '0-9')"
-[ -n "$DISK_GB" ] || unmeasurable "free disk under $_disk_path could not be measured (df gave no figure)."
+DISK_READING="$(LC_ALL=C df -B1 --output=avail -- "$_disk_path" 2>/dev/null)" &&
+  DISK_BYTES="$(awk 'NR == 2 && NF == 1 { print $1 } END { if (NR != 2) exit 1 }' <<< "$DISK_READING")" &&
+  [[ $DISK_BYTES =~ ^(0|[1-9][0-9]{0,17})$ ]] ||
+  unmeasurable "free disk under $_disk_path could not be measured (?)."
+DISK_GB=$((DISK_BYTES / 1024 ** 3))
 
 GPU=none
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
@@ -914,7 +968,7 @@ if [ "$GPU" != none ]; then
     || GPU_N="?"
 fi
 TOOLKIT=n/a
-if [ "$GPU" != none ]; then
+if [ "$GPU" != none ] && [ "$NO_GPU" = 0 ]; then
   TOOLKIT=absent
   # Configured is what can be read from the host without pulling an image; whether the card is
   # actually visible from a container is join.sh's test, made with the image it needs anyway. A
@@ -1020,6 +1074,15 @@ pin_version_notes(){
 NEED_TOOLS=""
 command -v git  >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS git"
 command -v curl >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS curl"
+if [ "$HANDOVER" = go-miner ] && [ "$AUTO_UPDATE" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS python3"
+fi
+if [ "$HANDOVER" = go-miner ] && [ "$AUTO_UPDATE" = 1 ] && [ "$APT" = 1 ]; then
+  command -v crontab >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS cron"
+fi
+if [ "$HANDOVER" = go-miner ]; then
+  command -v python3 >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS python3"
+fi
 
 # The clone. A directory that carries .git but cannot be inspected because git is not installed is
 # neither "present" nor "missing": nothing may be reset in it until it has been read.
@@ -1038,7 +1101,7 @@ pkg_pin_is_ours(){
 if [ -d "$DENDRA_DIR/.git" ]; then
   if command -v git >/dev/null 2>&1; then
     CLONE=present
-    DIRTY="$(git -C "$DENDRA_DIR" status --porcelain --untracked-files=no 2>/dev/null)"
+    DIRTY="$(GIT_OPTIONAL_LOCKS=0 git -C "$DENDRA_DIR" status --porcelain --untracked-files=no 2>/dev/null)"
     # The single exemption names its bytes: the pin this file wrote, alone, byte for byte. Exempting a family
     # of changes ("anything in docker/MINER_IMAGE") would let through a hand edit, or a pin of another release
     # left in place, which would then be undone, or carried to another tag, without a word.
@@ -1076,7 +1139,7 @@ fresh_handover_read(){
   esac
   n="$(git -C "$DENDRA_DIR" for-each-ref --format='%(refname)' refs/heads 2>/dev/null | awk 'NF { n++ } END { print n + 0 }')"
   [ "$n" = 1 ] || { FRESH_WHY="the clone holds $n local branches, not the one git clone makes"; return 0; }
-  st="$(git -C "$DENDRA_DIR" status --porcelain --ignored --untracked-files=all 2>/dev/null)" || { FRESH_WHY="git status cannot be read in the clone"; return 0; }
+  st="$(GIT_OPTIONAL_LOCKS=0 git -C "$DENDRA_DIR" status --porcelain --ignored --untracked-files=all 2>/dev/null)" || { FRESH_WHY="git status cannot be read in the clone"; return 0; }
   [ -z "$st" ] || { FRESH_WHY="the clone holds files git clone did not write ($(printf '%s\n' "$st" | head -1 | cut -c1-80))"; return 0; }
   FRESH_HANDOVER=1
 }
@@ -1086,7 +1149,7 @@ say "  distribution : ${OS_ID:-?} ${OS_CODENAME:-} $( [ "$HIVE" = 1 ] && printf 
 say "  RAM          : ${RAM_MB} MB"
 say "  free disk    : ${DISK_GB} GB under ${_disk_path} ${DISK_NOTE}"
 say "  GPU          : $GPU"
-[ "$GPU" != none ] && say "  GPUs         : $GPU_N NVIDIA card(s) ($( [ -n "$GPUS" ] && printf 'one miner identity per card selected by --gpus %s' "$GPUS" || printf 'one miner identity unless --gpus all' ))"
+[ "$GPU" != none ] && say "  GPUs         : $GPU_N NVIDIA card(s) ($( [ -n "$GPUS" ] && printf 'one miner identity per card selected by --gpus %s' "$GPUS" || { if [ -n "${saved_slots:-}" ]; then printf '%s installed card identities' "${#installed_cards[@]}"; else printf 'one miner identity unless --gpus all'; fi; } ))"
 say "  docker       : $DOCKER$( [ "$DOCKER" != missing ] && printf ' (daemon %s, %s running container(s)%s)' "$DAEMON" "$RUNNING" "$( [ "$RUNNING" = '?' ] && printf ' -- not readable from this account yet' )" )"
 say "  nvidia toolkit: $TOOLKIT"
 say "  kit pins     : $(pins_line)"
@@ -1111,11 +1174,18 @@ fi
 HOST_ROLE="?"; HOST_ROLE_WHY=""
 host_role(){
   local out rc w
+  local -a probe_args=(--role)
+  [ "$NO_GPU" = 0 ] || probe_args+=(--no-gpu)
+  # The testnet probe has its own minimum card size. The signed mainnet kit checks the memory it supports.
+  if [ "$HANDOVER" = go-miner ] && [ "$NO_GPU" = 0 ] && [[ $GPU_N =~ ^[1-9][0-9]*$ ]]; then
+    HOST_ROLE=miner
+    return 0
+  fi
   if [ ! -r "$HW_PROBE" ]; then HOST_ROLE_WHY="no hardware probe where it was looked for ($HW_PROBE)"; return 0; fi
   if command -v timeout >/dev/null 2>&1; then
-    out="$(timeout 60 bash "$HW_PROBE" --role 2>/dev/null)"; rc=$?
+    out="$(timeout 60 bash "$HW_PROBE" "${probe_args[@]}" 2>/dev/null)"; rc=$?
   else
-    out="$(bash "$HW_PROBE" --role 2>/dev/null)"; rc=$?
+    out="$(bash "$HW_PROBE" "${probe_args[@]}" 2>/dev/null)"; rc=$?
   fi
   w="$(printf '%s\n' "$out" | head -1 | tr -d '[:space:]')"
   HOST_ROLE_WHY="$(printf '%s\n' "$out" | tail -n +2)"
@@ -1135,8 +1205,14 @@ role_word(){ [ "$ROLE_STEP" = after-clone ] && summary "$CLONE" "$1"; return 0; 
 apply_role(){
   host_role
   case "$HOST_ROLE" in
-    miner) say "  role         : $ROLE (deploy/hw_probe.sh --role: miner, a usable NVIDIA card)" ;;
+    miner)
+      if [ "$HANDOVER" = go-miner ]; then
+        say "  role         : $ROLE (the signed kit checks the NVIDIA cards against its model table)"
+      else
+        say "  role         : $ROLE (deploy/hw_probe.sh --role: miner, a usable NVIDIA card)"
+      fi ;;
     judge)
+      if [ "$HANDOVER" = go-miner ] && [ "$ROLE_REQUESTED" = 0 ]; then ROLE=judge; fi
       if [ "$ROLE" = miner ]; then
         refuse "--miner on a host with no usable NVIDIA GPU: $NET_TEXT runs no mining model on the CPU (deploy/hw_probe.sh --role: judge)."
         printf '%s\n' "$HOST_ROLE_WHY" | sed 's/^/           /' >&2
@@ -1146,14 +1222,6 @@ apply_role(){
         else
           say "         $1"
         fi
-        role_word refused
-        exit 2
-      fi
-      # The Go miner serves its model on a card (its serve guard), and its judge runs beside that miner: a judge alone
-      # on the CPU, the testnet kit's role for this host, is not ported to it (G103).
-      if [ "$HANDOVER" = go-miner ]; then
-        refuse "this host has no usable NVIDIA GPU, and the Go miner of network $NETWORK serves its model on an NVIDIA card: a judge alone on the CPU is not ported to it (deploy/hw_probe.sh --role: judge). $1"
-        printf '%s\n' "$HOST_ROLE_WHY" | sed 's/^/           /' >&2
         role_word refused
         exit 2
       fi
@@ -1230,7 +1298,18 @@ if [ "$ROLE" = judge ]; then
     fi
   fi
 fi
-if [ "$DISK_GB" -lt "$DISK_FLOOR" ] 2>/dev/null; then
+kit_measures_volumes(){
+  grep -Fxq -- "DENDRA_NETWORK=$NETWORK" "$HOME/dendra-miner/$NET_CHAIN_ID/.env" 2>/dev/null && return 0
+  [ "$DISK_GB" -lt "$DISK_FLOOR" ] || return 1
+  # The root alone cannot establish the model budget on a dedicated volume store or a local bind volume.
+  findmnt -rn -M "$DOCKER_ROOT/volumes" -o TARGET >/dev/null 2>&1 && return 0
+  local volumes
+  volumes="$(dk volume ls -q 2>/dev/null)" || return 1
+  grep -Eq "^dendra-${NETWORK}(-g[0-9]+)?-ollama(-judge)?-models$" <<< "$volumes"
+}
+if [ "$HANDOVER" = go-miner ] && [ "$DAEMON" = up ] && kit_measures_volumes; then
+  say "  [i] The kit will check the free disk required for the models and images still needed by this installation."
+elif [ "$DISK_GB" -lt "$DISK_FLOOR" ] 2>/dev/null; then
   refuse "free disk ${DISK_GB} GB under ${_disk_path} is below the floor of ${DISK_FLOOR} GB for the $ROLE role (DENDRA_MIN_DISK_GB / DENDRA_MIN_DISK_GB_JUDGE)."
   say "         The models, the images and, when an image is built from the clone, its build cache do not fit;"
   say "         the failure would surface an hour later inside a pull or build log. Free space, or point"
@@ -1389,16 +1468,28 @@ case "$ROLE" in judge) JOIN_ARGS="--judge";; miner) JOIN_ARGS="--miner --no-judg
 if [ "$NETWORK_GIVEN" = 1 ] || [ "$NETWORK" != testnet ]; then JOIN_ARGS="$JOIN_ARGS --network $NETWORK"; fi
 if [ "$HANDOVER" = go-miner ]; then
   add "network: $NETWORK (chain id $NET_CHAIN_ID): the Go miner, installed by deploy/mainnet-miner/install.sh from the clone (join.sh is the testnet's miner kit, and refuses a miner of another network)"
+  add "The kit checks room for the selected models, Docker images and one local node. If only the models fit, it keeps the selected roles and verifies the project's public RPC before starting them."
   add "run: $GO_ENV bash deploy/mainnet-miner/install.sh $GO_ARGS --yes   (from $DENDRA_DIR): it verifies the release tag of the clone with the clone's docker/RELEASE_SIGNERS and records that file's SHA-256, reads the network rules $NET_CONFIG_URL declares over https (the declaration's config_url) and refuses a clone of other network rules, takes the image the release signs (miner-go-image.txt), writes its settings file, its keyring passphrase and its .env under \$HOME/dendra-miner/$NET_CHAIN_ID/, and starts the compose project dendra-miner-$NETWORK; any doubt is a refusal with nothing written"
-  [ -z "$STAKE_MAX" ] && add "no --stake-max: the stake cap is automatic (the stake the miner's role asks for, taken from its earnings)"
+  [ -z "$saved_slots" ] || add "${#installed_cards[@]} installed card identities ($saved_slots)."
+  [ -z "$GPUS$saved_slots" ] || add "Each selected card registers with its own keys and stake. Any --stake-max applies to each identity. Only the first slot can run the node or judge."
+  if [ "$OWNER_SIGNS" = 1 ]; then
+    add "owner registration: the owner bonds the stake and signs the registration"
+  elif [ -z "$STAKE_MAX" ]; then
+    add "no --stake-max: the stake cap is automatic (the stake the miner's role asks for, taken from its earnings)"
+  fi
   [ "$LIGHT" = 1 ] && add "--light changes nothing here: the Go miner runs a node of its own by default, and --no-node turns that off"
-  add "automatic update: not scheduled by this file or by the Go miner's kit (no crontab line); deploy/mainnet-miner/kit_update.sh moves the clone to a newer signed release tag and replays the installation, run by hand or from a scheduler you set up (its header says how)"
+  if [ "$AUTO_UPDATE" = 0 ]; then
+    add "automatic update: off (--no-auto-update)"
+  else
+    add "automatic update: the signed kit installer checks cron after host preparation. If needed, it enables and starts the installed cron service through systemd. Without an active scheduler, updates are not scheduled."
+    add "manual update: bash $(inst_word "$DENDRA_DIR/deploy/mainnet-miner/kit_update.sh") --network $NETWORK --dir $(inst_word "$HOME/dendra-miner")"
+  fi
 else
   add "network: $NETWORK (chain id $NET_CHAIN_ID$( case "$NETWORK_FROM" in default) printf ', the default: --network names another' ;; recorded) printf ', recorded by this clone' ;; esac )); join.sh refuses a network-info that serves another chain, and a clone that joined another network"
   add "run: CONFIG_URL=$CONFIG_URL bash deploy/join.sh $JOIN_ARGS   (from $DENDRA_DIR)"
 fi
 [ -n "$AFTER_UPGRADE" ] && add "join.sh --after-upgrade $AFTER_UPGRADE: the join after that governed upgrade, for this run only. It changes something only where that upgrade explains a difference: a clone one upgrade ahead of the rules network-info.txt declares, or a node pinned to the image of earlier rules. There, it goes on only once the chain confirms this kit's node at the plan's halt (the node is then started on the clone's node image) or answers the plan applied; otherwise join.sh refuses before it starts the node (deploy/join.sh::verify_consensus_epoch, node_env_image_reconcile)"
-if [ -n "$GPUS" ]; then
+if [ -n "$GPUS" ] && [ "$HANDOVER" = join ]; then
   add "join.sh --gpus $GPUS: one miner identity per card -- each takes one faucet drip to register (the faucet caps drips per IP and per day: DENDRA_FAUCET_IP_DAILY; a refused identity retries by itself), locks its own stake (min_stake, read on chain), and has its own 24-word recovery phrase to write down. It needs a payout address (--payout-address, or one already in the kit). The free disk floor above is for one model: cards of different sizes take one model each. Its own plan, read on this host, writing nothing: bash deploy/join.sh --gpus $GPUS --plan"
 fi
 # What join.sh schedules is part of what --yes accepts, so it is in the plan rather than discovered later.
@@ -1420,8 +1511,8 @@ if [ "$HANDOVER" = go-miner ]; then
 else
   HANDOVER_NAME="join.sh"; HANDOVER_CMD="CONFIG_URL='$CONFIG_URL' bash deploy/join.sh $JOIN_ARGS"
 fi
-# The application drives the testnet kit (deploy/testnet-miner, project dendra-miner): never offered for the Go miner.
-if [ "$HANDOVER" = join ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+# Install the local application on a graphical Linux session for either miner kit.
+if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
   add "add the Dendra application to this user's menu (three files under \$HOME, no package)"
 fi
 
@@ -1444,7 +1535,7 @@ summary(){ # summary <clone_state> <action>
   # two meanings of 3: "nothing decided, nothing installed" and "join.sh started the miner and could not
   # measure its health" (action=join_unmeasured). A run that stops before any action (an early refusal)
   # writes nothing.
-  if [ -n "${DENDRA_INSTALL_RESULT_FILE:-}" ]; then
+  if [ "$YES" = 1 ] && [ "$CHECK" != 1 ] && [ -n "${DENDRA_INSTALL_RESULT_FILE:-}" ]; then
     printf '%s\n' "$2" > "$DENDRA_INSTALL_RESULT_FILE.tmp" 2>/dev/null \
       && mv -f "$DENDRA_INSTALL_RESULT_FILE.tmp" "$DENDRA_INSTALL_RESULT_FILE" 2>/dev/null
   fi
@@ -1749,13 +1840,13 @@ ref_verify(){
 present_trust(){
   local cur="$DENDRA_DIR/docker/RELEASE_SIGNERS" envf recs="" r sha tmp
   step "the signature of the release tag $REF, before the clone moves"
-  for envf in "$DENDRA_DIR/deploy/testnet-miner/.env" "$DENDRA_DIR/deploy/testnet-node/.env"; do
-    [ -e "$envf" ] || continue
-    if [ ! -r "$envf" ]; then
+  for envf in "$DENDRA_DIR/deploy/testnet-miner/.env" "$(clone_node_settings "$DENDRA_DIR")"; do
+    [ -e "$envf" ] || [ -L "$envf" ] || continue
+    if [ ! -f "$envf" ] || [ ! -r "$envf" ] || ! r="$(sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' "$envf")"; then
       refuse "$envf cannot be read, so whether this kit recorded a docker/RELEASE_SIGNERS is unknown, and the tag is not verified without that answer. Nothing was changed."
       summary "$CLONE" refused; exit 2
     fi
-    r="$(tr -d '\r' < "$envf" | sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' | head -1)"
+    r="$(printf '%s\n' "$r" | head -1 | tr -d '\r')"
     [ -n "$r" ] && recs="$recs $r"
   done
   if [ -r "$cur" ]; then
@@ -2119,10 +2210,12 @@ fi
 # menu to put it in. It writes three files under $HOME and installs no package; a failure here leaves
 # the miner running and says how to retry.
 install_app(){
-  if [ "$HANDOVER" = join ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -r "$DENDRA_DIR/deploy/app/install_app.sh" ]; then
-    step "the Dendra application"
-    bash "$DENDRA_DIR/deploy/app/install_app.sh" \
-      || warn "the application was not added to the menu; retry with: bash $DENDRA_DIR/deploy/app/install_app.sh"
+  # The Go kit installs its own entry, including when it is replayed by the updater.
+  [ "$HANDOVER" = join ] || return 0
+  local app="$DENDRA_DIR/deploy/testnet-app/install_app.sh"
+  if [ ! -r "$app" ] && [ -f "$DENDRA_DIR/deploy/app/dendra_app.py" ] && ! grep -Fxq '# Dendra mainnet browser launcher' "$HOME/.local/bin/dendra" 2>/dev/null; then app="$DENDRA_DIR/deploy/app/install_app.sh"; fi
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ -r "$app" ]; then
+    bash "$app" || warn "the testnet application menu entry could not be installed"
   fi
 }
 # miner_containers returns 0 when the miner's container runs, 1 when it does not, 3 when unread. It looks up the

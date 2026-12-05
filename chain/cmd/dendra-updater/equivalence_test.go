@@ -104,6 +104,47 @@ func TestPlansAgainstScript(t *testing.T) {
 	}
 }
 
+// The reader finds upgrades.go under chain, or under chain only when the tree has no chain at all.
+func TestPlansLayoutAgainstScript(t *testing.T) {
+	needTools(t, "bash", "awk")
+	script, _ := kitUpdateScript(t)
+	const plans = "var upgradePlans = []string{\"v2\"}\n"
+	for name, files := range map[string][]string{
+		"chain only":          {"chain/app/upgrades.go"},
+		"chain only":      {"chain/app/upgrades.go"},
+		"both":                {"chain/app/upgrades.go", "chain/app/upgrades.go"},
+		"chain is empty":  {"chain/app/upgrades.go", "chain/other"},
+		"chain is a file": {"chain/app/upgrades.go"},
+	} {
+		tree := t.TempDir()
+		for _, f := range files {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(tree, f)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(tree, f), []byte(plans), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if name == "chain is a file" {
+			if err := os.WriteFile(filepath.Join(tree, "chain"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", script, "--plans", tree)
+		out, _ := cmd.Output()
+		code := cmd.ProcessState.ExitCode()
+		pr := plansOfTree(tree)
+		mine := fmt.Sprintf("plans_state=%s\nplans=%s\nplans_why=%s\n", pr.State, pr.Plans, pr.Why)
+		myCode := map[string]int{"read": 0, "none": 2}[pr.State]
+		if pr.State == "unreadable" {
+			myCode = 3
+		}
+		if string(out) != mine || code != myCode {
+			t.Errorf("%s: script (%d)\n%s\nhere (%d)\n%s", name, code, out, myCode, mine)
+		}
+	}
+}
+
 func TestKitsetAgainstScript(t *testing.T) {
 	needTools(t, "bash", "awk")
 	_, src := kitUpdateScript(t)

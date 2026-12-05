@@ -36,11 +36,14 @@ for a in "$@"; do
   [ "$a" = "--redo" ] && redo=1
 done
 H=$(cat "$S/height")
+catching=false
+[ ! -e "$S/catching" ] || catching=$(cat "$S/catching")
+case "$*" in *"--node tcp://127.0.0.1:1234"*) if [ -e "$S/lagging" ]; then H=11; catching=true; fi ;; esac
 N=$((H + 1))
 refuse() { echo "Error: rpc error: code = Unknown desc = failed to execute message; message index: 0: $1: invalid request" >&2; exit 1; }
 hash() { printf '%064d' "$(wc -l < "$S/calls.log")"; }
 case "$*" in
-  status*) printf '{"sync_info":{"latest_block_height":"%s"}}\n' "$H"; exit 0 ;;
+  status*) printf '{"node_info":{"network":"dendra-bench"},"sync_info":{"latest_block_height":"%s","catching_up":%s,"latest_block_time":"%s"}}\n' "$H" "$catching" "$(date -u +%FT%TZ)"; exit 0 ;;
   "query block-results "*)
     # The real command prints YAML unless --output json is asked for (server/cmt_cmds.go, PrintRaw).
     case "$*" in *"--output json"*) ;; *) printf 'height: "%s"\ntxs_results: null\n' "$3"; exit 0 ;; esac
@@ -52,7 +55,9 @@ case "$*" in
     f="$S/list-job"; [ -r "$f" ] && cat "$f" && exit 0
     echo '{"job":[],"pagination":{}}'; exit 0 ;;
   "query jobs audit-committee"*)
-    set -- $pos; f="$S/jury-$1-$redo"; [ -r "$f" ] || f="$S/jury-$redo"; [ -r "$f" ] && cat "$f" && exit 0
+    set -- $pos
+    case "$1" in pruned-*) echo "Error: rpc error: code = NotFound desc = unknown job" >&2; exit 1 ;; esac
+    f="$S/jury-$1-$redo"; [ -r "$f" ] || f="$S/jury-$redo"; [ -r "$f" ] && cat "$f" && exit 0
     echo "Error: rpc error: code = NotFound desc = no jury" >&2; exit 1 ;;
   "query jobs get-commit"*)
     set -- $pos; f="$S/commit-$1"; [ -r "$f" ] && cat "$f" && exit 0

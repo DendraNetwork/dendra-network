@@ -1,0 +1,305 @@
+//go:build linux
+
+// Package minerapp serves the operator's installed mainnet miner from the host.
+package minerapp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const minerBin = "/usr/local/bin/dendra-miner"
+
+var cidRE = regexp.MustCompile("^[0-9a-f]{64}$")
+var nameRE = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
+var cardRE = regexp.MustCompile("^GPU-[a-f0-9-]+$")
+var errUnavailable = errors.New("the selected container could not be verified. Check Docker and the installed settings")
+
+// sentence is the text the page and the action reply show for an error: a Go error string starts in lower case and
+// has no closing period, and the operator reads a sentence.
+func sentence(err error) string {
+	text := err.Error()
+	first, size := utf8.DecodeRuneInString(text)
+	if size == 0 || first == utf8.RuneError {
+		return text
+	}
+	text = string(unicode.ToUpper(first)) + text[size:]
+	if !strings.HasSuffix(text, ".") {
+		text += "."
+	}
+	return text
+}
+
+type command func(context.Context, ...string) ([]byte, error)
+type boundedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		return 0, errors.New("output limit exceeded")
+	}
+	return b.buf.Write(p)
+}
+func docker(ctx context.Context, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, "docker", args...)
+	out := &boundedBuffer{limit: 2 << 20}
+	c.Stdout = out
+	if args[0] == "logs" {
+		c.Stderr = out
+	}
+	c.WaitDelay = time.Second
+	err := c.Run()
+	return out.buf.Bytes(), err
+}
+func readSmall(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+		return "", errUnavailable
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 65537))
+	if len(b) > 65536 {
+		return "", errUnavailable
+	}
+	return strings.TrimSpace(string(b)), err
+}
+func settings(path string) map[string]string {
+	raw, err := readSmall(path)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for line := range strings.SplitSeq(raw, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if ok && !strings.HasPrefix(k, "#") {
+			if _, dup := out[k]; dup {
+				return nil
+			}
+			out[k] = v
+		}
+	}
+	return out
+}
+
+type installation struct {
+	root    string
+	run     command
+	actions [64]slotAction
+}
+type target struct {
+	Slot                           int
+	Name, Project, Dir, CID, State string
+	Env, Conf                      map[string]string
+}
+
+func (i *installation) cards() ([]string, error) {
+	env := settings(filepath.Join(i.root, ".env"))
+	if env["DENDRA_NETWORK"] != "mainnet" {
+		return nil, errUnavailable
+	}
+	raw := env["DENDRA_SLOT_CARDS"]
+	if raw == "" {
+		return []string{""}, nil
+	}
+	list := strings.Split(raw, ",")
+	seen := map[string]bool{}
+	for _, card := range list {
+		if len(list) > 64 || !cardRE.MatchString(card) || seen[card] {
+			return nil, errUnavailable
+		}
+		seen[card] = true
+	}
+	return list, nil
+}
+func (i *installation) target(ctx context.Context, slot int) (target, error) {
+	t := target{Slot: slot, Dir: i.root, Project: "dendra-miner-mainnet"}
+	cards, err := i.cards()
+	if err != nil || slot < 0 || slot >= len(cards) {
+		return t, errUnavailable
+	}
+	if slot > 0 {
+		n := strconv.Itoa(slot)
+		t.Dir = filepath.Join(i.root, "gpu", n)
+		t.Project += "-g" + n
+	}
+	real, err := filepath.EvalSymlinks(t.Dir)
+	if err != nil || real != t.Dir {
+		return t, errUnavailable
+	}
+	path := filepath.Join(t.Dir, "dendra-miner.conf")
+	t.Env = settings(filepath.Join(t.Dir, ".env"))
+	t.Conf = settings(path)
+	t.Name = t.Env["DENDRA_MINER_ID"]
+	if t.Conf["network"] != "mainnet" || t.Env["DENDRA_NETWORK"] != "mainnet" || !nameRE.MatchString(t.Name) || t.Env["DENDRA_GPU_UUID"] != cards[slot] {
+		return t, errUnavailable
+	}
+	id, err := i.service(ctx, t.Project, "miner")
+	if err != nil {
+		return t, err
+	}
+	raw, err := i.run(ctx, "inspect", "--format", `{{json .Mounts}}|{{json .Config.Cmd}}|{{.State.Status}}`, id)
+	if err != nil {
+		return t, errUnavailable
+	}
+	pieces := strings.Split(strings.TrimSpace(string(raw)), "|")
+	var mounts []struct{ Source, Destination string }
+	var argv []string
+	if len(pieces) != 3 || json.Unmarshal([]byte(pieces[0]), &mounts) != nil || json.Unmarshal([]byte(pieces[1]), &argv) != nil || len(argv) != 3 || argv[0] != "run" || argv[1] != "--id" || argv[2] != t.Name {
+		return t, errUnavailable
+	}
+	switch pieces[2] {
+	case "created", "running", "paused", "restarting", "exited", "dead":
+	default:
+		return t, errUnavailable
+	}
+	for _, m := range mounts {
+		if m.Source == path && m.Destination == "/data/config/dendra-miner.conf" {
+			t.CID = id
+			t.State = pieces[2]
+			return t, nil
+		}
+	}
+	return t, errUnavailable
+}
+func (i *installation) service(ctx context.Context, project, service string) (string, error) {
+	raw, err := i.run(ctx, "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project="+project, "--filter", "label=com.docker.compose.service="+service, "--filter", "label=com.docker.compose.oneoff=False")
+	id := strings.TrimSpace(string(raw))
+	if err == nil && id == "" {
+		return "", errors.New("no container is installed for this service")
+	}
+	if err != nil || !cidRE.MatchString(id) {
+		return "", errUnavailable
+	}
+	return id, nil
+}
+func lock(path string, how int) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_NOFOLLOW|syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	if err = syscall.Flock(fd, how|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("the installer or updater is busy")
+	}
+	return f, nil
+}
+
+// A stop cancels the preceding start and waits for it to leave the installer locks.
+// Restart is stop followed by start, so cancellation cannot leave a queued Docker restart.
+type slotAction struct {
+	mu       sync.Mutex
+	done     chan struct{}
+	cancel   context.CancelFunc
+	stopping bool
+}
+
+func (i *installation) act(ctx context.Context, slot int, id, name, verb string) error {
+	if slot < 0 || slot >= 64 || !cidRE.MatchString(id) || (verb != "start" && verb != "stop" && verb != "restart") {
+		return errUnavailable
+	}
+	s := &i.actions[slot]
+	s.mu.Lock()
+	if s.stopping || (s.done != nil && verb != "stop") {
+		s.mu.Unlock()
+		return errors.New("an action is already running")
+	}
+	previous := s.done
+	if previous != nil {
+		s.cancel()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	done := make(chan struct{})
+	s.done, s.cancel, s.stopping = done, cancel, verb == "stop"
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		close(done)
+		if s.done == done {
+			s.done = nil
+			s.stopping = false
+		}
+		s.mu.Unlock()
+	}()
+	if previous != nil {
+		select {
+		case <-previous:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	u, err := lock(filepath.Join(i.root, ".kit-update.lock"), syscall.LOCK_SH)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if u != nil {
+		defer u.Close()
+	}
+	f, err := lock(i.root, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if slot > 0 {
+		sf, err := lock(filepath.Join(i.root, "gpu", strconv.Itoa(slot)), syscall.LOCK_EX)
+		if err != nil {
+			return err
+		}
+		defer sf.Close()
+	}
+	t, err := i.target(ctx, slot)
+	if err != nil || t.CID != id || t.Name != name {
+		return errUnavailable
+	}
+	if verb == "restart" {
+		if _, err = i.run(ctx, "stop", id); err != nil {
+			return errors.New("docker could not stop the miner")
+		}
+		verb = "start"
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if _, err = i.run(ctx, verb, id); err != nil {
+		return fmt.Errorf("docker could not %s the miner", verb)
+	}
+	t, err = i.target(ctx, slot)
+	if err != nil || t.CID != id || ((verb == "stop") != (t.State == "exited")) || (verb == "start" && t.State != "running") {
+		return errors.New("docker has not confirmed the requested state")
+	}
+	return nil
+}
+func decode(raw []byte) map[string]any {
+	var v map[string]any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if d.Decode(&v) != nil || d.Decode(new(any)) != io.EOF {
+		return nil
+	}
+	return v
+}

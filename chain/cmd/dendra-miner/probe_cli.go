@@ -9,10 +9,12 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 )
 
+const probePeriod = 5 * time.Minute
+
 func init() { verbs["probe"] = probeCLI }
 
 // probeCLI is the reader of the machine. `probe --hw --out <dir>` is hw_reader.py: it reads the cards and the
-// host and writes the private detail into dir, every hour or once with --once. It opens no keyring, starts no
+// host and writes the private detail into dir, every five minutes or once with --once. It opens no keyring, starts no
 // chain CLI and makes no network call, so it runs in the hw-reader service, which has neither a key nor a
 // network (G67). --root reads /proc and /sys under another directory (the equivalence bench's fabricated
 // machine). `probe --role` (deploy/hw_probe.sh --role) is not ported yet.
@@ -40,17 +42,28 @@ func probeCLI(args []string) int {
 	env["DENDRA_HW_DIR"] = *out
 	for {
 		d := hw.Read(env, hw.Exec, *root, time.Now(), 250*time.Millisecond)
+		if len(d.Cards) > 0 {
+			d.CUDA = hw.DriverCUDA(hw.Exec)
+		}
 		if err := hw.Write(*out, d); err != nil {
 			fmt.Printf("hardware detail not written (%s)\n", "write refused")
 			if *once {
 				return exitFailed
 			}
 		} else {
-			fmt.Printf("hardware detail read: cards %s %s (%d), next reading in %d min\n", d.CardsState, d.CardsReason, len(d.Cards), int(hw.Period.Minutes()))
+			if err := writeTelemetryProbe(*out, *root, d, hw.ReadCardTelemetry(hw.Exec, d.Cards)); err != nil {
+				fmt.Println("telemetry hardware snapshot could not be written")
+				if *once {
+					return exitFailed
+				}
+			}
+			if *once {
+				fmt.Printf("hardware detail read: cards %s %s (%d)\n", d.CardsState, d.CardsReason, len(d.Cards))
+			}
 		}
 		if *once {
 			return exitStopped
 		}
-		time.Sleep(hw.Period)
+		time.Sleep(probePeriod)
 	}
 }

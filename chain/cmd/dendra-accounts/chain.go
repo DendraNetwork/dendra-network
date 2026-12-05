@@ -173,7 +173,7 @@ func parseBalance(out string) (int64, error) {
 	if err := json.Unmarshal([]byte(lastJSON(out)), &doc); err != nil || doc.Balance == nil {
 		return 0, fmt.Errorf("the balance answer is not JSON with a balance")
 	}
-	if doc.Balance.Denom != "udndr" && doc.Balance.Denom != "" {
+	if doc.Balance.Denom != "udndr" {
 		return 0, fmt.Errorf("the balance answer is in %q, not udndr", doc.Balance.Denom)
 	}
 	n, ok := new(big.Int).SetString(doc.Balance.Amount, 10)

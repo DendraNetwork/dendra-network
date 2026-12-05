@@ -167,26 +167,31 @@ func doJSON(c *http.Client, method, url string, body []byte, headers map[string]
 	if response.StatusCode >= 300 && response.StatusCode < 400 && response.StatusCode != http.StatusNotModified {
 		return nil, response.StatusCode, fmt.Errorf("%w: HTTP %d", ErrRedirect, response.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	b, err := ReadBounded(response.Body, limit)
+	return b, response.StatusCode, err
+}
+
+// ReadBounded returns a complete body or an error. Read one extra byte so
+// that an answer exactly at the limit is distinguishable from a longer one.
+func ReadBounded(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
-		return nil, response.StatusCode, err
+		return nil, err
 	}
 	if int64(len(b)) > limit {
-		return nil, response.StatusCode, fmt.Errorf("%w (%d bytes)", ErrBodyBound, limit)
+		return nil, fmt.Errorf("%w (%d bytes)", ErrBodyBound, limit)
 	}
-	return b, response.StatusCode, nil
+	return b, nil
 }
 
 // PrivateWrite replaces path with data, mode 0600, through a synced temporary file and a synced directory.
 func PrivateWrite(path string, data []byte) error {
-	f, err := os.OpenFile(path+".tmp", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(path + ".tmp")
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(data)
-	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -197,7 +202,7 @@ func PrivateWrite(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(path+".tmp", path); err != nil {
+	if err = os.Rename(f.Name(), path); err != nil {
 		return err
 	}
 	d, err := os.Open(filepath.Dir(path))

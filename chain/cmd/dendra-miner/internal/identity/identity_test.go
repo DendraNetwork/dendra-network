@@ -474,11 +474,25 @@ func TestDecideOwner(t *testing.T) {
 	if _, err := DecideOwner(own, address, other, read(RegistryPresent, Registration{Creator: address, Operator: address}), nil); err == nil {
 		t.Fatal("an owner over a registered identity of this machine was accepted")
 	}
-	if o, err := DecideOwner("m-x", address, address, nil, nil); o != "" || err != nil {
-		t.Fatal("the machine's own key as owner")
-	}
 	if _, err := DecideOwner("m-x", address, "dendra1notanaddress", nil, nil); err == nil {
 		t.Fatal("a malformed owner was accepted")
+	}
+}
+
+func TestDecideOwnerRefusesTheOperatorAsOwner(t *testing.T) {
+	otherID, err := MinerID(wallet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"m-x", otherID} {
+		t.Run(id, func(t *testing.T) {
+			owner, err := DecideOwner(id, address, strings.ToUpper(address), func(string) Registration {
+				return Registration{State: RegistryPresent, Creator: wallet, Operator: address}
+			}, nil)
+			if owner != "" || err == nil || !strings.Contains(err.Error(), "operator key") {
+				t.Fatalf("the operator address was accepted as owner: owner=%q, err=%v", owner, err)
+			}
+		})
 	}
 }
 

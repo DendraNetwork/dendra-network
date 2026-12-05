@@ -119,3 +119,28 @@ func TestNetworkEnvRefusesBrokenSettings(t *testing.T) {
 		t.Fatalf("got %v; want the settings refusal", err)
 	}
 }
+
+func TestPresenceInheritsLegacyLoopback(t *testing.T) {
+	const local = "tcp://127.0.0.1:26657"
+	conf, nets := fabricated(t, "network=net9\nnode="+local+"\n", "net9", declared)
+	r, err := ResolveVerbNetwork(conf, nets, envOf(map[string]string{NodeEnv: local}))
+	if err != nil || r.Env[NodeEnv] != "https://node.invalid" || r.LocalNode != local {
+		t.Fatalf("legacy presence routes: remote %q, local %q, %v", r.Env[NodeEnv], r.LocalNode, err)
+	}
+}
+func TestStandaloneSignedReportDestinations(t *testing.T) {
+	for _, hw := range []string{"", "https://hw.invalid"} {
+		conf, nets := fabricated(t, "network=net9\n", "net9", declared+"hw_report_url="+hw+"\n")
+		env := map[string]string{CapacityURLEnv: "https://stale.invalid", HWReportURLEnv: "https://stale.invalid"}
+		r, err := ResolveVerbNetwork(conf, nets, envOf(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range r.Env {
+			env[k] = v
+		}
+		if env[CapacityURLEnv] != "https://cap.invalid" || env[HWReportURLEnv] != hw {
+			t.Errorf("effective report destinations: %q, %q", env[CapacityURLEnv], env[HWReportURLEnv])
+		}
+	}
+}

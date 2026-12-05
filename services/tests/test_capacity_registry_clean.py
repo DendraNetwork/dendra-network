@@ -16,18 +16,14 @@ What these cases hold, against the shipped `aggregate`, `declared_folded_keys`, 
     merged either; an empty `machine` folds nothing;
   * `verified` is unchanged by the folding;
   * the `onchain` block is read from the chain through the shipped reader and a real `dendrad` invocation (a fake
-    executable on PATH, a fake RPC on a local port): registered miners, and those with a presence proof the
-    chain accepted in the current or previous availability window; every reading that fails is
-    `measured: false` with a reason and no count -- a mute chain, an unreadable registry, an index that does
-    not reach back, a disabled index, a node catching up, windows disarmed, a search past its page cap
-    (refused on its first page), a search that outlasts the reading's budget, a page shorter than the index's
-    count, a page that repeats another, an index that moves while it is read;
-  * the proof search gives the same answer as the season's reader on the same proofs;
+    executable on PATH, a fake RPC on a local port). A count includes registration grace and proof epochs
+    from the keeper at that block. Missing state, a wrong height or key, and incomplete reads are exercised;
   * one reading serves every GET for ONCHAIN_CACHE_S, then expires;
   * /metrics emits the chain's counts only when they were read.
 The subject can be pointed at a mutated copy (DENDRA_CAPACITY_SERVER_FILE), so a harness can show each case
 turns red.
 """
+import base64
 import importlib.util
 import json
 import os
@@ -36,6 +32,7 @@ import stat
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -271,7 +268,6 @@ def test_over_http_the_declared_twin_is_folded_and_metrics_follow(monkeypatch, t
 
 
 # -- 3. the chain's counts: the shipped reader, a real `dendrad` invocation ---------------------------------
-AVAIL = "/dendra.jobs.v1.MsgProveAvailability"
 HEIGHT, EB = 32720, 288
 FIRST = (HEIGHT // EB - 1) * EB          # 32256: the start of the previous window, computed the chain's way
 
@@ -287,56 +283,20 @@ def fail(msg):
 if args[:3] == ["query", "jobs", "list-miner"]:
     if scenario.get("miners") is None:
         fail("post failed: connection refused")
-    print(json.dumps({"miner": scenario["miners"], "pagination": {"next_key": None, "total": "0"}}))
+    page = args[args.index("--page-key") + 1] if "--page-key" in args else ""
+    if scenario.get("split_registry") and not page:
+        miners, next_key = scenario["miners"][:1], "second"
+    else:
+        miners = scenario["miners"][1:] if page == "second" else scenario["miners"]
+        next_key = None
+    print(json.dumps({"miner": miners, "pagination": {"next_key": next_key}}))
 elif args[:3] == ["query", "jobs", "params"]:
     if scenario.get("params") is None:
         fail("post failed: connection refused")
     print(json.dumps({"params": scenario["params"]}))
-elif args[:2] == ["query", "txs"]:
-    if scenario.get("txs") is None:
-        fail("transaction indexing is disabled")
-    time.sleep(float(scenario.get("txs_sleep") or 0))
-    page = int(args[args.index("--page") + 1])
-    per = min(int(args[args.index("--limit") + 1]), 100)
-    chunk = scenario["txs"][(page - 1) * per: page * per]
-    chunk = (scenario.get("pages") or {}).get(str(page), chunk)          # a page served out of order
-    answer = {"total_count": str(len(scenario["txs"])), "count": str(len(chunk)),
-              "page_number": str(page), "limit": str(per), "txs": chunk}
-    totals = scenario.get("totals")                                      # the count each page claims
-    if totals is not None:
-        t = totals[min(page, len(totals)) - 1]
-        if t is None:
-            del answer["total_count"]                                    # proto3 omits a zero
-        else:
-            answer["total_count"] = str(t)
-    print(json.dumps(answer))
 else:
     fail("unknown command: " + " ".join(args))
 """
-
-
-def _proof(mid, height, code=None, typ=AVAIL, extra=()):
-    msgs = [{"@type": typ, "creator": "dendra1op" + mid[-6:], "miner_id": mid, "challenge": "c", "vrf_proof": "00"}]
-    msgs += list(extra)
-    t = {"height": str(height), "txhash": "H%d%s" % (height, mid[-4:]), "tx": {"body": {"messages": msgs}}}
-    if code is not None:
-        t["code"] = code
-    return t
-
-
-def _proofs():
-    """The proofs the fake node holds -- the fake does not filter on the query, so the reader must."""
-    other = {"@type": "/dendra.jobs.v1.MsgUpdateMiner", "creator": "dendra1x", "miner_id": IDS[6]}
-    return [
-        _proof(IDS[0], FIRST + 1, code=0), _proof(IDS[0], FIRST + EB + 2, code=0),   # twice: counted once
-        _proof(IDS[1], FIRST + 2),                     # `code` absent: proto3 omits 0, an accepted proof
-        _proof(IDS[2], FIRST, code=0),                 # the window's first height counts
-        _proof(IDS[3], FIRST - 1, code=0),             # one block before the window: does not count
-        _proof(IDS[4], FIRST + 300, code=5),           # refused by the chain: proves nothing
-        _proof(IDS[5], FIRST + 400, code=0, extra=[other]),   # IDS[5] counts; IDS[6], named by another message, not
-        _proof("dm1notregistered000000000", FIRST + 410, code=0),   # proven, but not in the registry
-        _proof(IDS[7], FIRST + 420, code=0, typ="/dendra.jobs.v2.MsgProveAvailability"),   # another message type
-    ]
 
 
 class _Rpc(BaseHTTPRequestHandler):
@@ -344,13 +304,27 @@ class _Rpc(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        st = self.server.status
-        if self.path.split("?")[0] != "/status" or st is None:
-            self.send_response(500)
-            self.end_headers()
+        path = urllib.parse.urlsplit(self.path)
+        scenario = self.server.scenario
+        if path.path == "/status":
+            result = {"sync_info": scenario["status"]}
+        elif path.path == "/abci_query":
+            query = urllib.parse.parse_qs(path.query)
+            assert query["path"] == ['"/store/jobs/key"']
+            key = bytes.fromhex(query["data"][0].removeprefix("0x"))
+            table, mid = key.decode().split("/value/")
+            field = {"miner_registered_height": "registered", "miner_last_present_epoch": "epochs"}[table]
+            value = scenario[field].get(mid)
+            height = scenario["status"]["latest_block_height"]
+            assert query["height"] == [height]
+            response = {"code": 0, "height": height, "key": base64.b64encode(key).decode(),
+                        "value": None if value is None else base64.b64encode(value.to_bytes(8, "big")).decode()}
+            response.update(scenario.get("bad_response", {}))
+            result = {"response": response}
+        else:
+            self.send_error(404)
             return
-        body = json.dumps({"jsonrpc": "2.0", "id": -1, "result": {"node_info": {"network": "bench"},
-                                                                   "sync_info": st}}).encode()
+        body = json.dumps({"jsonrpc": "2.0", "id": -1, "result": result}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -385,20 +359,20 @@ class FakeChain:
         monkeypatch.setitem(cs._MINERS, "t", 0.0)
         monkeypatch.setitem(cs._MINERS, "ids", set())
         monkeypatch.setitem(cs._MINERS, "ops", {})
-        monkeypatch.setitem(cs._ONCHAIN, "t", 0.0)
-        monkeypatch.setitem(cs._ONCHAIN, "block", None)
+        monkeypatch.setattr(cs, "_ONCHAIN", (0.0, None))
         self.set()
 
     def set(self, **kw):
         sc = {"log": str(self.log),
               "miners": [{"miner_id": m, "operator": "dendra1op" + m[-6:]} for m in IDS],
               "params": {"min_stake": "1000000", "avail_epoch_blocks": str(EB)},
-              "txs": _proofs(),
+              "registered": {mid: FIRST - 1 for mid in IDS},
+              "epochs": {mid: HEIGHT // EB - 1 for mid in IDS[:4]},
               "status": {"latest_block_height": str(HEIGHT), "earliest_block_height": "1", "catching_up": False}}
         sc.update(kw)
         self.scenario_path.write_text(json.dumps(sc), encoding="utf-8")
         if self.srv is not None:
-            self.srv.status = sc["status"]
+            self.srv.scenario = sc
 
     def calls(self, prefix):
         return [c for c in self.log.read_text(encoding="utf-8").splitlines() if c.startswith(prefix)]
@@ -434,193 +408,179 @@ def _unmeasured(block):
 
 @posix_only
 def test_onchain_counts_the_registered_and_the_present_miners(chain):
-    b = cs.onchain_block()
+    b = cs.onchain_block().public
     assert b == {"measured": True, "registered": 8, "present": 4, "window_start": FIRST, "height": HEIGHT,
                  "avail_epoch_blocks": EB}, b
 
 
 @posix_only
+def test_registration_grace_at_block_15363(chain):
+    height, epoch_blocks = 15363, 720
+    newcomer = "dm1y5hu3qmg5ua484wqu7wzyc"
+    miners = ["miner%02d" % i for i in range(40)] + [newcomer]
+    chain.set(miners=[{"miner_id": mid} for mid in miners],
+              params={"avail_epoch_blocks": str(epoch_blocks)},
+              status={"latest_block_height": str(height), "earliest_block_height": "1", "catching_up": False},
+              registered={mid: height if mid == newcomer else 14399 for mid in miners},
+              epochs={mid: 20 for mid in miners[:18]})
+    snapshot = cs.onchain_block()
+    block = snapshot.public
+    assert newcomer in snapshot.present_ids
+    assert (block["height"], block["registered"], block["window_start"], block["present"]) == (15363, 41, 14400, 19)
+    reports = [_posted(mid, [mid], proven=mid, machine=mid, cores=16) for mid in miners[:4] + [newcomer]]
+    hardware = cs.aggregate(_store(*reports), snapshot)["present_hardware"]
+    assert hardware["measured"] and hardware["cpu_cores_total"] == 64
+
+
+@posix_only
+def test_admission_expires_during_operator_rotation(chain, monkeypatch):
+    now = [100000.]
+    monkeypatch.setattr(cs.time, "time", lambda: now[0])
+    chain.set(miners=[{"miner_id": "m", "operator": "A"}])
+    assert cs._onchain_miner_operators() == {"m": "A"}
+    chain.set(miners=None)
+    now[0] += 48 * 3600
+    assert cs._onchain_miner_operators() is None
+    assert cs._onchain_miner_ids() == {"m"}
+    chain.set(miners=[{"miner_id": "m", "operator": "B"}])
+    assert cs._onchain_miner_operators() == {"m": "B"}
+
+
+@posix_only
 def test_onchain_invokes_the_cli_as_shipped(chain):
+    chain.set(split_registry=True)
     cs.onchain_block()
     params = chain.calls("query jobs params")
     assert params and params[0].endswith("--node %s --output json" % chain.node), params
-    txs = chain.calls("query txs")
-    want = "message.action='%s' AND tx.height>=%d AND tx.height<=%d" % (AVAIL, FIRST, HEIGHT)
-    assert txs and want in txs[0], txs
-    assert chain.calls("query jobs list-miner"), "the registry is read through the same dendrad"
+    pages = chain.calls("query jobs list-miner")
+    assert len(pages) == 2 and "--page-key second" in pages[1]
+    for calls in (params, pages):
+        assert calls and all("--height %d" % HEIGHT in call for call in calls)
 
 
 @posix_only
 def test_a_mute_chain_is_not_measured_never_zero(mute_chain):
-    mute_chain.set(miners=None, params=None, txs=None)
-    assert _unmeasured(cs.onchain_block())
+    mute_chain.set(miners=None, params=None)
+    assert _unmeasured(cs.onchain_block().public)
 
 
 @posix_only
 def test_a_node_whose_rpc_does_not_answer_is_not_measured(mute_chain):
-    # The CLI answers (registry, parameters, index) and the node's RPC does not: the height is not known, so
-    # neither is the window -- and the proofs already readable are not counted against a guessed one.
-    b = cs.onchain_block()
+    # Without a synced height no state query may run.
+    b = cs.onchain_block().public
     assert _unmeasured(b) and "status" in b["why"], b
-    assert not mute_chain.calls("query txs"), "no search against a window computed from no height"
+    assert not mute_chain.calls("query jobs")
 
 
 @posix_only
 def test_an_unreadable_registry_is_not_measured(chain):
     chain.set(miners=None)
-    b = cs.onchain_block()
+    b = cs.onchain_block().public
     assert _unmeasured(b) and "registry" in b["why"], b
 
 
 @posix_only
-def test_an_index_that_does_not_reach_back_is_not_measured(chain):
-    chain.set(status={"latest_block_height": str(HEIGHT), "earliest_block_height": str(FIRST + 44),
-                      "catching_up": False})
-    b = cs.onchain_block()
-    assert _unmeasured(b) and "index" in b["why"], b
-
-
-@posix_only
-def test_a_disabled_index_is_not_measured(chain):
-    chain.set(txs=None)
-    b = cs.onchain_block()
-    assert _unmeasured(b) and "index" in b["why"], b
+@pytest.mark.parametrize("bad", [{"height": str(HEIGHT + 1)}, {"key": "YWJj"}, {"code": 1},
+                                  {"value": "YWJj"}, {"value": "!!!"}],
+                         ids=["height", "key", "code", "width", "base64"])
+def test_an_incomplete_keeper_read_withholds_the_whole_snapshot(chain, bad):
+    chain.set(bad_response=bad)
+    snapshot = cs.onchain_block()
+    assert _unmeasured(snapshot.public) and snapshot.present_ids is None
 
 
 @posix_only
 def test_a_node_catching_up_is_not_measured(chain):
     chain.set(status={"latest_block_height": str(HEIGHT), "earliest_block_height": "1", "catching_up": True})
-    assert _unmeasured(cs.onchain_block())
+    assert _unmeasured(cs.onchain_block().public)
 
 
 @posix_only
 def test_a_node_that_does_not_say_whether_it_catches_up_is_not_measured(chain):
     chain.set(status={"latest_block_height": str(HEIGHT), "earliest_block_height": "1"})
-    assert _unmeasured(cs.onchain_block())
+    assert _unmeasured(cs.onchain_block().public)
 
 
 @posix_only
 def test_disarmed_windows_are_not_counted_as_nobody_present(chain):
     chain.set(params={"min_stake": "1000000"})           # proto3: absent is 0, and 0 refuses every proof
-    b = cs.onchain_block()
+    b = cs.onchain_block().public
     assert _unmeasured(b) and "avail_epoch_blocks" in b["why"], b
 
 
 @posix_only
 def test_no_node_configured_is_not_measured(chain, monkeypatch):
     monkeypatch.delenv("DENDRA_NODE")
-    assert _unmeasured(cs.onchain_block())
+    assert _unmeasured(cs.onchain_block().public)
 
 
 @posix_only
-def test_the_presence_search_is_refused_past_its_page_cap_never_cut(chain, monkeypatch):
-    monkeypatch.setattr(cs, "ONCHAIN_MAX_PAGES", 1)
-    chain.set(txs=[_proof(IDS[i % 8], FIRST + 1 + i, code=0) for i in range(150)])
-    assert _unmeasured(cs.onchain_block())
-
-
-def _many(n, mid=None):
-    """n accepted proofs at distinct heights inside the window: every one has its own transaction hash."""
-    return [_proof(mid or IDS[i % 8], FIRST + 1 + i, code=0) for i in range(n)]
+def test_the_registry_page_limit_refuses_a_partial_snapshot(chain, monkeypatch):
+    monkeypatch.setattr(cs, "ONCHAIN_MAX_PAGES", 0)
+    assert _unmeasured(cs.onchain_block().public)
 
 
 @posix_only
-def test_the_presence_search_past_its_cap_is_refused_on_its_first_page(chain, monkeypatch):
-    # The count is on page 1, so a search the cap cannot hold is refused there. Refused after every page the cap
-    # allows, it would launch that many `dendrad` processes each minute for nothing.
-    monkeypatch.setattr(cs, "ONCHAIN_MAX_PAGES", 2)
-    chain.set(txs=_many(250))
-    assert _unmeasured(cs.onchain_block())
-    assert len(chain.calls("query txs")) == 1, chain.calls("query txs")
+def test_slow_state_read_uses_the_remaining_budget(chain, monkeypatch):
+    import final_season_chain as fsc
+    clock = [time.monotonic()]
+    real_get = fsc._get
+    calls = []
 
+    def delayed_value(url, timeout=10):
+        if "/abci_query?" in url:
+            calls.append(timeout)
+            clock[0] += 2
+        return real_get(url, timeout)
 
-@posix_only
-def test_a_search_that_outlasts_the_budget_is_not_measured(chain, monkeypatch):
-    # Without a bound, every page takes the CLI's own sixty seconds, fifty pages long. A page call takes
-    # what is left of the reading's budget as its timeout: a node slower than the budget is not measured, quickly.
-    monkeypatch.setattr(cs, "ONCHAIN_BUDGET_S", 3.0)
-    chain.set(txs_sleep=8)
-    t0 = time.monotonic()
-    b = cs.onchain_block()
-    took = time.monotonic() - t0
-    assert _unmeasured(b), b
-    assert took < 6.5, "the reading outlived its budget: %.1f s for a 3 s budget" % took
+    # Advance only the registry reader's clock. The local node and the CLI still use real time.
+    from types import SimpleNamespace
+    monkeypatch.setattr(cs, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(cs, "ONCHAIN_BUDGET_S", 3)
+    monkeypatch.setattr(fsc, "_get", delayed_value)
+    snapshot = cs.onchain_block()
+    assert _unmeasured(snapshot.public) and snapshot.present_ids is None
+    assert len(calls) == 2 and 0 < calls[1] < calls[0] <= 3
 
 
 @posix_only
 def test_a_spent_budget_starts_no_further_step(chain, monkeypatch):
     monkeypatch.setattr(cs, "ONCHAIN_BUDGET_S", 0.0)
-    b = cs.onchain_block()
+    b = cs.onchain_block().public
     assert _unmeasured(b) and "budget" in b["why"], b
-    assert not chain.calls("query jobs params") and not chain.calls("query txs"), (
+    assert not chain.calls("query jobs"), (
         "a step that finds the budget spent is not started")
 
 
 @posix_only
-def test_a_page_shorter_than_the_count_is_refused_never_cut(chain):
-    # The season reader's cut: the index counts 250, the pages hold 150, and a reader that
-    # stops on the first empty page returns the 150 as if they were the whole.
-    chain.set(txs=_many(150), totals=[250])
-    assert _unmeasured(cs.onchain_block())
+def test_missing_old_and_recent_keeper_values(chain):
+    chain.set(epochs={IDS[0]: HEIGHT // EB - 2, IDS[1]: HEIGHT // EB - 1},
+              registered={IDS[2]: FIRST - 1, IDS[3]: FIRST, IDS[4]: HEIGHT})
+    snapshot = cs.onchain_block()
+    assert snapshot.present_ids == frozenset((IDS[1], IDS[3], IDS[4]))
+    assert snapshot.public["present"] == 3
 
 
 @posix_only
-def test_a_page_repeating_another_is_refused_never_cut(chain):
-    # 150 proofs, the last 50 from the only proof of IDS[1]; page 2 repeats half of page 1. A raw tally reaches the
-    # count, and IDS[1] is silently missing: distinct transactions are what must reach it.
-    txs = _many(100, mid=IDS[0]) + [_proof(IDS[1], FIRST + 200 + i, code=0) for i in range(50)]
-    chain.set(txs=txs, pages={"2": txs[:50]})
-    assert _unmeasured(cs.onchain_block())
-
-
-@posix_only
-def test_an_index_that_moves_while_read_is_refused(chain):
-    chain.set(txs=_many(150), totals=[150, 151])
-    assert _unmeasured(cs.onchain_block())
-
-
-@posix_only
-def test_an_absent_count_over_no_proof_is_a_measured_zero(chain):
-    # Rule of zero: the search answered, with no transaction and no count -- proto3 omits a zero. Nobody proved
-    # presence in the window, and that is known, not unknown.
-    chain.set(txs=[], totals=[None])
-    b = cs.onchain_block()
-    assert b.get("measured") is True and b.get("present") == 0 and b.get("registered") == 8, b
-
-
-@posix_only
-def test_an_absent_count_over_proofs_is_refused(chain):
-    # ...and an absent count cannot end a search that holds proofs: the distinct transactions read must equal it.
-    chain.set(totals=[None])
-    assert _unmeasured(cs.onchain_block())
-
-
-@posix_only
-def test_the_presence_reader_agrees_with_the_seasons(chain):
-    # The search is this file's (bounded, never cut) and the rules for which proof counts are the season's: the
-    # two must give the same miners on the same proofs, on one page and on several.
-    import final_season_chain as fsc
-    want = {IDS[0], IDS[1], IDS[2], IDS[5], "dm1notregistered000000000"}
-    season = set(fsc.presence_proofs(chain.node, FIRST, HEIGHT, EB)[0])
-    ours = cs._present_ids(fsc, chain.node, FIRST, HEIGHT, time.monotonic() + 30)
-    assert ours == season == want, (ours, season)
-    chain.set(txs=_many(250))
-    season = set(fsc.presence_proofs(chain.node, FIRST, HEIGHT, EB)[0])
-    ours = cs._present_ids(fsc, chain.node, FIRST, HEIGHT, time.monotonic() + 30)
-    assert ours == season == set(IDS), (ours, season)
+def test_no_qualifying_keeper_values_is_a_measured_zero(chain):
+    chain.set(epochs={}, registered={})
+    snapshot = cs.onchain_block()
+    assert snapshot.public["measured"] and snapshot.public["present"] == 0
+    assert snapshot.present_ids == frozenset()
 
 
 @posix_only
 def test_one_reading_serves_every_get_until_it_expires(chain, monkeypatch):
-    a = cs.onchain_block()
-    b = cs.onchain_block()
-    monkeypatch.setattr(cs, "_onchain_miner_ids", lambda: set(IDS))
+    a = cs.onchain_block().public
+    b = cs.onchain_block().public
+    monkeypatch.setattr(cs, "_onchain_miner_ids", lambda: pytest.fail("the snapshot already read the registry"))
     c = cs.aggregate({}).get("onchain")
     assert a == b == c and a["measured"] is True
-    assert len(chain.calls("query txs")) == 1, "the chain is read once per ONCHAIN_CACHE_S, not once per GET"
-    cs._ONCHAIN["t"] -= cs.ONCHAIN_CACHE_S + 1
+    assert len(chain.calls("query jobs params")) == 1, "the chain is read once per ONCHAIN_CACHE_S, not once per GET"
+    read_at, snapshot = cs._ONCHAIN
+    cs._ONCHAIN = (read_at - cs.ONCHAIN_CACHE_S - 1, snapshot)
     cs.onchain_block()
-    assert len(chain.calls("query txs")) == 2, "an expired reading is read again"
+    assert len(chain.calls("query jobs params")) == 2, "an expired reading is read again"
 
 
 @posix_only
@@ -640,6 +600,61 @@ def test_over_http_the_onchain_block_and_its_metrics(chain, monkeypatch, tmp_pat
 
 def test_the_onchain_provenance_says_read_not_declared(monkeypatch):
     t = _agg(monkeypatch)["_provenance"]["onchain"]
-    for must in ("not declared", "`registered`", "`present`", "accepted at a height", "`window_start`", "`avail_epoch_blocks`",
+    for must in ("not declared", "`registered`", "`present`", "registration height", "`window_start`", "`avail_epoch_blocks`",
                  "`measured: false`", "not a zero"):
         assert must in t, must
+
+
+@posix_only
+def test_concurrent_get_keeps_its_blocks_hardware(chain, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import final_season_chain as fsc
+
+    reading, retained, resume = threading.Event(), threading.Event(), threading.Event()
+    real_status, real_view = fsc.status, cs.capacity_view
+    def pause_refresh(rpc):
+        reading.set()
+        assert retained.wait(5)
+        return real_status(rpc)
+
+    def pause_cached_view(block):
+        if reading.is_set() and not retained.is_set():
+            retained.set()
+            assert resume.wait(5)
+        return real_view(block)
+
+    def scenario(height, n):
+        chain.set(status={"latest_block_height": str(height), "earliest_block_height": "1", "catching_up": False},
+                  params={"avail_epoch_blocks": "20"},
+                  epochs={mid: 5 for mid in IDS[:n]}, registered={mid: 1 for mid in IDS})
+
+    def get():
+        doc = json.loads(_get(base + "/capacity"))
+        public, hardware = doc["onchain"], doc["present_hardware"]
+        assert set(public) == {"height", "registered", "measured", "present", "window_start", "avail_epoch_blocks"}
+        return public["height"], public["present"], hardware["measured"], hardware.get("cpu_cores_total")
+
+    srv, base = _serve(monkeypatch, tmp_path)
+    try:
+        reports = [dict(_posted(mid, [mid], proven=mid), cpu_cores=16) for mid in IDS[:6]]
+        cs._save({cs.storage_key(rep): cs._reduced(rep) for rep in reports})
+        scenario(100, 1)
+        assert get() == (100, 1, False, None)
+        read_at, snapshot = cs._ONCHAIN
+        cs._ONCHAIN = (read_at - cs.ONCHAIN_CACHE_S - 1, snapshot)
+        scenario(101, 6)
+        monkeypatch.setattr(fsc, "status", pause_refresh)
+        monkeypatch.setattr(cs, "capacity_view", pause_cached_view)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fresh = pool.submit(get)
+            assert reading.wait(5)
+            old = pool.submit(get)
+            try:
+                assert fresh.result(timeout=5) == (101, 6, True, 64)
+            finally:
+                resume.set()
+            assert old.result(timeout=5) == (100, 1, False, None)
+    finally:
+        resume.set()
+        srv.shutdown()
+        srv.server_close()

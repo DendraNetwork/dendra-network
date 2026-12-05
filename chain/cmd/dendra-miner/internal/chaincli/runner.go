@@ -18,6 +18,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,15 +36,23 @@ const WaitDelay = 5 * time.Second
 // MaxOutput bounds each output stream of one call; a longer answer is an error, never a truncated read.
 const MaxOutput = 8 << 20
 
+// maxChildGoProcs is the scheduler budget used by the mainnet miner kit.
+const maxChildGoProcs = 4
+
 // childEnvNames is the closed list of variables a child receives. The MINER_* names are the equivalence
 // bench's own world (miner_equivalence/double_cli.py reads them); production sets none of them, and no
 // name here carries a secret.
 var childEnvNames = []string{"PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL",
 	"MINER_WORLD", "MINER_PYTHON_SOURCE", "MINER_VRF", "PYTHONDONTWRITEBYTECODE"}
 
-// ChildEnv is the environment of every `dendrad` the miner starts.
+// ChildEnv builds the environment of every dendrad the miner starts. A smaller
+// positive parent setting lowers the child's Go scheduler budget as well.
 func ChildEnv() []string {
-	var env []string
+	procs, err := strconv.Atoi(os.Getenv("GOMAXPROCS"))
+	if err != nil || procs < 1 || procs > maxChildGoProcs {
+		procs = maxChildGoProcs
+	}
+	env := []string{"GOMAXPROCS=" + strconv.Itoa(procs)}
 	for _, name := range childEnvNames {
 		if v, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+v)
@@ -78,11 +88,34 @@ func Use(r *Runner) { current.Store(r) }
 // Command runs `dendrad args...` with input on stdin, through the runner set by Use. A --node that names the
 // network's node goes to the node chosen now when a choice is set (Choose, NodeChoice).
 func Command(input string, args ...string) (string, string, error) {
+	return command(input, false, args...)
+}
+
+func command(input string, checkSync bool, args ...string) (string, string, error) {
 	r := current.Load()
 	if r == nil {
 		r = &Runner{}
 	}
-	return r.Run(input, choice.Load().route(args)...)
+	n := choice.Load()
+	routed := n.route(args)
+	if slices.Equal(args, routed) || len(args) == 0 || (args[0] != "query" && args[0] != "status") {
+		return r.Run(input, routed...)
+	}
+	out, stderr, err := r.run(input, NodeStatusTimeout, routed...)
+	if err == nil && checkSync {
+		if why := LocalReady([]byte(out), n.ChainID, n.now(), NodeMaxLag); why != "" {
+			err = errors.New(why)
+		}
+	}
+	// A NotFound response is a completed chain read. A failed read can be retried on the public RPC.
+	if err == nil || strings.HasPrefix(strings.TrimPrefix(strings.TrimSpace(stderr), "Error: "), "rpc error: code = NotFound ") {
+		return out, stderr, err
+	}
+	n.mu.Lock()
+	n.useLocal = false
+	n.checked = n.now()
+	n.mu.Unlock()
+	return r.Run(input, args...)
 }
 
 // ErrOutputBound is the answer of a child that printed more than MaxOutput on one stream.
@@ -127,6 +160,10 @@ func nodeArgs(args []string) error {
 
 // Run starts one `dendrad` call.
 func (r *Runner) Run(input string, args ...string) (string, string, error) {
+	return r.run(input, Timeout, args...)
+}
+
+func (r *Runner) run(input string, timeout time.Duration, args ...string) (string, string, error) {
 	if err := nodeArgs(args); err != nil {
 		return "", "", err
 	}
@@ -138,7 +175,7 @@ func (r *Runner) Run(input string, args ...string) (string, string, error) {
 		}
 		bin = p
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, bin, args...)
 	c.Env = ChildEnv()
@@ -148,6 +185,9 @@ func (r *Runner) Run(input string, args ...string) (string, string, error) {
 	c.Stdout = &out
 	c.Stderr = &stderr
 	err := c.Run()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if out.over || stderr.over {
 		return "", stderr.buf.String(), ErrOutputBound
 	}

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -145,10 +146,19 @@ func TestRentedImagesSetTheFlag(t *testing.T) {
 		return string(raw)
 	}
 	cloud := read("docker/Dockerfile.cloud")
-	for _, want := range []string{"\nENV DENDRA_RENTED_HOST=1\n", ": > /etc/dendra/rented-host && chmod 0444 /etc/dendra/rented-host"} {
-		if !strings.Contains(cloud, want) {
-			t.Fatalf("docker/Dockerfile.cloud lacks %q", want)
+	// The image sets the variable in an ENV instruction, alone or among other assignments on the same line, and
+	// leaves the marker file read-only.
+	sets := false
+	for line := range strings.Lines(cloud) {
+		if strings.HasPrefix(line, "ENV ") && slices.Contains(strings.Fields(line), "DENDRA_RENTED_HOST=1") {
+			sets = true
 		}
+	}
+	if !sets {
+		t.Fatal("docker/Dockerfile.cloud does not set DENDRA_RENTED_HOST=1 in an ENV instruction")
+	}
+	if !strings.Contains(cloud, "touch /etc/dendra/rented-host && chmod 0444 /etc/dendra/rented-host") {
+		t.Fatal("docker/Dockerfile.cloud does not leave /etc/dendra/rented-host read-only")
 	}
 	hive := read("deploy/hiveos/dendra/h-run.sh")
 	if !regexp.MustCompile(`(?m)^ENVV=.*DENDRA_RENTED_HOST=1`).MatchString(hive) {
@@ -189,8 +199,8 @@ exit 0
 `
 
 // The line that makes the wallet, run as it ships: the container gets this terminal (-it), no log (--log-driver
-// none), no network, a read-only root and no capability, the rented flag of this host, and one mount, where it writes
-// the address only. The argument list is compared whole, so that a flag added or dropped is seen.
+// none), no network, a read-only root and no capability, the rented flag, a Go scheduler budget, and one mount
+// for the address. The argument list is compared whole, so that a flag added or dropped is seen.
 func TestInstallerWalletNewIsTheTerminalOnly(t *testing.T) {
 	bash := installerNeedBash(t)
 	tr := newInstallerTree(t, validDeclaration("dendra-guard-test"))
@@ -209,7 +219,7 @@ func TestInstallerWalletNewIsTheTerminalOnly(t *testing.T) {
 		t.Fatalf("wallet_create: %v: %s", err, b)
 	}
 	want := "docker [run] [--rm] [-it] [--log-driver] [none] [--network] [none] [--ulimit] [memlock=-1:-1] [--read-only] [--cap-drop] [" + everyCapability + "]" +
-		" [--security-opt] [no-new-privileges] [-u] [1000:" + strconv.Itoa(os.Getgid()) + "] [-e] [DENDRA_RENTED_HOST]" +
+		" [--security-opt] [no-new-privileges] [-u] [1000:" + strconv.Itoa(os.Getgid()) + "] [-e] [DENDRA_RENTED_HOST] [-e] [GOMAXPROCS=4]" +
 		" [-v] [" + out + ":/out] [" + installerImage + installerDigest + "] [wallet] [create] [--address-out] [/out/address]\n"
 	calls, err := os.ReadFile(tr.calls)
 	if err != nil {
@@ -243,7 +253,7 @@ func TestInstallerWalletNewOnATerminal(t *testing.T) {
 	line := "bash " + q(filepath.Join(tr.root, "deploy", "mainnet-miner", "install.sh")) + " --network testnet --image " +
 		q(installerImage+installerDigest) + " --model testmodel:1b --judge off --dir " + q(dir) + " --yes --wallet new"
 	cmd := exec.Command(scriptBin, "-qec", line, "/dev/null")
-	cmd.Env = []string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "CALLS=" + tr.calls,
+	cmd.Env = []string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "TMPDIR=" + tr.home, "CALLS=" + tr.calls,
 		"FAKE_ADDRESS=" + installerWallet(t), "TMPDIR=" + tmp}
 	b, err := cmd.CombinedOutput()
 	if err != nil {

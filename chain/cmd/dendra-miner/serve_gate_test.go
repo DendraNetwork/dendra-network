@@ -172,6 +172,10 @@ func TestPassTakesNoJobOnARefusedModel(t *testing.T) {
 	var mu sync.Mutex
 	var fetched []string
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/ps" {
+			fmt.Fprint(w, `{"models":[{"name":"text-a:latest"}]}`)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/list") {
 			_, _ = w.Write([]byte(`{"req":["` + key + `"],"res":[]}`))
 			return
@@ -184,7 +188,7 @@ func TestPassTakesNoJobOnARefusedModel(t *testing.T) {
 	defer relay.Close()
 	g := &fixedGate{v: refused("its weights file is 3 bytes, the registry lists 4 bytes")}
 	m := &miner{id: "dm1miner", relay: relay.URL, dir: t.TempDir(), model: "text-a", epochAt: time.Now(),
-		engine: engine{Name: "ollama", Model: "text-a:latest"}, done: map[string]bool{}}
+		engine: engine{Name: "ollama", Endpoint: relay.URL, Model: "text-a:latest"}, done: map[string]bool{}}
 	m.serving.gate = g
 	if err := m.pass(); err != nil {
 		t.Fatal(err)
@@ -194,6 +198,9 @@ func TestPassTakesNoJobOnARefusedModel(t *testing.T) {
 		t.Fatalf("refused model: fetched %v, gate asked %v", fetched, g.asked)
 	}
 	mu.Unlock()
+	failures := m.failures()
+	obj(failures[key])["next_at"] = 0
+	m.writeFailures(failures)
 	g.v = served(8192)
 	if err := m.pass(); err != nil {
 		t.Fatal(err)

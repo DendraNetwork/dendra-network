@@ -31,7 +31,7 @@ const DefaultPath = "/data/state/status.json"
 // round of the hardware report sender (internal/hwsend::OneRound), and "reveal" the last round of the reveal
 // worker: each disputed job's phase against its window, and the alerts (internal/reveal::Worker.Status, G127).
 var Blocks = []string{"identity", "registration", "presence", "jobs", "judge", "capacity", "confinement", "kit",
-	"models", "engine", "disk", "settings", "hardware", "reveal"}
+	"models", "engine", "disk", "settings", "hardware", "reveal", "p2p"}
 
 // unpublished are the reasons of the blocks whose words say more than "not published yet" until their owner
 // writes them.

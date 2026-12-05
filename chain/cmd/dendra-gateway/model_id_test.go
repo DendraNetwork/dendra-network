@@ -105,8 +105,9 @@ func TestModelIDEnforcedPassesModelIDToOpenJob(t *testing.T) {
 		`{"params":{"enforceModelRegistry":true,"verification_mode":"1"}}`,
 	} {
 		f := modelFixture(t, params)
-		if err := f.chain.openJob("job1", 500, "payer", "qwen2.5-7b:q4_k_m"); err != nil {
-			t.Fatalf("params %s: %v", params, err)
+		served, err := f.chain.openJobModel("job1", 500, "payer", "qwen2.5-7b:q4_k_m", nil)
+		if err != nil || served != "qwen2.5-7b:q4_k_m" {
+			t.Fatalf("params %s: served %q, err %v", params, served, err)
 		}
 		calls := f.calls(openJobPrefix)
 		if len(calls) != 1 {
@@ -164,8 +165,9 @@ func TestModelIDNotEnforcedPassesNoFlagAndKeepsTheArgv(t *testing.T) {
 		`{"enforceModelRegistry":false}`, `{"params":{"verification_mode":"1"}}`} {
 		for _, model := range []string{"", "m", modelID} {
 			f := modelFixture(t, params)
-			if err := f.chain.openJob("job1", 500, "payer", model); err != nil {
-				t.Fatalf("params %s model %q: %v", params, model, err)
+			served, err := f.chain.openJobModel("job1", 500, "payer", model, nil)
+			if err != nil || served != modelID {
+				t.Fatalf("params %s model %q: served %q, err %v", params, model, served, err)
 			}
 			if got := f.calls(openJobPrefix); len(got) != 1 || got[0] != today {
 				t.Fatalf("params %s model %q: argv changed: %q", params, model, got)

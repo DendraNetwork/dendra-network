@@ -11,7 +11,7 @@ import sys
 
 FIELDS = ("rule", "file", "symbol", "code_sha256", "rank")
 
-# Sites where gosec v2.23.0 is not deterministic: its taint rules G702, G703 and G705 have no sanitizer, and whether
+# Sites where gosec v2.23.0 is not deterministic: its taint rules G701 to G705 have no sanitizer, and whether
 # they reach these sites depends on the order in which its call graph lists callers, so a site is reported in some
 # runs and not in others on the same tree. An acceptance row on one of these (rule, file, symbol) triples still
 # accepts each report and still needs the current code hash of its function; it is only not stale when a run does not
@@ -36,6 +36,22 @@ UNSTABLE_GOSEC_SITES = {
     ("G704", "cmd/dendra-gateway/relay.go", "relayClient.get"): dict(max_rank=2, reason=(
         "Same pattern as relayClient.putStatus: gosec v2.23.0 reports the second G704 on the request built from "
         "relayClient.url in some runs only (one run in two of a branch's try, 2026-11-22).")),
+    ("G701", "cmd/dendra-telemetry/store.go", "store.enroll"): dict(max_rank=6, reason=(
+        "gosec v2.23.0 is not deterministic on G701 here: the SQL taint rule has no sanitizer and reported the six "
+        "statements of store.enroll in one run on the v1.0.2 integration tree and in neither of two later runs on "
+        "the same tree (2026-12-03).")),
+    ("G701", "cmd/dendra-telemetry/store.go", "store.durableWrites"): dict(max_rank=2, reason=(
+        "gosec v2.23.0 is not deterministic on G701 here: the SQL taint rule has no sanitizer and reported the two "
+        "statements of store.durableWrites in the try of the v1.0.2 integration tree and in neither of them in a "
+        "rerun of the try checks on the same tree, its function unchanged (2026-12-04).")),
+    ("G703", "cmd/dendra-gateway/workload_budget.go", "quiescent"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the path joins a job id the callers check against "
+        "workloadID, and the taint rule reported the os.ReadFile call in two of three runs on the v1.0.2 "
+        "integration tree (2026-12-03).")),
+    ("G703", "cmd/dendra-gateway/declaration.go", "chainClient.trackDeclaration"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the taint rule reported the os.MkdirAll call of the "
+        "unserved declarations folder in the whole battery of the v1.0.2 wave on 2dcac14 and not in the next one on "
+        "30f3f5a, which changed only public-assets/CHANGELOG.md (2026-12-05).")),
 }
 
 
@@ -65,6 +81,14 @@ def self_cited(row, root):
         for file, symbol in citations)
 
 
+def finding_line(value):
+    """gosec gives a statement spanning several lines (a multi-line SQL string) as "first-last"; it starts at first."""
+    match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", str(value))
+    if not match or match[2] is not None and int(match[2]) < int(match[1]):
+        raise ValueError(f"invalid finding line {value!r}")
+    return int(match[1])
+
+
 def read_findings(tool, text, root):
     findings = []
     if tool == "gosec":
@@ -74,7 +98,7 @@ def read_findings(tool, text, root):
         if raw.get("Stats", {}).get("files", 0) <= 0:
             raise ValueError("gosec measured no files")
         for row in raw["Issues"] or []:
-            findings.append(source_site(root, row["file"], int(row["line"]), int(row["column"]), row["rule_id"]))
+            findings.append(source_site(root, row["file"], finding_line(row["line"]), int(row["column"]), row["rule_id"]))
     else:
         for text_line in text.splitlines():
             row = json.loads(text_line)

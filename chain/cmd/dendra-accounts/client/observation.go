@@ -1,0 +1,864 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/DendraNetwork/dendra-network/chain/internal/revealmark"
+	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
+)
+
+type textAdapter struct{}
+
+var chainCode = regexp.MustCompile(`(?i)\bcode[: =]+([0-9]+)\b`)
+
+func (textAdapter) send(ctx context.Context, w *workload, j *workloadobs.Job) *int64 {
+	body, _ := json.Marshal(map[string]any{"model": j.Model, "max_tokens": j.MaxTokens, "messages": []map[string]string{{"role": "user", "content": j.Prompt}}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.cfg.gateway+"/internal/workload/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		j.Error = err.Error()
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+w.cfg.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Dendra-Job", j.JobID)
+	req.Header.Set("X-Dendra-Journal", j.Journal)
+	req.Header.Set("X-Dendra-Fee", strconv.FormatInt(j.Fee, 10))
+	req.Header.Set("X-Dendra-Gas", strconv.FormatInt(w.cfg.gas, 10))
+	j.Time = w.now().UTC()
+	stage := j.Stages["send"]
+	stage.Time = &j.Time
+	j.Stages["send"] = stage
+	start := time.Now()
+	defer func() { v := float64(time.Since(start)) / float64(time.Millisecond); j.GatewayMS = &v }()
+	resp, err := w.http.Do(req)
+	if err != nil {
+		j.Error = "gateway request: " + strings.ReplaceAll(err.Error(), w.cfg.apiKey, "<key>")
+		return nil
+	}
+	defer resp.Body.Close()
+	return w.decodeReply(j, resp)
+}
+
+// The gateway's reported price belongs in the reply archive. The budget reads indexed debits.
+func (w *workload) decodeReply(j *workloadobs.Job, resp *http.Response) *int64 {
+	j.HTTPStatus = resp.StatusCode
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes+1))
+	if err != nil || len(raw) > maxAnswerBytes {
+		j.Error = "incomplete gateway response"
+		return nil
+	}
+	var doc struct {
+		Model   string
+		Choices []struct{ Message struct{ Content *string } }
+		Code    string
+		Error   json.RawMessage
+		Dendra  *struct {
+			JobID string   `json:"job_id"`
+			Cost  *int64   `json:"cost_udndr"`
+			TPS   *float64 `json:"tokens_per_second"`
+			Miner *string  `json:"miner_id"`
+		}
+		Workload *struct {
+			Reopenings []workloadobs.SettlementReopening `json:"settlement_reopenings"`
+
+			FirstTokenAt     *time.Time `json:"first_token_at"`
+			InputTokens      *int64     `json:"input_tokens"`
+			OutputTokens     *int64     `json:"output_tokens"`
+			DebitUntil       int64      `json:"debit_until_height"`
+			OpenUntil        int64      `json:"open_until_height"`
+			OpeningUnknown   bool       `json:"opening_unknown"`
+			Interrupted      bool       `json:"interrupted"`
+			Hashes           []string   `json:"debit_hashes"`
+			UnknownBroadcast bool       `json:"unidentified_broadcast"`
+			JobID            string     `json:"job_id"`
+			Refused          bool       `json:"opening_refused"`
+			ChainCode        *uint32    `json:"chain_code"`
+			TPS              *float64   `json:"tokens_per_second"`
+			NoDebit          bool       `json:"no_debit"`
+			Unsent           bool       `json:"not_broadcast"`
+			Message          string
+			DrawTime         *time.Time `json:"draw_observed_at"`
+			Miner            string     `json:"miner_id"`
+			Retries          *int       `json:"settlement_retries"`
+		}
+	}
+	if err = json.Unmarshal(raw, &doc); err != nil {
+		j.Error = fmt.Sprintf("HTTP %d: invalid gateway JSON", resp.StatusCode)
+		return nil
+	}
+	if doc.Workload != nil {
+		r := doc.Workload
+		if r.JobID != j.JobID {
+			j.Error = "private receipt has a different job ID"
+			return nil
+		}
+		j.DebitUntil, j.OpenUntil, j.OpeningUnknown = max(j.DebitUntil, r.DebitUntil), r.OpenUntil, r.OpeningUnknown
+		j.ChainCode = r.ChainCode
+		j.FirstTokenAt, j.InputTokens, j.OutputTokens = r.FirstTokenAt, r.InputTokens, r.OutputTokens
+		if j.FinishedAt == nil && resp.StatusCode != 202 {
+			end := w.now().UTC()
+			j.FinishedAt = &end
+		}
+		if r.TPS != nil && *r.TPS >= 0 {
+			j.TokensPerSecond = r.TPS
+		}
+		var lastProof int64
+		if n := len(j.Reopenings); n > 0 {
+			lastProof = j.Reopenings[n-1].Head
+		}
+		for _, event := range r.Reopenings {
+			if event.Head <= lastProof {
+				continue
+			}
+			w.logf("job %s settlement reopened at height %d after timeout %d (hash %s)", j.JobID, event.Head, event.Until, event.Hash)
+		}
+		j.Reopenings = r.Reopenings
+		j.Hashes = r.Hashes
+		j.UnknownBroadcast = r.UnknownBroadcast
+		j.Interrupted = r.Interrupted
+		j.GatewayReceipt = resp.StatusCode != http.StatusAccepted
+		j.MinerID, j.Retries = r.Miner, r.Retries
+		if r.Refused || resp.StatusCode == 200 {
+			j.OpeningRefused = &r.Refused
+		}
+		j.NoDebit = r.Refused && r.NoDebit && resp.StatusCode == 409
+		j.NotBroadcast = r.Refused && r.Unsent && resp.StatusCode == 409
+		if r.DrawTime != nil {
+			j.Stages["draw_observed"] = workloadobs.Stage{Time: r.DrawTime}
+		}
+		j.Error = strings.ReplaceAll(r.Message, w.cfg.apiKey, "<key>")
+	}
+	if resp.StatusCode != 200 {
+		var detail struct{ Code, Message string }
+		_ = json.Unmarshal(doc.Error, &detail)
+		j.ErrorCode = detail.Code
+		if j.ErrorCode == "" {
+			j.ErrorCode = doc.Code
+		}
+		if detail.Message == "" {
+			_ = json.Unmarshal(doc.Error, &detail.Message)
+		}
+		if j.Error == "" {
+			j.Error = strings.ReplaceAll(detail.Message, w.cfg.apiKey, "<key>")
+		}
+		j.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, j.Error)
+		if match := chainCode.FindStringSubmatch(j.Error); j.ChainCode == nil && len(match) == 2 {
+			if n, err := strconv.ParseUint(match[1], 10, 32); err == nil {
+				code := uint32(n)
+				j.ChainCode = &code
+			}
+		}
+		return nil
+	}
+	if doc.Workload == nil || doc.Model != j.Model || doc.Dendra == nil || doc.Dendra.JobID != j.JobID || len(doc.Choices) == 0 || doc.Choices[0].Message.Content == nil {
+		j.Error = "incomplete or mismatched workload answer"
+		return nil
+	}
+	j.Answer = doc.Choices[0].Message.Content
+	if t := doc.Dendra.TPS; t != nil && *t >= 0 {
+		j.TokensPerSecond = t
+	}
+	if j.MinerID == "" && doc.Dendra.Miner != nil {
+		j.MinerID = *doc.Dendra.Miner
+	}
+	n := utf8.RuneCountInString(*j.Answer)
+	j.AnswerChars = &n
+	match := strings.EqualFold(strings.TrimSpace(*j.Answer), j.Expect)
+	if j.Family == "strict" {
+		match = *j.Answer == j.Expect
+	}
+	j.Match = &match
+	return doc.Dendra.Cost
+}
+
+func (w *workload) measureRPC(ctx context.Context, j *workloadobs.Job) {
+	ctx, done := context.WithTimeout(ctx, 3*time.Second)
+	defer done()
+	req, err := http.NewRequestWithContext(ctx, "GET", w.cfg.rpc+"/status", nil)
+	if err != nil {
+		return
+	}
+	at := time.Now()
+	res, err := w.http.Do(req)
+	if err != nil {
+		return
+	}
+	defer res.Body.Close()
+	var doc struct {
+		Result struct {
+			Sync struct {
+				Height json.Number `json:"latest_block_height"`
+			} `json:"sync_info"`
+		}
+	}
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&doc) != nil {
+		return
+	}
+	h, err := doc.Result.Sync.Height.Int64()
+	if err != nil || h < 1 {
+		return
+	}
+	ms := float64(time.Since(at)) / float64(time.Millisecond)
+	j.RPCMS = &ms
+	j.Stages["send"] = workloadobs.Stage{Height: h}
+}
+
+func observedStage(r receipt, height int64) workloadobs.Stage {
+	stage := workloadobs.Stage{Time: &r.Time, Height: height}
+	if r.revealMiner != "" {
+		stage.Evidence = "epoch_marker"
+	}
+	return stage
+}
+
+func mark(j *workloadobs.Job, name string, r receipt) {
+	h, _ := r.Height.Int64()
+	if r.Time.IsZero() || h < 1 {
+		return
+	}
+	if old, ok := j.Stages[name]; !ok || old.Height > h {
+		j.Stages[name] = observedStage(r, h)
+	}
+}
+
+func appendDebit(j *workloadobs.Job, r receipt, message, address string) error {
+	amount, err := r.Debit(address)
+	if err != nil {
+		return err
+	}
+	height, _ := r.Height.Int64()
+	debit := workloadobs.Debit{Hash: r.Hash, Code: *r.Code, Height: height, Time: r.Time, Message: message, Amount: amount}
+	if *r.Code != 0 {
+		debit.Error = r.RawLog
+	}
+	j.Debits = append(j.Debits, debit)
+	return nil
+}
+
+func admissionDay(j *workloadobs.Job) string {
+	if j.BudgetDay != "" {
+		return j.BudgetDay
+	}
+	return j.Time.UTC().Format(time.DateOnly) // Checkpoints written before the admission day was recorded.
+}
+
+// An in-flight request holds quota until its outcome is checkpointed.
+func (s *state) countQuestion() {
+	if !s.QuotaHeld {
+		return
+	}
+	if s.Day == admissionDay(s.Active) {
+		s.Questions++
+		u := s.Use[s.Active.Model]
+		u.Turns++
+		s.Use[s.Active.Model] = u
+	}
+	s.QuotaHeld = false
+}
+
+// Replace the maximum held for this admission with its observed cost.
+func (s *state) finishSlot(cost int64, refused bool) {
+	j := s.Active
+	if s.Day == admissionDay(j) {
+		u := s.Use[j.Model]
+		u.Reserved += cost - s.Reservation
+		if refused && !s.QuotaHeld {
+			s.Questions--
+			u.Turns--
+		}
+		if refused {
+			s.LastRefused = j.Model
+			u.Refused++
+		}
+		s.Use[j.Model] = u
+	}
+	if !refused {
+		s.countQuestion()
+	}
+	s.QuotaHeld = false
+	s.Ack = j.JobID
+	s.Active = nil
+	s.Pending = ""
+	s.Reservation = 0
+	s.Declaration = nil
+	s.DeclarationGas = 0
+	s.SettlementGas = 0
+	s.SettlementHold = ""
+}
+
+// The pinned spender index supplies the signer, inclusion height and actual debit.
+// A failed single-message opening rolls back escrow. Its only spend is the ante fee.
+func confirmedGasOnlyOpening(j *workloadobs.Job, h history) bool {
+	// The gateway can also lose the inclusion result while retaining its hash.
+	if j.HTTPStatus != http.StatusConflict && !(j.OpeningUnknown && j.HTTPStatus == http.StatusBadGateway) {
+		return false
+	}
+	if !j.GatewayReceipt || j.UnknownBroadcast || j.Interrupted || j.NotBroadcast || j.NoDebit ||
+		len(j.Hashes) != 1 || len(h.receipts) != 1 || len(j.Debits) != 1 ||
+		j.OpenUntil <= 1 || j.DebitUntil < j.OpenUntil || h.head <= j.DebitUntil {
+		return false
+	}
+	r, d := h.receipts[0], j.Debits[0]
+	if len(r.Tx.Body.Messages) != 1 || d.Message != "/dendra.jobs.v1.MsgOpenJob" ||
+		!strings.EqualFold(d.Hash, j.Hashes[0]) || d.Code == 0 || (j.ChainCode != nil && *j.ChainCode != d.Code) {
+		return false
+	}
+	spends := 0
+	for _, e := range r.Events {
+		if e.Type == "" {
+			return false
+		}
+		if e.Type == "coin_spent" {
+			spends++
+		}
+	}
+	return spends == 1
+}
+
+// A timeout can be included before the ante handler deducts fees. Such a failure
+// has a hash but never enters the spender index. Read the actual inclusion.
+func (w *workload) confirmedUnpaidOpening(ctx context.Context, address string, j *workloadobs.Job, head int64) bool {
+	if !j.GatewayReceipt || j.HTTPStatus != http.StatusConflict || j.UnknownBroadcast || j.Interrupted || j.OpeningUnknown || j.NotBroadcast || j.NoDebit ||
+		len(j.Hashes) != 1 || !hashPattern.MatchString(j.Hashes[0]) || j.OpenUntil <= 1 || j.DebitUntil < j.OpenUntil || head <= j.DebitUntil {
+		return false
+	}
+	var tx struct {
+		Result receipt `json:"tx_response"`
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := w.getAt(ctx, "/cosmos/tx/v1beta1/txs/"+j.Hashes[0], head, &tx); err != nil {
+		return false
+	}
+	r := tx.Result
+	height, err := r.Height.Int64()
+	if err != nil || height < 1 || height > head || !strings.EqualFold(r.Hash, j.Hashes[0]) || r.Code == nil || *r.Code == 0 ||
+		(j.ChainCode != nil && *r.Code != *j.ChainCode) || len(r.Tx.Body.Messages) != 1 || r.Events == nil {
+		return false
+	}
+	m := r.Tx.Body.Messages[0]
+	if m.Type != "/dendra.jobs.v1.MsgOpenJob" || m.Creator != address || m.JobID != j.JobID {
+		return false
+	}
+	for _, event := range r.Events {
+		if event.Type == "" || event.Type == "coin_spent" {
+			return false
+		}
+	}
+	j.ChainCode = r.Code
+	return true
+}
+
+func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
+	j := s.Active
+	var reportedCost *int64
+	expiredSettlement := j.HTTPStatus == http.StatusOK && h.head > j.DebitUntil && (j.Interrupted || workloadbudget.SettlementRefusedAtCheckTx(j.Error) || workloadbudget.SettlementBroadcast(j.Error) || j.Error == workloadbudget.LegacySettlementLimit)
+	if !j.GatewayReceipt || expiredSettlement {
+		resp, err := w.receiptRequest(ctx, "reconcile", j.JobID, s.Journal)
+		if err == nil {
+			defer resp.Body.Close()
+			j.RecoveryReads++
+			if resp.StatusCode == 412 {
+				s.SettlementHold = "private journal generation differs from checkpoint"
+			}
+			if resp.StatusCode != 202 && resp.StatusCode != 404 && resp.StatusCode != 412 && resp.StatusCode != 503 {
+				if j.TransportError == "" {
+					j.TransportError = j.Error
+				}
+				reportedCost = w.decodeReply(j, resp)
+				if s.SettlementHold == workloadbudget.LegacySettlementLimit && strings.HasPrefix(j.Error, workloadbudget.DeferredSettlement) {
+					s.SettlementHold = ""
+				}
+			}
+		}
+	}
+	if s.AwaitingReply && j.GatewayReceipt {
+		s.Unarchived = archivedJob(j, j.Time, reportedCost)
+		s.AwaitingReply = false
+	}
+	if j.Error == workloadbudget.SettlementLimitReached {
+		s.SettlementHold = j.Error
+	}
+	// A terminal payment must also account for every earlier included failure.
+	if len(j.Reopenings) > 0 {
+		if len(j.Hashes) == 0 {
+			return errors.New("missing opening hash after settlement recovery")
+		}
+		if _, ok := h.indexed.SettlementTail(j.JobID, j.Hashes[0], j.OpenUntil, j.Reopenings); !ok {
+			return errors.New("signer history does not confirm the settlement reopening")
+		}
+	}
+	opening := h.indexed.Openings[j.JobID]
+	refunded := opening.Hash != "" && s.Refunds[opening.Hash] > 0
+	paidElsewhere := opening.Paid()
+	closedAfterDeadline := j.GatewayReceipt && (h.settled || refunded || paidElsewhere) && j.OpenUntil > 1 && j.DebitUntil >= j.OpenUntil && h.head > j.DebitUntil
+	j.Debits = nil
+	for _, r := range h.receipts {
+		for _, m := range r.Tx.Body.Messages {
+			if m.JobID != j.JobID || m.Creator != s.Address {
+				continue
+			}
+			if err := appendDebit(j, r, m.Type, s.Address); err != nil {
+				return err
+			}
+			switch m.Type {
+			case "/dendra.jobs.v1.MsgOpenJob":
+				refused := *r.Code != 0
+				// A conflicting refusal holds the slot until the funded job closes and its debit window ends.
+				if j.OpeningRefused == nil || refused || closedAfterDeadline {
+					j.OpeningRefused = &refused
+				}
+				if refused {
+					if j.ChainCode == nil {
+						j.ChainCode = r.Code
+					}
+					j.Error = r.RawLog
+					j.ErrorCode = "opening_refused"
+				} else {
+					s.countQuestion()
+					mark(j, "open", r)
+					var fee json.Number
+					_ = json.Unmarshal(m.Fee, &fee)
+					if n, err := fee.Int64(); err == nil && n > 0 {
+						j.Escrow = &n
+					}
+				}
+			case "/dendra.jobs.v1.MsgSettleSemantic":
+				if *r.Code == 0 {
+					mark(j, "settle", r)
+				}
+			}
+		}
+	}
+	// An interrupted dispatch can precede inclusion or follow a relay write whose
+	// acknowledgement was lost. Record the indexed opening and unconfirmed delivery.
+	if j.GatewayReceipt && j.HTTPStatus == http.StatusGone && j.Interrupted && j.ErrorCode == "dispatch_interrupted" &&
+		opening.Hash != "" && !h.settled && !paidElsewhere {
+		j.ErrorCode = "opened_delivery_unknown"
+		w.logf("job %s recorded as %s after the gateway interrupted dispatch", j.JobID, j.ErrorCode)
+	}
+	terminal := h.settled || ((j.NotBroadcast || j.NoDebit) && len(h.receipts) == 0)
+	seen := map[string]bool{}
+	for _, d := range j.Debits {
+		seen[strings.ToUpper(d.Hash)] = true
+	}
+	for _, hash := range j.Hashes {
+		if !seen[strings.ToUpper(hash)] {
+			terminal = false
+		}
+	}
+	terminal = terminal && j.GatewayReceipt && !j.UnknownBroadcast
+	// A refused opening with a reported hash needs affirmative chain evidence.
+	// Confirm either the indexed gas charge or an inclusion without a debit.
+	refusedHash := j.OpeningRefused != nil && *j.OpeningRefused && len(j.Hashes) > 0
+	if refusedHash {
+		terminal = opening.Hash == "" && j.Stages["open"].Height == 0 &&
+			(confirmedGasOnlyOpening(j, h) || len(h.receipts) == 0 && w.confirmedUnpaidOpening(ctx, s.Address, j, h.head))
+	} else if j.GatewayReceipt && (j.OpeningUnknown || j.Interrupted) && j.OpenUntil > 1 && h.head > j.OpenUntil && len(h.receipts) == 0 && j.Stages["open"].Height == 0 {
+		// No transaction bearing this signed timeout can still open the job. The complete
+		// signer sequence has no debit for it. Settlement requires a successful opening.
+		terminal = true
+		refused := true
+		j.OpeningRefused = &refused
+		if j.Error == "" {
+			j.Error = "opening expired without an indexed debit"
+		}
+	} else if closedAfterDeadline {
+		// A signed timeout ends exposure to a late debit. An indexed opening still
+		// occupies a worker until its settlement or refund becomes visible.
+		terminal = true
+	}
+	// The expiry marker proves the escrow can never be settled. Wait out any
+	// authorized declaration fee and any known signed debit using the complete signer index.
+	if refunded && h.head > j.DebitUntil && !h.settled {
+		terminal = true
+	}
+	if s.jobSlot.declarationInFlight(h.head) {
+		included := slices.ContainsFunc(h.receipts, func(r receipt) bool {
+			at, _ := r.Height.Int64()
+			return at > s.Declaration.Height && r.Code != nil && *r.Code == 0 && r.IsDeclaration()
+		})
+		terminal = terminal && included
+	}
+	if terminal {
+		if refunded {
+			h.cost -= opening.Fee
+			j.Stages["refund_observed"] = workloadobs.Stage{Height: s.Refunds[opening.Hash]}
+		}
+		if paidElsewhere {
+			s.rememberPayment(j, opening, h)
+		}
+		j.Cost = &h.cost
+		if j.FinishedAt == nil {
+			end := w.now().UTC()
+			j.FinishedAt = &end
+		}
+	}
+	if start := j.Stages["open"].Height; start > 0 {
+		stop := h.head
+		if settle := j.Stages["settle"].Height; settle > stop {
+			stop = settle
+		}
+		if err := w.readStages(ctx, j, start, stop); err != nil {
+			j.ScanError = err.Error()
+		} else {
+			j.ScanError = ""
+		}
+	}
+	if err := w.put(ctx, j); err != nil {
+		return err
+	}
+	if terminal {
+		s.finishSlot(h.cost, j.OpeningRefused != nil && *j.OpeningRefused)
+	}
+	return nil
+}
+
+// AssignedCommittee exposes the keeper's ordered work draw. Settlement uses its first seat.
+func (w *workload) assignedPrimaryAt(ctx context.Context, id string, height int64) (string, error) {
+	var committee struct{ Members []string }
+	if err := w.getAt(ctx, "/dendra/jobs/v1/assigned_committee/"+url.PathEscape(id), height, &committee); err != nil {
+		return "", err
+	}
+	if len(committee.Members) == 0 {
+		return "", fmt.Errorf("draw unavailable")
+	}
+	primary := committee.Members[0]
+	if primary == "" || primary != strings.TrimSpace(primary) || strings.Contains(primary, "__") {
+		return "", fmt.Errorf("invalid primary in work committee")
+	}
+	return primary, nil
+}
+
+// ListCommit seeks inclusively. An empty, complete page proves the end of the store.
+func (w *workload) firstCommitAtOrAfter(ctx context.Context, key string, height int64) (string, bool) {
+	return workloadbudget.FirstCommitAtOrAfter(ctx, w.getAt, key, height)
+}
+
+// Read actual indexed messages, including miner transactions signed by other keys.
+func (w *workload) readStages(parent context.Context, j *workloadobs.Job, start, stop int64) error {
+	ctx, done := context.WithTimeout(parent, 12*time.Second)
+	defer done()
+	if stop < start {
+		return fmt.Errorf("unavailable block range")
+	}
+	var markers []receipt
+	defer func() {
+		for _, marker := range markers {
+			if marker.revealMiner == j.MinerID {
+				mark(j, "reveal", marker)
+			}
+		}
+	}()
+	if err := w.scanMessages(ctx, start, stop, func(id, name string, r receipt) error {
+		if id == j.JobID {
+			if r.revealMiner != "" {
+				markers = append(markers, r)
+			} else {
+				mark(j, name, r)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	// The first historical block with a revealed beacon makes the work draw readable.
+	lo, hi := start, stop
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		var doc struct {
+			Beacon *struct {
+				ID   string `json:"job_id"`
+				Seed string
+			}
+		}
+		if err := w.getAt(ctx, "/dendra/jobs/v1/beacon/"+url.PathEscape(j.JobID), mid, &doc); err != nil {
+			return err
+		}
+		if doc.Beacon == nil || doc.Beacon.ID != j.JobID {
+			return fmt.Errorf("incomplete historical beacon")
+		}
+		if doc.Beacon.Seed == "" {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo <= stop {
+		primary, err := w.assignedPrimaryAt(ctx, j.JobID, lo)
+		if err != nil {
+			return err
+		}
+		if j.MinerID == "" && j.Answer == nil {
+			j.MinerID = primary
+		}
+		var block struct {
+			Block struct {
+				Header struct {
+					Time   time.Time
+					Height json.Number
+				}
+			}
+		}
+		if err := w.getJSON(ctx, "/cosmos/base/tendermint/v1beta1/blocks/"+strconv.FormatInt(lo, 10), &block); err != nil {
+			return err
+		}
+		h, _ := block.Block.Header.Height.Int64()
+		if h != lo || block.Block.Header.Time.IsZero() {
+			return fmt.Errorf("missing draw block")
+		}
+		j.Stages["draw"] = workloadobs.Stage{Height: lo, Time: &block.Block.Header.Time}
+	}
+	return nil
+}
+
+func (w *workload) receiptRequest(ctx context.Context, verb, id, generation string) (*http.Response, error) {
+	req, err := w.newReceiptRequest(ctx, verb, id, generation)
+	if err != nil {
+		return nil, err
+	}
+	return w.http.Do(req)
+}
+
+func (w *workload) newReceiptRequest(ctx context.Context, verb, id, generation string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", w.cfg.gateway+"/internal/workload/"+verb, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+w.cfg.apiKey)
+	req.Header.Set("X-Dendra-Job", id)
+	req.Header.Set("X-Dendra-Journal", generation)
+	return req, nil
+}
+
+func (w *workload) scanMessages(ctx context.Context, start, stop int64, visit func(string, string, receipt) error) error {
+	query := url.Values{"query": {fmt.Sprintf("tx.height >= %d AND tx.height <= %d AND message.action EXISTS", start, stop)}, "order_by": {"ORDER_BY_ASC"}, "limit": {"100"}}
+	count := 0
+	for page := 1; ; page++ {
+		query.Set("page", strconv.Itoa(page))
+		var rows struct {
+			Total    json.Number
+			Receipts []receipt `json:"tx_responses"`
+		}
+		if err := w.getJSON(ctx, "/cosmos/tx/v1beta1/txs?"+query.Encode(), &rows); err != nil {
+			return err
+		}
+		total, err := rows.Total.Int64()
+		if err != nil || total < 0 || rows.Receipts == nil {
+			return fmt.Errorf("incomplete stage index")
+		}
+		for _, r := range rows.Receipts {
+			if r.Code == nil || *r.Code != 0 {
+				continue
+			}
+			for _, m := range r.Tx.Body.Messages {
+				id, role, _ := strings.Cut(m.JobID, "__")
+				name := ""
+				switch m.Type {
+				case "/dendra.jobs.v1.MsgCreateCommit":
+					switch {
+					case strings.HasPrefix(role, "reveals__"):
+						epoch, err := strconv.ParseUint(strings.TrimPrefix(id, "e"), 10, 64)
+						miner := strings.TrimPrefix(role, "reveals__")
+						if err != nil || id != fmt.Sprintf("e%d", epoch) || miner == "" || strings.Contains(miner, "__") {
+							continue
+						}
+						jobs, err := w.markerJobs(ctx, epoch, miner, m.PromptCommit)
+						if err != nil {
+							w.logf("reveal marker %s unavailable: %v", m.JobID, err)
+							continue
+						}
+						marker := r
+						marker.revealMiner = miner
+						for _, job := range jobs {
+							if err := visit(job, "reveal", marker); err != nil {
+								return err
+							}
+						}
+					case strings.HasPrefix(role, "verdict__"):
+						name = "verdict"
+					case role != "" && !strings.Contains(role, "__"):
+						name = "commit"
+					case strings.HasPrefix(role, "redo__"):
+						name = "redo"
+					}
+				case "/dendra.jobs.v1.MsgRevealVerdict", "/dendra.jobs.v1.MsgVerifySemantic":
+					name = "verdict"
+					if m.Jury == "JURY_KIND_REDO" {
+						name = "redo"
+					}
+				}
+				if name != "" {
+					if err := visit(id, name, r); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		count += len(rows.Receipts)
+		if int64(count) == total {
+			break
+		}
+		if len(rows.Receipts) != 100 || int64(count) > total {
+			return fmt.Errorf("incomplete stage page")
+		}
+	}
+	return nil
+}
+
+// A reveal is private to the jury. Its public epoch marker dates the proof of delivery.
+func (w *workload) markerJobs(ctx context.Context, epoch uint64, miner, root string) ([]string, error) {
+	if w.cfg.relay == "" || !hashPattern.MatchString(strings.ToUpper(root)) {
+		return nil, fmt.Errorf("missing relay or marker commitment")
+	}
+	key := fmt.Sprintf("markerlist__e%d__%s", epoch, miner)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, w.cfg.relay+"/reveal/"+url.PathEscape(key), nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := w.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var list struct {
+		Epoch       *uint64
+		Miner, Root string
+		Jobs        []string
+	}
+	const limit = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil || len(data) > limit || res.StatusCode != 200 || json.Unmarshal(data, &list) != nil ||
+		list.Epoch == nil || *list.Epoch != epoch || list.Miner != miner ||
+		!strings.EqualFold(list.Root, root) || !strings.EqualFold(revealmark.MerkleRoot(list.Jobs), root) {
+		return nil, fmt.Errorf("relay list does not prove the on-chain root")
+	}
+	return list.Jobs, nil
+}
+
+func (w *workload) journalID(ctx context.Context) (string, error) {
+	res, err := w.receiptRequest(ctx, "identity", "", "")
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	var doc struct{ Generation string }
+	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1024)).Decode(&doc) != nil || len(doc.Generation) != 32 || strings.Trim(doc.Generation, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("private gateway journal is unavailable")
+	}
+	return doc.Generation, nil
+}
+
+// Replace the opening allowance with the indexed cost and one new gas reservation.
+// Other workers must see that reservation even if the request loses its reply.
+func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal int64, path string) (bool, error) {
+	j := s.Active
+	if j == nil || !j.GatewayReceipt || j.HTTPStatus != 200 || j.Answer == nil || *j.Answer == "" || j.UnknownBroadcast || j.Interrupted || j.OpeningUnknown {
+		return false, nil
+	}
+	_, eligible := workloadbudget.SettlementAttempts(j.Error, j.Retries)
+	if !eligible || j.OpenUntil <= 1 || j.DebitUntil < j.OpenUntil || h.head <= j.DebitUntil || h.head < j.Stages["commit"].Height || h.head > math.MaxInt64-workloadbudget.SettlementBlocks {
+		return false, nil
+	}
+	if j.OpeningRefused == nil || *j.OpeningRefused {
+		s.SettlementHold = "checkpoint opening refusal must be explicitly false"
+		return false, nil
+	}
+	if s.Journal == "" || j.Journal != "" && s.Journal != j.Journal {
+		s.SettlementHold = "private journal generation differs from checkpoint"
+		return false, nil
+	}
+	o := h.indexed.Openings[j.JobID]
+	if o.State != "open" || o.Fee != j.Fee || o.Height > j.OpenUntil || !h.indexed.MatchesUnpaid(j.JobID, j.Hashes, j.OpenUntil, j.Reopenings) {
+		return false, nil
+	}
+	primary, err := w.assignedPrimaryAt(ctx, j.JobID, h.head)
+	if err != nil {
+		return false, nil
+	}
+	if primary != j.MinerID {
+		s.SettlementHold = fmt.Sprintf("checkpoint miner %q differs from first committee seat %q", j.MinerID, primary)
+		return false, nil
+	}
+	key := j.JobID + "__" + primary
+	first, ok := w.firstCommitAtOrAfter(ctx, key, h.head)
+	if !ok || first != key {
+		return false, nil
+	}
+	budget := *s
+	if err = budget.observe(h.indexed.Time.UTC().Format(time.DateOnly), h); err != nil {
+		return false, err
+	}
+	if w.cfg.gas <= 0 || w.fundsAvailable(&budget, bal, w.cfg.gas) != "" {
+		return false, nil
+	}
+	// Start the two blocks after the refund, draw and commit reads. Carry the
+	// budget decision forward only while the same opening and spend are proven.
+	fresh, err := w.debits(ctx, h.indexed.Time.UTC().Format(time.DateOnly), j.JobID)
+	if err != nil {
+		return false, err
+	}
+	if fresh.head < h.head || fresh.head > math.MaxInt64-workloadbudget.SettlementBlocks ||
+		fresh.total != h.total || fresh.today != h.today || fresh.cost != h.cost || !fresh.indexed.MatchesUnpaid(j.JobID, j.Hashes, j.OpenUntil, j.Reopenings) ||
+		fresh.indexed.Openings[j.JobID].Hash != o.Hash {
+		return false, nil
+	}
+	if err = w.cfg.checkApproval(); err != nil {
+		return false, err
+	}
+	// Losing the HTTP response now requires a fresh journal read before release.
+	j.GatewayReceipt = false
+	maximum := h.cost + w.cfg.gas
+	if admissionDay(j) == s.Day {
+		u := s.Use[j.Model]
+		if u.Reserved < s.Reservation {
+			return false, errors.New("incomplete model reservation for late settlement")
+		}
+		u.Reserved += maximum - s.Reservation
+		s.Use[j.Model] = u
+	}
+	s.SettlementGas, s.Reservation = w.cfg.gas, maximum
+	j.DebitUntil = fresh.head + workloadbudget.SettlementBlocks
+	if err = saveState(path, *s); err != nil {
+		return false, err
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	req, err := w.newReceiptRequest(retryCtx, "settle", j.JobID, s.Journal)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("X-Dendra-Gas", strconv.FormatInt(w.cfg.gas, 10))
+	req.Header.Set("X-Dendra-Settlement-Until", strconv.FormatInt(j.DebitUntil, 10))
+	res, err := w.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusPreconditionFailed:
+		s.SettlementHold = "private journal generation differs from checkpoint"
+	case http.StatusUnprocessableEntity:
+		s.SettlementHold = "journal miner differs from the first committee seat"
+	case http.StatusOK:
+		s.SettlementHold = ""
+		w.decodeReply(j, res)
+		return true, nil
+	}
+	return false, nil
+}

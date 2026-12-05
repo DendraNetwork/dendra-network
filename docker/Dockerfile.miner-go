@@ -25,7 +25,12 @@ COPY chain/ /chain/
 # CGO_ENABLED=0, the same version stamps), so its SHA-256 can be checked against the release's.
 RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X github.com/cosmos/cosmos-sdk/version.Name=dendra -X github.com/cosmos/cosmos-sdk/version.AppName=dendrad -X github.com/cosmos/cosmos-sdk/version.Version=${VERSION} -X github.com/cosmos/cosmos-sdk/version.Commit=${COMMIT}" -o /out/bin/dendrad ./cmd/dendrad
 # dendra-miner carries the VRF in process: dendra-vrf is no longer an image binary.
-RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/bin/dendra-miner ./cmd/dendra-miner
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X main.processVersion=${VERSION} -X main.processCommit=${COMMIT}" -o /out/bin/dendra-miner ./cmd/dendra-miner
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/bin/dendra-exporter ./cmd/dendra-exporter
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/bin/dendra-observer ./cmd/dendra-observer
+
+# Keep the node's registered handlers with its binary for the first start on an empty volume.
+RUN go run ./cmd/dendra-updater image-plans app/upgrades.go > /out/upgrade-plans
 
 # The data directories belong to the image's user (65532, distroless's nonroot), so that a named volume Docker
 # creates over one of them starts owned by that user: the keys (internal/identity/open.go::DefaultKeyDir), the
@@ -33,7 +38,7 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/bin/dendra-miner ./
 # and the settings file (internal/config/config.go::DefaultPath). The keys directory is the owner's alone. The two
 # models directories are where the engine-volumes service of the mainnet kit mounts the engines' model volumes first,
 # so that they start owned by 65532, the user the engines run as (volumes_cli.go::volumesCLI, G76).
-RUN mkdir -p /out/data/keys /out/data/state /out/data/hw /out/data/config /out/data/models/engine /out/data/models/judge && chmod 0700 /out/data/keys && chown -R 65532:65532 /out/data
+RUN install -d -m 1777 /out/observations && mkdir -p /out/data/keys /out/data/state /out/data/mesh /out/data/hw /out/data/observer /out/data/observer-link /out/data/telemetry-link /out/data/config /out/data/models/engine /out/data/models/judge && chmod 0700 /out/data/keys && chown -R 65532:65532 /out/data
 
 # Stage the application files with separate permissions for files and directories.
 COPY deploy/networks/ /networks-src/
@@ -42,13 +47,26 @@ COPY docker/RELEASE_SIGNERS /app-src/RELEASE_SIGNERS
 RUN mkdir -p /out/app/networks /out/app/built-for \
     && install -m 0444 /networks-src/*.conf /out/app/networks/ \
     && for f in /networks-src/*.conf.sig; do if [ -f "$f" ]; then install -m 0444 "$f" /out/app/networks/ || exit 1; fi; done \
+    && /out/bin/dendrad version > /out/app/built-for/DENDRAD_VERSION && chmod 0444 /out/app/built-for/DENDRAD_VERSION \
     && install -m 0444 /app-src/built-for/* /out/app/built-for/ \
     && install -m 0444 /app-src/RELEASE_SIGNERS /out/app/RELEASE_SIGNERS \
     && chmod 0555 /out/app /out/app/networks /out/app/built-for
 
+# The toolkit injects the vendor utility and its driver libraries at runtime.
+# Its executable also needs the platform loader and the glibc runtime.
+RUN set -eu; arch="$(gcc -print-multiarch)"; \
+    loader="$(readelf -l /bin/sh | sed -n 's/.*interpreter: \(.*\)]/\1/p')"; \
+    test -n "$loader"; install -D "$(readlink -f "$loader")" "/out/runtime$loader"; \
+    for lib in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1; do \
+      install -D "/lib/$arch/$lib" "/out/runtime/lib/$arch/$lib"; done
+
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/runtime/ /
+COPY --from=build --chown=65532:65532 /out/observations/ /run/dendra-observations/
 COPY --from=build /out/bin/dendrad /usr/local/bin/dendrad
 COPY --from=build /out/bin/dendra-miner /usr/local/bin/dendra-miner
+COPY --from=build /out/bin/dendra-exporter /usr/local/bin/dendra-exporter
+COPY --from=build /out/bin/dendra-observer /usr/local/bin/dendra-observer
 COPY --from=build --chown=65532:65532 /out/data /data
 # LoadNetwork reads /app/networks/<name>.conf and its signature; the release signers stay outside that directory.
 COPY --from=build --chown=0:0 /out/app/ /app/
@@ -56,6 +74,10 @@ COPY --from=build --chown=0:0 /out/app/ /app/
 # HOME is /tmp, a tmpfs there. The keyring is the one run reads (run_verb.go::runCLI, <keydir>/cosmos), named here too
 # so that every verb a host reader execs in the container (keys list, status) reads the same keys.
 ENV HOME=/tmp DENDRA_KEYRING_DIR=/data/keys/cosmos
+# Keep direct docker run invocations on the same Go scheduler budget as Compose.
+ENV GOMAXPROCS=4
+# The upgrade plans the image was built for, read by dendra-updater beside the gates in /app/built-for.
+COPY --from=build --chown=0:0 --chmod=0444 /out/upgrade-plans /app/built-for/upgrade-plans
 USER nonroot
 # The healthcheck is the state document's own verdict (`status --health`: 0 healthy, 1 not), a display only: Docker
 # restarts nothing on it. The start period covers a first start, when the registration runs before the loop does.

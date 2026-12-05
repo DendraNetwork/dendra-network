@@ -290,7 +290,7 @@ def resolve(directory: str | None = None, env=None) -> Keyring:
     clear = (f"the miner's keyring is the test keyring ({os.path.join(d, DIRS[TEST])}): its key is stored "
              f"unencrypted, in the miner-keys volume and in every backup of it.")
     if state == TEST and pp.source == "file":
-        clear += " A passphrase is available: bash deploy/testnet-miner/encrypt-keys.sh encrypts the existing key."
+        clear += " A passphrase is available: encrypt-keys.sh of the testnet kit encrypts the existing key."
     elif state == "none":
         clear += f" No passphrase file at {pp.path}, so a new key is created unencrypted."
     warnings.append(clear)

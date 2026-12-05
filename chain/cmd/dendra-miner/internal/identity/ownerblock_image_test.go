@@ -29,7 +29,7 @@ func imageBinaries(t *testing.T) map[string]bool {
 	return got
 }
 
-var execInMiner = regexp.MustCompile(`docker compose -p dendra-miner exec -T miner (\S+)`)
+var execInMiner = regexp.MustCompile(`docker compose -p dendra-miner-mainnet exec -T miner (\S+)`)
 
 // Every command the owner runs inside the miner's container names a binary the image carries, and the copy
 // out of the keys volume needs none.
@@ -38,7 +38,7 @@ func TestOwnerBlockRunsOnlyWhatTheImageCarries(t *testing.T) {
 	p := OwnerPrepared{OK: true, AccountNumber: "12298626229663391879", Sequence: "0",
 		Generate: []string{"dendrad", "tx", "jobs", "create-miner"}}
 	for _, sub := range []string{"create-miner", "update-miner"} {
-		block := OwnerBlock("/data/keys", sub, p, address, "dendra", sub+".json", "OWNER", []string{"--node", "tcp://n:26657"})
+		block := OwnerBlock("/data/keys", sub, p, address, "dendra", sub+".json", "OWNER", []string{"--node", "tcp://n:26657"}, "dendra-miner-mainnet")
 		execs := execInMiner.FindAllStringSubmatch(block, -1)
 		if len(execs) == 0 {
 			t.Fatalf("%s: no step runs in the container:\n%s", sub, block)
@@ -48,7 +48,7 @@ func TestOwnerBlockRunsOnlyWhatTheImageCarries(t *testing.T) {
 				t.Fatalf("%s: a step runs %q, which the image does not carry:\n%s", sub, m[1], block)
 			}
 		}
-		want := "docker compose -p dendra-miner cp miner:/data/keys/" + OwnerTxFile[sub] + " " + sub + ".json"
+		want := "docker compose -p dendra-miner-mainnet cp miner:/data/keys/" + OwnerTxFile[sub] + " " + sub + ".json"
 		if !strings.Contains(block, want) {
 			t.Fatalf("%s: the copy out is not %q:\n%s", sub, want, block)
 		}

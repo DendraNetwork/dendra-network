@@ -61,6 +61,8 @@ RUN ( CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-vrf ./c
     || ( echo "dendra-vrf build failed -> check ./cmd/dendra-vrf in chain"; exit 1 )
 
 # --- Stage 2: miner runtime (slim) ---
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X main.processVersion=${VERSION} -X main.processCommit=${COMMIT}" -o /go/bin/dendra-miner ./cmd/dendra-miner
+
 FROM python:3.12.15-slim-trixie@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
 # Only the files the lock lists, by hash, for this platform: --require-hashes refuses a file whose SHA-256
 # is not in the lock, --no-deps installs nothing the lock does not name, and --only-binary=:all:
@@ -79,6 +81,9 @@ COPY docker/KIT_VERSION docker/CONSENSUS_EPOCH /app/built-for/
 COPY docker/entrypoint-services.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && mkdir -p /data/keys
 COPY --from=chainbuild /go/bin/dendrad /usr/local/bin/dendrad
+ARG VERSION
+RUN printf '%s\n' "$VERSION" > /app/built-for/MINER_VERSION
+COPY --from=chainbuild /go/bin/dendra-miner /usr/local/bin/dendra-miner
 COPY --from=chainbuild /go/bin/dendra-vrf /usr/local/bin/dendra-vrf
 ENV PYTHONUNBUFFERED=1
 # The healthcheck says one thing: whether the daemon's loop is moving, i.e. its heartbeat is younger than

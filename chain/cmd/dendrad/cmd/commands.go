@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"errors"
+	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/spf13/cast"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -42,7 +44,8 @@ func initRootCmd(
 	)
 
 	server.AddCommandsWithStartCmdOptions(rootCmd, app.DefaultNodeHome, newApp, appExport, server.StartCmdOptions{
-		AddFlags: addModuleInitFlags,
+		AddFlags:  addModuleInitFlags,
+		PostSetup: startMesh,
 	})
 
 	// add keybase, auxiliary RPC, query, genesis, and tx child commands
@@ -69,6 +72,7 @@ func initRootCmd(
 
 // addModuleInitFlags adds more flags to the start command.
 func addModuleInitFlags(startCmd *cobra.Command) {
+	startCmd.Flags().Uint64("min-snapshot-height", 0, "Reject state sync offers below this block height")
 }
 
 func queryCommand() *cobra.Command {
@@ -127,11 +131,31 @@ func newApp(
 ) servertypes.Application {
 	baseappOptions := server.DefaultBaseappOptions(appOpts)
 
-	return app.New(
+	application := app.New(
 		logger, db, true,
 		appOpts,
 		baseappOptions...,
 	)
+	return withSnapshotFloor(application, cast.ToUint64(appOpts.Get("min-snapshot-height")))
+}
+
+type snapshotFloor struct {
+	servertypes.Application
+	height uint64
+}
+
+func withSnapshotFloor(application servertypes.Application, height uint64) servertypes.Application {
+	if height == 0 {
+		return application
+	}
+	return snapshotFloor{application, height}
+}
+
+func (a snapshotFloor) OfferSnapshot(r *abci.RequestOfferSnapshot) (*abci.ResponseOfferSnapshot, error) {
+	if r == nil || r.Snapshot == nil || r.Snapshot.Height < a.height {
+		return &abci.ResponseOfferSnapshot{Result: abci.ResponseOfferSnapshot_REJECT}, nil
+	}
+	return a.Application.OfferSnapshot(r)
 }
 
 // appExport creates a new app (optionally at a given height) and exports state.

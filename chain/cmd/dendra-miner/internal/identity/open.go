@@ -138,7 +138,7 @@ func Open(o Options) (*Opened, error) {
 	if !enc.Sealed {
 		why := "no passphrase was available to seal it."
 		if kr.Backend == BackendTest {
-			why = "the keyring is the test keyring, so the key files are not sealed either. bash deploy/testnet-miner/encrypt-keys.sh encrypts both."
+			why = fmt.Sprintf("the legacy keyring also stores keys unencrypted. Use dendra-miner keys plan %q to inspect the migration to encrypted storage.", o.KeyDir)
 		}
 		logf(o.Log, "[daemon] WARNING: the encryption key %s/%s.sk is stored unencrypted (mode 0600): %s", o.KeyDir, id, why)
 	}

@@ -132,11 +132,9 @@ from modea import keyring  # noqa: E402
 from modea import inference  # noqa: E402
 from modea.relay_antireplay import REPLAY  # noqa: E402
 
-# The replay refusal has two spellings on the wire, and both are read. An older relay names it in
-# French (`REJEU`), a current one in English (`REPLAY`), and the kit and the relay are updated
-# separately: a miner checked against an older relay must not read its proof of the signed path as a
-# refusal. The French word is data here (a value an older relay still sends), and it goes once every
-# relay serves the English one.
+# The self-test accepts both replay refusal prefixes. The kit and relay are updated separately, so a
+# replay refusal from an older relay still proves that the signed request reached the replay check.
+# Keep the legacy prefix until every relay sends the English one.
 _REPLAY_PREFIXES = (REPLAY, "REJEU")
 
 OK, KO, UNMEASURED = "ok", "ko", "unmeasured"
@@ -777,7 +775,7 @@ def c6_write(ctx):
         if not ctx.opts.write:
             return result(cid, name, OK, f"{before}; nothing was written",
                           "clients seal every job to the key the chain anchors; the relay's copy is only cross-checked. "
-                          "To put it back, signed: bash deploy/testnet-miner/miner_health.sh --write")
+                          "To put it back, signed: miner_health.sh --write, in the testnet kit")
         obj = {"pub": anchored}
     else:
         return result(cid, name, KO, f"the relay answered HTTP {code} to a read of pub/{ctx.mid}; nothing was written")
@@ -1268,7 +1266,7 @@ def _judge_engine_reading(env, proc_root, detail):
     if code is None:
         return result(cid, name, KO, f"the judge engine {ep} does not answer ({body})",
                       "every audit this identity is drawn for gets no verdict from it: a mute jury seat" + shared,
-                      "bash deploy/testnet-miner/slots.sh run 0 ps ollama-cpu; bash deploy/testnet-miner/slots.sh run 0 logs --tail 50 ollama-cpu")
+                      "bash slots.sh run 0 ps ollama-cpu; bash slots.sh run 0 logs --tail 50 ollama-cpu")
     if code != 200:
         return result(cid, name, UNMEASURED, f"the judge engine {ep} answered HTTP {code} to /api/tags")
     try:
@@ -1291,7 +1289,7 @@ def _judge_engine_reading(env, proc_root, detail):
         return result(cid, name, OK, f"{ep} holds {model} ({source}){whose}")
     return result(cid, name, KO, f"{ep} does not hold {model} ({source}){whose}: {len(names)} model(s) there",
                   "a verdict needs that model: until the engine holds it, every jury seat of this identity is mute" + shared,
-                  "slot 0's judge-model-init pulls it: bash deploy/testnet-miner/slots.sh run 0 logs judge-model-init")
+                  "slot 0's judge-model-init pulls it: bash slots.sh run 0 logs judge-model-init")
 
 
 def judge_role(env, workers, engine):
@@ -1585,8 +1583,8 @@ def c12_judge_memory(ctx):
         faults.append((f"the judge's memory settings are written wrong ({' '.join(bad_settings.split())[:160]}): no judge "
                        f"model is loaded until they are fixed",
                        "the juror abstains on every audit it is seated on, and the chain draws it until its missed draws reach judge_missed_draws_max or neither its last verdict nor its declaration is within judge_verdict_window_blocks",
-                       "correct the value in the kit's .env that the message names, then bash deploy/testnet-miner/judge.sh "
-                       "off and on, which recreates the miner with it"))
+                       "correct the value in the kit's .env that the message names, then judge.sh "
+                       "off and on (in the testnet kit), which recreates the miner with it"))
     if gate_closed:
         fp, limit = _count(jm.get("footprint_mb")), _container_limit_mb(ctx.env)
         if fp is not None and limit is not None and fp > limit:
@@ -1620,7 +1618,7 @@ def c12_judge_memory(ctx):
                                "the room the model needs has not come back in that time",
                                "give the machine more memory, or run the judge on demand (re-run deploy/join.sh with "
                                "DENDRA_JUDGE_MODE_CHOICE=on-demand); once the judge can answer, the miner declares it again by "
-                               "itself; by hand, bash deploy/testnet-miner/judge.sh off and, once its status says "
+                               "itself; by hand, judge.sh off (in the testnet kit) and, once its status says "
                                "the chain holds no judge declaration, on: the judge is declared again"))
     # -- the seat: a judge seated on judge_missed_draws_max concluded audits without an answer is no candidate
     seat_state, seat, _seat_why = judge_seat_block(doc)
@@ -1636,8 +1634,8 @@ def c12_judge_memory(ctx):
                            "it comes back when it answers an audit it is still seated on, or when it is declared again",
                            "remove what keeps it from answering: once the judge can answer, the miner declares it again by "
                            "itself, once per start of the miner; by hand, "
-                           "bash deploy/testnet-miner/judge.sh off, wait until its status says the chain holds no judge "
-                           "declaration, then bash deploy/testnet-miner/judge.sh on: the miner withdraws the declaration when it "
+                           "judge.sh off, wait until its status says the chain holds no judge "
+                           "declaration, then judge.sh on (both in the testnet kit): the miner withdraws the declaration when it "
                            "restarts off and declares the judge again when it restarts on, which clears the count; remove what "
                            "keeps it from answering first, or the "
                            "count starts over"))

@@ -454,7 +454,7 @@ func keysProvision(flags map[string]string) int {
 			if w.Prepared != nil {
 				doc["prepared"] = *w.Prepared
 			}
-			fmt.Printf("[daemon] %s: the owner has not registered this miner with this machine as its operator yet; nothing was mined.\n", op.ID)
+			fmt.Printf("[daemon] %s: %s. Mining is paused.\n", op.ID, phase)
 			write()
 			return exitStopped
 		}

@@ -81,15 +81,28 @@ _find_repo(){ d="$PWD"; while [ "$d" != "/" ]; do
 REPO="${DENDRA_REPO:-$(_find_repo || true)}"
 [ -n "${REPO:-}" ] && [ -d "$REPO" ] || { echo "FAIL: repo root not found (export DENDRA_REPO)"; exit 1; }
 KIT="$REPO/deploy/testnet-node"
+if [ -r "$REPO/deploy/node-kit/docker-compose.yml" ] &&
+   { [ ! -L "$KIT/docker-compose.yml" ] || [ ! -r "$KIT/docker-compose.yml" ]; }; then
+  KIT="$REPO/deploy/node-kit"
+fi
+SETTINGS="$KIT/.env"
+if [ ! -e "$SETTINGS" ] && [ -f "$REPO/deploy/testnet-node/.env" ]; then
+  SETTINGS="$REPO/deploy/testnet-node/.env"
+fi
 # Test seam: overridable so a bench can drive this script against a fake node. Without it nothing could
 # execute the confirmation below, and a guard no bench can invoke can die unnoticed, which is how the
 # broadcast-versus-execution defect survived here. The default is unchanged.
-DC="${DENDRA_DC_CMD:-docker compose -f $KIT/docker-compose.yml}"
+COMPOSE=(docker compose -f "$KIT/docker-compose.yml")
+[ ! -e "$SETTINGS" ] && [ ! -L "$SETTINGS" ] || COMPOSE+=(--env-file "$SETTINGS")
+if [ -n "${DENDRA_DC_CMD:-}" ]; then read -r -a COMPOSE <<< "$DENDRA_DC_CMD"; fi
+printf -v DC '%q ' "${COMPOSE[@]}"
+DC="${DC% }"
+dc(){ "${COMPOSE[@]}" "$@"; }
 say(){ printf '%s\n' "$*"; }
 die(){ echo "  FAIL: $*"; exit 1; }
 # -T: no TTY, so the command is scriptable. </dev/null: without it `docker exec` consumes the stdin of
 # a piped script and the rest of the file is silently skipped.
-nx(){ $DC exec -T node "$@" </dev/null 2>/dev/null; }
+nx(){ dc exec -T node "$@" </dev/null 2>/dev/null; }
 
 HOME_DIR=/root/.dendra
 KB="--keyring-backend test --home $HOME_DIR"
@@ -170,7 +183,7 @@ confirm_execution() {
   }
   _CODE=""
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    _Q="$($DC exec -T node dendrad query tx "$_HASH" --node "$NODE_LOCAL" -o json 2>/dev/null </dev/null)"
+    _Q="$(dc exec -T node dendrad query tx "$_HASH" --node "$NODE_LOCAL" -o json 2>/dev/null </dev/null)"
     _CODE="$(printf '%s' "$_Q" | execution_code)"
     [ -n "$_CODE" ] && break
     [ "${DENDRA_BOND_NOSLEEP:-0}" = "1" ] || sleep 5
@@ -250,7 +263,7 @@ history_gate() {
 }
 # history_check is the production call: it reads the node's status and genesis through the container, and stops.
 history_check() {
-  history_gate "$(nx dendrad status)" < <($DC exec -T node cat "$HOME_DIR/config/genesis.json" </dev/null 2>/dev/null) \
+  history_gate "$(nx dendrad status)" < <(dc exec -T node cat "$HOME_DIR/config/genesis.json" </dev/null 2>/dev/null) \
     || die "$HISTORY_WHY.
    The kit makes state sync the default for a miner's node only; a validator's node joined by
    'deploy/join.sh --validator' replays from the genesis. To bond this node anyway: --accept-statesynced-node.
@@ -317,8 +330,8 @@ case "${DENDRA_BOND_LIB:-0}" in 1) return 0 2>/dev/null || exit 0;; esac
 
 # The chain id is the one join.sh wrote into the kit from the network; never defaulted.
 # Read after the library return: a bench that loads the functions does not depend on a real kit .env.
-CHAIN_ID="$(grep -E '^CHAIN_ID=' "$KIT/.env" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
-[ -n "$CHAIN_ID" ] || { echo "  FAILED: no CHAIN_ID in $KIT/.env (run deploy/join.sh first: it writes it from network-info.txt)"; exit 1; }
+CHAIN_ID="$(grep -E '^CHAIN_ID=' "$SETTINGS" 2>/dev/null | cut -d= -f2- | tr -d '\r')"
+[ -n "$CHAIN_ID" ] || { echo "  FAILED: no CHAIN_ID in $SETTINGS (run deploy/join.sh first: it writes it from network-info.txt)"; exit 1; }
 
 # Zero rule. `catching_up` is a bool, and `false`, the value that means synced and the one this gate
 # waits for, is the zero of its type. A textual read that needs the word `false` to be present
@@ -363,7 +376,7 @@ if [ -z "$ADDR" ]; then
   # no phrase anyone could have written down.
   # So the output is captured and kept on the host (outside the Docker volume, which is what disappears),
   # mode 0600, and the script says plainly what it is.
-  _KEYOUT="$($DC exec -T node dendrad keys add "$VAL_KEY" $KB --output json </dev/null 2>&1)" \
+  _KEYOUT="$(dc exec -T node dendrad keys add "$VAL_KEY" $KB --output json </dev/null 2>&1)" \
     || die "key creation failed: $(printf '%s' "$_KEYOUT" | tail -3)"
   _BAK="$KIT/validator-key-backup.json"
   ( umask 077; printf '%s\n' "$_KEYOUT" > "$_BAK" ) || die "cannot write the key backup to $_BAK"
@@ -597,7 +610,7 @@ else
   MON="${MONIKER:-dendra-$( { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo val; } | tr -d '\n' | head -c 64 | sha256sum | cut -c1-8)}"
   # SDK 0.50+ removed the --amount/--pubkey flags: create-validator now takes a JSON file, so the
   # pubkey is read inside the container and the descriptor is written there before the send.
-  BR="$($DC exec -T node sh -c "PK=\$(dendrad tendermint show-validator --home $HOME_DIR); printf '{\"pubkey\": %s, \"amount\": \"${BOND}udndr\", \"moniker\": \"$MON\", \"commission-rate\": \"0.10\", \"commission-max-rate\": \"0.20\", \"commission-max-change-rate\": \"0.01\", \"min-self-delegation\": \"1\"}' \"\$PK\" > /tmp/validator.json; dendrad tx staking create-validator /tmp/validator.json --from $VAL_KEY $KB --chain-id $CHAIN_ID --node $NODE_LOCAL --gas auto --gas-adjustment 1.3 --gas-prices 0udndr --yes -o json" </dev/null 2>/dev/null)"
+  BR="$(dc exec -T node sh -c "PK=\$(dendrad tendermint show-validator --home $HOME_DIR); printf '{\"pubkey\": %s, \"amount\": \"${BOND}udndr\", \"moniker\": \"$MON\", \"commission-rate\": \"0.10\", \"commission-max-rate\": \"0.20\", \"commission-max-change-rate\": \"0.01\", \"min-self-delegation\": \"1\"}' \"\$PK\" > /tmp/validator.json; dendrad tx staking create-validator /tmp/validator.json --from $VAL_KEY $KB --chain-id $CHAIN_ID --node $NODE_LOCAL --gas auto --gas-adjustment 1.3 --gas-prices 0udndr --yes -o json" </dev/null 2>/dev/null)"
   # Confirm execution, as `deploy/testnet/join_validator.sh` does. A `"code":0` on broadcast only says
   # the transaction entered the mempool; with zero fees the ante-handler passes and it can still fail at
   # execution (insufficient funds, out of gas). Only `query tx <hash>` gives the execution result, and
@@ -613,7 +626,7 @@ else
 fi
 
 say "== [bond] 6) anchor the VRF key (without it this validator does not feed the committee seed) =="
-tr -d '\r' < "$REPO/deploy/testnet/anchor_vrf_key.sh" | $DC exec -T \
+tr -d '\r' < "$REPO/deploy/testnet/anchor_vrf_key.sh" | dc exec -T \
   -e HOME_DIR="$HOME_DIR" -e CHAIN_ID="$CHAIN_ID" -e NODE="$NODE_LOCAL" -e VAL_KEY="$VAL_KEY" \
   node bash -s
 _VRF_RC=$?
@@ -632,10 +645,13 @@ esac
 say "== [bond] 7) restart the node with the VRF key (dendrad reads it at boot) =="
 # The key is useless until dendrad is told where it lives: without this the anchoring is on-chain but the
 # node never signs a vote extension with it, and `contributors` stays flat while everything "looks" fine.
-touch "$KIT/.env"
-grep -v '^DENDRA_VRF_KEY_FILE=' "$KIT/.env" > "$KIT/.env.tmp" 2>/dev/null || true
-printf 'DENDRA_VRF_KEY_FILE=%s/config/vrf_key\n' "$HOME_DIR" >> "$KIT/.env.tmp"
-mv "$KIT/.env.tmp" "$KIT/.env"
+_draft="$(mktemp "$SETTINGS.XXXXXX")" || die "cannot create a temporary copy of $SETTINGS"
+if ! sed '/^DENDRA_VRF_KEY_FILE=/d' "$SETTINGS" > "$_draft" ||
+   ! printf 'DENDRA_VRF_KEY_FILE=%s/config/vrf_key\n' "$HOME_DIR" >> "$_draft" ||
+   ! mv -f -- "$_draft" "$SETTINGS"; then
+  rm -f -- "$_draft"
+  die "cannot write the VRF key path to $SETTINGS"
+fi
 # --force-recreate is required. `docker compose up -d` recreates a container only when the configuration
 # has changed. But join.sh preserves DENDRA_VRF_KEY_FILE from a previous install, so the line just written
 # is identical to the old one, compose sees no change, and the node keeps running without ever having read
@@ -652,22 +668,22 @@ mv "$KIT/.env.tmp" "$KIT/.env"
 # default), so compose is asked. Reading it from the shell alone would miss a pin in $KIT/.env, where the
 # remedy below tells the operator to put it: the guard would compare the running node with
 # dendra/node:latest, and refuse a correctly pinned node (or pass a wrong one).
-_img_ref="$($DC config --images node 2>/dev/null | head -1 | tr -d '\r')"
+_img_ref="$(dc config --images node 2>/dev/null | head -1 | tr -d '\r')"
 [ -n "$_img_ref" ] || die "the image a recreate of the node would start could not be resolved ('docker compose config --images node' answered nothing); refusing to let a recreate resolve it on its own."
-_img_run="$(docker inspect "$($DC ps -q node 2>/dev/null | head -1)" --format '{{.Image}}' 2>/dev/null || true)"
+_img_run="$(docker inspect "$(dc ps -q node 2>/dev/null | head -1)" --format '{{.Image}}' 2>/dev/null || true)"
 _img_tag="$(docker image inspect "$_img_ref" --format '{{.Id}}' 2>/dev/null || true)"
 if [ -n "$_img_run" ] && [ -n "$_img_tag" ] && [ "$_img_run" != "$_img_tag" ]; then
   die "the image moved under this node: it runs ${_img_run%%:*}...${_img_run: -12}, while $_img_ref now points at ${_img_tag%%:*}...${_img_tag: -12}.
    Recreating here would restart consensus on a different binary and can fork this node off the chain.
    Bond and upgrade are two separate gestures: settle the image first (rebuild the running one, or
-   pin DENDRA_NODE_IMAGE in $KIT/.env to the digest this node is on), then run this script again."
+   pin DENDRA_NODE_IMAGE in $SETTINGS to the digest this node is on), then run this script again."
 fi
 # A missing image is not a reason to continue quietly: compose would pull or build something unseen.
 [ -n "$_img_tag" ] || die "image $_img_ref is not present locally; refusing to let a recreate resolve it on its own."
-( cd "$KIT" && docker compose up -d --force-recreate ) >/dev/null 2>&1 || die "node restart failed"
+dc up -d --force-recreate >/dev/null 2>&1 || die "node restart failed"
 # Then check it: the container must have started after the key was written.
-_ts_key="$($DC exec -T node sh -c "stat -c %Y $HOME_DIR/config/vrf_key 2>/dev/null" </dev/null 2>/dev/null | tr -d '\r')"
-_ts_up="$(docker inspect "$($DC ps -q node 2>/dev/null | head -1)" --format '{{.State.StartedAt}}' 2>/dev/null)"
+_ts_key="$(dc exec -T node sh -c "stat -c %Y $HOME_DIR/config/vrf_key 2>/dev/null" </dev/null 2>/dev/null | tr -d '\r')"
+_ts_up="$(docker inspect "$(dc ps -q node 2>/dev/null | head -1)" --format '{{.State.StartedAt}}' 2>/dev/null)"
 say "  key written (epoch) : ${_ts_key:-?}   container started : ${_ts_up:-?}"
 sleep 12
 

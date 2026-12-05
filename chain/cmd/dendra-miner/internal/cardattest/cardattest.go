@@ -17,7 +17,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -136,7 +135,11 @@ func (c *Client) Ask() Result {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if code, text := c.Deps.Get(c.URL+"/health", healthTimeout); !isHealth(code, text) {
+	code, text := c.Deps.Get(c.URL+"/health", healthTimeout)
+	if code == 0 && text != "" {
+		return unread("cannot read card attestor health: %s", text)
+	}
+	if !isHealth(code, text) {
 		return unread("the card attestor does not answer its health marker: nothing is asked")
 	}
 	for try := 0; try <= maxConflicts; try++ {
@@ -155,6 +158,8 @@ func (c *Client) Ask() Result {
 		c.signed = head.Height
 		code, text, answered := c.Deps.Post(c.URL+Route, body, headers, postTimeout)
 		switch {
+		case !answered && text != "":
+			return unread("the card attestor response could not be read: %s", text)
 		case !answered:
 			return unread("the card attestor did not answer")
 		case code == http.StatusConflict:
@@ -325,10 +330,7 @@ func Get(rawURL string, timeout time.Duration) (int, string) {
 	if err != nil {
 		return 0, ""
 	}
-	code, text, ok := do(req, timeout)
-	if !ok {
-		return 0, ""
-	}
+	code, text, _ := do(req, timeout)
 	return code, text
 }
 
@@ -354,9 +356,9 @@ func do(req *http.Request, timeout time.Duration) (int, string, bool) {
 		return 0, "", false
 	}
 	defer r.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(r.Body, maxAnswer))
+	b, err := wire.ReadBounded(r.Body, maxAnswer)
 	if err != nil {
-		return 0, "", false
+		return 0, err.Error(), false
 	}
 	return r.StatusCode, string(b), true
 }

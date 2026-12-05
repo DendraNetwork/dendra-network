@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
 const mark = `{"service": "dendra-hwreg", "status": "ok"}`
@@ -334,7 +335,6 @@ func TestReadSpeeds(t *testing.T) {
 // TestNoRedirectIsFollowed: hw_sender.py::_NoRedirect. A redirect is the answer: neither the health read nor
 // the signed report reaches the other host, and no relay token travels with the report.
 func TestNoRedirectIsFollowed(t *testing.T) {
-	t.Setenv("DENDRA_RELAY_TOKEN", "secret-token")
 	var mu sync.Mutex
 	var elsewhere []string
 	var tokens []string
@@ -356,6 +356,14 @@ func TestNoRedirectIsFollowed(t *testing.T) {
 		http.Redirect(w, r, other.URL+r.URL.Path, code)
 	}))
 	defer registry.Close()
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("fixture-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := relay.ConfigureToken(path, registry.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = relay.ConfigureToken(path+".absent", "") })
 	if code, text, _ := Get(registry.URL+"/hw-report/health", time.Second); code != 302 || text != "" {
 		t.Errorf("health: %d %q", code, text)
 	}
@@ -440,6 +448,67 @@ func TestHardwareGuard(t *testing.T) {
 		b, _ := os.ReadFile(f)
 		if !strings.HasSuffix(f, "_test.go") && strings.Contains(string(b), "nvidia-smi") {
 			t.Errorf("%s names nvidia-smi", f)
+		}
+	}
+}
+
+func TestPrivateMemoryReport(t *testing.T) {
+	dir := t.TempDir()
+	fp := strings.Repeat("a", 64)
+	if err := os.WriteFile(filepath.Join(dir, DetailName), []byte(`{"at":2000000000,"cards_state":"read","cards":[{"fingerprint":"`+fp+`"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "memory"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"at":2000000000,"kit_version":7,"results":{"` + fp + `":{"state":"failed","bytes_tested":123,"uuid":"PRIVATE"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "memory", "result.json"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	k := uint64(7)
+	d := ReadDetail(dir, time.Unix(2000000000, 0))
+	b, _ := BuildBody(d, nil, nil, &k)
+	if !strings.Contains(string(b), `"state":"failed"`) || strings.Contains(string(b), "PRIVATE") {
+		t.Fatalf("memory result missing or private field disclosed: %s", b)
+	}
+	k++
+	b, _ = BuildBody(d, nil, nil, &k)
+	if strings.Contains(string(b), `"state":"failed"`) {
+		t.Fatal("report from a previous kit")
+	}
+}
+
+func TestHostMemoryInSignedRound(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	dir := t.TempDir()
+	env := map[string]string{ReportURLEnv: testReport, DetailDirEnv: t.TempDir(), "DENDRA_MEMTEST_DIR": dir}
+	fp := strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		at        int64
+		row, want string
+	}{
+		{now.Unix(), `{"state":"passed","bytes_tested":12,"read_mb_s":1,"write_mb_s":2}`, `"state":"passed"`},
+		{now.Unix(), `{"state":"passed","bytes_tested":12}`, `"state":"not_read"`},
+		{now.Unix(), `{"state":"not_read","reason":"no_cuda"}`, `"reason":"no_cuda"`},
+		{now.Unix() - DetailMaxAge - 1, `{"state":"failed","bytes_tested":12}`, `"memtest":[]`},
+	} {
+		data := fmt.Sprintf(`{"at":%d,"kit_version":17,"results":{"%s":%s}}`, tc.at, fp, tc.row)
+		if err := os.WriteFile(filepath.Join(dir, "result.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		f := fake{healthCode: 200, health: mark, status: status(`"42"`, "false"), postCode: 200}
+		res := OneRound("dm1abc", keydir(t, ""), env, f.deps(now))
+		if res.Outcome() != Sent || len(f.signed) != 1 || len(f.posted) != 1 || !strings.Contains(string(f.posted[0]), tc.want) {
+			t.Fatalf("round %v posted %q, want %s", res, f.posted, tc.want)
+		}
+	}
+}
+
+func TestHardwareReportCarriesEnabledAndDisabledNodeModes(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		data, _ := BuildBody(Detail{NodeEnabled: &on}, nil, nil, nil)
+		if !strings.Contains(string(data), fmt.Sprintf(`"node_enabled":%t`, on)) {
+			t.Fatal(string(data))
 		}
 	}
 }

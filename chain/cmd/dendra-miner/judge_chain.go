@@ -18,9 +18,9 @@ var judgeJobID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 var judgeNotFound = regexp.MustCompile(`rpc error: code = NotFound\b`)
 
 type judgeJob struct {
-	id, primary string
-	height      int
-	disputed    bool
+	id, primary, state string
+	height             int
+	disputed, resolved bool
 }
 
 func firstField(d object, names ...string) any {
@@ -32,17 +32,23 @@ func firstField(d object, names ...string) any {
 	return nil
 }
 
-func (c *chain) judgeJobs() ([]judgeJob, error) {
+func (c *chain) judgeJobs(flags ...string) ([]judgeJob, error) {
 	var jobs []judgeJob
+	// The live voting pass needs the primary. A withdrawal at a fixed height
+	// checks only the anchored committees for each disputed job.
+	withdrawalSnapshot := len(flags) == 2 && flags[0] == "--height"
 	pageKey := ""
 	for range 400 {
 		args := []string{"query", "jobs", "list-job", "--page-limit", "500", "--output", "json"}
 		if pageKey != "" {
 			args = append(args, "--page-key", pageKey)
 		}
-		d, err := c.read(args...)
+		d, err := c.read(append(args, flags...)...)
 		if err != nil || len(d) == 0 {
 			return nil, errors.New("list-job unreadable")
+		}
+		if d["job"] == nil && d["Job"] == nil && d["pagination"] == nil {
+			return nil, errors.New("list-job page unreadable")
 		}
 		raw := firstField(d, "job", "Job")
 		rows, ok := raw.([]any)
@@ -51,16 +57,22 @@ func (c *chain) judgeJobs() ([]judgeJob, error) {
 		}
 		for _, item := range rows {
 			row := obj(item)
-			if row == nil {
+			id, _ := firstField(row, "job_id", "jobId").(string)
+			state, _ := firstField(row, "state", "State").(string)
+			if id == "" || state == "" {
 				return nil, errors.New("list-job row unreadable")
 			}
 			var disputed, resolved bool
-			for _, marker := range strings.Split(text(firstField(row, "state", "State")), "+") {
+			for _, marker := range strings.Split(state, "+") {
 				disputed = disputed || marker == "disputed"
 				resolved = resolved || marker == "resolved"
 			}
+			primary, _ := firstField(row, "miner_id", "minerId").(string)
+			if disputed && !resolved && !withdrawalSnapshot && !judgeJobID.MatchString(primary) {
+				return nil, errors.New("disputed job has no readable primary")
+			}
 			height, _ := pythonInt(firstField(row, "dispute_height", "disputeHeight"))
-			jobs = append(jobs, judgeJob{text(firstField(row, "job_id", "jobId")), text(firstField(row, "miner_id", "minerId")), height, disputed && !resolved})
+			jobs = append(jobs, judgeJob{id: id, primary: primary, state: state, height: height, disputed: disputed && !resolved, resolved: resolved})
 		}
 		page := obj(d["pagination"])
 		if d["pagination"] != nil && page == nil {
@@ -342,18 +354,24 @@ func (c *chain) anchorCommit(pos, flags []string) (string, string) {
 }
 
 func (c *chain) judgeTx(sub string, pos, flags []string) (string, error) {
-	return c.txRetry(sub, pos, flags, func(out string) bool {
-		d, code, ok := transaction(out)
-		return ok && code != 0 && strings.Contains(text(d["raw_log"]), "account sequence mismatch")
-	})
+	out, err := c.txRetry(sub, pos, flags, judgeSequenceMismatch)
+	// Verdicts keep reading the broadcast and checking the existing commit or seat.
+	if _, failed := err.(*chaincli.TxProcessError); failed {
+		err = nil
+	}
+	return out, err
+}
+
+func judgeSequenceMismatch(out string) bool {
+	d, code, ok := transaction(out)
+	return ok && code != 0 && strings.Contains(text(d["raw_log"]), "account sequence mismatch")
 }
 
 func (c *chain) judgeAdjudicate(id string) (string, string) {
-	out, err := c.judgeTx("adjudicate-dispute", nil, []string{"--job-id", id})
+	out, err := c.txRetry("adjudicate-dispute", nil, []string{"--job-id", id}, judgeSequenceMismatch)
 	d, code, ok := transaction(out)
 	if !ok {
 		if err != nil {
-			// A refusal before signing (a paid message with no gas price, chaincli.TxRetry) says its cause.
 			return "unconfirmed", err.Error()
 		}
 		return "unconfirmed", "broadcast unreadable"
@@ -369,11 +387,17 @@ func (c *chain) judgeAdjudicate(id string) (string, string) {
 		}
 	}
 	raw := text(d["raw_log"])
+	state, detail := "failed", fmt.Sprintf("%s (code=%d)", raw, code)
 	for _, hint := range []string{"window", "quorum", "not disputed", "already", "resolved",
 		"too early", "pending", "not yet", "defer", "does not conclude", "will decide", "no open dispute", "carries no stake"} {
 		if strings.Contains(strings.ToLower(raw), hint) {
-			return "deferred", raw
+			state, detail = "deferred", raw
+			break
 		}
 	}
-	return "failed", fmt.Sprintf("%s (code=%d)", raw, code)
+	// A failed process can put a broadcast-shaped document on stderr.
+	if _, failed := err.(*chaincli.TxProcessError); failed {
+		detail = err.Error()
+	}
+	return state, detail
 }

@@ -1,16 +1,23 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/credfile"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
 
 // Command dendra-gateway serves the chat-completions API in front of the Dendra network: any
@@ -27,9 +34,17 @@ import (
 
 const modelID = "dendra-network"
 
+// The host Compose files allow an extra ten seconds before Docker sends SIGKILL.
+const shutdownGrace = 180 * time.Second
+
 // config is the whole configuration, read once. A value the process cannot read (a port that
 // is not a number) is a start-up refusal, never a silent default.
 type config struct {
+	dayBudget, totalBudget int64
+
+	workloadFloor  int64
+	workloadGate   bool
+	ipSalt         []byte
 	relay          string
 	port           int
 	host           string
@@ -172,6 +187,21 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 			*s.dst = value
 		}
 	}
+	c.ipSalt = make([]byte, 32)
+	if path := env("DENDRA_IP_SALT_FILE"); path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read the quota salt")
+		}
+		salt, err := io.ReadAll(io.LimitReader(f, 4096))
+		f.Close()
+		if err != nil || len(salt) < 32 {
+			return nil, fmt.Errorf("invalid quota salt")
+		}
+		c.ipSalt = salt
+	} else {
+		rand.Read(c.ipSalt)
+	}
 	var err error
 	if c.port, err = intFromEnv(env, "DENDRA_GW_PORT", 8651); err != nil {
 		return nil, err
@@ -219,6 +249,35 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 	}
 	if err := loadFreeBudget(c, env); err != nil {
 		return nil, err
+	}
+	switch env("DENDRA_WORKLOAD_GATE") {
+	case "", "0":
+	case "1":
+		if !net.ParseIP(c.host).IsLoopback() || c.apiKey == "" || c.freeTier || c.freeBudget || c.dynPricing || c.fee <= 0 || c.gasReserve <= 0 {
+			return nil, fmt.Errorf("private workload requires authenticated loopback, paid flat pricing and bounded gas")
+		}
+		if price, err := gasPrice("workload", c.gasPriceRaw); err != nil || price == "" {
+			return nil, fmt.Errorf("private workload requires priced gas and opening simulation")
+		}
+		c.dayBudget, err = envInt(env, "DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", 0)
+		if err != nil || c.dayBudget < 1 || c.dayBudget > workloadbudget.DailyLimit {
+			return nil, fmt.Errorf("invalid workload daily limit")
+		}
+		c.totalBudget, err = envInt(env, "DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", 0)
+		if err != nil || c.totalBudget < 1 || c.totalBudget > workloadbudget.LifetimeLimit {
+			return nil, fmt.Errorf("invalid workload lifetime limit")
+		}
+		c.workloadFloor, err = envInt(env, "DENDRA_WORKLOAD_FLOOR_UDNDR", 0)
+		if err != nil || c.workloadFloor < workloadbudget.MinimumFloor {
+			return nil, fmt.Errorf("invalid workload balance floor")
+		}
+		c.paidOutAllow, err = envInt(env, "DENDRA_WORKLOAD_MAX_TOKENS", 256)
+		if err != nil || c.paidOutAllow < workloadbudget.MinOutputTokens || c.paidOutAllow > workloadbudget.MaxOutputTokens {
+			return nil, fmt.Errorf("invalid workload output limit")
+		}
+		c.workloadGate = true
+	default:
+		return nil, fmt.Errorf("invalid DENDRA_WORKLOAD_GATE")
 	}
 	if c.guardTimeoutS, err = floatFromEnv(env, "DENDRA_GUARD_TIMEOUT", 8); err != nil {
 		return nil, err
@@ -360,6 +419,7 @@ func checkBoot(c *config) (int, string) {
 // engine, and the runner the response path calls. The run field exists so a test can replace
 // the whole flow, the way a bench of the prototype replaces the handler's dependency.
 type gateway struct {
+	payer  *chainClient
 	cfg    *config
 	quota  *quotaState
 	filter *contentFilter
@@ -382,6 +442,7 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 		signer = newRelaySigner(c.signKey, c.keyringDir, c.node, c.env, logf)
 	}
 	g := &gateway{
+		payer:  chain,
 		cfg:    c,
 		logf:   logf,
 		bodies: &bodySlots{},
@@ -411,6 +472,7 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 	}
 	g.run = g.runDendra
 	g.status = &statusCache{}
+	g.quota.salt = c.ipSalt
 	g.quota.budgetDay = c.freeUdndrDay
 	if c.freeBudget {
 		trial, err := newTrialIssuer(c.powBits)
@@ -490,6 +552,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, "[gateway] refused: "+err.Error())
 		os.Exit(1)
 	}
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || os.Args[1] != "--migrate-quota" || cfg.quotaFile == "" || cfg.env("DENDRA_IP_SALT_FILE") == "" {
+			logf("quota migration requires --migrate-quota, DENDRA_QUOTA_FILE and DENDRA_IP_SALT_FILE")
+			os.Exit(2)
+		}
+		if err := holdQuotaFile(cfg.quotaFile); err != nil {
+			logf("%v", err)
+			os.Exit(2)
+		}
+		q := newQuotaState(cfg.quotaFile, cfg.freeTokDay, cfg.freeTokIP, logf)
+		q.salt = cfg.ipSalt
+		if _, err := q.readDoc(); err != nil {
+			logf("quota migration failed: %v", err)
+			os.Exit(2)
+		}
+		return
+	}
 	public, _ := securityFlag(cfg.publicEnv, "DENDRA_PUBLIC")
 	if code, msg := checkBoot(cfg); code != 0 {
 		fmt.Fprintln(os.Stderr, msg)
@@ -500,19 +579,61 @@ func main() {
 		fmt.Fprintln(os.Stderr, msg)
 		os.Exit(code)
 	}
-	g.quota.load()
+	if cfg.freeTier && cfg.quotaFile != "" {
+		if cfg.env("DENDRA_IP_SALT_FILE") == "" {
+			logf("a persistent quota requires DENDRA_IP_SALT_FILE")
+			os.Exit(2)
+		}
+		if err := g.quota.load(); err != nil && !errors.Is(err, errQuotaUnreadable) {
+			logf("cannot open the quota: %v", err)
+			os.Exit(2)
+		}
+	}
 	banner(cfg, logf, public)
 	// The header timeout keeps a client that never finishes its request from holding a
 	// connection; the prototype sets none, so every other timeout stays unset.
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.host, cfg.port),
-		Handler:           g,
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	logf("serving on %s:%d", cfg.host, cfg.port)
-	if err := srv.ListenAndServe(); err != nil {
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err == nil {
+		err = g.serveGateway(srv, listener)
+	}
+	if err != nil {
 		logf("cannot serve on %s:%d: %v", cfg.host, cfg.port, err)
 		os.Exit(1)
+	}
+}
+
+func (g *gateway) serveGateway(srv *http.Server, listener net.Listener) error {
+	stopping, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	g.payer.stopping = stopping
+	if !g.cfg.workloadGate && g.cfg.gasReserve > 0 {
+		go g.runDeclarations(stopping)
+	}
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stopping.Err() != nil {
+			http.Error(w, errGatewayStopping.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		g.ServeHTTP(w, r)
+	})
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-stopping.Done():
+		// Keep admitted handlers alive so broadcasts already underway and relay deposits can finish.
+		deadline, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		defer cancel()
+		if err := srv.Shutdown(deadline); err != nil {
+			return fmt.Errorf("gateway shutdown: %w", err)
+		}
+		return nil
 	}
 }
 

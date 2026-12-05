@@ -1,0 +1,585 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Dendra private telemetry report v1",
+  "description": "Compact canonical JSON. The collector also validates unit and source for each metric, series uniqueness, scope, timestamp, enrollment and signature.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "network": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$"
+    },
+    "genesis": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "machine": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "instance": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "role": {
+      "enum": [
+        "miner",
+        "judge",
+        "node"
+      ]
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "version": {
+      "const": 1
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "kind": {
+      "enum": [
+        "inventory",
+        "heartbeat",
+        "measurements",
+        "health"
+      ]
+    },
+    "measured_at": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "window_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400
+    },
+    "body": {
+      "$ref": "#/$defs/payload"
+    },
+    "signature": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "minLength": 88,
+      "maxLength": 88
+    }
+  },
+  "required": [
+    "network",
+    "genesis",
+    "machine",
+    "instance",
+    "role",
+    "epoch",
+    "version",
+    "counter",
+    "kind",
+    "measured_at",
+    "window_seconds",
+    "body",
+    "signature"
+  ],
+  "$defs": {
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hardware": {
+          "$ref": "#/$defs/hardware"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          },
+          "maxItems": 384
+        }
+      },
+      "required": []
+    },
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "system": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "platform": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "distribution": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "release": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "kernel": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "architecture": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "kit": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "process": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "consensus": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "engine": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "model_source": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "cores": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
+        "ram_mib": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
+        "model_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "cards_state": {
+          "enum": [
+            "measured",
+            "partial",
+            "unavailable",
+            "stale",
+            "not_applicable"
+          ]
+        },
+        "cards": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/card"
+          },
+          "maxItems": 64
+        },
+        "details": {
+          "$ref": "#/$defs/hardwareDetails"
+        },
+        "loaded_models": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+          }
+        },
+        "tokens_per_second": {
+          "type": "object",
+          "maxProperties": 64,
+          "additionalProperties": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1099511627776
+          }
+        }
+      },
+      "required": [
+        "cards_state"
+      ]
+    },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "pattern": "^(?:[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}|\\?)$"
+        },
+        "driver": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "vbios": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
+        },
+        "memory_mib": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
+        "details": {
+          "$ref": "#/$defs/cardDetails"
+        }
+      },
+      "required": [
+        "model"
+      ]
+    },
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "enum": [
+            "height",
+            "reference_height",
+            "node_lag",
+            "head_age",
+            "block_interval",
+            "head_arrival_interval",
+            "catching_up",
+            "peer_in",
+            "peer_out",
+            "cpu_load",
+            "ram_used",
+            "disk_free",
+            "cpu_allocated",
+            "ram_allocated",
+            "vram_used",
+            "gpu_load",
+            "gpu_clock",
+            "gpu_power",
+            "gpu_temperature",
+            "generation_mean",
+            "generation_p95",
+            "tokens_per_second",
+            "first_token",
+            "embedding_mean",
+            "embedding_p95",
+            "audit_mean",
+            "audit_p95",
+            "selftest_passed",
+            "selftest_failed",
+            "selftest_unmeasured",
+            "last_success",
+            "rpc_latency",
+            "registry_latency",
+            "engine_ready",
+            "seat_active",
+            "last_verdict_height",
+            "missed_draws",
+            "p2p_reachable",
+            "node_disk_used",
+            "judge_cpu_seconds",
+            "judge_ram_used"
+          ]
+        },
+        "state": {
+          "enum": [
+            "measured",
+            "unavailable",
+            "stale",
+            "not_applicable"
+          ]
+        },
+        "unit": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "value": {
+          "type": "number"
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1099511627776
+        },
+        "card": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 63
+        }
+      },
+      "required": [
+        "name",
+        "state",
+        "unit",
+        "source"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "measured"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "value"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "value"
+                  ]
+                },
+                {
+                  "required": [
+                    "samples"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "cardDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pci_device_id": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "pci_subsystem_id": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "driver_model": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "driver_name": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "cuda_driver": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "fingerprint": {
+          "$ref": "#/$defs/digestReading"
+        },
+        "memory_used_mb": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "power_limit_w": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "power_default_w": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "power_max_w": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "power_enforced_w": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "clock_max_graphics_mhz": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "clock_max_memory_mhz": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "clock_graphics_mhz": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "clock_memory_mhz": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "pcie_gen_current": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "pcie_gen_max": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "pcie_width_current": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "pcie_width_max": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "temperature_c": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "power_draw_w": {
+          "$ref": "#/$defs/numberReading"
+        }
+      }
+    },
+    "hardwareDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "physical_cores": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "ram_free_mib": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "disk_total_mib": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "gpu_count": {
+          "$ref": "#/$defs/numberReading"
+        },
+        "docker_version": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "toolkit_version": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "dendrad_version": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "image": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "disk_type": {
+          "$ref": "#/$defs/labelReading"
+        },
+        "image_digest": {
+          "$ref": "#/$defs/digestReading"
+        },
+        "wsl": {
+          "$ref": "#/$defs/flagReading"
+        },
+        "hiveos": {
+          "$ref": "#/$defs/flagReading"
+        },
+        "cloud_pod": {
+          "$ref": "#/$defs/flagReading"
+        },
+        "docker": {
+          "$ref": "#/$defs/flagReading"
+        },
+        "nvidia_toolkit": {
+          "$ref": "#/$defs/flagReading"
+        }
+      }
+    },
+    "numberReading": {
+      "type": "string",
+      "pattern": "^(?:[0-9]{1,14}|\\?)$"
+    },
+    "labelReading": {
+      "type": "string",
+      "pattern": "^(?:[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}|\\?)$"
+    },
+    "digestReading": {
+      "type": "string",
+      "pattern": "^(?:[a-f0-9]{64}|\\?)$"
+    },
+    "flagReading": {
+      "type": "string",
+      "pattern": "^(?:yes|no|\\?)$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "inventory"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "window_seconds": {
+            "const": 0
+          },
+          "body": {
+            "required": [
+              "hardware"
+            ],
+            "not": {
+              "required": [
+                "metrics"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "heartbeat"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "window_seconds": {
+            "const": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "measurements"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "window_seconds": {
+            "minimum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "heartbeat",
+              "measurements",
+              "health"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "body": {
+            "not": {
+              "required": [
+                "hardware"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

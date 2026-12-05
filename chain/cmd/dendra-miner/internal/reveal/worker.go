@@ -497,7 +497,8 @@ func (w *Worker) anchorMarker(epoch uint64, jobs []string, flags []string) (stri
 		d, code, ok := chaincli.Transaction(out)
 		return ok && code != 0 && strings.Contains(wire.Text(d["raw_log"]), "account sequence mismatch")
 	})
-	if err != nil {
+	// A failed process can still have submitted the marker. Keep the existing broadcast and read-back path.
+	if _, failed := err.(*chaincli.TxProcessError); err != nil && !failed {
 		return markerRefused, err.Error()
 	}
 	d, code, ok := chaincli.Transaction(out)

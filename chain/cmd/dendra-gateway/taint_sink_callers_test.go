@@ -127,7 +127,7 @@ func TestTaintSinkCallersRunCommand(t *testing.T) {
 		"chainread.go::chainClient.anchoredEncPubkey": 1,
 		"chainread.go::chainClient.jobsParams":        1,
 		"chainread.go::chainClient.listMinersPages":   1,
-		"model_id.go::chainClient.workModelInfo":      1,
+		"model_id.go::chainClient.currentRegistry":    1,
 		"chainread.go::chainClient.balanceUdndr":      1,
 		"chainread.go::keyAddress":                    1,
 		"tx.go::chainClient.assignedCommittee":        1,

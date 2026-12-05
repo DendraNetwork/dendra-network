@@ -1,0 +1,7 @@
+# The host writes only the current card results here. The miner reads them for its signed private report.
+services:
+  miner:
+    environment:
+      DENDRA_MEMTEST_DIR: /data/card-memory
+    volumes:
+      - "${DENDRA_MINER_CONF:?missing miner configuration}.hardware/report:/data/card-memory:ro"

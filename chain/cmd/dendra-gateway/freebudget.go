@@ -262,9 +262,9 @@ func (g *gateway) handleTrialToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket, net48 := addressBucket(g.clientIP(r))
-	keys, caps := []string{"b:" + bucket}, []int64{g.cfg.trialPerBucket}
+	keys, caps := []string{"b:" + g.quota.privateKey(bucket)}, []int64{g.cfg.trialPerBucket}
 	if net48 != "" {
-		keys, caps = append(keys, "n:"+net48), append(caps, g.cfg.trialPerNet48)
+		keys, caps = append(keys, "n:"+g.quota.privateKey(net48)), append(caps, g.cfg.trialPerNet48)
 	}
 	// An address at the end of its tokens spends no challenge: otherwise its refused proofs
 	// would fill the set of spent challenges for everyone (security review S1).
@@ -380,28 +380,70 @@ func (g *gateway) cachedBalance() (int64, bool) {
 	return bal, ok
 }
 
-// freeStatus is the public state of the free tier: open or not, why, when it reopens, and whether
-// the balance is under three days of budget. Nothing in it is secret: the key's balance is public
-// on the chain.
+// minimumFreeReservation prices the smallest request the handler accepts.
+func (g *gateway) minimumFreeReservation(engine pricedRunner) (int64, bool) {
+	enforced, err := engine.registryEnforced()
+	if err != nil {
+		return 0, false
+	}
+	input := promptTokens(messagesToPrompt(nil))
+	const output = 1
+	if !enforced {
+		fee, ok := g.legacyFreeFee(input, output)
+		if !ok || fee > g.cfg.freeMaxFee {
+			return 0, false
+		}
+		return g.freeReservation(fee)
+	}
+	models, err := engine.workModelInfo()
+	if err != nil {
+		return 0, false
+	}
+	var least int64
+	for _, model := range models {
+		if model.id == "" || model.id == modelID {
+			continue
+		}
+		fee, ok := questionFee(input, output, model)
+		if ok && fee <= g.cfg.freeMaxFee && (least == 0 || fee < least) {
+			least = fee
+		}
+	}
+	if least == 0 {
+		return 0, false
+	}
+	return g.freeReservation(least)
+}
+
+// freeStatus reports whether the shared budget can reserve a trial request.
 func (g *gateway) freeStatus() map[string]any {
-	spent, todayHeld, held := g.quota.budgetState()
+	spent, todayHeld, held, holdUntil := g.quota.budgetState()
+	reopensAt := nextUTCMidnight(time.Now())
 	bal, readable := g.cachedBalance()
-	open, reason := true, ""
-	switch {
-	case g.trial == nil || !readable:
-		open, reason = false, "free_budget_empty"
-	case satAdd(spent, todayHeld) >= g.cfg.freeUdndrDay:
-		open, reason = false, "free_budget_daily"
-	case bal <= held:
-		open, reason = false, "free_budget_empty"
-	case g.trial.spentFull():
-		open, reason = false, "free_busy"
+	reason := "free_budget_empty"
+	if !holdUntil.IsZero() {
+		reason = "quota_exhausted"
+		reopensAt = holdUntil
+	} else if engine, ok := g.jobs.(pricedRunner); ok && readable && g.trial != nil {
+		reservation, priced := g.minimumFreeReservation(engine)
+		switch {
+		case !priced:
+			reason = "models_unavailable"
+		case quotaSumExceeds(satAdd(spent, todayHeld), reservation, g.cfg.freeUdndrDay):
+			reason = "free_budget_daily"
+		case quotaSumExceeds(held, reservation, bal):
+			reason = "free_budget_empty"
+		case g.trial.spentFull():
+			reason = "free_busy"
+		default:
+			reason = ""
+		}
 	}
 	low := !readable || bal/3 < g.cfg.freeUdndrDay
 	return map[string]any{
-		"open":       open,
+		"open":       reason == "",
 		"reason":     reason,
-		"reopens_at": nextUTCMidnight(time.Now()).Format(time.RFC3339),
+		"reopens_at": reopensAt.Format(time.RFC3339),
 		"budget_low": low,
 	}
 }

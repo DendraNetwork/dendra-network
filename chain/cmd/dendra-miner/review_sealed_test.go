@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,16 @@ import (
 // Review benches of the sealed judge (sealed judge review): B1 and its variants (C1), B2 and B3 (C2).
 
 const reviewListJob = `{"job":[{"job_id":"job1","miner_id":"dm1primary","state":"open+paid+optimistic+disputed"}],"pagination":{}}`
+
+func absentRevealRelay(t *testing.T) string {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	}))
+	t.Cleanup(s.Close)
+	return s.URL
+}
 
 // reviewFake is the sealed fake chain with job1 under dispute. The fake simulates at the last committed height
 // (sealedChain), as the real chain does.
@@ -46,7 +58,7 @@ func TestReviewRedoFirstThenAuditJuryIsNeverSealed(t *testing.T) {
 	f.set("height", 9)
 	f.jury(true, 9, 1, 30, 40, "dm1juror", "dm1x")
 	w := f.worker(dir)
-	w.relay = "http://127.0.0.1:1"
+	w.relay = absentRevealRelay(t)
 	if err := w.pass(); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +82,7 @@ func TestReviewRedoFirstThenAuditJuryIsNeverSealed(t *testing.T) {
 	}
 	// Control: a restarted judge (same directory) does seal the audit jury.
 	w2 := f.worker(dir)
-	w2.relay = "http://127.0.0.1:1"
+	w2.relay = w.relay
 	if err := w2.pass(); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +97,7 @@ func TestReviewAuditFirstThenRedoJuryIsSealed(t *testing.T) {
 	f.set("height", 9)
 	f.jury(false, 9, 1, 30, 40, "dm1juror", "dm1b")
 	w := f.worker(t.TempDir())
-	w.relay = "http://127.0.0.1:1"
+	w.relay = absentRevealRelay(t)
 	reviewPasses(t, f, w, 9)
 	if !strings.Contains(f.read("tx.log"), "seal job1 dm1juror audit 1 ") {
 		t.Fatalf("setup: no audit seal\n%s", f.read("tx.log"))
@@ -111,7 +123,7 @@ func TestReviewReplacementSeatIsSealed(t *testing.T) {
 	f.set("height", 12)
 	f.jury(false, 10, 1, 20, 30, "dm1a", "dm1mute")
 	w := f.worker(t.TempDir())
-	w.relay = "http://127.0.0.1:1"
+	w.relay = absentRevealRelay(t)
 	reviewPasses(t, f, w, 12, 15, 19)
 	if f.read("tx.log") != "" {
 		t.Fatalf("setup: a judge not drawn sent something\n%s", f.read("tx.log"))
@@ -138,7 +150,7 @@ func TestReviewSeatAnchoredDuringARetryDelayIsSealed(t *testing.T) {
 	f := reviewFake(t)
 	t.Setenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "0")
 	w := f.worker(t.TempDir())
-	w.relay = "http://127.0.0.1:1"
+	w.relay = absentRevealRelay(t)
 	reviewPasses(t, f, w, 5)
 	a := w.audits["job1"]
 	if a == nil || a.tries != 1 || f.read("tx.log") != "" {

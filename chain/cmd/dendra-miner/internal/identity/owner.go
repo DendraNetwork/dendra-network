@@ -53,9 +53,8 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 			return "", &OwnerError{fmt.Sprintf("DENDRA_MINER_OWNER=%s is not an owner address: %s. A wrong owner is another identity; nothing was renamed, created or registered.", configured, bad)}
 		}
 		configured = strings.ToLower(configured)
-		if configured == strings.ToLower(addr) {
-			logf(log, "[daemon] DENDRA_MINER_OWNER names this machine's own key (%s): there is nothing to separate, and this miner registers itself as it does without it.", addr)
-			return "", nil
+		if strings.EqualFold(configured, addr) {
+			return "", &OwnerError{fmt.Sprintf("the configured owner %s is this machine's operator key. Set the address of the wallet that signs the owner registration.", addr)}
 		}
 		want, err := MinerID(configured)
 		if err != nil {
@@ -69,8 +68,8 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 		case RegistryUnread:
 			return "", &OwnerError{fmt.Sprintf("this volume's identity %s is not the one %s registers (%s), and the chain cannot be read to say whether %s is registered (%s). Nothing is renamed while that is unknown.", mid, configured, want, mid, r.Why)}
 		case RegistryPresent:
-			return "", &OwnerError{fmt.Sprintf("this volume's miner %s is registered (owner %s, operator %s), and DENDRA_MINER_OWNER=%s is another identity (%s). Owner mode starts a new identity: leave with deploy/testnet-miner/exit-miner.sh (the stake goes back to %s) and join again with --owner from a new miner-keys volume -- or remove DENDRA_MINER_OWNER from deploy/testnet-miner/.env to keep this miner.",
-				mid, orMark(r.Creator), orMark(r.Operator), configured, want, orText(r.Creator, "its owner"))}
+			return "", &OwnerError{fmt.Sprintf("this volume's miner %s is registered to owner %s and operator %s. The configured owner %s derives a different identity (%s). To keep this miner, restore its owner settings. To retire it, first review dendra-miner exit and have its registered owner sign the deletion.",
+				mid, orMark(r.Creator), orMark(r.Operator), configured, want)}
 		}
 		return configured, nil
 	}
@@ -81,10 +80,10 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 		case RegistryUnread:
 			return "", &OwnerError{fmt.Sprintf("this volume's identity %s is not derived from this machine's key %s, and the chain cannot be read to say who owns it (%s): it may be an owner-mode miner whose DENDRA_MINER_OWNER is missing. Nothing is renamed while that is unknown.", mid, addr, r.Why)}
 		case RegistryAbsent:
-			return "", &OwnerError{fmt.Sprintf("this volume's identity %s is not derived from this machine's key %s, and the chain does not register it -- the identity of an owner-mode miner its owner has not registered yet, with DENDRA_MINER_OWNER missing from deploy/testnet-miner/.env, reads exactly like this. Nothing was renamed, created or registered. Either write the owner back (DENDRA_MINER_OWNER=<owner address> in deploy/testnet-miner/.env, or bash deploy/join.sh --owner <owner address>), or, to give that identity up and let this machine's key register a miner of its own, remove the file %s from the miner's key directory and start again.", mid, addr, ResolvedIdentityName)}
+			return "", &OwnerError{fmt.Sprintf("this volume's identity %s is unregistered and is not derived from this machine's key %s. If you intended to register it with an owner's wallet, restore the owner settings by re-running bash deploy/mainnet-miner/install.sh --network mainnet with --owner-signs, --owner and your installation options.", mid, addr)}
 		}
 		if r.State == RegistryPresent && strings.EqualFold(r.Operator, addr) && r.Creator != "" && !strings.EqualFold(r.Creator, addr) {
-			logf(log, "[daemon] OWNER MODE (read from the chain): %s is owned by %s and operated by this machine's key. DENDRA_MINER_OWNER is missing from the kit's .env; this start keeps the identity. Write it back: DENDRA_MINER_OWNER=%s in deploy/testnet-miner/.env, or bash deploy/join.sh --owner %s.", mid, r.Creator, r.Creator, r.Creator)
+			logf(log, "[daemon] Owner mode: the chain records %s with owner %s and this machine as operator. The miner keeps that identity. To restore the owner's settings, re-run bash deploy/mainnet-miner/install.sh --network mainnet with --owner-signs --owner %s and your installation options.", mid, r.Creator, r.Creator)
 			return strings.ToLower(r.Creator), nil
 		}
 	}

@@ -58,7 +58,7 @@ type installerTree struct {
 	root, networks, bin, home, calls, meminfo string
 }
 
-// newInstallerTree copies the shipped installer and compose file into a fresh tree, with a declaration for
+// newInstallerTree copies the shipped installer, hardware policy and compose files into a fresh tree, with a declaration for
 // network "mainnet" and a made-up image digest, and fakes for docker, sudo, chown and id in front of the PATH.
 func newInstallerTree(t *testing.T, declaration string) *installerTree {
 	t.Helper()
@@ -70,9 +70,9 @@ func newInstallerTree(t *testing.T, declaration string) *installerTree {
 			t.Fatal(err)
 		}
 	}
-	// docker-compose.node.yml as well: a declaration that names statesync_rpc turns the node on, and the installer
+	// docker-compose.node.yml as well: a declaration with a genesis and bootstrap peers turns the node on, and the installer
 	// then requires the node's compose file beside its own.
-	for _, f := range []string{"install.sh", "docker-compose.yml", "docker-compose.gpu.yml", "docker-compose.node.yml"} {
+	for _, f := range []string{"install.sh", "hardware-policy.sh", "card-slots.sh", "docker-compose.cpu.yml", "docker-compose.card.yml", "docker-compose.yml", "docker-compose.gpu.yml", "docker-compose.node.yml"} {
 		data, err := os.ReadFile(filepath.Join(repo, "deploy", "mainnet-miner", f))
 		if err != nil {
 			t.Fatal(err)
@@ -103,11 +103,17 @@ func newInstallerTree(t *testing.T, declaration string) *installerTree {
 	// hands it over (exit 0). Without a card, an install that runs no judge serves nothing and is refused; the card
 	// itself is played by dendra_mainnet_gpu_test.sh.
 	fakes := map[string]string{
-		"docker":     "#!/bin/sh\nexit 0\n",
-		"sudo":       "#!/bin/sh\nexec \"$@\"\n",
-		"chown":      "#!/bin/sh\nprintf 'chown %s\\n' \"$*\" >> \"$CALLS\"\nexit 0\n",
-		"id":         "#!/bin/sh\n[ \"${1:-}\" = -u ] && { echo 1000; exit 0; }\nexec /usr/bin/id \"$@\"\n",
-		"nvidia-smi": "#!/bin/sh\necho 'GPU 0: Fixture Card (UUID: GPU-0)'\n",
+		"docker": "#!/bin/sh\nexit 0\n",
+		"sudo":   "#!/bin/sh\nexec \"$@\"\n",
+		"chown":  "#!/bin/sh\nprintf 'chown %s\\n' \"$*\" >> \"$CALLS\"\nexit 0\n",
+		"id":     "#!/bin/sh\n[ \"${1:-}\" = -u ] && { echo 1000; exit 0; }\nexec /usr/bin/id \"$@\"\n",
+		"nvidia-smi": `#!/bin/sh
+case "$1" in
+  -L) echo 'GPU 0: Fixture Card (UUID: GPU-0)' ;;
+  --query-gpu=uuid,memory.total) echo 'GPU-0, 12043' ;;
+  *) exit 2 ;;
+esac
+`,
 	}
 	for name, body := range fakes {
 		if err := os.WriteFile(filepath.Join(tr.bin, name), []byte(body), 0o755); err != nil {
@@ -118,7 +124,7 @@ func newInstallerTree(t *testing.T, declaration string) *installerTree {
 	// MemTotal for the judge's gate and the node (DENDRA_MEMINFO), and a 16 GB release runner refused --judge on
 	// (1 December). The gate itself is played by dendra_mainnet_installer_test.sh.
 	tr.meminfo = filepath.Join(t.TempDir(), "meminfo")
-	if err := os.WriteFile(tr.meminfo, []byte("MemTotal:       67108864 kB\n"), 0o644); err != nil {
+	if err := os.WriteFile(tr.meminfo, []byte("MemTotal:       67108864 kB\nMemAvailable:   50331648 kB\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return tr
@@ -129,11 +135,27 @@ func validDeclaration(chain string) string {
 		"capacity_url=https://capacity.example.invalid/c\nconfig_url=https://config.example.invalid/c\n"
 }
 
+func TestInstallerPlanDescribesInformationalReports(t *testing.T) {
+	tr := newInstallerTree(t, validDeclaration("dendra-9")+"hw_report_url=https://hw.example.invalid/hw-report\n")
+	rc, stdout, stderr := runEnv(t, tr, nil, "--network", "mainnet", "--judge", "off", "--wallet", installerValidOwner)
+	if rc != 0 {
+		t.Fatalf("installer plan exit %d: %s", rc, stderr)
+	}
+	for _, line := range []string{
+		"Capacity and hardware reports are informational and do not affect mainnet pay.",
+		"The miner submits reports when the network registries are available.",
+	} {
+		if !strings.Contains(stdout, line) {
+			t.Errorf("installer plan is missing %q", line)
+		}
+	}
+}
+
 // run starts install.sh with the arguments and returns its exit code and error output.
 func (tr *installerTree) run(t *testing.T, args ...string) (int, string) {
 	t.Helper()
 	cmd := exec.Command("bash", append([]string{filepath.Join(tr.root, "deploy", "mainnet-miner", "install.sh")}, args...)...)
-	cmd.Env = []string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "CALLS=" + tr.calls, "DENDRA_NVIDIA_DIRS=", "DENDRA_MEMINFO=" + tr.meminfo}
+	cmd.Env = []string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "TMPDIR=" + tr.home, "CALLS=" + tr.calls, "DENDRA_NVIDIA_DIRS=", "DENDRA_MEMINFO=" + tr.meminfo}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -529,5 +551,64 @@ func TestInstallerAndMinerAgreeOnTheSettings(t *testing.T) {
 	}
 	if rc, _ := tr.run(t, "--network", "mainnet", "--model", "testmodel:1b", "--judge", "auto", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x")); rc != 2 {
 		t.Fatalf("installer accepted --judge auto (exit %d)", rc)
+	}
+}
+
+func TestReinstallKeepsIdentityAndStakeCap(t *testing.T) {
+	tr := newInstallerTree(t, validDeclaration("dendra-fixture"))
+	dir := t.TempDir()
+	args := []string{"--network", "testnet", "--image", "fixture.invalid/miner@sha256:" + installerDigest,
+		"--model", "testmodel:1b", "--judge", "on", "--owner", installerValidOwner, "--dir", dir, "--yes"}
+	install := func(extra ...string) {
+		t.Helper()
+		if rc, stderr := tr.run(t, append(args, extra...)...); rc != 0 {
+			t.Fatalf("install: %d %s", rc, stderr)
+		}
+	}
+	install("--stake-max", "123")
+	dir = filepath.Join(dir, "dendra-fixture")
+	read := func(path string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	pass := read("secrets/keyring-passphrase")
+	env := read(".env")
+	const id = "DENDRA_MINER_ID=dm1fixture"
+	var found bool
+	lines := strings.Split(env, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, "DENDRA_MINER_ID=") {
+			lines[i] = id
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing miner ID")
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	install()
+	if !strings.Contains(read(".env"), "\n"+id+"\n") || read("secrets/keyring-passphrase") != pass {
+		t.Fatal("reinstallation replaced the identity or passphrase")
+	}
+	settings := func() *Settings {
+		t.Helper()
+		s, err := Load(filepath.Join(dir, "dendra-miner.conf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if s := settings(); s.StakeAuto || s.StakeMax != 123 {
+		t.Fatal("reinstallation lost the initial stake cap of 123 udndr")
+	}
+	install("--stake-max", "auto")
+	if !settings().StakeAuto {
+		t.Fatal("explicit auto did not replace the cap")
 	}
 }

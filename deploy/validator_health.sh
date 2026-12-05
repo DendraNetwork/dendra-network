@@ -524,7 +524,24 @@ _epoch(){ date -u -d "$1" +%s 2>/dev/null; }   # GNU date; empty on any other da
 # identifying "my validator" from someone else's public RPC (see the self-identification note in
 # section 1). So when DENDRA_REST is set, the candidate list contains it and nothing else, and a silence
 # there is fatal. Falling back is a decision this script does not make on the operator's behalf.
-SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"; REPO="$(cd "${SELF:-.}/.." 2>/dev/null && pwd)"
+SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+REPO="${DENDRA_HEALTH_REPO:-$(cd "${SELF:-.}/.." 2>/dev/null && pwd)}"
+if [ ! -r "$REPO/deploy/node-kit/docker-compose.yml" ] && [ ! -r "$REPO/deploy/testnet-node/docker-compose.yml" ]; then
+  # A temporary copy can recover its repository from the original command or the working directory.
+  case "${SELF_CMD#bash }" in
+    */deploy/validator_health.sh) REPO="${SELF_CMD#bash }"; REPO="${REPO%/deploy/validator_health.sh}" ;;
+    *) REPO="$PWD" ;;
+  esac
+fi
+NODE_KIT="$REPO/deploy/testnet-node"
+if [ -r "$REPO/deploy/node-kit/docker-compose.yml" ] &&
+   { [ ! -L "$NODE_KIT/docker-compose.yml" ] || [ ! -r "$NODE_KIT/docker-compose.yml" ]; }; then
+  NODE_KIT="$REPO/deploy/node-kit"
+fi
+NODE_SETTINGS="$NODE_KIT/.env"
+if [ ! -e "$NODE_SETTINGS" ] && [ -f "$REPO/deploy/testnet-node/.env" ]; then
+  NODE_SETTINGS="$REPO/deploy/testnet-node/.env"
+fi
 CAND=""; CAND_SRC=""
 _addc(){ # $1 = url, $2 = where that url came from (printed in the footer)
   case " $CAND " in *" $1 "*) return 0;; esac
@@ -546,10 +563,10 @@ else
   fi
   # A validator machine always holds SEEDS=<node-id>@HOST:26656 in the node kit's .env: the operator's
   # public host, without asking the operator for anything.
-  if [ -f "${REPO:-}/deploy/testnet-node/.env" ]; then
-    _s="$(sed -n 's/^SEEDS=//p' "$REPO/deploy/testnet-node/.env" 2>/dev/null | head -1 | tr -d '\r')"
+  if [ -f "$NODE_SETTINGS" ]; then
+    _s="$(sed -n 's/^SEEDS=//p' "$NODE_SETTINGS" 2>/dev/null | head -1 | tr -d '\r')"
     _s="${_s%%,*}"; _s="${_s##*@}"; _s="${_s%%:*}"
-    [ -n "${_s:-}" ] && _addc "http://$_s:1317" "derived from the seeds of deploy/testnet-node/.env"
+    [ -n "${_s:-}" ] && _addc "http://$_s:1317" "derived from the seeds of ${NODE_SETTINGS#"$REPO"/}"
   fi
   if [ -f "${REPO:-}/deploy/testnet-miner/.env" ]; then
     _m="$(sed -n 's/^DENDRA_NODE=//p' "$REPO/deploy/testnet-miner/.env" 2>/dev/null | head -1 | tr -d '\r')"
@@ -572,34 +589,20 @@ fi
 # `-f deploy/testnet-node/docker-compose.yml` fails for anyone standing anywhere else, with "no
 # configuration file provided", which names nothing and reads like a broken kit.
 COMPOSE=""
-[ -n "${REPO:-}" ] && [ -f "$REPO/deploy/testnet-node/docker-compose.yml" ] && COMPOSE="$REPO/deploy/testnet-node/docker-compose.yml"
-if [ -z "$COMPOSE" ]; then
-  # join.sh runs this script from a temporary copy (it strips CR first) and passes the real location in
-  # DENDRA_HEALTH_CMD; `$0` then points into /tmp and the repository is nowhere above it. That variable
-  # is the only place the real path survives, so it is looked at rather than guessed.
-  _sp="${SELF_CMD##* }"
-  case "$_sp" in
-    */deploy/validator_health.sh)
-      _sr="${_sp%/deploy/validator_health.sh}"
-      [ -f "$_sr/deploy/testnet-node/docker-compose.yml" ] && COMPOSE="$_sr/deploy/testnet-node/docker-compose.yml";;
-  esac
-fi
-# Last source: the current directory. An operator who pipes this script straight from the mirror runs a
-# copy in /tmp, where neither $0 nor DENDRA_HEALTH_CMD knows about a repository, but they usually paste
-# that one-liner from inside the clone they already have. Recognised by the presence of the file itself,
-# never by a name, and checked last so a real repository always wins.
-if [ -z "$COMPOSE" ] && [ -f "./deploy/testnet-node/docker-compose.yml" ]; then
-  COMPOSE="$(pwd)/deploy/testnet-node/docker-compose.yml"
-fi
+[ -n "${REPO:-}" ] && [ -f "$NODE_KIT/docker-compose.yml" ] && COMPOSE="$NODE_KIT/docker-compose.yml"
 # _compose_cmd PREFIX prints the `docker compose -f ... exec -T node` line, absolute when the file was
 # actually found, and otherwise preceded by the `cd` that makes the relative form true. Never a bare
 # relative path pretending to work from anywhere.
 _compose_cmd(){
   if [ -n "$COMPOSE" ]; then
-    printf '%sdocker compose -f %s exec -T node \\\n' "$1" "$COMPOSE"
+    printf '%sdocker compose -f %q' "$1" "$COMPOSE"
+    if [ "$NODE_SETTINGS" != "$NODE_KIT/.env" ]; then
+      printf ' --env-file %q' "$NODE_SETTINGS"
+    fi
+    printf ' exec -T node \\\n'
   else
     printf '%scd <the dendra repository you cloned>    # the -f path below is relative to it\n' "$1"
-    printf '%sdocker compose -f deploy/testnet-node/docker-compose.yml exec -T node \\\n' "$1"
+    printf '%sdocker compose -f deploy/node-kit/docker-compose.yml exec -T node \\\n' "$1"
   fi
 }
 
@@ -655,7 +658,7 @@ _expo_read(){ # $1 = port, $2 = knob name
     DENDRA_GRPC_BIND) _expo_decl="${DENDRA_GRPC_BIND:-}" ;;
     *)                _expo_decl="" ;;
   esac
-  for _e in "${COMPOSE%/*}/.env" "${REPO:-.}/.env"; do
+  for _e in "$NODE_SETTINGS" "${REPO:-.}/.env"; do
     [ -n "$_expo_decl" ] && break
     [ -f "$_e" ] || continue
     _expo_decl="$(grep -E "^[[:space:]]*$2=" "$_e" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\042\047 \r')"

@@ -3,11 +3,15 @@
 // request, all memory locked out of swap. Everything is best effort and reported as applied or not; a root
 // operator still reads memory, and the report says so.
 //
-// The measured and signed attestation of modea/confine.py (measured_hash, signed_attestation) and the
-// per-buffer hardening of modea/hardening.py (SecureBytes, ConfidentialGuard) are not ported here.
+// ExecutableSHA256 supplies the binary measurement signed by the registered operator at bootstrap.
 package confine
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
 	"runtime"
 	"strings"
 )
@@ -58,4 +62,22 @@ func Apply(mlockall bool) Report {
 		r.Mlockall = lockAllMemory()
 	}
 	return r
+}
+
+// ExecutableSHA256 measures the running Linux image. Opening procfs directly keeps
+// the descriptor on the original inode even if an updater replaces its pathname.
+func ExecutableSHA256() (string, error) {
+	if runtime.GOOS != "linux" {
+		return "", fmt.Errorf("executable measurement is unavailable on %s", runtime.GOOS)
+	}
+	f, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

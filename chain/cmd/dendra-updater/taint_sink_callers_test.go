@@ -134,5 +134,9 @@ func TestTaintSinkCallersRunCmd(t *testing.T) {
 		"stage.go::runner.stageCheck":       2,
 		"stage.go::runner.stageDisk":        2,
 		"stage.go::runner.stagePrepare":     6,
+
+		"mainnet_control.go::installedMiner.composeWithPin": 1,
+		"mainnet_control.go::installedMiner.dockerInput":    1,
+		"mainnet_judge.go::installedMiner.judgeResources":   2,
 	})
 }

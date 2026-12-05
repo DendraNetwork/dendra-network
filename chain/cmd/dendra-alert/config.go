@@ -56,6 +56,12 @@ const (
 const maxSlashWindowH = 48
 
 var settingDefs = []setting{
+	{setNetwork, "testnet", "host monitoring profile: testnet or mainnet"},
+	{setExpectedServices, "", "expected Compose project/service pairs separated by spaces"},
+	{setUpgradeInfo, "", "local upgrade-info.json written when the node reaches an upgrade halt"},
+	{setReceiptFile, "", "private file where a successful host pass leaves its Unix timestamp"},
+	{setWitnessFile, "", "read the host receipt here on an independent witness; use a separate state directory and RPC"},
+	{setTolerance, "0", "allowed deviation from the target block interval in percent; zero reports the interval without alerting"},
 	{setDir, "{home}/.dendra-alert", "state directory: webhook, board-webhook, settings, state.json, alert.log, run.lock"},
 	{setRPC, "http://127.0.0.1:26657", "RPC of the chain node on this host"},
 	{setCapacity, "http://127.0.0.1:8092/capacity", "capacity registry on this host (verified.kit_versions)"},
@@ -85,13 +91,13 @@ var settingDefs = []setting{
 	{setProofMaxAgeS, "300", "seconds the snapshot the proof feed serves may be old before the proof alert fires (the feed refreshes about every 15 s)"},
 	{setSlashEvents, "5", "slash events the proof feed may add within one window before the slash-burst alert fires"},
 	{setSlashWindowH, "1", "hours of the window over which slash events are counted for the slash-burst alert (1 to 48)"},
-	{setIntervalBlocks, "600", "blocks back from the latest one over which the interval check measures the time between blocks (it reports it beside the assumption of the parameters and never fires)"},
+	{setIntervalBlocks, "600", "blocks back from the latest one over which the interval check measures the time between blocks (the drift tolerance controls alerts)"},
 	{setRESTURL, "http://127.0.0.1:1317", "REST of the chain node on this host, read by the balance check"},
 	{setAccountsAddr, "", "dendra1 address of the key of the accounts service, watched by the balance check; set with DENDRA_ALERT_ACCOUNTS_MIN_UDNDR or not at all"},
 	{setAccountsMin, "", "udndr balance under which the accounts key raises the balance alert (a whole number above zero); no default, set with DENDRA_ALERT_ACCOUNTS_ADDRESS"},
 	{setWorkloadAddr, "", "dendra1 address of the client key of the project workload, watched by the balance check; set with DENDRA_ALERT_WORKLOAD_MIN_UDNDR or not at all"},
 	{setWorkloadMin, "", "udndr balance under which the workload key raises the balance alert (a whole number above zero); no default, set with DENDRA_ALERT_WORKLOAD_ADDRESS"},
-	{setDiskPath, "/srv/dendra", "folder that holds both node homes, whose file system the disk check reads with statfs"},
+	{setDiskPath, nodeDiskRoot, "additional disk path and optional root of node homes, alongside the node homes and data directories discovered under /srv/dendra"},
 	{setDiskMaxPct, "75", "percent of that file system used from which the disk alert fires (early: the same limit as check_disk of dendra_host.sh)"},
 	{setDiskMinGiB, "10", "GiB free under which the disk alert fires as urgent (the same floor as check_disk of dendra_host.sh)"},
 	{setFrontURL, "", "absolute https:// URL of the public front that the front check reads (a CometBFT /status, in practice https://api.dendranetwork.com/rpc/status); empty leaves the check off"},
@@ -107,6 +113,12 @@ var retiredSettings = map[string]string{
 var checkNames = []string{"blocks", "memory", "kit", "grading", "payout", "bot", "proof", "interval", "balance", "disk", "front"}
 
 type config struct {
+	upgradeInfo              string
+	services                 []string
+	mainnet                  bool
+	receiptFile, witnessFile string
+	tolerancePct             int
+
 	home           string
 	dir            string
 	rpcURL         string
@@ -252,6 +264,32 @@ func loadConfig(getenv func(string) string) (config, error) {
 			return 0, fmt.Errorf("%s must be a whole number of at least %d (read %q)", name, min, raw)
 		}
 		return v, nil
+	}
+	switch get(setNetwork) {
+	case "mainnet":
+		c.mainnet = true
+	case "testnet":
+	default:
+		return c, fmt.Errorf("%s must be mainnet or testnet", setNetwork)
+	}
+	c.services = strings.Fields(get(setExpectedServices))
+	for _, service := range c.services {
+		if !composeService.MatchString(service) {
+			return c, fmt.Errorf("%s expects Compose project/service pairs", setExpectedServices)
+		}
+	}
+	c.upgradeInfo = get(setUpgradeInfo)
+	c.receiptFile, c.witnessFile = get(setReceiptFile), get(setWitnessFile)
+	if c.receiptFile != "" && c.witnessFile != "" {
+		return c, fmt.Errorf("set only one of %s and %s", setReceiptFile, setWitnessFile)
+	}
+	for _, path := range []string{c.receiptFile, c.witnessFile, c.upgradeInfo} {
+		if path != "" && !filepath.IsAbs(path) {
+			return c, fmt.Errorf("watch receipts and upgrade info require absolute paths")
+		}
+	}
+	if c.tolerancePct, err = atLeast(setTolerance, 0); err != nil {
+		return c, err
 	}
 	c.rpcURL = strings.TrimRight(get(setRPC), "/")
 	c.capacity = get(setCapacity)

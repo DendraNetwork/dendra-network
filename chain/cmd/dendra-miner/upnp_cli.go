@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ const (
 
 // upnpResult is the file the upnp verb writes, and node-init reads.
 type upnpResult struct {
+	CheckedAt       int64  `json:"checked_at,omitempty"`
 	State           string `json:"state"`
 	ExternalAddress string `json:"external_address,omitempty"`
 	Why             string `json:"why,omitempty"`
@@ -342,7 +344,7 @@ func soapFields(b []byte) map[string]string {
 }
 
 // forward asks the first gateway that answers to forward TCP port to this machine, and reads its external address.
-func (g *upnpGateway) forward(port int) (string, error) {
+func (g *upnpGateway) forward(port, internal int) (string, error) {
 	wait := g.wait
 	if wait <= 0 {
 		wait = ssdpWait
@@ -370,12 +372,21 @@ func (g *upnpGateway) forward(port int) (string, error) {
 			return "", fmt.Errorf("this machine's address towards the gateway %s: %v", r.from, err)
 		}
 		p := strconv.Itoa(port)
+		entry, readErr := g.soap(ctl, service, "GetSpecificPortMappingEntry", [][2]string{{"NewRemoteHost", ""}, {"NewExternalPort", p}, {"NewProtocol", "TCP"}})
+		var fault *soapError
+		if readErr != nil && !(errors.As(readErr, &fault) && fault.code == 714) {
+			return "", fmt.Errorf("could not check ownership of TCP %d: %w", port, readErr)
+		}
+		if readErr == nil && (entry["NewInternalClient"] != local.String() || entry["NewInternalPort"] != strconv.Itoa(internal) || entry["NewPortMappingDescription"] != upnpDescription) {
+			return "", fmt.Errorf("TCP %d already belongs to another mapping", port)
+		}
+
 		if _, err := g.soap(ctl, service, "AddPortMapping", [][2]string{{"NewRemoteHost", ""}, {"NewExternalPort", p},
-			{"NewProtocol", "TCP"}, {"NewInternalPort", p}, {"NewInternalClient", local.String()}, {"NewEnabled", "1"},
-			{"NewPortMappingDescription", upnpDescription}, {"NewLeaseDuration", "0"}}); err != nil {
+			{"NewProtocol", "TCP"}, {"NewInternalPort", strconv.Itoa(internal)}, {"NewInternalClient", local.String()}, {"NewEnabled", "1"},
+			{"NewPortMappingDescription", upnpDescription}, {"NewLeaseDuration", "300"}}); err != nil {
 			return "", fmt.Errorf("the gateway %s did not forward TCP %d to %s: %v", r.from, port, local, err)
 		}
-		g.posed = &upnpTrace{Protocol: "TCP", ExternalPort: port, InternalPort: port, InternalClient: local.String(),
+		g.posed = &upnpTrace{Protocol: "TCP", ExternalPort: port, InternalPort: internal, InternalClient: local.String(),
 			Gateway: r.from.String(), Description: upnpDescription}
 		f, err := g.soap(ctl, service, "GetExternalIPAddress", nil)
 		if err != nil {
@@ -408,11 +419,22 @@ func upnpDecide(getenv func(string) string, g *upnpGateway, port int) upnpResult
 	default:
 		return upnpResult{State: upnpOff, Why: fmt.Sprintf("DENDRA_UPNP=%q is neither on nor off: no UPnP request is made", v)}
 	}
-	addr, err := g.forward(port)
-	if err != nil {
-		return upnpResult{State: upnpFailed, Why: err.Error() + "; the node runs, dialled by none of its peers"}
+	if port < 1024 || port > 65535 {
+		return upnpResult{State: upnpFailed, Why: "invalid WAN port"}
 	}
-	return upnpResult{State: upnpMapped, ExternalAddress: addr, Why: fmt.Sprintf("the gateway forwards TCP %d to this machine; peers dial %s", port, addr)}
+	internal := port
+	if raw := getenv("DENDRA_P2P_PORT"); raw != "" {
+		var err error
+		internal, err = strconv.Atoi(raw)
+		if err != nil || internal < 1024 || internal > 65535 {
+			return upnpResult{State: upnpFailed, Why: "invalid host port"}
+		}
+	}
+	addr, err := g.forward(port, internal)
+	if err != nil {
+		return upnpResult{State: upnpFailed, Why: err.Error() + "; the node runs with outgoing connections. Check manual forwarding and the witness result"}
+	}
+	return upnpResult{State: upnpMapped, ExternalAddress: addr, Why: fmt.Sprintf("the gateway forwards TCP %d to this machine; candidate %s", port, addr)}
 }
 
 // readUPnPResult reads the file the verb wrote: false when it is absent or does not read.
@@ -429,7 +451,7 @@ func readUPnPResult(path string) (upnpResult, bool) {
 }
 
 // upnpCLI is the one-shot upnp service of the mainnet kit's node (deploy/mainnet-miner/docker-compose.node.yml): it
-// runs on the host's network, where the gateway answers a search, writes its result for node-init (--out), and
+// runs on the host network, where the gateway answers a search, writes its result for node-init (--out), and
 // always ends with 0: a gateway that does not forward the port leaves a node that dials out, never a stopped one.
 //
 // With --trace it also keeps the forward it posed (upnpTrace), for upnp --remove (deploy/mainnet-miner/upnp.sh remove,
@@ -438,12 +460,20 @@ func upnpCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner upnp", flag.ContinueOnError)
 	out := flags.String("out", "", "the result file node-init reads")
 	trace := flags.String("trace", "", "the file that keeps the forward this kit posed")
+	watch := flags.Bool("watch", false, "check the address and mapping every minute")
 	remove := flags.Bool("remove", false, "take off the forward --trace names, and nothing else")
 	port := flags.Int("port", nodeP2PPort, "the TCP port to forward")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *port < 1 || *port > 65535 ||
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *port < 1024 || *port > 65535 ||
 		(*remove && (*trace == "" || *out != "")) || (!*remove && *out == "") {
 		fmt.Fprintln(os.Stderr, "upnp takes --out <file>, and optionally --trace <file> and --port; or --remove --trace <file>")
 		return exitRefused
+	}
+	if host := os.Getenv("DENDRA_P2P_PORT"); !*remove && host != "" {
+		n, err := strconv.Atoi(host)
+		if err != nil || n < 1024 || n > 65535 {
+			fmt.Fprintln(os.Stderr, "invalid host port")
+			return exitRefused
+		}
 	}
 	g := upnpGatewayFor()
 	if *remove {
@@ -451,21 +481,71 @@ func upnpCLI(args []string) int {
 		fmt.Println("[upnp] " + why)
 		return rc
 	}
-	r := upnpDecide(os.Getenv, g, *port)
+	for {
+		writeUPnPResult(g, *port, *out, *trace)
+		if !*watch {
+			break
+		}
+		time.Sleep(time.Minute)
+		g = upnpGatewayFor()
+	}
+
+	return exitStopped
+}
+
+func writeUPnPResult(g *upnpGateway, port int, out, trace string) {
+	r := hostCandidate(os.Getenv, g, port, trace)
+	r.CheckedAt = time.Now().Unix()
 	fmt.Println("[upnp] " + r.Why)
 	b, _ := json.MarshalIndent(r, "", "  ")
-	if err := wire.PrivateWrite(*out, append(b, '\n')); err != nil {
+	if err := wire.PrivateWrite(out, append(b, '\n')); err != nil {
 		// An older result must not outlive this run: node-init would give its peers the address it names.
-		_ = os.Remove(*out)
+		_ = os.Remove(out)
 		fmt.Println("[upnp] the result could not be written (" + err.Error() + "): node-init gives its peers no address from it")
 	}
-	if *trace != "" && g.posed != nil {
+	if trace != "" && g.posed != nil {
 		t, _ := json.MarshalIndent(g.posed, "", "  ")
-		if err := wire.PrivateWrite(*trace, append(t, '\n')); err != nil {
-			fmt.Println("[upnp] the forward could not be kept in " + *trace + " (" + err.Error() + "): an uninstallation will not take it off; remove it on the router's page")
+		if err := wire.PrivateWrite(trace, append(t, '\n')); err != nil {
+			fmt.Println("[upnp] the forward could not be kept in " + trace + " (" + err.Error() + "): an uninstallation will not take it off; remove it on the router's page")
 		}
 	}
-	return exitStopped
+}
+
+var hostInterfaceAddrs = net.InterfaceAddrs
+
+// hostCandidate runs in the host network namespace.
+func hostCandidate(getenv func(string) string, g *upnpGateway, port int, trace string) upnpResult {
+	if getenv("DENDRA_WINDOWS_PORT_FORWARD") != "" && trace != "" {
+		const file = "/data/windows/address"
+		fi, err := os.Stat(file)
+		if err != nil || time.Since(fi.ModTime()) > 3*time.Minute {
+			return upnpResult{State: upnpOff, Why: "Windows has not supplied a recent address"}
+		}
+		b, err := os.ReadFile(file)
+		if addr := strings.TrimSpace(string(b)); err == nil && publicP2PAddress(addr) == "" {
+			return upnpResult{State: "direct", ExternalAddress: addr, Why: "Windows supplied the WAN address"}
+		}
+	}
+	result := upnpDecide(getenv, g, port)
+	if result.State == upnpMapped || getenv("DENDRA_WINDOWS_PORT_FORWARD") != "" || getenv("DENDRA_DISCOVER_ADDRESS") != "on" {
+		return result
+	}
+	ifaces, _ := hostInterfaceAddrs()
+	hostPort := getenv("DENDRA_P2P_PORT")
+	if hostPort == "" {
+		hostPort = strconv.Itoa(port)
+	}
+	for _, iface := range ifaces {
+		ip, _, err := net.ParseCIDR(iface.String())
+		if err != nil || ip.To4() == nil {
+			continue
+		}
+		addr := net.JoinHostPort(ip.String(), hostPort)
+		if publicP2PAddress(addr) == "" {
+			return upnpResult{State: "direct", ExternalAddress: addr, Why: "public IPv4 candidate on the host interface"}
+		}
+	}
+	return result
 }
 
 // readUPnPTrace reads the forward the kit kept: nil and no error when there is none; an error when the file is there

@@ -212,8 +212,6 @@ if [ ! -f "$CFG/genesis.json" ]; then
   dendra_genesis_chain_id_matches "$TMPG" || exit 1
   mv -f "$TMPG" "$CFG/genesis.json"
   trap - EXIT
-  [ -n "$SEEDS" ] && sed -i "s|^seeds = .*|seeds = \"$SEEDS\"|" "$CFG/config.toml"
-  [ -n "$PERSISTENT_PEERS" ] && sed -i "s|^persistent_peers = .*|persistent_peers = \"$PERSISTENT_PEERS\"|" "$CFG/config.toml"
   # RPC reachable from the container (P2P 26656 already listens on 0.0.0.0)
   sed -i 's|^laddr = "tcp://127.0.0.1:26657"|laddr = "tcp://0.0.0.0:26657"|' "$CFG/config.toml"
 
@@ -264,13 +262,31 @@ fi
 # .env edited since): the chain id the minimum gas price was decided for is the chain id the node runs.
 dendra_genesis_chain_id_matches "$CFG/genesis.json" || exit 1
 
-# Peers are configuration, not init state, so they are re-applied on every start.
-# The `sed -i` calls in the init block run only when the home is created, so an operator who corrects
-# SEEDS in the .env and restarts would change nothing: the node starts, announces "syncing from seeds",
-# and has nobody to dial.
+if [ "$CHAIN_ID" = dendra ]; then
+  declaration="$(dendra-miner node-network "$CHAIN_ID" "$(sha256sum "$CFG/genesis.json" | cut -d' ' -f1)")" || exit 1
+  SEEDS="$(printf '%s' "$declaration" | jq -er .seeds)" || exit 1
+  PERSISTENT_PEERS="$(printf '%s' "$declaration" | jq -er .persistent_peers)" || exit 1
+  DENDRA_MESH_WITNESSES="$(printf '%s' "$declaration" | jq -er .witnesses)" || exit 1
+  export DENDRA_MESH_WITNESSES
+fi
+# Peers are configuration and are checked on each start, including on an existing volume.
+for peers in "$SEEDS" "$PERSISTENT_PEERS"; do
+  [ -n "$peers" ] || continue
+  if ! printf '%s\n' "$peers" | awk -F, '{
+    for (i = 1; i <= NF; i++) {
+      port = $i
+      if (!sub(/^.*:/, "", port)) exit 1
+      sub(/[[:space:]]+$/, "", port)
+      if (port !~ /^[0-9]+$/ || length(port) > 5 || port + 0 < 1024 || port + 0 > 65535) exit 1
+    }
+  }'; then
+    echo "[node] bootstrap peer port must be between 1024 and 65535" >&2
+    exit 1
+  fi
+done
 if [ -f "$CFG/config.toml" ]; then
-  [ -n "${SEEDS:-}" ] && sed -i "s|^seeds = .*|seeds = \"$SEEDS\"|" "$CFG/config.toml"
-  [ -n "${PERSISTENT_PEERS:-}" ] && sed -i "s|^persistent_peers = .*|persistent_peers = \"$PERSISTENT_PEERS\"|" "$CFG/config.toml"
+  sed -i "s|^seeds = .*|seeds = \"$SEEDS\"|" "$CFG/config.toml"
+  sed -i "s|^persistent_peers = .*|persistent_peers = \"$PERSISTENT_PEERS\"|" "$CFG/config.toml"
   _s="$(sed -n 's|^seeds = "\(.*\)"|\1|p' "$CFG/config.toml" | head -1)"
   _p="$(sed -n 's|^persistent_peers = "\(.*\)"|\1|p' "$CFG/config.toml" | head -1)"
   if [ -z "$_s" ] && [ -z "$_p" ]; then
@@ -300,8 +316,16 @@ fi
 # customer's router changes that. Advertising it does the same damage as advertising 10.x.
 # The range is 100.64 through 100.127 only: 100.63.x and 100.128.x are ordinary public addresses, so a
 # plain `100.*` would refuse operators who are reachable.
+export DENDRA_MESH="${DENDRA_MESH:-off}" CHAIN_ID
+export DENDRA_ROUTER_RESULT=/data/hw/upnp.json
+if [ -n "${DENDRA_MESH_WITNESSES:-}" ]; then
+  sed -i 's/^external_address = .*/external_address = ""/' "$CFG/config.toml"
+fi
+sed -i 's/^allow_duplicate_ip = .*/allow_duplicate_ip = false/' "$CFG/config.toml"
+if [ "$DENDRA_MESH" = on ]; then
+  sed -i 's/^pex = .*/pex = true/' "$CFG/config.toml"
+fi
 _EA="${DENDRA_EXTERNAL_ADDRESS:-}"
-P2P_ARGS=""
 if [ -n "$_EA" ]; then
   case "$_EA" in
     *:*) : ;;
@@ -312,6 +336,7 @@ if [ -n "$_EA" ]; then
     ''|*[!0-9]*)
       echo "[node] FATAL: DENDRA_EXTERNAL_ADDRESS='$_EA' has no numeric port."; exit 1 ;;
   esac
+  [ "${#_EP}" -le 5 ] && [ "$_EP" -ge 1024 ] && [ "$_EP" -le 65535 ] || exit 1
   case "$_EH" in
     ''|0.0.0.0|127.*|localhost|10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|'::'|'[::]'|'[::1]')
       echo "[node] FATAL: DENDRA_EXTERNAL_ADDRESS='$_EA' is a wildcard, a loopback, a private or a"
@@ -320,12 +345,10 @@ if [ -n "$_EA" ]; then
       echo "[node]        nothing. Leave it empty unless the port is genuinely reachable from outside."
       exit 1 ;;
   esac
-  P2P_ARGS="--p2p.external-address $_EA"
-  echo "[node] advertising $_EA to peers — they can dial this node."
+  export DENDRA_EXTERNAL_ADDRESS="$_EA"
+  echo "[node] loaded the manual external address."
 else
-  echo "[node] no external address set: this node dials out but accepts nobody, so it is not a"
-  echo "[node]        redundancy option for anyone else. Set DENDRA_EXTERNAL_ADDRESS once the P2P"
-  echo "[node]        port is forwarded."
+  echo "[node] DENDRA_EXTERNAL_ADDRESS is unset. Without a current callback, inbound reachability is unmeasured."
 fi
 
 echo "[node] starting (syncing from seeds)..."
@@ -334,6 +357,4 @@ echo "[node] starting (syncing from seeds)..."
 # container only: what reaches the host is decided by the port mapping in
 # deploy/testnet-node/docker-compose.yml, which publishes it on loopback. It answers queries and relays
 # transactions that are already signed; it holds no key.
-# Unquoted on purpose: empty must expand to no argument, not to an empty one.
-# shellcheck disable=SC2086
-exec dendrad start --home "$HOME_DIR" --minimum-gas-prices "$MIN_GAS_PRICES" --api.enable --api.address tcp://0.0.0.0:1317 $P2P_ARGS
+exec dendrad start --home "$HOME_DIR" --minimum-gas-prices "$MIN_GAS_PRICES" --api.enable --api.address tcp://0.0.0.0:1317

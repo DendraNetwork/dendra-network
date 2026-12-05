@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"io"
 	"strings"
 	"time"
@@ -52,6 +51,10 @@ func sessionKey(sk, pk []byte, jid string) ([]byte, error) {
 	return out, err
 }
 
+type jobStageError struct{ stage, reason string }
+
+func (e jobStageError) Error() string { return e.reason }
+
 // handle opens one job's request, runs it, and returns the sealed response for the relay, the answer's embedding
 // commitment, its prompt commitment and its answer hash under weights, the weights hash the commit names
 // (miner.commitWeights).
@@ -59,49 +62,49 @@ func (m *miner) handle(jid string, req object, weights string) (object, string, 
 	decode := func(name string) ([]byte, error) { return hex.DecodeString(text(req[name])) }
 	pk, err := decode("client_eph_pk")
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
 	nonce, err := decode("nonce")
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
 	ct, err := decode("ct")
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
 	k, err := sessionKey(m.sk, pk, jid)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
 	defer clear(k)
 	a, err := gcm(k)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
 	if len(nonce) != a.NonceSize() {
-		return nil, "", "", "", errors.New("invalid nonce")
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope nonce"}
 	}
 	prompt, err := a.Open(nil, nonce, ct, []byte(jid))
 	if err != nil {
-		return nil, "", "", "", errors.New("request did not open")
+		return nil, "", "", "", jobStageError{"decrypt", "request envelope did not open"}
 	}
 	defer clear(prompt)
 	if !utf8.Valid(prompt) {
-		return nil, "", "", "", errors.New("request is not UTF-8")
+		return nil, "", "", "", jobStageError{"decrypt", "request envelope contains invalid text"}
 	}
 	limit, err := pythonInt(req["max_out"])
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
 	answer, inTok, outTok, err := m.engine.Generate(string(prompt), limit, 0)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"generation", "generation failed"}
 	}
 	out := []byte(answer)
 	defer clear(out)
 	commit, err := m.engine.Embedding(answer)
 	if err != nil {
-		return nil, "", "", "", err
+		return nil, "", "", "", jobStageError{"embedding", "embedding failed"}
 	}
 	// The salt the reveal sends the jurors as psalt (reveal.PromptSalt): it hides the question in pcommit and keys
 	// the answer hash, so neither can be computed from the chain alone.

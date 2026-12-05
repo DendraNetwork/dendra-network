@@ -103,14 +103,14 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 		costs := map[string]string{"daemon": "no job is served",
 			"reveal":   "a sampled job has no reveal to judge, so its fee stays held and this miner is neither paid nor slashed",
 			"judge":    "this miner's jury seats stay mute",
-			"capacity": "no signed capacity report is sent, and " + payNote}
+			"capacity": payNote}
 		var parts []string
 		for _, w := range missing {
 			parts = append(parts, w+": "+costs[w])
 		}
 		return result(id, name, KO, "not running: "+strings.Join(missing, ", "),
 			strings.Join(parts, "; ")+". The process stays up: only the daemon stops it",
-			"docker compose -p dendra-miner restart miner; then docker compose -p dendra-miner logs --tail 80 miner")
+			SLOT0Compose+"restart miner, then "+SLOT0Compose+"logs --tail 80 miner")
 	}
 	running := strings.Join(expected, ", ") + " running"
 	if daemon == nil || daemon.IsZero() {
@@ -120,8 +120,8 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 	bound := processMaxAge()
 	if age > bound {
 		return result(id, name, KO, fmt.Sprintf("%s, but the daemon's heartbeat is %d s old", running, age),
-			fmt.Sprintf("the bound is %d s, two of the longest single step the loop takes (modea/heartbeat.py::max_age_s): the loop is not moving", bound),
-			"docker compose -p dendra-miner logs --tail 80 miner; docker compose -p dendra-miner restart miner")
+			fmt.Sprintf("the heartbeat is older than its %d-second limit", bound),
+			SLOT0Compose+"logs --tail 80 miner, then "+SLOT0Compose+"restart miner")
 	}
 	jobs := block(doc, "jobs")
 	if je := wire.Obj(jobs[JournalErrorKey]); je != nil && truthy(je["path"]) {
@@ -133,13 +133,13 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 		if je["kind"] == "write" {
 			return result(id, name, KO, fmt.Sprintf("%s, but the commitment journal %s cannot be written (%s): no job is served", running, path, jwhy),
 				"the daemon journals each commitment before it deposits the answer, and deposits nothing it could not journal",
-				"free the disk or make the miner-keys volume writable (docker compose -p dendra-miner exec miner df -h /data/keys); "+
+				"free the disk or make the miner-keys volume writable ("+SLOT0Compose+"exec miner df -h /data/keys). "+
 					"the daemon serves again at its next pass")
 		}
 		return result(id, name, KO, fmt.Sprintf("%s, but the commitment journal %s is unreadable (%s): no job is served", running, path, jwhy),
 			"the daemon never reads an unreadable journal as empty, since a commitment is never guessed",
-			fmt.Sprintf("move it aside, then restart: docker compose -p dendra-miner exec miner mv %s %s.unreadable; "+
-				"docker compose -p dendra-miner restart miner (a commitment it held whose anchoring was pending is not retried)", path, path))
+			fmt.Sprintf("move it aside with %sexec miner mv %s %s.unreadable, then run %srestart miner. A pending commitment in that journal will not be retried",
+				SLOT0Compose, path, path, SLOT0Compose))
 	}
 	notes := []string{}
 	ca, okA := count(jobs["commits_anchored"])
@@ -479,7 +479,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	if s, ok := jm["settings_error"].(string); ok && strings.TrimFunc(s, pySpace) != "" {
 		faults = append(faults, fault{fmt.Sprintf("the judge's memory settings are written wrong (%s): no judge model is loaded until they are fixed", clip(oneLine(s), 160)),
 			"the juror abstains on every audit it is seated on, and " + drawnUntil,
-			"correct the value in the kit's .env that the message names, then bash deploy/testnet-miner/judge.sh off and on, which recreates the miner with it"})
+			"correct the named setting and recreate the miner with the corrected configuration"})
 	}
 	if gateClosed {
 		fp, fpOK := count(jm["footprint_mb"])
@@ -487,11 +487,11 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 		if fpOK && limit != nil && fp > *limit {
 			faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model (%d MB) is larger than the judge container's memory limit (%d MB)", fp, *limit),
 				"no amount of free memory changes this; the judge answers no audit and " + drawnUntil,
-				"re-run deploy/join.sh with the options this kit was set up with: it measures the machine again and writes the container's limit; or give the machine more memory"})
+				"give the machine more memory or review the memory settings with bash deploy/mainnet-miner/install.sh --network mainnet"})
 		} else if jm["footprint_source"] == "file" && fpOK {
 			faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model's footprint is known only as a lower bound (its file, %d MB), since the engine gives no context-cache metadata for it and no figure is declared for it", fp),
 				"the gate never lets a load through on a lower bound, so no load can measure the model; the judge answers no audit and " + drawnUntil,
-				"bash deploy/testnet-miner/judge.sh status shows the gate's reason; the kit declares figures for its default judge model (modea/memwatch.py, DECLARED_JUDGE_MODELS), so check which judge model this kit names (DENDRA_JUDGE_MODEL_ID in the kit's .env)"})
+				"check the judge's memory gate with dendra-miner selftest --judge-memory and verify the configured judge model"})
 		}
 		height := c.chainHeight(ctx)
 		var prev any
@@ -514,7 +514,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 			} else if *height-prevN > *window {
 				faults = append(faults, fault{fmt.Sprintf("the gate has been closed for %d blocks, beyond judge_verdict_window_blocks (%d blocks, the longest time the chain draws a judge that does not answer)", *height-prevN, *window),
 					"the room the model needs has not come back in that time",
-					"give the machine more memory, or run the judge on demand (re-run deploy/join.sh with DENDRA_JUDGE_MODE_CHOICE=on-demand); once the judge can answer, the miner declares it again by itself; by hand, bash deploy/testnet-miner/judge.sh off and, once its status says the chain holds no judge declaration, on: the judge is declared again"})
+					"give the judge enough memory to answer audits, then check its declaration in dendra-miner status --json"})
 			}
 		}
 	}
@@ -531,7 +531,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 		if missedMax != nil && missed >= *missedMax {
 			faults = append(faults, fault{fmt.Sprintf("the chain no longer draws this judge: it was seated on %d concluded audit(s) without an answer (judge_missed_draws_max %d)", missed, *missedMax),
 				"it comes back when it answers an audit it is still seated on, or when it is declared again",
-				"remove what keeps it from answering: once the judge can answer, the miner declares it again by itself, once per start of the miner; by hand, bash deploy/testnet-miner/judge.sh off, wait until its status says the chain holds no judge declaration, then bash deploy/testnet-miner/judge.sh on: the miner withdraws the declaration when it restarts off and declares the judge again when it restarts on, which clears the count; remove what keeps it from answering first, or the count starts over"})
+				"resolve the fault that keeps the judge from answering. Restart the miner and check the declaration in dendra-miner status --json"})
 		}
 	}
 	if jm["footprint_source"] == "declared" {
@@ -555,7 +555,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	if dUnloads != 0 || dOOM != 0 {
 		faults = append([]fault{{fmt.Sprintf("%d emergency unload(s) and %d out-of-memory error(s) %s", dUnloads, dOOM, sinceText),
 			"the memory watch took the judge's model out of memory because the machine ran short, or the engine was killed loading it: the guard worked, and the machine is still short of room for the judge",
-			"bash deploy/testnet-miner/judge.sh status shows what the guard counted; to keep the model out of memory between audits re-run deploy/join.sh with DENDRA_JUDGE_MODE_CHOICE=on-demand, or give the machine more memory"}}, faults...)
+			"check the guard counters with dendra-miner selftest --judge-memory and give the judge more memory"}}, faults...)
 	}
 	if len(faults) > 0 {
 		var ms, rs, fs []string
@@ -580,7 +580,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	}
 	if unknown != "" {
 		return result(id, name, Unmeasured, line+"; no emergency unload or out-of-memory error "+sinceText, unknown+note,
-			"bash deploy/testnet-miner/judge.sh status")
+			"check the judge declaration in dendra-miner status --json")
 	}
 	reason := ""
 	if gateClosed {

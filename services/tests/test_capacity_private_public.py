@@ -61,7 +61,6 @@ def registry(monkeypatch):
     monkeypatch.setattr(cs, "_onchain_miner_ids", lambda: {"dm1%03d" % i for i in range(40)} | {"dm1a", CANARIES["miner"]})
     monkeypatch.setattr(cs, "PRIVATE_ROWS", False)
     monkeypatch.setattr(cs, "REDUCED_STORE", False)
-    cs._ONCHAIN["present_ids"] = None
 
 
 @pytest.mark.parametrize("count,want", [(0, 0), (1, None), (4, None), (5, 5), (9, 5), (10, 10), (41, 40)])
@@ -270,14 +269,14 @@ def test_reducing_twice_changes_nothing():
 
 
 def _present(reps):
-    cs._ONCHAIN["present_ids"] = frozenset(r["_proven"] for r in reps)
+    return frozenset(r["_proven"] for r in reps)
 
 
 def test_a_reduced_store_gives_the_same_public_document_as_the_exact_one(monkeypatch):
     reps = fleet(7) + [report("dm1%03d" % i, gpu="", backend="cpu", machine="cpu-%d" % i, vram=0) for i in range(20, 23)]
-    _present(reps)
+    present = _present(reps)
     exact = store_of(*reps)
-    a = cs.aggregate(exact, CHAIN)
+    a = cs.aggregate(exact, cs.PresenceSnapshot(CHAIN, present))
     assert a["present_hardware"]["measured"] is True and a["present_hardware"]["tflops_total"] > 0
     monkeypatch.setattr(cs, "REDUCED_STORE", True)
     cs._CARD_NAMES.clear()
@@ -285,7 +284,7 @@ def test_a_reduced_store_gives_the_same_public_document_as_the_exact_one(monkeyp
     for k, v in exact.items():
         cs._keep_card_name(k, v)
         reduced[k] = cs._reduced(v)
-    b = cs.aggregate(reduced, CHAIN)
+    b = cs.aggregate(reduced, cs.PresenceSnapshot(CHAIN, present))
     for doc in (a, b):
         doc.pop("generated_at"), doc.pop("onchain")
     assert a == b
@@ -295,32 +294,32 @@ def test_a_reduced_store_gives_the_same_public_document_as_the_exact_one(monkeyp
 @pytest.mark.parametrize("name,count", [("NVIDIA GeForce RTX 3060", 400), ("NVIDIA CMP 170HX", 100), ("NVIDIA GeForce RTX 2060", 200)])
 def test_the_total_of_a_fleet_of_one_model_does_not_move_when_the_store_is_reduced(name, count, monkeypatch):
     reps = [report("m%04d" % i, gpu=name, machine="b%d" % i) for i in range(count)]
-    _present(reps)
+    present = _present(reps)
     exact = store_of(*reps)
-    a = cs.present_hardware(exact, time.time(), CHAIN)["tflops_total"]
+    a = cs.present_hardware(exact, time.time(), CHAIN, present)["tflops_total"]
     monkeypatch.setattr(cs, "REDUCED_STORE", True)
     cs._CARD_NAMES.clear()
     reduced = {}
     for k, v in exact.items():
         cs._keep_card_name(k, v)
         reduced[k] = cs._reduced(v)
-    assert cs.present_hardware(reduced, time.time(), CHAIN)["tflops_total"] == a > 0
+    assert cs.present_hardware(reduced, time.time(), CHAIN, present)["tflops_total"] == a > 0
     cs._CARD_NAMES.clear()
 
 
 def test_after_a_restart_the_total_is_not_known_until_the_names_come_back(monkeypatch):
     reps = fleet(6)
-    _present(reps)
+    present = _present(reps)
     monkeypatch.setattr(cs, "REDUCED_STORE", True)
     cs._CARD_NAMES.clear()
     store = {k: cs._reduced(v) for k, v in store_of(*reps).items()}
-    assert cs.present_hardware(store, time.time(), CHAIN)["tflops_total"] is None
+    assert cs.present_hardware(store, time.time(), CHAIN, present)["tflops_total"] is None
     for k, v in store_of(*reps[:-1]).items():
         cs._keep_card_name(k, v)
-    assert cs.present_hardware(store, time.time(), CHAIN)["tflops_total"] is None, "one card short is not a total"
+    assert cs.present_hardware(store, time.time(), CHAIN, present)["tflops_total"] is None, "one card short is not a total"
     for k, v in store_of(*reps).items():
         cs._keep_card_name(k, v)
-    assert cs.present_hardware(store, time.time(), CHAIN)["tflops_total"] is not None
+    assert cs.present_hardware(store, time.time(), CHAIN, present)["tflops_total"] is not None
     cs._CARD_NAMES.clear()
 
 
@@ -328,14 +327,15 @@ def test_a_card_outside_the_table_stays_outside_it_once_reduced(capsys, monkeypa
     name = "NVIDIA GeForce RTX 9999"
     assert gpu_tflops.tflops_of(name) is None
     reps = [report("dm1%03d" % i, gpu=name, machine="b%d" % i) for i in range(6)]
-    _present(reps)
+    present = _present(reps)
     monkeypatch.setattr(cs, "REDUCED_STORE", True)
     cs._CARD_NAMES.clear()
     store = {}
     for k, v in store_of(*reps).items():
         cs._keep_card_name(k, v)
         store[k] = cs._reduced(v)
-    assert cs.present_hardware(store, time.time(), CHAIN)["cards_not_in_table"] == 5
+    hardware = cs.present_hardware(store, time.time(), CHAIN, present)
+    assert hardware["cards_not_in_table"] == 5 and hardware["tflops_total"] is None
     cs._CARD_NAMES.clear()
 
 

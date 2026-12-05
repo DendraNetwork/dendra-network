@@ -18,10 +18,6 @@ func (m *miner) relaySigner() *relay.Signer {
 
 func (m *miner) listing() object                 { return m.relayClient().Listing() }
 func onlyListing(d object, suffix string) object { return relay.OnlyListing(d, suffix) }
-func (m *miner) get(key string) object           { return m.relayClient().Get(key) }
-func (m *miner) put(key string, body object) bool {
-	return m.relayClient().Put(key, body, m.kit, m.relaySigner())
-}
 func canonicalDigest(kind, key, id string, body []byte) (string, error) {
 	return relay.CanonicalDigest(kind, key, id, body)
 }

@@ -10,9 +10,7 @@ import (
 // nodeFix is miner_selftest.py::_node_fix: the remedy that names the node this miner reads.
 func nodeFix(node string) string {
 	if strings.Contains(node, "://host.docker.internal:") || strings.HasPrefix(node, "host.docker.internal:") {
-		return "this kit reaches its node through host.docker.internal, as an older join.sh wrote it: re-run " +
-			"deploy/join.sh, which moves it to the node's alias on the dendra-chain network (it reads the " +
-			"CONFIG_URL the kit's .env names, or rewrites that line in place when there is none)"
+		return "this miner reaches its node through host.docker.internal. Check that the host RPC is reachable, or review the node settings with bash deploy/mainnet-miner/install.sh --network mainnet"
 	}
 	if alias := aliasOf(node); alias != "" {
 		return fmt.Sprintf("this miner reads its own node (%s): docker compose -p %s ps; docker compose -p %s logs --tail 50 node",
@@ -22,8 +20,7 @@ func nodeFix(node string) string {
 	if name == "" {
 		name = "no node"
 	}
-	return "this miner reads " + name + ", which it does not run: ask on the network's channel, or run your own node " +
-		"(re-run deploy/join.sh without --remote-rpc)"
+	return "check whether the RPC at " + name + " is reachable from the miner"
 }
 
 // aliasOf is miner_selftest.py::_alias_of: the host of tcp://host:port when it is a container alias.
@@ -62,7 +59,7 @@ func c1RPC(ctx context.Context, c *Ctx) Result {
 	id, name := "C1", Names["C1"]
 	if c.node == "" {
 		return result(id, name, KO, "DENDRA_NODE is empty", "the miner has no chain to read or to sign through",
-			"re-run deploy/join.sh: it writes DENDRA_NODE into the miner kit's .env")
+			"review the node settings with bash deploy/mainnet-miner/install.sh --network mainnet")
 	}
 	wait := c.Opts.HeightWait
 	st, err := rpcStatus(ctx, c.rpc)
@@ -157,7 +154,7 @@ func c2Sync(ctx context.Context, c *Ctx) Result {
 	lagNote := ""
 	ref := strings.TrimSpace(c.Opts.ReferenceRPC)
 	if ref == "" {
-		lagNote = "no reference RPC given (network-info's DENDRA_NODE, which miner_health.sh passes)"
+		lagNote = "no public reference RPC was supplied"
 	} else {
 		refURL := rpcURL(ref)
 		if strings.TrimRight(refURL, "/") == strings.TrimRight(c.rpc, "/") {
@@ -173,7 +170,7 @@ func c2Sync(ctx context.Context, c *Ctx) Result {
 	bound, bnote := c.lagBound()
 	if lag == nil {
 		return result(id, name, Unmeasured, "the node says it is "+flag+"; its lag behind the network was not measured",
-			lagNote, "run deploy/testnet-miner/miner_health.sh, which passes the network's RPC from network-info")
+			lagNote, "run dendra-miner selftest --only C2 --reference-rpc <public RPC URL> using the RPC from the signed network declaration")
 	}
 	measured := fmt.Sprintf("%s, %d block(s) behind the network", flag, *lag)
 	if bound == nil {

@@ -213,6 +213,37 @@ esac`)
 	}
 }
 
+func TestOwnerJudgeCreateStake(t *testing.T) {
+	t.Setenv(chaincli.GasPriceEnv, "0.025udndr")
+	dir := fake(t, `case "$*" in
+  "query jobs get-miner"*) echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1 ;;
+  "status"*) echo '{"sync_info":{"latest_block_height":"6","latest_block_time":"1970-01-01T00:01:40Z","catching_up":false}}' ;;
+  "query jobs required-stake "*"-- judge") echo '{"required_stake_udndr":"10000000","role_min_stake_udndr":"10000000","at_time":"'$5'"}' ;;
+  "query jobs params"*) echo '{"params":{"min_stake":"20000000"}}' ;;
+  "tx simulate"*) echo '{"gas_info":{"gas_used":"1000"}}' ;;
+  "tx jobs create-miner"*) echo '{"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgCreateMiner","creator":"`+wallet+`","miner_id":"dm1x"}]},"signatures":[]}' ;;
+  "query auth account"*) echo '{"account":{"address":"`+wallet+`","account_number":"5","sequence":"2"}}' ;;
+  *) exit 9 ;;
+esac`)
+	for _, cap := range []uint64{^uint64(0), 10000000} {
+		w := &OwnerWait{Role: RoleJudge, Chain: &chaincli.Chain{ChainID: "bench-1"}, KeyDir: t.TempDir(), ID: "dm1x",
+			Addr: address, Owner: wallet, EncPub: "aa", StakeMax: cap}
+		w.Pass(time.Unix(100, 0))
+		if w.Prepared == nil || !*w.Prepared {
+			t.Fatalf("no judge transaction at cap %d", cap)
+		}
+	}
+	calls := txCalls(t, dir, "create-miner")
+	if len(calls) != 4 {
+		t.Fatalf("got %d transaction commands", len(calls))
+	}
+	for _, call := range calls {
+		if !strings.HasSuffix(call, " eu 10000000 aa") {
+			t.Fatalf("wrong judge bond: %s", call)
+		}
+	}
+}
+
 // In owner mode the owner, written when no wallet is named, goes into the create-miner only: a record that already
 // exists keeps the payout its owner chose, and neither the registered pass nor the operator's update-miner carries a
 // --payout-address. A named wallet is prepared in both.
@@ -244,7 +275,13 @@ esac`)
 			var log bytes.Buffer
 			w := &OwnerWait{Chain: &chaincli.Chain{ChainID: "bench-1", ID: "dm1x", Backend: "test"}, KeyDir: t.TempDir(), ID: "dm1x",
 				Addr: address, Owner: owner, EncPub: "aa", Payout: wallet, PayoutNamed: c.named, StakeMax: 1000, Log: &log}
-			w.Pass(time.Unix(100, 0))
+			ok, _, phase := w.Pass(time.Unix(100, 0))
+			if want := c.operator == address && !c.named; ok != want {
+				t.Errorf("mining=%v, want %v (phase %q)", ok, want, phase)
+			}
+			if c.updates != 0 && (w.Prepared == nil || !*w.Prepared) {
+				t.Errorf("expected a prepared update:\n%s", log.String())
+			}
 			sent := txCalls(t, dir, "update-miner")
 			if len(sent) != c.updates {
 				t.Fatalf("%d update-miner prepared, want %d:\n%s", len(sent), c.updates, log.String())
@@ -253,6 +290,54 @@ esac`)
 				if strings.Contains(s, "--payout-address") != c.carries {
 					t.Fatalf("update-miner %q: carries a payout %v, want %v", s, !c.carries, c.carries)
 				}
+			}
+		})
+	}
+}
+
+func TestOwnerWaitNeedsTheRecordedWallet(t *testing.T) {
+	t.Setenv(chaincli.GasPriceEnv, "0.025udndr")
+	for _, mismatch := range []string{"old", "empty"} {
+		t.Run(mismatch, func(t *testing.T) {
+			dir := fake(t, `case "$*" in
+  "query jobs get-miner"*) cat "${0%/*}/record" ;;
+  "tx jobs update-miner"*) exit 9 ;;
+  *) exit 9 ;;
+esac`)
+			record := func(payout string) {
+				t.Helper()
+				rec := `{"miner":{"creator":"` + wallet + `","operator":"` + address + `","region":"eu","stake":"1000"`
+				if payout != "" {
+					rec += `,"payout_address":"` + payout + `"`
+				}
+				if err := os.WriteFile(filepath.Join(dir, "record"), []byte(rec+`}}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mismatch == "old" {
+				record("dendra1z5tpwxqergd3c8g7ruszzg3rysjjvfegjqrucu")
+			} else {
+				record("")
+			}
+			var log bytes.Buffer
+			w := &OwnerWait{Chain: &chaincli.Chain{ChainID: "bench-1", ID: "dm1x", Backend: "test"}, KeyDir: t.TempDir(), ID: "dm1x",
+				Addr: address, Owner: wallet, Payout: wallet, PayoutNamed: true, Log: &log}
+			now := time.Unix(100, 0)
+			for _, at := range []time.Time{now, now.Add(OwnerPoll), now.Add(OwnerReprint)} {
+				ok, _, phase := w.Pass(at)
+				if ok || phase != "owner mode: payout mismatch" {
+					t.Fatalf("mining=%v, phase=%q with the wrong payee", ok, phase)
+				}
+			}
+			if w.Prepared == nil || *w.Prepared || len(txCalls(t, dir, "update-miner")) != 2 {
+				t.Fatalf("expected two failed preparations:\n%s", log.String())
+			}
+			if strings.Contains(log.String(), "): mining.") {
+				t.Fatalf("announced mining before the update:\n%s", log.String())
+			}
+			record(wallet)
+			if ok, r, phase := w.Pass(now.Add(OwnerReprint + OwnerPoll)); !ok || r.Payee() != wallet || phase != "registered" {
+				t.Fatalf("mining=%v, payee=%q, phase=%q after the update", ok, r.Payee(), phase)
 			}
 		})
 	}

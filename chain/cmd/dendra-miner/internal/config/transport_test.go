@@ -79,10 +79,18 @@ func TestNetworkEnvHoldsTheEnvironmentToTheTransportRule(t *testing.T) {
 	if _, err := NetworkEnv(conf, nets, envOf(map[string]string{RelayEnv: "http://127.0.0.1:8080", NodeEnv: "tcp://localhost:26657"})); err != nil {
 		t.Fatalf("local doubles in the environment: %v", err)
 	}
-	for _, name := range []string{NodeEnv, RelayEnv, CapacityURLEnv, HWReportURLEnv} {
+	for _, name := range []string{NodeEnv, RelayEnv} {
 		_, err := NetworkEnv(conf, nets, envOf(map[string]string{name: "http://remote.example.invalid:1"}))
 		if !errors.Is(err, wire.ErrClearRemote) || !strings.Contains(err.Error(), name) {
 			t.Fatalf("%s unencrypted to a remote host: %v, want a refusal naming it", name, err)
+		}
+	}
+	// The report destinations are never taken from the environment: a clear remote address there is replaced
+	// by the declared one (or cleared), so nothing is ever sent to it.
+	for _, name := range []string{CapacityURLEnv, HWReportURLEnv} {
+		got, err := NetworkEnv(conf, nets, envOf(map[string]string{name: "http://remote.example.invalid:1"}))
+		if v, set := got[name]; err != nil || !set || v == "http://remote.example.invalid:1" {
+			t.Fatalf("%s from the environment survived: %v, %v", name, got, err)
 		}
 	}
 	// The node the capacity registry is derived from (capacity.RegistryURL), as the equivalence bench s4 gave it

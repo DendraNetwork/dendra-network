@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // The installers check only that `docker compose version` answers (deploy/mainnet-miner/install.sh,
@@ -148,4 +150,78 @@ func TestShippedComposeFilesNeedNoNewerCompose(t *testing.T) {
 		t.Fatal("no compose file was read")
 	}
 	t.Logf("%d compose files read", seen)
+}
+
+func TestMainnetComposeGoPIDBudgets(t *testing.T) {
+	// The per-process allowances include runtime threads beyond the four Go schedulers.
+	// Engine runners also have native threads, budgeted for a 384-CPU host.
+	const goThreads = 16
+	minimum := map[string]int{
+		"engine-volumes":   goThreads + 16,
+		"ollama":           goThreads + 4*(goThreads+2*384) + 944,
+		"ollama-cpu":       goThreads + 4*(goThreads+2*384) + 944,
+		"model-init":       goThreads + 16,
+		"judge-model-init": goThreads + 16,
+		"miner":            19*goThreads + 16,
+		"inventory-init":   goThreads + 16,
+		"hw-reader":        goThreads + 32 + 16,
+		"upnp":             goThreads + 16,
+		"node":             64 + 2*goThreads + 32,
+		"node-observer":    goThreads + 16,
+	}
+	dir := filepath.Join(composeRepoRoot(t), "deploy", "mainnet-miner")
+	files, err := filepath.Glob(filepath.Join(dir, "docker-compose*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, path := range files {
+		name := filepath.Base(path)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var compose struct {
+			Services map[string]struct {
+				Environment map[string]*string
+				PIDsLimit   *int `yaml:"pids_limit"`
+			}
+		}
+		if err := yaml.Unmarshal(data, &compose); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for service, cfg := range compose.Services {
+			if service == "node-net" { // The namespace holder runs sh and sleep.
+				continue
+			}
+			t.Run(name+"/"+service, func(t *testing.T) {
+				want, ok := minimum[service]
+				if !ok {
+					t.Fatal("classify the service and budget its Go processes")
+				}
+				definesService := name == "docker-compose.yml" || (name == "docker-compose.node.yml" && service != "miner")
+				if definesService {
+					seen[service] = true
+				}
+				if got, set := cfg.Environment["GOMAXPROCS"]; definesService || set {
+					if got == nil {
+						t.Error("missing GOMAXPROCS, want the fixed budget of 4")
+					} else if *got != "4" {
+						t.Errorf("GOMAXPROCS = %q, want the fixed budget of 4", *got)
+					}
+				}
+				if cfg.PIDsLimit != nil && *cfg.PIDsLimit < want {
+					t.Errorf("pids_limit = %d, want at least %d", *cfg.PIDsLimit, want)
+				}
+				if definesService && cfg.PIDsLimit == nil {
+					t.Errorf("missing pids_limit, want at least %d", want)
+				}
+			})
+		}
+	}
+	for service := range minimum {
+		if !seen[service] {
+			t.Errorf("no mainnet Compose definition for %s", service)
+		}
+	}
 }

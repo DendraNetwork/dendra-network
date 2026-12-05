@@ -120,8 +120,8 @@ func TestSweepPlan(t *testing.T) {
 
 // SendBalance moves funds; the daemon never calls it. Outside the tests, only the sweep verb and its definition
 // name it (a call, a method value or a comment alike), only the sweep verb names sweepWith and sweepRun (the daemon
-// shares package main and could call them with yes), no other source writes a bank token but the balance query
-// (registry.go), nor an authz or multi-send one, and send.go declares one function: no alias of the transfer.
+// shares package main and could call them with yes), the only other bank tokens belong to balance queries
+// in the registry and the app. No other source names authz or multi-send, and send.go declares one function.
 // Reflection and a token built from pieces are not seen.
 func TestSendBalanceIsTheSweepsOnly(t *testing.T) {
 	var send, bank, verb []string
@@ -140,7 +140,11 @@ func TestSendBalanceIsTheSweepsOnly(t *testing.T) {
 		if strings.Contains(s, "SendBalance") {
 			send = append(send, filepath.ToSlash(p))
 		}
-		if strings.Count(s, `"bank"`) > strings.Count(s, `"query", "bank", "balances"`) || strings.Contains(s, "bank send") ||
+		balanceQueries := strings.Count(s, `"query", "bank", "balances"`)
+		if filepath.ToSlash(p) == "internal/minerapp/earnings.go" {
+			balanceQueries += strings.Count(s, `q("bank", "balance", a, "udndr")`)
+		}
+		if strings.Count(s, `"bank"`) > balanceQueries || strings.Contains(s, "bank send") ||
 			strings.Contains(s, "multi-send") || strings.Contains(s, `"authz"`) {
 			bank = append(bank, filepath.ToSlash(p))
 		}

@@ -182,7 +182,7 @@ func TestFreeGatewayOnChain(t *testing.T) {
 		before := balanceOf(g)
 		code, doc := askFree(g, tok, model, ip)
 		after := balanceOf(g)
-		spent, todayHeld, held := g.quota.budgetState()
+		spent, todayHeld, held, _ := g.quota.budgetState()
 		report[name] = map[string]any{"status": code, "code": errCode(doc), "debit": before - after, "ledger": spent,
 			"held": satAdd(todayHeld, held), "model": doc["model"]}
 	}

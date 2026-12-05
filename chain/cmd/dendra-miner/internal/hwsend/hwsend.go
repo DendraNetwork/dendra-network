@@ -12,14 +12,14 @@
 // holds both, reads no card. It does not import internal/hw: the only thing it reads of the reader is the
 // file the reader wrote (hwsend_test.go::TestHardwareGuard).
 //
-// It shares no code with internal/capacity either (hw_sender.py's rule: the capacity report is what the
-// season pays on, and a fault here must not reach it); the few helpers both need are copied.
+// The capacity and hardware senders run independently.
 package hwsend
 
 import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -166,6 +166,8 @@ func Identity(keydir, asked string) string {
 
 // Detail is the part of the reader's file the report carries.
 type Detail struct {
+	memory      memoryReport
+	NodeEnabled *bool
 	Machine     string
 	Host        *Object
 	CardsState  string
@@ -201,7 +203,7 @@ func readJSON(path string) any {
 
 // ReadDetail is hw_sender.py::read_detail: cards and host are not read when the file is absent or old.
 func ReadDetail(dir string, now time.Time) Detail {
-	unread := Detail{Host: &Object{}, CardsState: "not_read", Cards: []any{}}
+	unread := Detail{Host: &Object{}, CardsState: "not_read", Cards: []any{}, memory: readMemory(filepath.Join(dir, "memory"), now)}
 	doc, isObject := readJSON(filepath.Join(dir, DetailName)).(*Object)
 	if !isObject {
 		unread.CardsReason = "no_reader"
@@ -213,7 +215,7 @@ func ReadDetail(dir string, now time.Time) Detail {
 	}
 	host, _ := doc.Get("host").(*Object)
 	cards, _ := doc.Get("cards").([]any)
-	d := Detail{Host: &Object{}, CardsState: "not_read", Cards: []any{}}
+	d := Detail{memory: unread.memory, Host: &Object{}, CardsState: "not_read", Cards: []any{}}
 	for _, k := range HostKeys {
 		d.Host.set(k, host.Get(k))
 	}
@@ -379,15 +381,26 @@ func BuildBody(d Detail, models []any, latency any, kit *uint64) ([]byte, int) {
 		kitValue = *kit
 	}
 	cards := append([]any{}, d.Cards...)
+	tests := d.memory.rows(cards, kit, d.CardsState == "read")
 	encode := func() []byte {
 		doc := NewObject("schema", Schema, "kit_version", kitValue, "machine", d.Machine, "host", d.Host,
 			"cards_state", d.CardsState, "cards_reason", d.CardsReason, "cards", cards,
-			"engine", NewObject("models", models), "network", NewObject("latency_ms", latency), "memtest", []any{})
+			"engine", NewObject("models", models), "network", NewObject("latency_ms", latency), "memtest", tests)
+		if d.NodeEnabled != nil {
+			doc.set("node_enabled", *d.NodeEnabled)
+		}
 		return []byte(Dumps(doc, ",", ":"))
 	}
 	body := encode()
 	for len(body) > MaxBody && len(cards) > 0 {
 		cards = cards[:len(cards)-1]
+		if d.CardsState == "read" {
+			tests = d.memory.rows(cards, kit, true)
+		}
+		body = encode()
+	}
+	for len(body) > MaxBody && len(tests) > 0 {
+		tests = tests[:len(tests)-1]
 		body = encode()
 	}
 	return body, len(cards)
@@ -441,6 +454,13 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 		return done(Unconfigured, "the network file names no hardware registry (hw_report_url): nothing is sent")
 	}
 	code, text, latency := d.Get(HealthOf(report), HealthTimeout)
+	const unavailable = "the network's hardware registry is unavailable (HTTP 404)"
+	if code == http.StatusNotFound {
+		return done(NoRegistry, unavailable, "http_code", code)
+	}
+	if code == 0 && text != "" {
+		return done(NoRegistry, "cannot read hardware registry health: "+text)
+	}
 	if !healthMark(code, text) {
 		return done(NoRegistry, fmt.Sprintf("%s does not answer as the hardware registry (HTTP %s): nothing is sent", HealthOf(report), pyCode(code)))
 	}
@@ -459,7 +479,15 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	if dir == "" {
 		dir = DetailDirDefault
 	}
-	detail := ReadDetail(dir, d.Now())
+	now := d.Now()
+	detail := ReadDetail(dir, now)
+	if dir := env["DENDRA_MEMTEST_DIR"]; dir != "" {
+		detail.memory = readMemory(dir, now)
+	}
+	if value, ok := env["DENDRA_NODE_ENABLED"]; ok && (value == "true" || value == "false") {
+		enabled := value == "true"
+		detail.NodeEnabled = &enabled
+	}
 	speeds := d.Speeds()
 	if speeds.Why != "" {
 		out["engine_speed"] = speeds.Why
@@ -483,6 +511,9 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	if pcode == 0 {
 		return done(Unreachable, fmt.Sprintf("%s did not answer (%s)", report, why))
 	}
+	if pcode == http.StatusNotFound {
+		return done(Refused, unavailable, "http_code", pcode)
+	}
 	return done(Refused, fmt.Sprintf("%s refused the report (HTTP %d)", report, pcode), "http_code", pcode)
 }
 
@@ -496,8 +527,11 @@ func WriteStatus(path string, r Result) {
 	_ = wire.PrivateWrite(path, []byte(Dumps(doc, ", ", ": ")))
 }
 
-// LineOf is hw_sender.py::line_of.
+// LineOf formats the log line of one round.
 func LineOf(r Result, next time.Duration) string {
+	if r["http_code"] == http.StatusNotFound {
+		return fmt.Sprintf("Private hardware report paused: %s. The hardware report is informational and does not affect mainnet pay.", r["why"])
+	}
 	return fmt.Sprintf("private hardware report %s: %s; next round in %d min", r.Outcome(), r["why"],
 		max(1, int(math.RoundToEven(next.Seconds()/60))))
 }
@@ -510,6 +544,7 @@ type Sender struct {
 	Deps                  Deps
 	Log                   func(string)
 	failures              int
+	registryUnavailable   bool
 }
 
 // First is the wait before the first round, after the capacity report's first round.
@@ -535,8 +570,10 @@ func (s *Sender) Round() (Result, time.Duration) {
 	if s.Status != "" {
 		WriteStatus(s.Status, res)
 	}
-	if s.Log != nil {
+	unavailable := res.Outcome() == Unconfigured || res["http_code"] == http.StatusNotFound
+	if s.Log != nil && (!unavailable || !s.registryUnavailable) {
 		s.Log(LineOf(res, delay))
 	}
+	s.registryUnavailable = unavailable
 	return res, delay
 }

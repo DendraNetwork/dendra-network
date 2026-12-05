@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 )
 
 func judgeCLI(args []string) int {
@@ -16,6 +19,12 @@ func judgeCLI(args []string) int {
 	id := flags.String("id", "", "registered miner acting as a juror")
 	relay := flags.String("relay", "", "relay URL")
 	dir := flags.String("keydir", "", "existing miner keys directory")
+	defaultNetwork := "mainnet"
+	if verbSettings != nil {
+		defaultNetwork = verbSettings.Network
+	}
+	network := flags.String("network", defaultNetwork, "signed network declaration for telemetry")
+	networks := flags.String("networks", networksForVerbs, "directory of the kit's network files")
 	poll := flags.Float64("poll", 4, "seconds between passes")
 	once := flags.Bool("once", false, "run one pass")
 	passes := flags.Int("passes", 0, "number of passes, or zero to keep running")
@@ -50,6 +59,9 @@ func judgeCLI(args []string) int {
 		return 3
 	}
 	defer clear(w.sk)
+	if n, err := config.LoadNetwork(*networks, *network); err == nil {
+		defer startJudgeTelemetry(context.Background(), n, w, func(s string) { fmt.Println(s) })()
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stop)

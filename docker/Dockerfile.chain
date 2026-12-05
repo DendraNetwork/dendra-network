@@ -54,6 +54,7 @@ RUN cd /chain && CGO_ENABLED=0 go build -trimpath -buildvcs=false \
 RUN cd /chain && CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-vrf ./cmd/dendra-vrf
 
 FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+RUN install -d -m 1777 /run/dendra-observations
 # jq and python3 build the genesis (params patch, module address derivation); curl is the entrypoint's
 # readiness probe and the operator scripts' RPC client. The binaries keep their /go/bin path: the services
 # image copies dendrad from there, and operator scripts look for it there.

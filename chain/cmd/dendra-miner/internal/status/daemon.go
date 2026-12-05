@@ -101,8 +101,9 @@ var (
 )
 
 const (
-	BootstrapRetry    = 60 * time.Second
-	BootstrapRetryMax = 3600 * time.Second
+	attestationRenewal = 10 * time.Minute
+	BootstrapRetry     = 60 * time.Second
+	BootstrapRetryMax  = 3600 * time.Second
 )
 
 // BootstrapDeposits is miner.py::BootstrapDeposits.
@@ -111,6 +112,7 @@ type BootstrapDeposits struct {
 	outcome         map[string]string
 	delay           time.Duration
 	nextAt          time.Time
+	renewAt         time.Time
 	rounds          int
 }
 
@@ -133,8 +135,16 @@ func (b *BootstrapDeposits) Pending() []string {
 // Complete says whether nothing is left to deposit.
 func (b *BootstrapDeposits) Complete() bool { return len(b.Pending()) == 0 }
 
-// Due says whether a round is owed at now.
-func (b *BootstrapDeposits) Due(now time.Time) bool { return !b.Complete() && !now.Before(b.nextAt) }
+// Due reopens the attestation at renewal time and reports whether a round is owed.
+func (b *BootstrapDeposits) Due(now time.Time) bool {
+	if !b.renewAt.IsZero() && !now.Before(b.renewAt) {
+		delete(b.outcome, "attest")
+		b.renewAt = time.Time{}
+		b.nextAt = now
+		b.delay = 0
+	}
+	return !b.Complete() && !now.Before(b.nextAt)
+}
 
 // Record keeps what one deposit came to; a kind that is not a bootstrap deposit is refused.
 func (b *BootstrapDeposits) Record(kind, outcome string) error {
@@ -150,6 +160,9 @@ func (b *BootstrapDeposits) Record(kind, outcome string) error {
 // CloseRound ends a round: nothing more to do, or the next attempt is due after a delay that doubles.
 func (b *BootstrapDeposits) CloseRound(now time.Time) {
 	b.rounds++
+	if b.outcome["attest"] == "ok" && b.renewAt.IsZero() {
+		b.renewAt = now.Add(attestationRenewal)
+	}
 	if b.Complete() {
 		b.nextAt = time.Time{}
 		return

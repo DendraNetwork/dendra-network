@@ -30,20 +30,23 @@ type finding struct {
 // checkResult has three states: Err set (the check could not read what it needs), Findings empty
 // (everything read is fine) and Findings set (firing). Note is a line for the status command.
 type checkResult struct {
-	Findings []finding
-	Note     string
-	Err      error
+	diskAliases map[string]string
+	paused      bool // an observed upgrade halt holds the previous alert state
+	Findings    []finding
+	Note        string
+	Err         error
 	// What the board shows from this check's own read, so that the board does not read it again.
 	fig checkFigures
 }
 
 // checkFigures are set only by the check that reads them, and only when its read succeeded.
 type checkFigures struct {
-	height    int64     // blocks: latest_block_height
-	blockTime time.Time // blocks: latest_block_time; zero when it did not parse
-	memMiB    int64     // memory: resident memory plus swap of dendrad
-	memRead   bool      // memory: memMiB was measured on a running node
-	interval  string    // interval: the measured block interval beside the assumed one, empty when not measured
+	height     int64 // blocks: latest_block_height
+	catchingUp bool
+	blockTime  time.Time // blocks: latest_block_time; zero when it did not parse
+	memMiB     int64     // memory: resident memory plus swap of dendrad
+	memRead    bool      // memory: memMiB was measured on a running node
+	interval   string    // interval: the measured block interval beside the assumed one, empty when not measured
 }
 
 const maxBody = 4 << 20
@@ -141,7 +144,7 @@ func (a *app) checkBlocks(ctx context.Context, st *alertState) checkResult {
 	}
 	still := now - b.MovedAt
 	age := "unreadable"
-	fig := checkFigures{height: h}
+	fig := checkFigures{height: h, catchingUp: *si.CatchingUp}
 	if t, err := time.Parse(time.RFC3339Nano, *si.Time); err == nil {
 		age = fmt.Sprintf("%d s old", now-t.Unix())
 		fig.blockTime = t
@@ -305,23 +308,27 @@ func readEnvKeys(path string, keys ...string) (map[string]string, error) {
 // checkKit reads the floor and the deadline from the host .env, and inside the lead window before the
 // deadline counts the proven live nodes whose declared kit is below the floor.
 func (a *app) checkKit(ctx context.Context) checkResult {
-	env, err := readEnvKeys(a.cfg.envFile, "DENDRA_KIT_MIN", "DENDRA_KIT_DEADLINE")
+	minKey, deadlineKey := "DENDRA_KIT_MIN", "DENDRA_KIT_DEADLINE"
+	if a.cfg.mainnet {
+		minKey, deadlineKey = "KIT_MIN", "KIT_DEADLINE"
+	}
+	env, err := readEnvKeys(a.cfg.envFile, minKey, deadlineKey)
 	if err != nil {
 		return checkResult{Err: err}
 	}
-	minRaw, deadRaw := env["DENDRA_KIT_MIN"], env["DENDRA_KIT_DEADLINE"]
+	minRaw, deadRaw := env[minKey], env[deadlineKey]
 	if minRaw == "" && deadRaw == "" {
-		return checkResult{Note: "dormant: DENDRA_KIT_MIN and DENDRA_KIT_DEADLINE are both unset"}
+		return checkResult{Note: "dormant: " + minKey + " and " + deadlineKey + " are both unset"}
 	}
 	bad := func(why string) checkResult {
 		return checkResult{Findings: []finding{{
 			Key: "kit-config", Fingerprint: clean(why, 120),
-			Text: "The kit floor is misconfigured in the host .env: " + why + ". The faucet and the relay refuse to start on it.",
-			Read: "grep -E '^DENDRA_KIT_(MIN|DEADLINE)=' " + a.cfg.envFile,
+			Text: "The host kit settings are invalid: " + why + ".",
+			Read: "Check " + minKey + " and " + deadlineKey + " in " + a.cfg.envFile,
 		}}}
 	}
 	if minRaw == "" || deadRaw == "" {
-		return bad("DENDRA_KIT_MIN and DENDRA_KIT_DEADLINE are set together or not at all")
+		return bad(minKey + " and " + deadlineKey + " are set together or not at all")
 	}
 	if !kitMinRE.MatchString(minRaw) {
 		return bad(fmt.Sprintf("DENDRA_KIT_MIN is not a positive whole number (read %q)", clean(minRaw, 30)))

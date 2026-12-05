@@ -129,7 +129,7 @@ func TestRefusalsSettleOrRetry(t *testing.T) {
 		f, p, _ := world(t, "cc33", 0, 100, 0, 42)
 		f.txOut = `{"txhash":"` + hash + `","code":7,"raw_log":"` + tc.reason + `"}`
 		f.ok = false
-		got := p.Once(time.Unix(1000, 0), nil)
+		got := p.Once(time.Unix(1000, 0), []string{"--kit-version", "1"})
 		if (got == "cc33") != tc.settled {
 			t.Fatal(tc.reason, got)
 		}
@@ -166,6 +166,24 @@ func TestUnreadChallenge(t *testing.T) {
 	p.Once(time.Unix(1030, 0), nil)
 	if len(notes) != 2 || notes[0]["result"] != "challenge unreadable" || notes[1]["result"] != "skipped" || len(*logs) != 2 {
 		t.Fatal(notes, *logs)
+	}
+}
+
+func TestMalformedChallengeIsReported(t *testing.T) {
+	f, p, _ := world(t, "ee55", 0, 100, 0, 42)
+	for _, tc := range []struct{ body, want string }{
+		{`{}`, ""},
+		{`{"challenge":""}`, ""},
+		{`{"challenge":false}`, "skipped"},
+		{`{"challenge":"ee55"}]`, "challenge unreadable"},
+	} {
+		var got string
+		p.Note = func(_ string, v map[string]any) { got, _ = v["result"].(string) }
+		f.answers["query jobs get-avail-challenge"] = Answer{Out: tc.body, Ran: true}
+		p.Once(time.Unix(1000, 0), nil)
+		if got != tc.want || len(f.txs) != 0 {
+			t.Errorf("challenge %s: result %q, want %q and no transaction, got %d", tc.body, got, tc.want, len(f.txs))
+		}
 	}
 }
 
@@ -330,5 +348,117 @@ func TestDrain(t *testing.T) {
 	}
 	if !Drain(dir, false) {
 		t.Fatal("dangling drain ignored")
+	}
+}
+
+func TestUnreadWindowNeverSigns(t *testing.T) {
+	for _, tc := range []struct{ query, body string }{
+		{"query jobs get-avail-challenge", `{"challenge":"ee","epoch":"broken","avail_epoch_blocks":"100"}`},
+		{"query jobs get-avail-challenge", `{"challenge":"ee","epoch":null,"avail_epoch_blocks":10}`},
+		{"query jobs get-avail-challenge", `{"challenge":"ee","avail_epoch_blocks":0}`},
+		{"query jobs params", ""}, {"status", ""}, {"status", `{"sync_info":{"latest_block_height":true}}`},
+		{"query jobs params", `{"params":{"avail_deadline_blocks":null}}`},
+	} {
+		f, p, _ := world(t, "ee", 0, 100, 0, 42)
+		f.answers[tc.query] = Answer{Out: tc.body, Ran: tc.body != ""}
+		p.Once(time.Now(), nil)
+		if len(f.txs) > 0 {
+			t.Errorf("%s %q: signed with unread window", tc.query, tc.body)
+		}
+	}
+}
+
+func TestUnreadInclusionDoesNotSignAgain(t *testing.T) {
+	for _, initiallyProven := range []bool{false, true} {
+		f, p, _ := world(t, "ee", 0, 100, 0, 42)
+		f.ok = initiallyProven
+		if !initiallyProven {
+			f.height = 0
+		}
+		p.Once(time.Now(), nil)
+		p = &Prover{ID: p.ID, Dir: p.Dir, VSK: p.VSK, Chain: f, Probe: p.Probe, Prove: p.Prove}
+		p.Once(time.Now(), nil)
+		f.answers["query tx "+hash] = Answer{Out: `{"height":"42","txhash":"` + hash + `"}`, Ran: true}
+		p.Once(time.Now(), nil)
+		if len(f.txs) != 1 || p.Last != "ee" {
+			t.Errorf("after lookup recovery: submitted %d, last %q", len(f.txs), p.Last)
+		}
+	}
+}
+
+func TestKitFloorAfterUnknownEpochRetriesChallenge(t *testing.T) {
+	f, p, _ := world(t, "ee", 0, 100, 0, 42)
+	f.txOut = `{"code":7,"txhash":"` + hash + `","raw_log":"below min_kit_version"}`
+	f.ok = false
+	p.Once(time.Now(), nil)
+	f.ok = true
+	f.txOut = `{"txhash":"` + hash + `"}`
+	p.Once(time.Now(), []string{"--kit-version", "17"})
+	if len(f.txs) != 2 || f.txs[1][len(f.txs[1])-1] != "17" || p.record()["state"] != Proven {
+		t.Fatalf("after epoch recovered: transactions %v, record %v", f.txs, p.record())
+	}
+}
+
+func TestPresenceWaitsForUpgradeReading(t *testing.T) {
+	f, p, _ := world(t, "ee", 0, 100, 0, 42)
+	version := uint64(17)
+	task := Task{Prover: p, Epoch: &Epoch{Run: f.Run}, CLI: &KitCLI{Run: func(...string) Answer {
+		return Answer{Ran: true, Out: "Usage:\n  dendrad tx jobs prove-availability [flags]\n  --kit-version uint\n"}
+	}}, Kit: &version}
+	now := time.Now()
+	task.Pass(now)
+	if len(f.txs) != 0 {
+		t.Errorf("unknown upgrade sent an unversioned proof: %v", f.txs)
+	}
+	f.answers["query upgrade applied"] = Answer{Ran: true, Out: `{"height":"10"}`}
+	task.Pass(now.Add(EpochRetryEvery))
+	if len(f.txs) != 1 || f.txs[0][len(f.txs[0])-1] != "17" {
+		t.Errorf("recovered epoch transactions: %v", f.txs)
+	}
+}
+
+func TestSimulatorRefusesUnversionedProof(t *testing.T) {
+	f, p, _ := world(t, "ee", 0, 100, 0, 42)
+	f.txOut = "Error: failed to simulate tx: below min_kit_version"
+	f.ok = false
+	f.height = 0
+	p.Once(time.Now(), nil)
+	f.txOut = `{"txhash":"` + hash + `"}`
+	f.ok = true
+	f.height = 43
+	p.Once(time.Now(), []string{"--kit-version", "17"})
+	if len(f.txs) != 2 || p.Last != "ee" {
+		t.Fatalf("simulation refusal stranded the challenge: %d submissions", len(f.txs))
+	}
+}
+
+func TestUnreadPresenceReceiptNeverSigns(t *testing.T) {
+	for _, body := range []string{"{", "{}", `{"state":"pending"}`, `{"challenge":"ee","state":"unknown"}`, "dangling"} {
+		f, p, _ := world(t, "ee", 0, 100, 0, 42)
+		path := filepath.Join(p.Dir, RecordName)
+		var err error
+		if body == "dangling" {
+			err = os.Symlink("missing", path)
+		} else {
+			err = os.WriteFile(path, []byte(body), 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Once(time.Now(), nil)
+		if len(f.txs) != 0 {
+			t.Errorf("receipt %q allowed %d submissions", body, len(f.txs))
+		}
+	}
+}
+
+func TestSimulationTextCannotClearAcceptedProof(t *testing.T) {
+	f, p, _ := world(t, "ee", 0, 100, 0, 42)
+	f.txOut = `{"txhash":"` + hash + `","code":0,"raw_log":"failed to simulate tx: below min_kit_version"}`
+	f.height, f.ok = 0, false
+	p.Once(time.Now(), nil)
+	p.Once(time.Now(), nil)
+	if len(f.txs) != 1 || p.record()["txhash"] != hash {
+		t.Fatalf("accepted broadcast lost its receipt: %d submissions", len(f.txs))
 	}
 }

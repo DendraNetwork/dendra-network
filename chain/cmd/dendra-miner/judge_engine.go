@@ -16,6 +16,7 @@ import (
 const defaultJudgeModel = "qwen3:30b-a3b-instruct-2507-q4_K_M"
 
 type judgeEngine struct {
+	telemetry       *inferenceSamples
 	reference       engine
 	endpoint, model string
 	shared          bool
@@ -190,6 +191,7 @@ func (e *judgeEngine) chat(rules string, fields ...judgeField) (judgeTruth, erro
 	if e.numCtx > 0 {
 		payload["options"].(object)["num_ctx"] = e.numCtx
 	}
+	started := time.Now()
 	d, err := judgeEngineCall("POST", e.endpoint, "/api/chat", payload, e.timeout)
 	if err != nil {
 		return judgeUnknown, err
@@ -202,6 +204,7 @@ func (e *judgeEngine) chat(rules string, fields ...judgeField) (judgeTruth, erro
 	if !ok {
 		return judgeUnknown, errors.New("judge engine message is not text")
 	}
+	noteEngineSample(e.telemetry, d, time.Since(started))
 	return judgeReadReply(content), nil
 }
 
@@ -221,6 +224,7 @@ func (e *judgeEngine) count(answer string) (int, bool, error) {
 		}
 		payload["keep_alive"] = keep
 	}
+	started := time.Now()
 	d, err := judgeEngineCall("POST", e.reference.Endpoint, "/api/embed", payload, judgeReferenceTimeout())
 	if err != nil {
 		return 0, false, nil
@@ -233,6 +237,7 @@ func (e *judgeEngine) count(answer string) (int, bool, error) {
 	if err != nil || n <= 0 {
 		return 0, false, nil
 	}
+	e.telemetry.Add("embedding", time.Since(started), 0, 0)
 	return n, true, nil
 }
 

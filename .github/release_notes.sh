@@ -4,13 +4,9 @@
 #   bash .github/release_notes.sh --title <tag>              # one line: the release title
 #   bash .github/release_notes.sh <tag> <repository-url>     # the notes, Markdown, on stdout
 #
-# Run it from the root of the tree the tag points at; the release workflow does. Every figure it prints
-# comes from a file of that tree: `kit_version` and `consensus_epoch` from VERSION, the summary of the
-# changes from the tag's section of CHANGELOG.md. A figure typed into notes by hand goes stale without a
-# sound, so none is typed here.
-#
-# A missing file, field or section stops it with an error, never with an empty paragraph: a release that
-# cannot say what changed, or where it stands on the two gates, is not created.
+# Run from the root of the tagged tree. The title uses its release number. The mainnet notes
+# carry the release section of CHANGELOG.md and instructions for the mainnet kit. The testnet
+# notes also give the two internal version fields. Both paths validate VERSION before writing.
 set -euo pipefail
 
 die(){ echo "release_notes.sh: $*" >&2; exit 1; }
@@ -39,7 +35,7 @@ KV="$(field kit_version)"
 CE="$(field consensus_epoch)"
 
 if [ "$TITLE" = 1 ]; then
-  printf 'Dendra %s — kit %s · epoch %s\n' "$TAG" "$KV" "$CE"
+  printf 'Dendra %s\n' "$TAG"
   exit 0
 fi
 [ -n "$URL" ] || die "the notes need the repository URL: release_notes.sh <tag> <repository-url>"
@@ -68,20 +64,20 @@ else
   done
 fi
 
-# The upgrade plans this tree's binary registers, read by the tree's own reader (deploy/testnet-miner/kit_update.sh
-# --plans, which moves nothing). A tree that registers one is the release of a governed upgrade: a network on an
+# The upgrade plans this tree's binary registers, read by the tree's own reader (deploy/shared/upgrade-plans.sh,
+# which moves nothing). A tree that registers one is the release of a governed upgrade: a network on an
 # earlier epoch adopts it at the plan's height, not at publication, and the notes say what a joiner does meanwhile.
 # An unreadable list is an error, like a missing gate: notes that cannot say whether the release waits for a plan
 # are not written.
-[ -r deploy/testnet-miner/kit_update.sh ] || die "deploy/testnet-miner/kit_update.sh is missing: the upgrade plans of this tree cannot be read"
-PLANS_OUT="$(bash deploy/testnet-miner/kit_update.sh --plans . 2>/dev/null || true)"
+[ -r deploy/shared/upgrade-plans.sh ] || die "deploy/shared/upgrade-plans.sh is missing: the upgrade plans of this tree cannot be read"
+PLANS_OUT="$(bash deploy/shared/upgrade-plans.sh . 2>/dev/null || true)"
 PLANS_STATE=""; PLANS=""; PLANS_WHY=""
 while IFS= read -r _l; do
   case "$_l" in plans_state=*) PLANS_STATE="${_l#*=}" ;; plans=*) PLANS="${_l#*=}" ;; plans_why=*) PLANS_WHY="${_l#*=}" ;; esac
 done <<< "$PLANS_OUT"
 case "$PLANS_STATE" in
   read|none) : ;;
-  *) die "the upgrade plans of this tree could not be read (${PLANS_WHY:-no answer from deploy/testnet-miner/kit_update.sh --plans})" ;;
+  *) die "the upgrade plans of this tree could not be read (${PLANS_WHY:-no answer from deploy/shared/upgrade-plans.sh})" ;;
 esac
 
 # The tag's section of CHANGELOG.md: from its `## <tag>` heading to the next `## ` heading. Exactly one
@@ -148,7 +144,7 @@ SECTION="$(awk -v t="$TAG" -v base="$URL/blob/$TAG/" -v raw="$URL/raw/$TAG/" '
   || die "the section '## $TAG' of CHANGELOG.md leaves a code block open"
 [[ "$SECTION" =~ [^[:space:]] ]] || die "the section '## $TAG' of CHANGELOG.md is empty"
 
-printf 'Kit version **%s** · consensus epoch **%s**\n\n' "$KV" "$CE"
+if [ "$MAINNET" = 0 ]; then printf 'Kit version **%s** · consensus epoch **%s**\n\n' "$KV" "$CE"; fi
 printf '## What changed\n\n%s\n\n' "$SECTION"
 
 if [ "$MAINNET" = 0 ]; then
@@ -164,34 +160,21 @@ this tree carries both in `VERSION`, so the comparison needs no one's word.
 | **kit_version** | The scripts and services **you** run are behind on fixes. The node still joins; `deploy/join.sh` **warns**. A defect there is silent by nature, since the code does its job badly rather than failing, so update when convenient. |
 
 EOF
-else
-cat <<'EOF'
-## Do I need to update?
-
-Two numbers, and they do not mean the same thing. This tree carries both in `VERSION`.
-
-| | If yours differs |
-|---|---|
-| **consensus_epoch** | The binary takes different state transitions: a **fork**. The mainnet kit's updater does not take a release of another epoch: a higher epoch is adopted through a governed upgrade. |
-| **kit_version** | The scripts and services **you** run are behind on fixes: update when convenient. The updater takes a higher kit of the epoch you run. |
-
-EOF
-fi
 cat <<'EOF'
 The version number follows these two gates: the minor number moves with `consensus_epoch`, the patch
 number with `kit_version` alone. A change that moves neither is republished without a number, save an
 exceptional release whose section says why (`CHANGELOG.md`).
 
 EOF
+else
+  printf '## Do I need to update?\n\nRun the update command below to check your installation.\n\n'
+fi
 if [ "$PLANS_STATE" = read ] && [ "$MAINNET" = 1 ]; then
-  BT='`'; PLAN_LIST=""
-  for _p in $PLANS; do PLAN_LIST="${PLAN_LIST:+$PLAN_LIST, }$BT$_p$BT"; done
-  printf '## A governed upgrade\n\n'
-  printf 'This tree registers the upgrade plan %s (`upgradePlans` of `chain/app/upgrades.go`). A network\n' "$PLAN_LIST"
-  printf 'that runs an earlier epoch moves to epoch %s through that plan, at the height its proposal sets, not when\n' "$CE"
   cat <<'EOF'
-this release is published; a network started at this epoch applies no plan. The section of this release in
-`CHANGELOG.md` says what a machine does before that height.
+## A governed upgrade
+
+A network upgrading to these rules switches at the block height set by the approved proposal.
+Check the release announcement for any action your node needs before that height.
 
 EOF
 elif [ "$PLANS_STATE" = read ]; then
@@ -216,16 +199,9 @@ cat <<'EOF'
 
 EOF
 if [ "$MAINNET" = 1 ]; then
-l '```' \
-  "git clone $URL.git && cd $NAME" \
-  "git checkout $TAG" \
-  'bash deploy/mainnet-miner/install.sh --network mainnet --model text-8gb --judge off --wallet new' \
-  '```'
 cat <<'EOF'
-
-The last command prints its plan and changes nothing; run it again with `--yes` to install. `--model` is the
-class of your card (`text-8gb`, `text-12gb`, `text-24gb`, `text-32gb` or `text-48gb`), and `--wallet` takes your
-own address in place of `new`. The head of the script lists every option.
+For a new installation, follow the [mainnet miner guide](https://miner.dendranetwork.com/#install).
+It shows how to verify the signed kit and read the install plan before making changes.
 
 Already installed? From the clone the kit runs from:
 
@@ -236,8 +212,8 @@ l '```' \
   '```'
 cat <<'EOF'
 
-The first command shows the plan and moves nothing. The update takes a signed release of the same epoch with a
-higher kit version, and returns the clone to its previous tree when the installation does not end well.
+The first command shows the proposed update. The updater selects a signed release compatible with the current
+network rules and rolls back if installation fails.
 
 EOF
 else

@@ -1,41 +1,53 @@
 # The mainnet miner kit
 
-This folder holds the kit that runs the Go miner on the mainnet, which starts on 1 December 2026, 12:00 UTC. The
-kit is release `v1.0.0`, published after the genesis; before it is published, the installer refuses the mainnet. How a
-machine joins, including the installers for a bare Linux host and for Windows, is in
+This folder holds the kit that runs the Go miner on the mainnet.
+How a machine joins, including the installers for a bare Linux host and for Windows, is in
 [Joining the mainnet](../README.md#joining-the-mainnet). This page is about the kit itself.
 
 The values the genesis fixes are not repeated here. The chain id and the addresses of the network are read from
 [`../networks/mainnet.conf`](../networks/mainnet.conf), filled once the genesis exists, and the digest of the genesis
 file is pinned in `docker/GENESIS_SHA256`. Below, `<chain id>` stands for the `chain_id` of that file.
 
+## Card memory check
+
+After installation, an hourly task checks for a new card or kit version. When the card is idle and the miner has
+just proved its presence, the task briefly stops the miner and its GPU engine. A separate process writes and reads
+back two patterns across free device memory, leaving a margin. The miner resumes after the check. A frozen driver
+or machine may require a reboot. Without cron the installer makes one attempt.
+
+The miner includes the result, bytes tested and card fingerprint in its signed private hardware report. The test
+helps diagnose faults, has no effect on payment and accepts modified cards. Check `memtest.ALERT` in the chain
+directory for failures or unread measurements. The log is in `dendra-miner.conf.hardware/memtest.log`.
+
 ## Prerequisites
 
-- A Linux host with an NVIDIA card and the NVIDIA container toolkit.
+- A Linux host with an NVIDIA card and the NVIDIA container toolkit for GPU mining. In v1.0.2, a host with enough RAM can run a CPU judge without a GPU.
+- systemd or a running user crontab for the browser service.
 - Docker with Compose v2, plus `git`, `curl` and `ssh-keygen`, and root or `sudo`.
-- A clone of the repository checked out on one release tag `vX.Y.Z`.
-- The address of your wallet (`dendra1...`), or a terminal on a machine you own to make one.
+- Python 3 to verify the public RPC when disk space rules out a local node.
+- The bootstrap places the repository clone on a signed release tag.
+- The address of a wallet you made on your own computer (`dendra1...`).
 - Disk room for the model weights. With the judge on, a second model of about 19 GB is downloaded once.
 - With the judge on, enough system memory: `bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB.
 
+In v1.0.2, pass `--no-auto-update` at installation to remove the daily entry from your crontab and update by hand.
+
 ## Install
 
-Run from the root of the clone. Without `--yes` the script prints its plan and changes nothing.
-
-```bash
-bash deploy/mainnet-miner/install.sh --network mainnet --model text-8gb --judge off --wallet dendra1...          # plan
-bash deploy/mainnet-miner/install.sh --network mainnet --model text-8gb --judge off --wallet dendra1... --yes    # install
-```
+For v1.0.1, follow the [mainnet install guide](https://miner.dendranetwork.com/#install). The bootstrap reads your cards
+and system memory and supplies the model and judge settings required by the release kit. The options below
+describe the kit that the bootstrap calls.
+Without `--yes`, the bootstrap prints the plan and changes nothing.
 
 | Option | Effect |
 |---|---|
 | `--network mainnet` | Required. The network is read from `deploy/networks/mainnet.conf` of the clone. |
-| `--model <id>` | Required. The class of your card: `text-8gb`, `text-12gb`, `text-24gb`, `text-32gb` or `text-48gb`. |
-| `--judge on` or `--judge off` | Required. Whether this machine also takes a judge seat. |
+| Model | The v1.0.1 bootstrap picks the model that fits the smallest card. In v1.0.2 the kit makes that selection. |
+| `--judge on` or `--judge off` | In v1.0.1 the bootstrap supplies this kit option from system memory or your role flag. In v1.0.2 the kit enables the seat when there is room in RAM for the judge and node unless you set it explicitly. |
 | `--wallet <address>` | The wallet that is paid. `--wallet new` makes one on your terminal: 24 words, shown once. |
 | `--owner <address>` | The same as `--wallet` when it is given alone. |
 | `--owner-signs` | The owner's wallet signs the registration, bonds the stake, and alone updates or deletes the miner. |
-| `--stake-max <amount>` | A cap on the stake, in udndr (1 DNDR = 1,000,000 udndr). The default is `auto`: the amount the chain requires of the role. |
+| `--stake-max <amount>` | A cap on the stake, in udndr (1 DNDR = 1,000,000 udndr). A new installation defaults to `auto`, the amount the chain requires of the role. Reinstalling keeps the existing cap unless you specify a new one. |
 | `--no-auto-stake` | The kit stakes nothing from your pay. |
 | `--no-node` | No full node on this machine: the miner reads the network's node. |
 | `--no-upnp` | No port request to the router. |
@@ -65,15 +77,49 @@ One Docker Compose project, `dendra-miner-mainnet`, whose containers run as an u
 | `node-net`, `upnp`, `node` | A full node that starts from a state sync, keeps about two weeks of blocks and is limited to 3 GB of memory. | Unless the node is off |
 
 The node is on by default. It stays off with `--no-node`, when the network declaration names no state sync server, or
-when the judge is on and the machine has less than 29 GB of system memory.
+when the judge is on and the machine has less than 29 GB of system memory. The installer checks free space on the
+Docker data filesystem and, on WSL, on the backing Windows drive. The disk budget includes the selected roles, each
+card slot's model and a single 20 GiB reserve for the local node. If the models fit and the node would exceed that
+budget, the installer keeps the miner and judge roles and uses the project's public RPC. Before starting the kit, it
+checks over HTTPS that the RPC is synced on the declared chain. An existing node container is removed when Compose
+applies that plan. Its data volume remains available for a later run.
 
 The kit writes under `$HOME/dendra-miner/<chain id>/`: the settings file `dendra-miner.conf`, the `.env` of the
 compose project, and `secrets/keyring-passphrase`. The keys live in the Docker volume `dendra-mainnet-miner-keys`.
-Back up that volume and the passphrase file together; this writes them into one encrypted archive:
+Back up each installed card before replacing the disk. Each volume and its matching passphrase go into a separate
+encrypted archive. Keep a private copy of the chain directory's settings as well, including the hidden `.env`
+files that bind slot numbers to card UUIDs.
 
 ```bash
-sudo bash deploy/testnet-miner/backup-keys.sh backup --network mainnet --dir "$HOME/dendra-miner"
+(
+  set -e
+  volumes=$(docker volume ls -q)
+  keys=$(printf '%s\n' "$volumes" | grep -Ex 'dendra-mainnet(-g[1-9][0-9]?)?-miner-keys')
+  for volume in $keys; do
+    sudo bash deploy/shared/backup-keys.sh backup --network mainnet --dir "$HOME/dendra-miner" --volume "$volume"
+  done
+)
 ```
+
+If the signed network's relay requires a token, place it in `secrets/relay-token` under the chain directory.
+Use a regular file owned by UID 65532 with mode 0400. Remove `DENDRA_RELAY_TOKEN` from the process environment.
+Restart the miner after changing the file. The miner reads it from the read-only secrets mount at startup.
+
+## Open the miner app
+
+Starting with v1.0.2, the installer starts the miner app as a systemd service. A host without systemd, or an unattended migration that cannot install a system unit, uses the installing user’s crontab to keep the app running. On a Linux desktop, open **Dendra** from the applications menu. On Windows, open **Dendra Miner** for the installed WSL distribution from Start. On a headless rig, open the HTTPS address printed at installation in a browser on the same private network. HiveOS also shows it in the miner's version and health line. The address uses TCP port 47860. The app binds to a private interface, or to loopback when the host has none.
+
+```bash
+~/.local/bin/dendra --url
+~/.local/bin/dendra --fingerprint
+docker compose -p dendra-miner-mainnet exec miner dendra-miner status
+```
+
+On first connection the browser asks about the rig's own certificate. Compare its SHA-256 fingerprint with the one printed on the rig before trusting it. Anyone who can reach the page can read the status, addresses, balances and service activity. Run `~/.local/bin/dendra --token` on the rig to unlock controls in one browser tab. Each successful unlock consumes the token. A restart of the app ends its sessions. These controls assume you trust the programs in your account and the extensions in that browser.
+
+Select an installed identity. **Status** shows its configuration, daemon readings and the time of its hourly health check. **Earnings** reads the latest confirmed mainnet block by default. Enter a block height for a historical reading and a job ID to read its fee held until finality. Transfers to a shared address cover everyone paid there. Held payments released to a recipient and audit events are filtered by miner. The address next to each balance or adjustment identifies its scope. A question mark means the source could not establish the value. **Logs** shows the time and category of the last 40 lines of the selected service. **Updates** shows the installed release, the last verified candidate, the last scheduled visit and the recorded result.
+
+**Start**, **Stop** and **Restart** identify the slot and the effect before confirmation. Stop interrupts a pending action on that slot. The browser remains available while the computing container is stopped. For service startup errors, read `journalctl -u dendra-miner-app.service` on the rig. On a cron-managed installation, check the app line in `crontab -l`. Wallet signing and recovery use the wallet's own tools.
 
 ## Status and logs
 
@@ -97,14 +143,35 @@ options you recorded, and goes back to the previous release if that run fails. A
 a governed upgrade and is not taken by this script. A change of signing keys is not followed either: it is accepted by
 hand with `--accept-new-signers`. The run is logged in `kit-update.log`, in the kit's directory.
 
-The kit schedules nothing. The header of [`kit_update.sh`](kit_update.sh) shows a crontab line with `--cron`, for you
-to add and to remove. Pass the same `--dir` as at install if you changed it.
+On v1.0.0, run the updater once by hand. The mainnet kit v1.0.1 schedules no automatic updates. The [update guide](https://miner.dendranetwork.com/update/#update)
+shows how to run it by hand. The header of [`kit_update.sh`](kit_update.sh) shows a crontab line with `--cron`, for you
+to add and to remove.
+
+The v1.0.2 installer adds a daily entry to your crontab when cron is running. If systemd can start cron, the plan names the service and `--yes` enables and starts it. Otherwise the installer prints the update command for your installation.
+The local miner application shows the age of the last scheduled run. It shows “not running” before the first visit and after 48 hours without one. On a headless host you can read the UTC timestamp in `kit-update.last` beside `kit-update.log`. Manual runs leave that timestamp untouched.
+
+On update, the v1.0.2 kit reads the cards again and removes an outgoing work model after the replacement is declared. Pass the same `--dir` as at install if you changed it.
 
 ## Port
 
-With the node on, TCP port 26656 is published for the node's peers, and it is the one port the kit publishes. By
-default the kit asks your router to forward it, over UPnP. With `--no-upnp` no request is made: the node still reaches
-its peers but receives none. The node's RPC stays on this machine. On Windows, `install.ps1` forwards the port.
+The node starts making outbound connections after it verifies genesis. It listens on TCP 26656 inside the kit. Set
+`DENDRA_P2P_PORT` to change the host port and `DENDRA_WAN_PORT` to choose the external port on the router.
+Both ports must be between 1024 and 65535. Give each rig sharing a router its own external port. Keep the node RPC on loopback.
+
+The kit checks the router mapping every minute. It can also use a public IPv4 interface as a callback candidate. For a manual forward, send the WAN port to the
+host port and set `DENDRA_EXTERNAL_ADDRESS` to the public name or address and WAN port. Enclose IPv6 addresses in
+brackets. You can use a manual mapping with `--no-upnp`. On Windows, run `deploy/install.ps1` to set up NAT
+forwarding or the mirrored-network firewall rule. It accepts `-PeerPort`, `-WanPort` and `-ExternalAddress`.
+
+If the router cannot send one rig's traffic back through another rig's WAN port, set `DENDRA_LAN_PEERS`
+on both rigs to comma-separated `node_id@private-address:host-port` entries for their LAN neighbors. The node
+uses these routes only for identities with a current entry in the signed witness directory. The private routes stay
+on the rig. For an operator-managed TCP relay, set `DENDRA_P2P_RELAY=on` and route the witness request through
+the same public IP as the forwarded port. The status identifies that endpoint as relayed.
+
+Read the `p2p` section of `dendra-miner status --json` for the candidate address, current sessions and last callback.
+When the signed network configuration names a witness, it connects back and checks the chain and the node identity.
+The node advertises the confirmed IP and port after a successful callback. A proof expires after three minutes. If your ISP shares your IPv4 address, ask for a port or use globally routed IPv6.
 
 [`upnp.sh`](upnp.sh) takes the router forward off, and no other:
 
@@ -121,11 +188,11 @@ bash deploy/uninstall.sh --network mainnet          # plan only
 bash deploy/uninstall.sh --network mainnet --yes    # remove the miner, keep its keys
 ```
 
-It removes the containers, the images and the two model volumes. Every other volume of the project (keys, state, node
-data) stays, with the settings and the passphrase.
-While the miner is registered, `--yes` is refused unless you add `--keep-registration`. `--delete-keys` first makes an
-encrypted archive of the keys and the passphrase, and is refused for a registered miner. The header of
-[`../uninstall.sh`](../uninstall.sh) gives every case.
+Uninstall checks the registration of each card before stopping any service. It removes the card projects, their model
+weights and the kit's daily update entry. A registered miner or an unreadable registration requires
+`--keep-registration`. Every key volume, passphrase, settings file and state volume stays on disk. The plan lists
+the backup command for each key and the commands for removing retained data volumes. Use `crontab -e` to remove
+any hand-written update entry the plan identifies. Mainnet uninstall refuses `--delete-keys`.
 
 Removing the kit does not take the miner off the chain, and the miner program has no command yet that deregisters it:
 `dendra-miner exit` answers that it is not ported. With `--owner-signs`, the owner's wallet is the one that updates or

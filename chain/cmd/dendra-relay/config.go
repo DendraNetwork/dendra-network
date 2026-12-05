@@ -64,6 +64,7 @@ type config struct {
 	kit               kitPolicy
 	attestAllow       map[string]bool
 	attestRequire     bool
+	binary            binaryPolicy
 	public            bool
 	publicErr         string
 	timeout           float64
@@ -133,8 +134,8 @@ func loadConfig(env getenv, exeDir string, lookup ...func(string) (string, bool)
 		return cfg
 	}
 	cfg.rateWindow = window
-	ret, _ := strconv.ParseFloat(orDefault(env("DENDRA_RELAY_RETENTION"), ""), 64)
-	if ret == 0 {
+	ret, retErr := strconv.ParseFloat(strings.TrimSpace(env("DENDRA_RELAY_RETENTION")), 64)
+	if retErr != nil {
 		ret = retentionDefault
 	}
 	if math.IsNaN(ret) || math.IsInf(ret, 0) {
@@ -146,6 +147,11 @@ func loadConfig(env getenv, exeDir string, lookup ...func(string) (string, bool)
 	cfg.retention = ret
 	cfg.kindBudget, cfg.kindBudgetNote = readKindBudget(env("DENDRA_RELAY_KIND_BUDGET_MIB"))
 	cfg.registryURL = strings.TrimRight(strings.TrimSpace(env("DENDRA_RELAY_REGISTRY")), "/")
+	cfg.binary, err = readBinaryPolicy(env, cfg.registryURL)
+	if err != nil {
+		cfg.startErr, cfg.startErrCode = err.Error(), 2
+		return cfg
+	}
 	cfg.requestPrice, cfg.requestPriceErr = requestPriceFromEnv(env(requestPriceVar))
 	if raw := env(requestPriceVar); cfg.requestPriceErr == "" && len(raw) > 0 {
 		if n, ok := new(big.Int).SetString(raw, 10); ok && !n.IsInt64() {

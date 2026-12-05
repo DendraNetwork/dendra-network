@@ -1,0 +1,11 @@
+{
+  "beneficiaries": 63,
+  "beneficiary_unit": "distinct addresses paid in the sealed season list",
+  "participant_unit": "distinct miner identities appearing in the daily rankings, including zero payouts",
+  "participants": 127,
+  "ranking_days": 31,
+  "rankings_sha256_manifest": "e066063c4ce8f384e9ced12c96a2f93a4fd0aabb7604b8fd7eaa3850d52a8a67",
+  "season": "final-testnet",
+  "season_list_sha256": "0fe73a2643873df6784be09d2e053464150a810461fdf57ab068730a36661f19",
+  "total_paid_udndr": 2357667689
+}

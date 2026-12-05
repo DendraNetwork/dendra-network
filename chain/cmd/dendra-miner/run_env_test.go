@@ -1,7 +1,13 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/capacity"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig/netsigtest"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
@@ -40,7 +46,35 @@ func TestRunEnvironmentCarriesTheHardwareRegistry(t *testing.T) {
 		t.Fatalf("%s = %q, want the network file's hw_report_url", config.HWReportURLEnv, got)
 	}
 	n.HWReportURL = ""
-	if _, set := legacyEnv(s, n)[config.HWReportURLEnv]; set {
+	if legacyEnv(s, n)[config.HWReportURLEnv] != "" {
 		t.Fatalf("%s set for a network file that names no registry", config.HWReportURLEnv)
+	}
+}
+
+func TestRunReportAddressesFromSignedNetwork(t *testing.T) {
+	dir := t.TempDir()
+	s, err := config.Parse("miner.conf", []byte("node=tcp://127.0.0.1:26657\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const declaration = "chain_id=dendra-bench\nnode=https://rpc.invalid/rpc\nrelay=https://relay.invalid\n"
+	const hwURL = "https://hardware.invalid/hw-report"
+	const capURL = "https://capacities.invalid/capacity"
+	for _, tc := range []struct {
+		fields, wantCapacity, wantHW string
+	}{{"capacity_url=" + capURL + "\nhw_report_url=" + hwURL + "/\n", capURL, hwURL}, {"", "https://rpc.invalid/capacity", ""}} {
+		if err := os.WriteFile(filepath.Join(dir, "bench.conf"), []byte(declaration+tc.fields), 0600); err != nil {
+			t.Fatal(err)
+		}
+		netsigtest.Sign(t, dir, "bench")
+		n, err := config.LoadNetwork(dir, "bench")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := legacyEnv(s, n)
+		u, why := capacity.RegistryURL(e)
+		if u != tc.wantCapacity || hwsend.ReportURLOf(e) != tc.wantHW {
+			t.Fatalf("report URLs = %q (%s), %q; want %q and %q", u, why, hwsend.ReportURLOf(e), tc.wantCapacity, tc.wantHW)
+		}
 	}
 }

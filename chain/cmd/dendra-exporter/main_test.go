@@ -142,7 +142,7 @@ func TestDocuments(t *testing.T) {
 		},
 		{
 			name: "a field of the wrong type is treated as absent",
-			doc:  `{"rc":"1","slot":"0","generated_epoch":"1792908001","schedule_period_s":"3600","selftest_rc":"0","judge_role":"active","summary":{"ok":"5","ko":1},"host":[{"id":"H1","name":"containers","state":"ok"},{"id":1,"name":"a wrong id"},{"id":"H2"}]}`,
+			doc:  `{"rc":"1","generated_epoch":"1792908001","schedule_period_s":"3600","selftest_rc":"0","judge_role":"active","summary":{"ok":"5","ko":1},"host":[{"id":"H1","name":"containers","state":"ok"},{"id":1,"name":"a wrong id"},{"id":"H2"}]}`,
 			want: []string{
 				`dendra_miner_health_up{slot="0"} 1`,
 				`dendra_miner_health_checks{slot="0",state="ko"} 1`,
@@ -233,17 +233,6 @@ func TestDocuments(t *testing.T) {
 			omit: []string{
 				`dendra_miner_health_up{slot="0"} 1`,
 				`dendra_miner_health_up{slot="0"} 0`,
-			},
-		},
-		{
-			name: "a slot that is not a whole number reads as absent, so the slot is 0",
-			doc:  `{"slot":1.5,"rc":0}`,
-			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_rc{slot="0"} 0`,
-			},
-			omit: []string{
-				`dendra_miner_health_up{slot="1"} 1`,
 			},
 		},
 		{
@@ -595,6 +584,8 @@ func TestParseFileErrors(t *testing.T) {
 		`42`,
 		`{"rc":0} {"rc":1}`,
 		`{"rc":0} trailing`,
+		`{"rc":0,"slot":1.5}`,
+		`{"rc":0,"slot":"0"}`,
 	} {
 		if slots, err := parseFile([]byte(doc)); err == nil {
 			t.Errorf("parseFile(%q) must fail, got %+v", doc, slots)
@@ -732,5 +723,39 @@ func TestStandardLibraryOnly(t *testing.T) {
 				t.Errorf("%s imports %s: the exporter runs nothing", name, path)
 			}
 		}
+	}
+}
+
+func TestMeshAggregateRequiresFreshEvidence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aggregate.json")
+	for _, tc := range []struct{ doc, metric string }{
+		{`{"checked_at":990,"reporting":10,"reachable":10,"edges":9,"expected":10}`, "dendra_mesh_confirmed_edges 9"},
+		{`{"checked_at":800,"reporting":10,"reachable":10,"edges":45,"expected":10}`, "dendra_mesh_report_current 0"},
+		{`{"checked_at":995,"reporting":10,"reachable":10,"expected":10}`, "dendra_mesh_report_current 0"},
+		{`{"checked_at":990,"reporting":10,"reachable":10,"edges":null,"expected":10}`, "dendra_mesh_report_current 0"},
+	} {
+		if err := os.WriteFile(path, []byte(tc.doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got := meshMetrics(path, 1000)
+		if !strings.Contains(got, tc.metric) || (strings.Contains(tc.metric, "current 0") && strings.Contains(got, "dendra_mesh_confirmed_edges")) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestMeshCompleteness(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mesh.json")
+	for _, tc := range []struct{ edges, reachable, expected, want int }{{45, 10, 10, 1}, {9, 10, 10, 0}, {45, 9, 10, 0}, {45, 10, 11, 0}} {
+		doc := fmt.Sprintf(`{"checked_at":990,"reporting":10,"edges":%d,"reachable":%d,"expected":%d}`, tc.edges, tc.reachable, tc.expected)
+		if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := meshMetrics(path, 1000); !strings.Contains(got, fmt.Sprintf("dendra_mesh_complete %d\n", tc.want)) {
+			t.Fatalf("incorrect mesh verdict for %s", doc)
+		}
+	}
+	if strings.Contains(meshMetrics(path, 1200), "dendra_mesh_complete") {
+		t.Fatal("expired mesh has a verdict")
 	}
 }

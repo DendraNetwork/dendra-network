@@ -67,13 +67,22 @@ func (q *quotaState) loadLedger(doc *quotaFileDoc) {
 	for k, v := range doc.Issued {
 		q.issued[k] = v
 	}
-	q.inflight = map[string]inflightRec{}
-	for id, rec := range doc.Inflight {
+	q.inflight = doc.Inflight
+	if q.resumeAt.IsZero() {
+		q.chargeInterrupted()
+	}
+}
+
+// During a migration hold the persisted reservations keep their own UTC dates.
+// Charge them once the day on which admissions resume is known.
+func (q *quotaState) chargeInterrupted() {
+	for id, rec := range q.inflight {
 		if rec.Day == q.day {
 			q.spent = satAdd(q.spent, rec.Udndr)
 		}
 		q.logf("ledger: question %s was in flight when the gateway stopped -> its reservation (%d udndr) is spent", id, rec.Udndr)
 	}
+	q.inflight = map[string]inflightRec{}
 }
 
 // satAdd adds two non-negative amounts, saturating instead of wrapping.
@@ -102,7 +111,12 @@ type freeLimits struct {
 // the key's balance; it
 // runs under admitMu and outside q.mu. Nothing of the question is reserved when it is refused.
 func (q *quotaState) admit(a questionAsk, lim freeLimits, balance func() (int64, error)) (*failureMark, string) {
-	if a.udndr <= 0 || a.tokens <= 0 || len(a.buckets) == 0 || q.budgetDay <= 0 {
+	return q.admitExpense(a, lim, balance, false)
+}
+
+// A declaration pays gas from the same ledger as free questions.
+func (q *quotaState) admitExpense(a questionAsk, lim freeLimits, balance func() (int64, error), declaration bool) (*failureMark, string) {
+	if a.udndr <= 0 || (!declaration && (a.tokens <= 0 || len(a.buckets) == 0)) || q.budgetDay <= 0 {
 		return &failureMark{http: 503, code: "free_budget_empty"}, "[Free tier] the free tier is not available now."
 	}
 	q.admitMu.Lock()
@@ -149,6 +163,10 @@ func (q *quotaState) check(a questionAsk, lim freeLimits, bal *int64) (*failureM
 // questions in flight, the day's budget, then (when bal is given) the balance.
 func (q *quotaState) checkLocked(a questionAsk, lim freeLimits, bal *int64) (*failureMark, string) {
 	q.roll()
+	if until := q.budgetHoldUntil(); !until.IsZero() {
+		return &failureMark{http: 429, code: "quota_exhausted"},
+			"[Free tier] the saved quota cannot be verified for this budget. The free tier reopens at " + until.Format(time.RFC3339) + "."
+	}
 	for _, b := range a.buckets {
 		if quotaSumExceeds(q.ip[b], a.tokens, q.freeIP) {
 			return &failureMark{http: 429, code: "quota_exhausted"},
@@ -233,6 +251,9 @@ func (q *quotaState) canIssue(keys []string, caps []int64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.roll()
+	if !q.resumeAt.IsZero() {
+		return false
+	}
 	for i, k := range keys {
 		if q.issued[k] >= caps[i] {
 			return false
@@ -247,6 +268,9 @@ func (q *quotaState) issue(keys []string, caps []int64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.roll()
+	if !q.resumeAt.IsZero() {
+		return false
+	}
 	for i, k := range keys {
 		if q.issued[k] >= caps[i] {
 			return false
@@ -266,8 +290,16 @@ func (q *quotaState) issue(keys []string, caps []int64) bool {
 	return true
 }
 
-// budgetState is what /v1/free/status reports: the day's spend, the reservations in flight.
-func (q *quotaState) budgetState() (spent, todayHeld, held int64) {
+func (q *quotaState) budgetHoldUntil() time.Time {
+	if q.classicUsage && q.resumeAt.IsZero() {
+		day, _ := time.Parse(time.DateOnly, q.day)
+		return nextUTCMidnight(day)
+	}
+	return q.resumeAt
+}
+
+// budgetState reports the day's spending, reservations, and any migration hold.
+func (q *quotaState) budgetState() (spent, todayHeld, held int64, holdUntil time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.roll()
@@ -277,7 +309,7 @@ func (q *quotaState) budgetState() (spent, todayHeld, held int64) {
 			todayHeld = satAdd(todayHeld, rec.Udndr)
 		}
 	}
-	return q.spent, todayHeld, held
+	return q.spent, todayHeld, held, q.budgetHoldUntil()
 }
 
 // questionSpend is what one question's broadcasts cost, from the meter's records

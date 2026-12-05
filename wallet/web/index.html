@@ -358,7 +358,7 @@
         <p class="chain-line"><label for="netSelect">Network</label>
           <select id="netSelect"><option value="mainnet" selected>Mainnet</option></select>
           <span>Chain</span><span class="live live--pill is-reading" id="netLabel">reading the chain-id</span></p>
-        <p class="chain-note">The first block of the mainnet is set for 1 December 2026, 12:00 UTC.</p>
+        <p class="chain-note">The mainnet started on 1 December 2026, 12:00 UTC.</p>
         <div class="actions">
           <a class="btn btn--primary" href="#start">Go to the wallet</a>
           <a class="btn btn--secondary" href="#h-leaves">What your wallet sends</a>
@@ -673,7 +673,7 @@
         <a href="https://github.com/DendraNetwork/dendra-network" target="_blank" rel="noopener">GitHub</a>
         <a href="https://discord.gg/bFc4kqBXW4" target="_blank" rel="noopener">Discord</a>
         <a href="https://x.com/DendraNetwork" target="_blank" rel="noopener">X</a>
-        <a href="mailto:hello@dendranetwork.com">Contact</a>
+        <div class="site-footer__contact">Contact: <a href="mailto:hello@dendranetwork.com">hello@dendranetwork.com</a> <button type="button" aria-live="polite" hidden>Copy</button></div>
       </nav>
     </div>
     <p class="site-footer__note">
@@ -690,6 +690,26 @@
 <div class="sr-only" id="srAlert" role="alert" aria-live="assertive"></div>
 
 <script type="module">
+(function () {
+  const button = document.querySelector('.site-footer__contact button');
+  if (!button) return;
+  const link = button.parentElement.querySelector('a');
+  button.hidden = false;
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(link.textContent);
+      button.textContent = 'Copied';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(link);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      button.textContent = document.execCommand('copy') ? 'Copied' : 'Copy manually';
+    }
+  });
+})();
+
 // CosmJS is served from this site, never from a third-party CDN: a recovery phrase is typed here, and
 // a dynamic `import()` accepts no `integrity` attribute, so a CDN could run unchecked code next to the
 // seed. The bundle in `vendor/` is self-contained (no remote import inside it) and is produced by

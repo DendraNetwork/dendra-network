@@ -1,0 +1,7 @@
+# Give the engine and its hardware reader the same physical card.
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, device_ids: ["${DENDRA_GPU_UUID:?the card UUID is required}"], capabilities: ["gpu"] }]

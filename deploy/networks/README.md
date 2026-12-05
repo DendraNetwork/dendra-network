@@ -19,7 +19,7 @@ without `=` is a refusal that names the line.
 | `config_url` | no | The network-info file the network serves: the address `deploy/install.sh` and `deploy/install.ps1` default to for that network. |
 | `hw_report_url` | no | The hardware registry the Go miner's private hardware report goes to (`internal/hwsend`); none sends no report. |
 | `min_gas_price` | no | The minimum gas price the Go miner pays at, in the node's grammar: a plain decimal above zero, at most 18 decimals, then `udndr` (`chain/cmd/dendra-miner/internal/chaincli/chain.go::GasPrice`). None declared is the running testnet's, which pays nothing; any other chain refuses to pay without it. |
-| `statesync_rpc` | no | The servers the node of the Go kit takes its state sync trust point from: one to four `https://` URLs, separated by commas. Never read from the network-info file. None declared runs no node on the miner's machine (`deploy/mainnet-miner/install.sh`). |
+| `statesync_rpc` | no | The servers the node of the Go kit takes its state sync trust point from: one to four `https://` URLs, separated by commas. Never read from the network-info file. With fewer than two independent servers, a full node replays verified blocks from genesis. |
 | `account_url` | no | The service that opens the account of a new machine key (`chain/cmd/dendra-miner/internal/account`): an `https://` URL, or `http://` for a local one only. |
 | `genesis_url` | no | The genesis file a node of the Go kit starts from: an `https://` URL. Declared with `genesis_sha256` or not at all (`chain/cmd/dendra-miner/internal/config/config.go::parseNetwork`). |
 | `genesis_sha256` | no | The sha256 of that genesis file, 64 lowercase hex digits. Declared with `genesis_url` or not at all. |
@@ -77,3 +77,16 @@ A signer signs a filled declaration with ssh-keygen, and anyone checks it with t
     dendra-updater network verify --kit <kit root> mainnet.conf
 
 A key signs a network file only when its line in `docker/RELEASE_SIGNERS` lists the `dendra-network` namespace.
+
+## Full nodes and callback witnesses
+
+`persistent_peers` lists public full nodes as comma-separated `node_id@host:port` entries. Enclose an IPv6 literal in brackets. Each identity appears once per list. Kits reading an older signed declaration use its seeds as persistent contacts.
+
+`p2p_witnesses` lists up to four comma-separated HTTPS endpoints. Append `#` and the 64 lowercase hexadecimal digits of the witness Ed25519 public key to each URL. Each witness needs a dedicated identity and an Internet connection independent of the requesting node. The signed result contains the candidate address, the chain, the callback time and the expiry. The node shares the IDs and directions of public neighbors with each witness. Access operators keep individual reports private and expose counts for monitoring. An empty list leaves incoming reachability unmeasured.
+
+On a public access host, place the witness Compose settings in the host state directory as `witness.env`
+with mode 0600. The host firewall then includes TCP 8443 for the direct TLS listener. The validator role keeps
+this port closed. Bind the peer port and witness to the public interface and the metrics port to a private
+interface. Give each witness its own Comet node key and certificate. Set `DENDRA_ACCESS_IDS` to the public
+access node IDs. The witness prunes detailed observations older than a day and keeps up to 128 identities confirmed within the past day. The exporter's summary contains counts. To monitor registered miners, mount the registry's
+`aggregates/` directory using `DENDRA_NODE_COUNTS_DIR` and add the private scrape addresses to the file-based target discovery of your monitoring service.

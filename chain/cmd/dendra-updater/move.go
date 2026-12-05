@@ -160,7 +160,7 @@ func (r *runner) readDecision() bool {
 }
 
 // heartbeatFresh is kit_update.sh::heartbeat_fresh: 0 written at or after since, 1 not yet, 3 unread.
-func heartbeatFresh(since int64) int {
+func heartbeatFresh(project string, since int64) int {
 	if !have("docker") {
 		return 3
 	}
@@ -168,9 +168,9 @@ func heartbeatFresh(since int64) int {
 	if file == "" {
 		file = "/tmp/dendra-miner-status.json"
 	}
-	ps := runCmd("", nil, time.Minute, "docker", "ps", "-q", "--filter", "label=com.docker.compose.project=dendra-miner", "--filter", "label=com.docker.compose.service=miner")
+	ps := runCmd("", nil, time.Minute, "docker", "ps", "-q", "--filter", "label=com.docker.compose.project="+project, "--filter", "label=com.docker.compose.service=miner")
 	cid, _, _ := strings.Cut(ps.text(), "\n")
-	if cid == "" {
+	if !ps.ok() || cid == "" || strings.Contains(ps.text(), "\n") {
 		return 1
 	}
 	// The Go miner (G73) answers its state document through its own verb, schema 1 with an RFC 3339
@@ -253,11 +253,15 @@ func writtenAtSince(doc []byte, since int64) int {
 
 // waitHeartbeat is kit_update.sh::wait_heartbeat: fresh, absent or unread, polled every ten seconds.
 func (r *runner) waitHeartbeat(since int64) string {
+	project := r.k.project()
+	if project == "" {
+		return "absent"
+	}
 	limit := r.hbWait()
 	waited := time.Duration(0)
 	rc, unread := 1, false
 	for {
-		rc = heartbeatFresh(since)
+		rc = heartbeatFresh(project, since)
 		if rc == 0 {
 			return "fresh"
 		}

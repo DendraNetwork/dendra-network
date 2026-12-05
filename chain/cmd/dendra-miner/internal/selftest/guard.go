@@ -314,8 +314,6 @@ func (g Guard) Decide(out io.Writer, measure Measure) int {
 	}
 	say("SERVE REFUSED: no mining model on the CPU. %s on %s runs entirely on the CPU (size_vram 0), and this is not "+
 		"the judge role on the CPU.", g.Model, g.Endpoint)
-	say("Either the NVIDIA card is not given to the engine (deploy/join.sh writes the GPU override when Docker reaches the " +
-		"card: the NVIDIA container toolkit), or this machine has no usable card: then it joins as a judge " +
-		"(deploy/hw_probe.sh --role decides). Re-run deploy/join.sh.")
+	say("Check that Docker gives the engine access to the NVIDIA card. Review the hardware and judge settings with bash deploy/mainnet-miner/install.sh --network mainnet.")
 	return GuardRefused
 }

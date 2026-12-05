@@ -116,8 +116,8 @@ func loadConfig(env func(string) string) (config, error) {
 		return c, fmt.Errorf("DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR=%q is not a whole number above zero", mb)
 	}
 	if floor := dayCost(c.feeUdndr); c.minBalance < floor {
-		return c, fmt.Errorf("DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR=%d is below one full day of openings (%d x (%d + %d) = %s)",
-			c.minBalance, dailyCap, openAmountUdndr, c.feeUdndr, dndr(floor))
+		return c, fmt.Errorf("DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR=%d is below one full day of openings (%s for transfers and gas)",
+			c.minBalance, dndr(floor))
 	}
 	// X-Forwarded-For is read from one address only, and that address has no default: it decides which client a
 	// request counts for, a criterion of the per-client cap, so a missing value stops. Behind Docker's port publishing
@@ -177,7 +177,7 @@ func feeFor(gas int64, price *big.Rat) (int64, error) {
 
 // dayCost is what a full day of openings costs the key: the floor below which the service does not start.
 func dayCost(fee int64) int64 {
-	return int64(dailyCap) * (openAmountUdndr + fee)
+	return dailyCap*openAmountUdndr + maxBroadcastsPerDay*fee
 }
 
 // validAmount is the rule 0 < amount <= cap for the one amount the service sends, checked at every start.

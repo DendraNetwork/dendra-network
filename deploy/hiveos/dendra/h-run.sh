@@ -3,10 +3,10 @@
 #
 # Nothing happens without consent. The flight sheet's Extra config must carry YES=1 (h-config.sh). Without it
 # this script runs the installer's plan only (lib/install.sh --check, which changes nothing), prints it, and
-# waits. With it, it runs lib/install.sh --yes for the mainnet (--network mainnet), the requested role (judge by
-# default, --miner or --judge), on the release tag this package was built for (DENDRA_REF in h-manifest.conf:
-# never main, never a pull), with the flight sheet's wallet as the owner (--owner), the served model the Extra
-# config names (MODEL, text-8gb by default: --model), and --no-node when the rig reads the chain from the
+# waits. With it, it runs lib/install.sh --yes for the mainnet (--network mainnet), with the role from h-config.sh
+# (--miner or --judge) and the tag this package was built for (DENDRA_REF in h-manifest.conf),
+# with the flight sheet's wallet (--owner), optional offline owner registration (OWNER_SIGNS=1: --owner-signs),
+# the model selected for the cards, and --no-node when the rig reads the chain from the
 # network's public RPC (LIGHT=1). The Go miner's installer takes no other option from this package: it refuses
 # --payout-address, --payout-lock, --light, --after-upgrade and --miner-image-file (deploy/install.sh).
 # Then it follows the miner's logs in the foreground, which is what HiveOS shows.
@@ -96,7 +96,7 @@ hr_stop(){
       kill -KILL -- "-$INSTALL_PID" 2>/dev/null; sleep 1
     fi
   fi
-  if command -v docker >/dev/null 2>&1; then
+  if [ "${YES:-0}" = 1 ] && command -v docker >/dev/null 2>&1; then
     hr_say "stopping the containers of the compose project $PROJECT (otherwise they keep running)."
     docker compose -p "$PROJECT" stop
     if [ -n "$INSTALL_PID" ]; then
@@ -146,10 +146,6 @@ hr_install(){ # hr_install <install.sh arguments...> -- in a process group of it
   INSTALL_PID=""
 }
 
-hr_conf_get(){ # hr_conf_get <file> <KEY> -> the value of the first KEY= line; read, never evaluated
-  awk -v k="$2" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$1" 2>/dev/null
-}
-
 CUSTOM_VERSION=""; DENDRA_REF=""; CUSTOM_CONFIG_FILENAME=""
 [ -r "$HERE/h-manifest.conf" ] && . "$HERE/h-manifest.conf"
 CONF="${DENDRA_HIVE_CONF:-${CUSTOM_CONFIG_FILENAME:-$HERE/dendra.conf}}"
@@ -162,63 +158,79 @@ fi
 # setsid (util-linux) is what lets a stop reach everything the installation started.
 command -v setsid >/dev/null 2>&1 || hr_wait "refused: setsid (util-linux) is not on this rig: an installation could not be stopped as a whole. Nothing was started."
 
-REFUSED="$(awk 'index($0, "REFUSED=") == 1 { print substr($0, 9) }' "$CONF")"
-if [ -n "$REFUSED" ]; then
-  printf '%s\n' "$REFUSED" | while IFS= read -r _l; do hr_say "refused: $_l"; done
+# Read the refusal and the settings from the same file opening. h-config replaces the file on each write.
+CONF_DATA="$(awk '
+  (eq = index($0, "=")) {
+    key = substr($0, 1, eq - 1)
+    if (key == "REFUSED" || !(key in seen)) print
+    seen[key] = 1
+  }
+' "$CONF")" || hr_wait "refused: could not read the configuration at $CONF. Nothing was started."
+WALLET=""; URL=""; YES=""; ROLE=""; LIGHT=""; OWNER_SIGNS=0; MODEL=""; IGNORED=""
+DENDRA_WAN_PORT=""; DENDRA_EXTERNAL_ADDRESS=""
+REFUSALS=()
+while IFS= read -r line; do
+  value="${line#*=}"
+  case "${line%%=*}" in
+    WALLET) WALLET="$value" ;;
+    CONFIG_URL) URL="$value" ;;
+    YES) YES="$value" ;;
+    ROLE) ROLE="$value" ;;
+    LIGHT) LIGHT="$value" ;;
+    WAN_PORT) DENDRA_WAN_PORT="$value" ;;
+    EXTERNAL_ADDRESS) DENDRA_EXTERNAL_ADDRESS="$value" ;;
+    OWNER_SIGNS) OWNER_SIGNS="$value" ;;
+    MODEL) MODEL="$value" ;;
+    IGNORED) IGNORED="$value" ;;
+    REFUSED) REFUSALS+=("$value") ;;
+  esac
+done <<< "$CONF_DATA"
+if [ "${#REFUSALS[@]}" -ne 0 ]; then
+  for reason in "${REFUSALS[@]}"; do hr_say "refused: $reason"; done
   hr_wait "Fix the flight sheet, then restart the miner. Nothing was started."
 fi
-WALLET="$(hr_conf_get "$CONF" WALLET)"
-URL="$(hr_conf_get "$CONF" CONFIG_URL)"
-YES="$(hr_conf_get "$CONF" YES)"
-ROLE="$(hr_conf_get "$CONF" ROLE)"
-LIGHT="$(hr_conf_get "$CONF" LIGHT)"
-MODEL="$(hr_conf_get "$CONF" MODEL)"
-IGNORED="$(hr_conf_get "$CONF" IGNORED)"
+export DENDRA_WAN_PORT DENDRA_EXTERNAL_ADDRESS
 # h-config.sh wrote these; they are checked again here, because this file is what acts on them.
 case "$YES" in 0|1) : ;; *) hr_wait "refused: the configuration's YES is neither 0 nor 1. Nothing was started." ;; esac
 case "$ROLE" in miner|judge) : ;; *) hr_wait "refused: the configuration's ROLE is neither miner nor judge. Nothing was started." ;; esac
 case "$LIGHT" in 0|1) : ;; *) hr_wait "refused: the configuration's LIGHT is neither 0 nor 1. Nothing was started." ;; esac
+case "$OWNER_SIGNS" in 0|1) : ;; *) hr_wait "refused: the configuration's OWNER_SIGNS is neither 0 nor 1. Nothing was started." ;; esac
 case "$WALLET" in dendra1*) : ;; *) hr_wait "refused: the configuration names no owner address. Nothing was started." ;; esac
 # The served model id, as deploy/install.sh reads it (--model): one id, never auto.
 if [ "$MODEL" = auto ] || ! [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]]; then
   hr_wait "refused: the configuration names no usable model (MODEL: one id of letters, digits and . _ : / -, not auto): h-config.sh writes it from the flight sheet. Nothing was started."
 fi
 case "$WALLET$URL" in *[!A-Za-z0-9._:/@,=?%+~-]*) hr_wait "refused: the configuration carries a character this package does not pass on. Nothing was started." ;; esac
-[ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, MODEL): $IGNORED"
+[ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, WAN_PORT, EXTERNAL_ADDRESS): $IGNORED"
 
 INSTALL="$HERE/lib/install.sh"
 [ -r "$INSTALL" ] || hr_wait "refused: $INSTALL is not in this package. Nothing was started."
-# The mainnet's Go miner: the network, the role, the release tag, the wallet paid (the flight sheet's address: R278,
-# the rig's own key registers the miner and holds its stake, and the pay goes to that wallet once the stake is held)
-# and the served model. --no-node: a rig that reads the chain from the network's public RPC
-# runs no node of its own. This script never touches the clone (install.sh clones it, then runs the kit's installer),
-# and passes nothing else: no image and no upgrade plan (see the header).
+# With owner signing the wallet owns the miner and receives its pay. The rig holds the operator key.
 ARGS=(--network mainnet "--$ROLE" --ref "$DENDRA_REF" --owner "$WALLET")
 ARGS+=(--model "$MODEL")
 [ "$LIGHT" = 1 ] && ARGS+=(--no-node)
-[ -n "$CONF_HOME" ] || hr_wait "refused: the home directory of root cannot be read (getent passwd 0), and the package keeps its state and looks for a pending restore of the keys there: set XDG_CONFIG_HOME in the miner's environment. Nothing was started."
-if ! { ( umask 077; mkdir -p "$STATE" ) 2>/dev/null && [ -w "$STATE" ]; }; then
-  hr_wait "refused: the package's state directory $STATE cannot be created or written. Nothing was started."
-fi
-RESULT="$STATE/install-result"
 # DENDRA_AUTO_UPDATE=0: a rig stays on the tree its package was built from, and updates by the package of a newer
-# release (HR_UPDATE_HINT), never by moving the clone under the package. install.sh hands it to join.sh, which
-# writes it in the kit's .env and schedules no automatic update (deploy/testnet-miner/kit_update.sh then refuses).
+# release (HR_UPDATE_HINT), never by moving the clone under the package. deploy/install.sh passes the opt-out
+# to the mainnet installer, which removes this installation's update job.
 # DENDRA_RENTED_HOST=1: a rig is not the miner's own computer (it is rented or shared). The kit then
 # makes and reads no wallet words here (deploy/mainnet-miner/install.sh refuses --wallet new; dendra-miner wallet
 # refuses, wallet/terminal.go::RentedHost): the wallet is made on the owner's computer and named by its address.
-# The flag also stays on the rig as /etc/dendra/rented-host, read by the installer and the kit alike, so that a run by
-# hand from the rig's shell or web terminal, without this environment, still makes and reads no words.
-( umask 022; mkdir -p /etc/dendra && : > /etc/dendra/rented-host && chmod 0444 /etc/dendra/rented-host ) 2>/dev/null \
-  || hr_say "note: /etc/dendra/rented-host could not be written; the flag is passed in the miner's environment only"
-ENVV=(DENDRA_REF="$DENDRA_REF" DENDRA_UPDATE_HINT="$HR_UPDATE_HINT" DENDRA_INSTALL_RESULT_FILE="$RESULT" DENDRA_AUTO_UPDATE=0 DENDRA_RENTED_HOST=1)
+ENVV=(DENDRA_HIVEOS=1 DENDRA_REF="$DENDRA_REF" DENDRA_UPDATE_HINT="$HR_UPDATE_HINT" DENDRA_AUTO_UPDATE=0 DENDRA_RENTED_HOST=1)
+if [ "$OWNER_SIGNS" = 1 ]; then
+  ARGS+=(--owner-signs)
+  ENVV+=(DENDRA_PAYOUT_ADDRESS="$WALLET")
+fi
 [ -n "$URL" ] && ENVV+=(CONFIG_URL="$URL")
 hr_result(){ # the word install.sh wrote for its last action, or nothing: one line, lower-case letters and _ only
   local w
   w="$(head -n 1 "$RESULT" 2>/dev/null)"
   case "$w" in ""|*[!a-z_]*) printf '' ;; *) printf '%s' "$w" ;; esac
 }
+hr_say "automatic update: not scheduled; $HR_UPDATE_HINT."
 hr_say "role $ROLE, light $LIGHT, owner address $WALLET, model $MODEL, network mainnet (network-info: ${URL:-the public one})"
+if [ "$OWNER_SIGNS" = 1 ]; then
+  hr_say "owner registration: sign offline on your own computer. After installation, follow the commands in the miner's log."
+fi
 
 if [ "$YES" != 1 ]; then
   hr_say "Plan only: the flight sheet's Extra config has no YES=1, so nothing is installed or started."
@@ -226,13 +238,26 @@ if [ "$YES" != 1 ]; then
   hr_wait "That was the plan (install.sh --check exited $_rc); nothing was changed. To apply it, add a line YES=1 to the Extra config, then restart the miner."
 fi
 
+[ -n "$CONF_HOME" ] || hr_wait "refused: the home directory of root cannot be read (getent passwd 0), and the package keeps its state and looks for a pending restore of the keys there: set XDG_CONFIG_HOME in the miner's environment. Nothing was started."
+if ! { ( umask 077; mkdir -p "$STATE" ) 2>/dev/null && [ -w "$STATE" ]; }; then
+  hr_wait "refused: the package's state directory $STATE cannot be created or written. Nothing was started."
+fi
+RESULT="$STATE/install-result"
+# The flag also stays on the rig as /etc/dendra/rented-host, read by the installer and the kit alike, so that a run by
+# hand from the rig's shell or web terminal, without this environment, still makes and reads no words.
+( umask 022; mkdir -p /etc/dendra && : > /etc/dendra/rented-host && chmod 0444 /etc/dendra/rented-host ) 2>/dev/null \
+  || hr_say "note: /etc/dendra/rented-host could not be written; the flag is passed in the miner's environment only"
+ENVV+=(DENDRA_INSTALL_RESULT_FILE="$RESULT")
+
 for PENDING in "${PENDINGS[@]}"; do
   [ -e "$PENDING" ] || continue
   hr_wait "refused: a restore of the miner's keys is pending ($PENDING, written by backup-keys.sh restore when Docker was missing). Installing now would start the miner on an empty volume, and it would create a new key: a new identity. Install Docker Engine and Compose v2 by hand (https://docs.docker.com/engine/install/), then finish the restore as root: bash $KEYTOOL restore <archive> --network mainnet. To give up the old identity and start a new one instead, remove $PENDING. Then restart the miner. Nothing was started."
 done
 
-# What the last installation applied: the release tag, the role, the light flag, the owner, the network-info URL and the model.
+# Keep the existing mark for machine registration. Owner signing changes the settings the installer must apply.
 KEY="$DENDRA_REF|$ROLE|$LIGHT|$WALLET|$URL|$MODEL"
+KEY+="${DENDRA_WAN_PORT:+|wan=$DENDRA_WAN_PORT}${DENDRA_EXTERNAL_ADDRESS:+|address=$DENDRA_EXTERNAL_ADDRESS}"
+[ "$OWNER_SIGNS" = 0 ] || KEY+="|owner-signs"
 MARK="$STATE/applied"
 # A package from before the state moved out of its directory kept the mark there: it is moved once.
 if [ -e "$HERE/.applied" ] && [ ! -e "$MARK" ]; then mv -f "$HERE/.applied" "$MARK" 2>/dev/null; fi
@@ -258,7 +283,12 @@ else
   esac
   printf '%s\n' "$KEY" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
 fi
-hr_say "keys: this rig's identity is its key (same key, same address, same identity), in the Docker volume dendra-mainnet-miner-keys on the system drive, which a reflash erases. Back it up in one encrypted archive and copy that off the rig: bash $KEYTOOL backup --network mainnet"
+if [ "$OWNER_SIGNS" = 1 ]; then
+  hr_say "keys: the rig's operator key is in the Docker volume dendra-mainnet-miner-keys. Run the backup command and copy the archive off the rig."
+  hr_say "  bash $KEYTOOL backup --network mainnet"
+else
+  hr_say "keys: this rig's identity is its key (same key, same address, same identity), in the Docker volume dendra-mainnet-miner-keys on the system drive, which a reflash erases. Back it up in one encrypted archive and copy that off the rig: bash $KEYTOOL backup --network mainnet"
+fi
 
 docker compose -p "$PROJECT" logs -f --tail 100 &
 LOGS_PID=$!

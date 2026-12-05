@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
 
 // The chain's facts, read from the node. Reads that decode no transaction go to the node's
@@ -32,17 +34,20 @@ const (
 // chainClient holds what every chain read and every transaction shares: the configuration, a
 // log sink, the cached chain id, the cached params and the HTTP client of the REST reads.
 type chainClient struct {
-	cfg  *config
-	logf func(string, ...any)
+	historyReader workloadbudget.Reader
+	cfg           *config
+	logf          func(string, ...any)
+	stopping      context.Context // Set before serving requests.
 
 	http *http.Client
 
-	mu       sync.Mutex
-	chainIDv string
-	chainErr error
-	params   map[string]any
-	paramsAt time.Time
-	noteAt   time.Time
+	mu                sync.Mutex
+	declarationCursor string // Owned by the public declaration worker.
+	refundCursor      string // Serialized by the private signer budget lock.
+	chainIDv          string
+	params            map[string]any
+	paramsAt          time.Time
+	noteAt            time.Time
 
 	// The work models in force (model_id.go::workModels), kept for paramsTTLS like the params.
 	workRows []modelInfo
@@ -66,11 +71,14 @@ func newChainClient(cfg *config, logf func(string, ...any)) *chainClient {
 func (c *chainClient) chainID() (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.chainIDv != "" || c.chainErr != nil {
-		return c.chainIDv, c.chainErr
+	if c.chainIDv != "" {
+		return c.chainIDv, nil
 	}
-	c.chainIDv, c.chainErr = resolveChainID(c.cfg)
-	return c.chainIDv, c.chainErr
+	id, confirmed, err := resolveChainID(c.cfg)
+	if confirmed {
+		c.chainIDv = id
+	}
+	return id, err
 }
 
 // nodeParts is (scheme, host, port or "") of the node DENDRA_NODE names, the local node when

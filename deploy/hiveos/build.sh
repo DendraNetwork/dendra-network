@@ -25,7 +25,7 @@
 # carries no image, and says so.
 #
 # The upgrade plan. It is recorded in the manifest, and h-run.sh passes it to no installer: --after-upgrade is a
-# testnet gesture that the Go miner's installer refuses. The plan is read from this tree by the tree's own reader, `deploy/testnet-miner/kit_update.sh --plans` (plans_of_tree,
+# testnet gesture that the Go miner's installer refuses. The plan is read from this tree by the tree's own reader, `deploy/shared/upgrade-plans.sh` (plans_of_tree,
 # the variable upgradePlans of chain/app/upgrades.go), and written into the manifest as DENDRA_UPGRADE_PLAN.
 # A tree that registers no plan writes it empty. One that registers several is refused: the package names one plan,
 # and nothing this file reads says which of them brings a network to this tree's epoch. A tree whose plans cannot
@@ -63,7 +63,7 @@ SVC=""
 for _d in "$ROOT/services" "$ROOT/services"; do
   [ -r "$_d/final_season_address.py" ] && { SVC="$_d"; break; }
 done
-for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/testnet-miner/backup-keys.sh" "$ROOT/deploy/testnet-miner/kit_update.sh"; do
+for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
   [ -r "$_f" ] || refuse "$_f is missing from this tree."
 done
 if [ -z "$SVC" ] || [ ! -r "$SVC/modea/cosmos_addr.py" ] || [ ! -r "$SVC/modea/__init__.py" ]; then
@@ -93,9 +93,9 @@ if [ -n "$MINER_PIN" ]; then
     || refuse "the miner image file's second line is not 'DENDRA_MINER_IMAGE=<image>@sha256:<64 lowercase hex>': a tag can be moved, a digest cannot."
 fi
 
-# The upgrade plan of this tree (see the header), read before anything is written. kit_update.sh --plans answers
+# The upgrade plan of this tree (see the header), read before anything is written. upgrade-plans.sh answers
 # key=value lines and 0 (plans read), 2 (none registered) or 3 (unreadable); its fields are read by key.
-_po="$(bash "$ROOT/deploy/testnet-miner/kit_update.sh" --plans "$ROOT" 2>/dev/null)"; _prc=$?
+_po="$(bash "$ROOT/deploy/shared/upgrade-plans.sh" "$ROOT" 2>/dev/null)"; _prc=$?
 _pstate="$(printf '%s\n' "$_po" | sed -n 's/^plans_state=//p' | head -1)"
 _plans="$(printf '%s\n' "$_po" | sed -n 's/^plans=//p' | head -1)"
 _pwhy="$(printf '%s\n' "$_po" | sed -n 's/^plans_why=//p' | head -1)"
@@ -108,7 +108,7 @@ case "$_prc:$_pstate" in
       || refuse "the upgrade plan of this tree ('$_plans') is outside the alphabet a rig passes on (letters, digits and . _ -)."
     PLAN="$_plans" ;;
   2:none) : ;;
-  *) refuse "the upgrade plans of this tree cannot be read (deploy/testnet-miner/kit_update.sh --plans, exit $_prc: ${_pwhy:-no answer}): a package that cannot tell whether its tree carries a plan would leave a rig stopped at the halt with nothing to pass it." ;;
+  *) refuse "the upgrade plans of this tree cannot be read (deploy/shared/upgrade-plans.sh, exit $_prc: ${_pwhy:-no answer}): a package that cannot tell whether its tree carries a plan would leave a rig stopped at the halt with nothing to pass it." ;;
 esac
 
 EPOCH="${SOURCE_DATE_EPOCH:-}"
@@ -120,7 +120,7 @@ trap 'rm -rf "$STAGE"' EXIT
 P="$STAGE/dendra"
 mkdir -p "$P/lib/modea" || exit 1
 cp "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$P/" || exit 1
-cp "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/testnet-miner/backup-keys.sh" "$P/lib/" || exit 1
+cp "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
 cp "$SVC/final_season_address.py" "$P/lib/" || exit 1
 cp "$SVC/modea/__init__.py" "$SVC/modea/cosmos_addr.py" "$P/lib/modea/" || exit 1
 if [ -n "$MINER_PIN" ]; then

@@ -39,33 +39,20 @@ func TestReaderPutsNodeFlagsBeforeTheTerminator(t *testing.T) {
 	}
 }
 
-// The two guards of miner.py::main::_presence_turn: registration_allows_proof (absent stops in silence,
-// unread lets the proof go) and _enc_state == ENC_MISMATCH (noted); an unread registry keeps the last reading.
 func TestGateFollowsTheRegistry(t *testing.T) {
-	local := "cd" + "00"
-	steps := []struct {
-		reg  identity.Registration
-		ok   bool
-		why  string
-		name string
-	}{
-		{identity.Registration{State: identity.RegistryUnread}, true, "", "unread at first"},
-		{identity.Registration{State: identity.RegistryPresent, EncPubkey: " CD00 "}, true, "", "the anchored key"},
-		{identity.Registration{State: identity.RegistryPresent}, true, "", "no key anchored"},
-		{identity.Registration{State: identity.RegistryPresent, EncPubkey: "ab00"}, false, KeyDiffers, "another key"},
-		{identity.Registration{State: identity.RegistryUnread}, false, KeyDiffers, "unread keeps the mismatch"},
-		{identity.Registration{State: identity.RegistryAbsent}, false, "", "absent"},
-		{identity.Registration{State: identity.RegistryUnread}, false, "", "unread keeps absent"},
-		{identity.Registration{State: identity.RegistryPresent, EncPubkey: "cd00"}, true, "", "registered again"},
-	}
-	var reg identity.Registration
-	g := &Gate{ID: "dm1x", Local: local, Read: func() identity.Registration { return reg }}
-	for _, s := range steps {
-		reg = s.reg
+	reg := identity.Registration{State: identity.RegistryPresent, Operator: "addr", EncPubkey: " CD00 ", VRFPubkey: "AB"}
+	g := Gate{Local: "cd00", Operator: "addr", VRF: "ab", Read: func() identity.Registration { return reg }}
+	for _, state := range []string{identity.RegistryUnread, identity.RegistryAbsent, identity.RegistryPresent, identity.RegistryUnread} {
+		reg.State = state
 		ok, why := g.Allowed()
-		if ok != s.ok || why != s.why {
-			t.Fatalf("%s: (%v, %q), want (%v, %q)", s.name, ok, why, s.ok, s.why)
+		if ok != (state == identity.RegistryPresent) || (!ok && why == "") {
+			t.Fatal(state, ok, why)
 		}
+	}
+	reg.State = identity.RegistryPresent
+	reg.EncPubkey = ""
+	if ok, why := g.Allowed(); ok || why != KeyDiffers {
+		t.Fatal(ok, why)
 	}
 }
 

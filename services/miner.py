@@ -1010,7 +1010,7 @@ class JudgeSeat:
                 f"height {r['height']}, and since then it was seated on {missed} concluded audit(s) and answered "
                 f"none, so this process does not declare it again: what keeps it silent is not what this daemon reads "
                 f"(the judge worker, the judge engine and the memory guard). Find the cause in the judge worker's "
-                f"lines of this container's log and in bash deploy/testnet-miner/judge.sh status, then restart the "
+                f"lines of this container's log and in judge.sh status (in the testnet kit), then restart the "
                 f"miner's container (the Restart of the Dendra app's Miner card): the new process declares the judge "
                 f"again once it can answer. Said once until it changes."))
             return None, note

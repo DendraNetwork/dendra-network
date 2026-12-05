@@ -1,10 +1,10 @@
 package main
 
-// plansOfTree is kit_update.sh::plans_of_tree, rule for rule: the plan names a tree's binary can apply,
-// read from chain/app/upgrades.go, the variable upgradePlans, whose items are string literals or
-// constants declared in that file (const X = "name", alone or in a const block). Any other item, a name
-// outside planNameRE, or no such variable, is unreadable: a halt is never matched against a guessed list.
-// The equivalence bench feeds both readers the same files and compares their output byte for byte.
+// plansOfTree is deploy/shared/upgrade-plans.sh::plans_of_tree, rule for rule (kit_update.sh sources it): the plan
+// names a tree's binary can apply, read from chain/app/upgrades.go (chain/app/upgrades.go when the tree has no
+// chain), the variable upgradePlans: string literals or constants of that file (const X = "name", alone or in a
+// const block). Any other item, a name outside planNameRE, or no such variable, is unreadable: a halt is never
+// matched against a guessed list. The equivalence bench feeds both readers the same files, byte for byte.
 
 import (
 	"os"
@@ -34,13 +34,21 @@ func trimBlank(s string) string { return strings.Trim(s, " \t") }
 
 func plansOfTree(tree string) plansRead {
 	f := filepath.Join(tree, "chain", "app", "upgrades.go")
+	if _, err := os.Stat(filepath.Join(tree, "chain")); err != nil {
+		f = filepath.Join(tree, "chain", "app", "upgrades.go")
+	}
 	pr := plansRead{State: "unreadable"}
 	b, err := os.ReadFile(f)
 	if err != nil {
-		pr.Why = "chain/app/upgrades.go is not in the staged tree"
+		pr.Why = "app/upgrades.go is not readable in the supplied tree"
 		return pr
 	}
-	out := plansAwk(strings.ReplaceAll(string(b), "\r", ""))
+	return readPlans(string(b))
+}
+
+func readPlans(source string) plansRead {
+	pr := plansRead{State: "unreadable"}
+	out := plansAwk(strings.ReplaceAll(source, "\r", ""))
 	for _, l := range out {
 		if strings.Contains(l, "ERR ") {
 			why := ""
@@ -50,7 +58,7 @@ func plansOfTree(tree string) plansRead {
 					break
 				}
 			}
-			pr.Why = "chain/app/upgrades.go: " + why
+			pr.Why = "app/upgrades.go: " + why
 			return pr
 		}
 	}

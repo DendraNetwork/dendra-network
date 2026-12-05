@@ -18,10 +18,10 @@ import (
 // G76: every relay call is held to the transport rule before it is dialled, so that the relay token
 // (X-Dendra-Token) never leaves unencrypted for a remote host, whatever address the environment carries.
 func TestRelayCallRefusesClearRemote(t *testing.T) {
-	t.Setenv("DENDRA_RELAY_TOKEN", "secret")
+	headers := map[string]string{"X-Dendra-Token": "fixture-token"}
 	for _, u := range []string{"http://relay.example.invalid/list", "http://203.0.113.9:1/req/k", "http://" + testaddr.Host("192.168.1.0/24", 2) + ":8080/res/k"} {
 		t0 := time.Now()
-		if _, _, err := Call("GET", u, nil, Headers(), 15*time.Second, MaxItem); !errors.Is(err, wire.ErrClearRemote) {
+		if _, _, err := Call("GET", u, nil, headers, 15*time.Second, MaxItem); !errors.Is(err, wire.ErrClearRemote) {
 			t.Fatalf("%s: %v, want ErrClearRemote", u, err)
 		}
 		if time.Since(t0) > 2*time.Second {

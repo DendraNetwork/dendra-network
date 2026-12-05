@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Dendra · Miner</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<main data-slot="{{.Slot}}" data-name="{{.Name}}" data-cid="{{.CID}}">
+  <header><strong>Dendra</strong><span>Mainnet miner</span></header>
+  <h1>{{if .Name}}{{.Name}}{{else}}Miner status{{end}}</h1>
+  <form method="get">
+    <input type="hidden" name="view" value="{{.View}}">
+    <label>Installed identity
+      <select name="slot">
+        {{range .Slots}}<option value="{{.}}" {{if eq . $.Slot}}selected{{end}}>Slot {{.}}</option>{{end}}
+      </select>
+    </label>
+    <button>Open</button>
+  </form>
+  <nav aria-label="Miner views">
+    <a href="/?view=status&amp;slot={{.Slot}}">Status</a>
+    <a href="/?view=earnings&amp;slot={{.Slot}}">Earnings</a>
+    <a href="/?view=logs&amp;slot={{.Slot}}">Logs</a>
+    <a href="/?view=updates&amp;slot={{.Slot}}">Updates</a>
+  </nav>
+  {{if .Problem}}<p role="alert">{{.Problem}}</p>{{end}}
+  {{if eq .View "logs"}}
+  <form>
+    <input type="hidden" name="view" value="logs">
+    <input type="hidden" name="slot" value="{{.Slot}}">
+    <label>Service
+      <select name="service">
+        {{range $s := services}}<option {{if eq $s $.Service}}selected{{end}}>{{$s}}</option>{{end}}
+      </select>
+    </label>
+    <button>Read log</button>
+  </form>
+  {{end}}
+  {{if eq .View "earnings"}}
+  <form>
+    <input type="hidden" name="view" value="earnings">
+    <input type="hidden" name="slot" value="{{.Slot}}">
+    <label>Block <input type="number" min="1" name="height" placeholder="Latest"></label>
+    <label>Job ID <input name="job" maxlength="101" placeholder="Optional"></label>
+    <button>Read block</button>
+  </form>
+  {{end}}
+  <div class="grid">
+    {{range .Groups}}
+    <section>
+      <h2>{{.Title}}</h2>
+      <dl>
+        {{range .Fields}}<div><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}
+      </dl>
+    </section>
+    {{end}}
+  </div>
+  {{if eq .View "status"}}
+  <section>
+    <h2>Miner controls</h2>
+    <form id="unlock">
+      <label>App access token <input type="password" id="token" autocomplete="off" maxlength="64" required></label>
+      <button type="submit">Unlock</button>
+      <p>Read the current token on the rig with <code>~/.local/bin/dendra --token</code>.</p>
+    </form>
+    <div id="controls">
+      {{range $v := verbs}}<button type="button" disabled data-verb="{{$v}}">{{$v}}</button> {{end}}
+    </div>
+    <p id="message" role="status" aria-live="polite"></p>
+  </section>
+  {{end}}
+</main>
+</body>
+</html>

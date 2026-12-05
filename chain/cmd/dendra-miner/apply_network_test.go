@@ -3,8 +3,11 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/capacity"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig/netsigtest"
 )
@@ -27,7 +30,11 @@ func pointVerbsAt(t *testing.T, declaration string) {
 	netsigtest.Sign(t, nets, "net9")
 	oldConf, oldNets := settingsForVerbs, networksForVerbs
 	settingsForVerbs, networksForVerbs = conf, nets
-	t.Cleanup(func() { settingsForVerbs, networksForVerbs = oldConf, oldNets })
+	t.Cleanup(func() {
+		settingsForVerbs, networksForVerbs = oldConf, oldNets
+		verbSettings, verbNodes = nil, nil
+		chaincli.Choose(nil)
+	})
 	for _, k := range []string{config.ChainIDEnv, config.NodeEnv, config.RelayEnv, config.CapacityURLEnv, config.ConfigURLEnv} {
 		t.Setenv(k, "")
 		_ = os.Unsetenv(k)
@@ -95,5 +102,43 @@ func TestRunEnvironmentCarriesTheRelay(t *testing.T) {
 		ConfigURL: "https://c.invalid/network-info.txt"})
 	if env[config.RelayEnv] != "https://r.invalid" || env[config.ChainIDEnv] != "dendra-9" || env[config.ConfigURLEnv] == "" {
 		t.Fatalf("legacy environment: %v", env)
+	}
+}
+
+func TestReportVerbsRequireDeclaredDestinations(t *testing.T) {
+	pointVerbsAt(t, "chain_id=dendra-9\nnode=https://node.invalid\nrelay=https://relay.invalid\n")
+	dir := t.TempDir()
+	t.Setenv("DENDRA_HW_STATUS_FILE", filepath.Join(dir, "hw.json"))
+	t.Setenv("DENDRA_CAPACITY_STATUS_FILE", filepath.Join(dir, "cap.json"))
+	if err := os.Remove(settingsForVerbs); err != nil {
+		t.Fatal(err)
+	}
+	for _, verb := range []string{"capacity", "hwsend"} {
+		t.Setenv(config.HWReportURLEnv, "https://stale.invalid")
+		if err := applyNetwork(verb); err != nil {
+			continue
+		}
+		rc, diagnostic := captureMinerCommand(t, verbs[verb], []string{"--id", "dm1bench", "--keydir", t.TempDir(), "--once"})
+		if rc != exitRefused || !strings.Contains(diagnostic, "signed network") {
+			t.Errorf("%s attempted a round without a signed network (%d)", verb, rc)
+		}
+	}
+}
+
+func TestCapacityFallbackUsesDeclaredNode(t *testing.T) {
+	pointVerbsAt(t, "chain_id=dendra-9\nnode=https://signed.invalid:26657/rpc\nrelay=https://relay.invalid\n")
+	t.Setenv(config.NodeEnv, "https://custom.invalid")
+	if err := applyNetwork("capacity"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := capacity.RegistryURL(environment())
+	if got != "https://signed.invalid/capacity" {
+		t.Errorf("standalone capacity target %s", got)
+	}
+	s := &config.Settings{Node: "https://custom.invalid"}
+	e := legacyEnv(s, &config.Network{Node: "https://signed.invalid"})
+	got, _ = capacity.RegistryURL(e)
+	if got != "https://signed.invalid/capacity" {
+		t.Errorf("daemon capacity target %s", got)
 	}
 }

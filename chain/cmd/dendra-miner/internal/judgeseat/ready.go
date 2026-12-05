@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -169,4 +170,26 @@ func AnswerReady(gate func() (bool, string), worker func() (string, string), nam
 		return ReadyNo, fmt.Sprintf("the memory guard holds the judge model back (%s)", gwhy)
 	}
 	return ReadyYes, fmt.Sprintf("a judge worker runs with %s, the judge engine %s lists it and the memory guard lets it be used (%s)", model, ep, gwhy)
+}
+
+// RelayReady reads the same route as an assigned judge. A missing probe key is an answer
+// from that route. A gateway error gives no evidence that the route can serve reveals.
+func RelayReady(endpoint string) (Ready, string) {
+	doc, status := relay.ReadItem(endpoint, "reveal", "judge-readiness")
+	switch status {
+	case 200:
+		// A proxy can serve a generic JSON status page on an unknown route.
+		for _, name := range []string{"client_eph_pk", "nonce", "ct"} {
+			if field, ok := doc[name].(string); !ok || field == "" {
+				return ReadyUnknown, "the relay returned an unrecognized reveal"
+			}
+		}
+		fallthrough
+	case 404:
+		return ReadyYes, "the relay serves reveal reads"
+	case 401, 403:
+		return ReadyNo, "the relay refuses reveal reads"
+	default:
+		return ReadyUnknown, "the relay reveal route could not be read"
+	}
 }

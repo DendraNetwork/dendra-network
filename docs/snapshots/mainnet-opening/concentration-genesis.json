@@ -1,0 +1,69 @@
+{
+  "block_id": null,
+  "chain_id": "dendra",
+  "concentration": {
+    "nakamoto": 2,
+    "nakamoto_over_bps": 5000,
+    "top_100_share_bps": 10000,
+    "top_10_share_bps": 10000,
+    "top_1_share_bps": 3000
+  },
+  "concentration_unit": "six genesis pockets and the remainder as one bucket; buckets can share control",
+  "denom": "udndr",
+  "genesis_sha256": "0efb67784cea7e7e4de511ddaa6a451930c6e68d10322c11858793684d2e6686",
+  "height": 0,
+  "pockets": {
+    "community": {
+      "share_bps": 2797,
+      "udndr": "2797642332311"
+    },
+    "outside_pockets": {
+      "share_bps": 2,
+      "udndr": "2357667689"
+    },
+    "reserve": {
+      "share_bps": 3000,
+      "udndr": "3000000000000"
+    },
+    "startup": {
+      "share_bps": 1000,
+      "udndr": "1000000000000"
+    },
+    "team": {
+      "share_bps": 500,
+      "udndr": "500000000000"
+    },
+    "treasury": {
+      "share_bps": 2000,
+      "udndr": "2000000000000"
+    },
+    "validator": {
+      "share_bps": 700,
+      "udndr": "700000000000"
+    }
+  },
+  "staking_by_pocket": {
+    "startup": {
+      "delegated_udndr": "0",
+      "liquid_udndr": "1000000000000",
+      "unbonding_udndr": "0"
+    },
+    "team": {
+      "delegated_udndr": "0",
+      "liquid_udndr": "500000000000",
+      "unbonding_udndr": "0"
+    },
+    "treasury": {
+      "delegated_udndr": "0",
+      "liquid_udndr": "2000000000000",
+      "unbonding_udndr": "0"
+    },
+    "validator": {
+      "delegated_udndr": "0",
+      "liquid_udndr": "700000000000",
+      "unbonding_udndr": "0"
+    }
+  },
+  "time": "2026-12-01T12:00:00Z",
+  "total_supply_udndr": "10000000000000"
+}

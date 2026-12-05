@@ -34,7 +34,7 @@ const (
 	// Kind is the relay kind a report is signed under (capacity_sign.py::CAPACITY_KIND).
 	Kind = "capacity"
 	// PayNote is the phrase every message about the report carries (capacity_sender.py::PAY_NOTE).
-	PayNote = "the season pays nothing to an identity without a signed capacity report"
+	PayNote = "the capacity report is informational and does not affect mainnet pay"
 )
 
 // Outcomes of one round (capacity_sender.py).
@@ -120,18 +120,18 @@ func RegistryURL(env map[string]string) (string, string) {
 			return "", "DENDRA_NODE is present but carries no host"
 		}
 		if IsLocalHost(host) {
-			return "", fmt.Sprintf("DENDRA_NODE points at a local node (%s), which cannot be the public capacity registry; the kit's .env needs DENDRA_CAPACITY_URL (deploy/join.sh writes it)", host)
+			return "", fmt.Sprintf("DENDRA_NODE points at a local node (%s), which cannot be the public capacity registry; set capacity_url in the signed network file", host)
 		}
 		url = "https://" + host + "/capacity"
 	}
 	if url == "" {
-		return "", "no registry address: neither DENDRA_CAPACITY_URL nor DENDRA_NODE is set"
+		return "", "no capacity registry address: no capacity_url or public node is configured"
 	}
 	if IsLocalHost(HostOf(url)) {
 		return "", fmt.Sprintf("the capacity registry URL points at a local host (%s), which nothing outside this machine reaches", url)
 	}
 	if !strings.HasPrefix(strings.ToLower(url), "https://") {
-		return "", fmt.Sprintf("the capacity registry URL is not https (%s): a signed report sent unencrypted can be captured and posted again; the kit's .env needs DENDRA_CAPACITY_URL=https://<host>/capacity", url)
+		return "", fmt.Sprintf("the capacity registry URL is not https (%s): a signed report sent unencrypted can be captured and posted again; set an HTTPS capacity_url in the signed network file", url)
 	}
 	return url, ""
 }
@@ -207,7 +207,7 @@ var integer = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 // ReadInventory is capacity_sender.py::read_inventory: an inventory without a whole gpu_count or a node_id is
 // refused, never read as zero cards.
 func ReadInventory(path string) (*Inventory, string) {
-	hint := "the host writes it: bash deploy/testnet-miner/publish-capacity.sh --inventory (deploy/join.sh runs it); on a rented pod, docker/cloud-start.sh writes it at each start"
+	hint := "re-run bash deploy/mainnet-miner/install.sh --network mainnet with your installation options and --yes to regenerate it"
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil, fmt.Sprintf("no hardware inventory at %s; %s", path, hint)
@@ -226,7 +226,8 @@ func ReadInventory(path string) (*Inventory, string) {
 		return nil, fmt.Sprintf("the hardware inventory %s is not a JSON object; %s", path, hint)
 	}
 	gc := string(inv.Get("gpu_count"))
-	if !integer.MatchString(gc) || (strings.HasPrefix(gc, "-") && gc != "-0") {
+	unknown := gc == `"?"` && string(inv.Get("source")) == `"go_hardware_probe"`
+	if !unknown && (!integer.MatchString(gc) || (strings.HasPrefix(gc, "-") && gc != "-0")) {
 		return nil, fmt.Sprintf("the hardware inventory %s carries no readable gpu_count; %s", path, hint)
 	}
 	var nid any

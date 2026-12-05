@@ -1,0 +1,5 @@
+# Only the public URL directory is visible to the computing miner.
+services:
+  miner:
+    volumes:
+      - "${DENDRA_APP_PUBLIC:?the app address directory is missing}:/run/dendra-app:ro"

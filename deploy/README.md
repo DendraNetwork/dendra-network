@@ -12,53 +12,31 @@ kit's guide.
 
 ## Joining the mainnet
 
-The mainnet kit is release `v1.0.0`, published after the genesis. Before it is published, the installers refuse the
-mainnet. The `v0.x` releases are the testnet's and do not join the mainnet.
+The install examples below start with release `v1.0.1`. The `v0.x` releases are the testnet's and do not join the mainnet.
 
-A machine of the mainnet kit serves a model on an **NVIDIA card**: the kit has no judge-only role, and
+In v1.0.1, a machine of the mainnet kit serves a model on an **NVIDIA card**. That release has no judge-only role, and
 `deploy/install.sh` refuses a host without a usable card. A judge is added beside the miner on a machine with enough
-system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). `--model` is the class of your card:
-`text-8gb`, `text-12gb`, `text-24gb`, `text-32gb` or `text-48gb`; a card between two classes takes the lower one.
-`--judge on` or `--judge off` is always stated.
+system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). The bootstrap picks the model that fits the smallest card and supplies the kit's required install arguments.
+Use `--judge` or `--no-judge` to set the judge seat explicitly. In v1.0.2, a host with enough RAM can run a CPU judge without a usable card.
 
 ### Mainnet: install
 
-On a Linux host that already has Docker, git, curl and `ssh-keygen`, with root or `sudo`:
-
-```bash
-git clone https://github.com/DendraNetwork/dendra-network.git && cd dendra-network
-git checkout v1.0.0
-bash deploy/mainnet-miner/install.sh --network mainnet --model text-8gb --judge off --wallet new          # plan only
-bash deploy/mainnet-miner/install.sh --network mainnet --model text-8gb --judge off --wallet new --yes    # install
-```
-
-- Without `--yes`, [`mainnet-miner/install.sh`](mainnet-miner/install.sh) prints its plan and changes nothing. It
-  runs from the clone, never piped from the network, and verifies the signature of the release tag before it writes.
-- `--wallet new` makes a wallet on your terminal: its 24 words are shown once and three of them are asked back. It is
-  refused on a rented host. With a wallet of your own, pass its address instead: `--wallet dendra1...`.
-  `--owner-signs` leaves the registration and the stake to that wallet, which signs them itself.
-- The kit makes the machine's own key, and the project's account service opens its account. The chain asks no stake
-  for its first 30 days; the stake it asks then rises until day 60, to 20 DNDR for a miner. Except with
-  `--owner-signs`, the kit builds that stake from your pay unless you pass `--no-auto-stake`.
-- A full node runs beside the miner by default (`--no-node` turns it off; with `--judge on` it runs only where the
-  memory allows both) and asks your router, over UPnP, for TCP port 26656 (`--no-upnp` refuses that request).
-- The kit writes under `$HOME/dendra-miner/dendra/` (`--dir` moves the base directory).
-
-On a bare Linux host, download [`install.sh`](install.sh) from the repository's `main` branch, read it, then run
+On Ubuntu or Debian, download [`install.sh`](install.sh) from the repository's `main` branch, read it, then run
 it. It prepares the host, places the clone on a signed release tag, never on `main`, and hands over to the mainnet
-miner kit. Here `--judge` or `--no-judge`,
-`--model` and `--owner` (the address of your wallet) are required:
+miner kit. Pass the address of your wallet with `--owner`. This example leaves the judge seat off:
 
 ```bash
-bash install.sh --network mainnet --no-judge --model text-8gb --owner dendra1...          # plan only
-bash install.sh --yes --network mainnet --no-judge --model text-8gb --owner dendra1...    # install
+curl -fsSLO https://raw.githubusercontent.com/DendraNetwork/dendra-network/main/deploy/install.sh
+less install.sh
+bash install.sh --network mainnet --no-judge --owner dendra1...          # plan only
+bash install.sh --yes --network mainnet --no-judge --owner dendra1...    # install
 ```
 
 On Windows, download [`install.ps1`](install.ps1) the same way, read it, then run it in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Network mainnet -NoJudge -Model text-8gb -Owner dendra1...
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Yes -Network mainnet -NoJudge -Model text-8gb -Owner dendra1...
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Network mainnet -NoJudge -Owner dendra1...
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Yes -Network mainnet -NoJudge -Owner dendra1...
 ```
 
 ### Mainnet: day to day
@@ -84,8 +62,11 @@ bash deploy/mainnet-miner/kit_update.sh           # plan, then apply
 
 It moves to the newest signed release tag of the same consensus epoch, replays the options of your install and goes
 back to the previous release if that fails. A release of a higher epoch belongs to a governed upgrade and is not
-taken. The kit schedules nothing; [`mainnet-miner/kit_update.sh`](mainnet-miner/kit_update.sh) shows the line to add
-to your crontab if you want it to run by itself.
+taken. Run the updater by hand on v1.0.0. The mainnet kit v1.0.1 schedules no automatic updates. The [update guide](https://miner.dendranetwork.com/update/#update)
+shows the manual steps and the optional crontab you can add yourself.
+The v1.0.2 installer checks for a running cron daemon. It can enable and start the cron service through systemd
+with `--yes`. If scheduling is unavailable, the plan prints the manual command for your installation. The local
+miner application shows the age of the last scheduled visit and reports a missed schedule after 48 hours.
 
 Removal:
 
@@ -106,8 +87,10 @@ at launch, until a governance vote opens them.
 
 ## The testnet kit's guide
 
-Everything below is about the testnet kit (`deploy/join.sh`, [`testnet-miner/`](testnet-miner/),
-[`testnet-node/`](testnet-node/)) and `dendra-testnet`: its commands, hosts and figures do not apply to the mainnet.
+Everything below is about the testnet kit (`deploy/join.sh`, [`testnet-miner/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-miner/),
+[`testnet-node/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-node/)) and `dendra-testnet`: its commands, hosts and figures do not apply to the mainnet.
+The testnet kit's scripts are no longer part of this repository: they stay at the `v0.3.0` tag. Where a command
+below names one, `<kit>` stands for `deploy/testnet-miner` in a clone checked out at that tag (`git checkout v0.3.0`).
 The [Final Testnet Season](https://dendranetwork.com/final-season/) ended on 7 November 2026 at 23:59 UTC; passages
 that speak of it as running describe it as it ran. The season paid rewards in testnet DNDR by a published formula,
 and each testnet DNDR it paid becomes one mainnet DNDR, credited in the mainnet genesis to the address that received
@@ -119,9 +102,9 @@ reset.
 | Role | You provide | You get | Command |
 |------|-------------|---------|---------|
 | **Validator** | A small server that is truly always on, plus stake. **No GPU.** Downtime is *slashed*, not just unproductive: [read the cost first](#the-role-costs-money-when-your-machine-goes-quiet-read-this-before-you-bond) | Produce blocks and **contribute to the VRF beacon** (see the note below). Which role the network is short of changes over time: read it from the two counters below (`latest_contributors` against `committee_min_vrf_contributors`, and the registered-miner total, an upper bound since only present miners are drawn, against `audit_min_quorum` + 1) rather than from this table, which cannot follow a bond | `bash deploy/join.sh --validator` |
-| **Miner** | An NVIDIA GPU (no mining model runs on the CPU: a machine without a usable card judges, or has no role, as `deploy/hw_probe.sh --role` decides) | Serve encrypted inference locally and be **paid** per job at its audit checkpoint (*paid, then held*: read the note below before you budget for it), plus [Final Testnet Season](https://dendranetwork.com/final-season/) rewards, **and your own full node** | On a bare Linux host, download and read [`install.sh`](install.sh), then `bash install.sh --yes` (it asks for the judge role by default; the judge's higher disk floor, `MIN_DISK_GB_JUDGE` in `install.sh`, applies only to a host that `deploy/hw_probe.sh --can-judge` says can judge, and a host it says cannot keeps the miner floor; downloaded alone, it decides the role with the probe of the clone it places, before it installs Docker; on a machine with a card, the judge seat is downgraded to miner-only at join time when the RAM does not qualify; `--miner` installs a miner only, on a usable card) and, on a graphical session, adds the **Dendra** desktop application to the menu. Manual path: `bash deploy/join.sh` |
+| **Miner** | An NVIDIA GPU (no mining model runs on the CPU: a machine without a usable card judges, or has no role, as `deploy/hw_probe.sh --role` decides) | Serve encrypted inference locally and be **paid** per job at its audit checkpoint (*paid, then held*: read the note below before you budget for it), plus [Final Testnet Season](https://dendranetwork.com/final-season/) rewards, **and your own full node** | On Ubuntu or Debian, download and read [`install.sh`](install.sh), then `bash install.sh --yes` (it asks for the judge role by default; the judge's higher disk floor, `MIN_DISK_GB_JUDGE` in `install.sh`, applies only to a host that `deploy/hw_probe.sh --can-judge` says can judge, and a host it says cannot keeps the miner floor; downloaded alone, it decides the role with the probe of the clone it places, before it installs Docker; on a machine with a card, the judge seat is downgraded to miner-only at join time when the RAM does not qualify; `--miner` installs a miner only, on a usable card) and, on a graphical session, adds **Dendra Testnet** to the applications menu. Manual path: `bash deploy/join.sh` |
 | **Miner + Judge** | At least `MOE_CPU_MIN_RAM_MB` of system RAM (the floor `deploy/hw_probe.sh` applies; `bash deploy/hw_probe.sh --judge-floor-mb` prints it), with or without a GPU (under Windows, the RAM of WSL 2): the network's judge model, a mixture-of-experts, runs on the CPU. A box with a usable card mines on it; a box without one serves the requests the chain assigns it with that same judge model, on its CPU instance — never a mining model | Miner + a seat on the audit committee, and Final Testnet Season juror rewards for each verdict, given when drawn on an audit of a programme request, that is consistent with the job's outcome | `bash deploy/join.sh --judge` |
-| **Node only** | A machine that stays online | A synced full node / RPC / network peer | see [`testnet-node/`](testnet-node/) |
+| **Node only** | A machine that stays online | A synced full node / RPC / network peer | see [`testnet-node/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-node/) |
 | **Operator** | A server + public IP | Host the whole network for others to join | see [`launch/`](launch/) |
 
 > ### Read this before you pick a role: what your pay does
@@ -289,8 +272,9 @@ operator scripts act on the operator's own machines — but knowing which half i
 | Path | Who runs it | Why it is here |
 |------|-------------|----------------|
 | `deploy/join.sh` · `deploy/hw_probe.sh` | **You** | The entry point. Everything else is optional. |
-| `deploy/install.sh` · `deploy/install.ps1` | **You**, on a bare machine | Prepare the host (Docker, Compose v2, NVIDIA toolkit, the clone; on Windows WSL 2 first), then run `join.sh`; on a Linux graphical session `install.sh` also adds the Dendra application to the menu. Plan first, nothing without `--yes`. |
-| `deploy/app/` | **You**, on a Linux desktop | The **Dendra** desktop application: your miner's health, balance and Final Testnet Season progress, start and stop, and its recovery phrase shown once at first launch. It drives the kit `install.sh` and `join.sh` set up; it installs and joins nothing by itself. Add it to the menu by hand with `bash deploy/app/install_app.sh`. |
+| `deploy/install.sh` · `deploy/install.ps1` | **You**, on a bare machine | Prepare Docker, Compose v2, the NVIDIA toolkit and the clone, including WSL 2 on Windows. The mainnet miner uses `mainnet-miner/install.sh`. The testnet kit uses `join.sh` and adds **Dendra Testnet** to the Linux desktop menu. Review the plan before applying it with `--yes`. |
+| `deploy/app/` | Mainnet operator | The Linux menu and Windows Start shortcut open the miner’s local HTTPS page. The kit prints its address and certificate fingerprint. |
+| `deploy/testnet-app/` | Testnet operator | The testnet browser application reads the season and manages the testnet kit. |
 | `deploy/testnet-miner/` · `deploy/testnet-node/` | **You** | The stacks `join.sh` starts on your machine. |
 | `deploy/cloud/` · `deploy/hiveos/` | **You**, on a rented GPU pod or a HiveOS rig | A pod runs one container: the single-container image and its settings are in [`deploy/cloud/README.md`](cloud/README.md). A HiveOS rig takes the package each release publishes: [`deploy/hiveos/README.md`](hiveos/README.md). |
 | `deploy/bond_validator.sh` · `validator_health.sh` · `node_reachability.sh` | **You**, as a validator | Bond deliberately, then read what your node actually contributes. |
@@ -305,7 +289,7 @@ The root [`VERSION`](../VERSION) file answers it without asking anyone:
 
 - **`kit_version`** — the operator surface in the table above. Behind the network's value is a
   **warning**: your kit still joins, it is simply missing fixes. Update when convenient. From kit v0.2.2
-  the kit updates itself once a day, within bounds (`deploy/testnet-miner/kit_update.sh`: a release tag of
+  the kit updates itself once a day, within bounds (`<kit>/kit_update.sh`: a release tag of
   the project whose signature verifies with the clone's `docker/RELEASE_SIGNERS`, the same consensus epoch,
   never a branch; plan printed, log kept, rollback to `kit-before-update`); `bash deploy/join.sh
   --no-auto-update` turns it off. On v0.2.2 that daily run is refused whenever the node upgrade watch holds the
@@ -429,7 +413,7 @@ a stale override fails at `docker compose up` with `could not select device driv
 Without `--gpus` the kit runs one miner identity whatever the number of cards; `bash deploy/join.sh --gpus
 all --plan` shows what one identity per card would be (each with its own stake, faucet drip and 24-word
 phrase, one shared CPU judge per machine) and writes nothing. Details, and what one more card does and does
-not add: [`testnet-miner/README.md`](testnet-miner/README.md#several-gpus-one-identity-per-card---gpus).
+not add: [`testnet-miner/README.md`](https://github.com/DendraNetwork/dendra-network/blob/v0.3.0/deploy/testnet-miner/README.md#several-gpus-one-identity-per-card---gpus).
 
 ### The faucet asks for a proof of work
 
@@ -449,7 +433,7 @@ Seeing **0 jobs** on a quiet network is normal — the miner is idle, waiting fo
 ### Is my miner doing its job?
 
 ```bash
-bash deploy/testnet-miner/miner_health.sh     # exit 0 every check ok, 1 a problem, 2 not everything measured
+bash <kit>/miner_health.sh     # exit 0 every check ok, 1 a problem, 2 not everything measured
 ```
 
 It checks, on this host, the kit's containers, the image this clone pins and the versions the network
@@ -458,7 +442,7 @@ presence the chain counts, the relay's work queue and a signed write, the model,
 the processes. A check it cannot read is **not measured**, never "ok". `join.sh` runs it at the end of the
 join and schedules it hourly: `deploy/testnet-miner/miner-health.ALERT` exists while a check fails (an
 alert) or could not be measured (a note), and the Dendra application shows the last run with its age. Details:
-[`testnet-miner/README.md`](testnet-miner/README.md#health-is-this-miner-doing-its-job).
+[`testnet-miner/README.md`](https://github.com/DendraNetwork/dendra-network/blob/v0.3.0/deploy/testnet-miner/README.md#health-is-this-miner-doing-its-job).
 
 ### Your miner's keys, and where the season pays
 
@@ -466,7 +450,7 @@ A new miner's keyring is **encrypted** by default: `join.sh` creates a random pa
 `~/.config/dendra/miner-secrets/keyring-passphrase` (outside the volume and outside the clone), the kit mounts
 it read-only into the miner, and the miner hands it to `dendrad` on its standard input. `--plain-keys` keeps a
 new miner's keys unencrypted, on purpose. A miner whose keys are already unencrypted is encrypted at the same
-address by `bash deploy/testnet-miner/encrypt-keys.sh` (a plan without `--yes`; it refuses until the key's
+address by `bash <kit>/encrypt-keys.sh` (a plan without `--yes`; it refuses until the key's
 24-word recovery phrase is written down). **Back up both** the `miner-keys` volume and the passphrase file:
 an encrypted keyring does not open without its passphrase, and the miner then stops with that reason instead
 of making a new key. This protects the volume and its backups, **not** a host compromised while the miner
@@ -475,7 +459,7 @@ runs — the passphrase is on the same machine so that the miner restarts unatte
 `--payout-address dendra1...` names where the Final Testnet Season pays this miner: its checksum is verified
 before anything changes, and the miner declares it once registered. Without it the season pays this machine's
 own key, and the Dendra application says so until an address is declared. Details:
-[`testnet-miner/README.md`](testnet-miner/README.md#keys-what-is-encrypted-and-what-to-back-up).
+[`testnet-miner/README.md`](https://github.com/DendraNetwork/dendra-network/blob/v0.3.0/deploy/testnet-miner/README.md#keys-what-is-encrypted-and-what-to-back-up).
 
 `--owner dendra1...` (advanced) keeps the **stake** off this machine: the named key — on a second device that
 runs `dendrad` from the release binaries — registers the miner and holds its stake, and this machine's key
@@ -483,13 +467,13 @@ only operates it. The miner never sends `create-miner` then: it prints the regis
 offline, and mines once the chain records this machine's key as the operator; `delete-miner` and
 `update-miner` are signed by the owner too. It protects the stake, **not** the income: payments, the subsidy
 and the season's default payout go to the operator, this machine's key. One owner address registers one
-miner. Details: [`testnet-miner/README.md`](testnet-miner/README.md#owner-mode-the-stake-on-a-key-that-is-not-on-this-machine).
+miner. Details: [`testnet-miner/README.md`](https://github.com/DendraNetwork/dendra-network/blob/v0.3.0/deploy/testnet-miner/README.md#owner-mode-the-stake-on-a-key-that-is-not-on-this-machine).
 
 ### Leaving the network
 
 ```bash
-bash deploy/testnet-miner/exit-miner.sh          # reads the miner and asks the chain; changes nothing
-bash deploy/testnet-miner/exit-miner.sh --yes    # stops the miner, deregisters it, gets the stake back
+bash <kit>/exit-miner.sh          # reads the miner and asks the chain; changes nothing
+bash <kit>/exit-miner.sh --yes    # stops the miner, deregisters it, gets the stake back
 ```
 
 It reads your miner's identity and stake, then **simulates** `delete-miner` and prints what the chain
@@ -531,8 +515,8 @@ unregisters the distribution, which would delete its volumes, keys included.
 
 The one-command script wraps these kits; use them directly if you prefer to edit the config yourself.
 
-- **Miner:** [`testnet-miner/`](testnet-miner/): copy `.env.example` to `.env`, fill in the endpoints, `docker compose up -d --build` from that directory. With your own node on the same machine, the two lines `.env.example` describes (`DENDRA_NODE` by the node's name, and `COMPOSE_FILE`) attach the miner to it.
-- **Node / validator:** [`testnet-node/`](testnet-node/) — sync from the public genesis + seeds, then bond a validator manually.
+- **Miner:** [`testnet-miner/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-miner/): copy `.env.example` to `.env`, fill in the endpoints, `docker compose up -d --build` from that directory. With your own node on the same machine, the two lines `.env.example` describes (`DENDRA_NODE` by the node's name, and `COMPOSE_FILE`) attach the miner to it.
+- **Node / validator:** [`testnet-node/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-node/) — sync from the public genesis + seeds, then bond a validator manually.
 
 Both READMEs cover the details (GPU toggle, validator bond via the SDK 0.50+ `validator.json`, VRF anchoring).
 
@@ -715,7 +699,7 @@ Bonding a validator **locks up stake** — it is a deliberate action, so `join.s
 
 1. Create an operator key.
 2. Fund the address (faucet, or an operator bootstrap transfer).
-3. `create-validator` (SDK 0.50+ uses a `validator.json` file — see [`testnet-node/README.md`](testnet-node/README.md)).
+3. `create-validator` (SDK 0.50+ uses a `validator.json` file — see [`testnet-node/README.md`](https://github.com/DendraNetwork/dendra-network/blob/v0.3.0/deploy/testnet-node/README.md)).
 4. **Anchor your VRF key** — without an anchored key your validator produces blocks but adds **nothing** to the randomness beacon, which gates every assignment and audit draw. The beacon's floor is `committee_min_vrf_contributors`, read with `dendrad query jobs params -o json`. `dendra-testnet` launched from a genesis with a single validator, operated by the project; while that floor is 1, one validator's VRF output carrying at least two thirds of the committing power is enough to seed a draw, so at launch the project's validator alone produces the randomness of every draw, and only a governance vote raises that floor.
 
 Steps 1-4 are fiddly to assemble by hand (a `validator.json` to author, a script to pipe into the
@@ -738,7 +722,7 @@ be read. A validator's node joined by `join.sh --validator` replays from the gen
 > as it was, and `committee-seed-health` keeps reporting a low `contributors` count. The script does the
 > anchoring and the restart-with-the-key for you, because doing it by hand is exactly the step people skip.
 
-> **Keys.** The node kit and the validator commands above use the `test` keyring backend: those keys are stored **unencrypted** on disk. That is fine for a resettable testnet, **never for real value**. A new miner's keyring is encrypted by default (see [Your miner's keys](#your-miners-keys-and-where-the-season-pays)); a miner whose keys are still unencrypted is encrypted by `deploy/testnet-miner/encrypt-keys.sh`. Your miner identity lives in the `miner-keys` Docker volume, and an encrypted one opens only with its passphrase file — back up both (the Dendra application shows the key's recovery phrase until three of its words are typed back, then removes it from the machine); losing them means re-staking under a new identity, and the Final Testnet Season counts rewards per identity.
+> **Keys.** The node kit and the validator commands above use the `test` keyring backend: those keys are stored **unencrypted** on disk. That is fine for a resettable testnet, **never for real value**. A new miner's keyring is encrypted by default (see [Your miner's keys](#your-miners-keys-and-where-the-season-pays)); a miner whose keys are still unencrypted is encrypted by `<kit>/encrypt-keys.sh`. Your miner identity lives in the `miner-keys` Docker volume, and an encrypted one opens only with its passphrase file — back up both (the Dendra application shows the key's recovery phrase until three of its words are typed back, then removes it from the machine); losing them means re-staking under a new identity, and the Final Testnet Season counts rewards per identity.
 
 ---
 

@@ -127,6 +127,36 @@ func main() {
 	}
 	verb, rest := args[0], args[1:]
 	switch verb {
+	case "image-plans":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, "image-plans needs the upgrade handler source file")
+			os.Exit(codeRefused)
+		}
+		b, err := os.ReadFile(rest[0])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(codeUnmeasured)
+		}
+		plans := readPlans(string(b))
+		if plans.State == "unreadable" {
+			fmt.Fprintln(os.Stderr, plans.Why)
+			os.Exit(codeRefused)
+		}
+		fmt.Println("plans=" + plans.Plans)
+		return
+	case "mainnet-control":
+		if len(rest) != 3 {
+			fmt.Fprintln(os.Stderr, "mainnet-control needs the clone, installed chain directory and action (watch, judge-on or judge-off)")
+			os.Exit(codeRefused)
+		}
+		err := mainnetControl(rest[0], rest[1], rest[2], func(repo, root, plan, tag string) (*imagePinResult, error) {
+			return governedImage(repo, root, plan, tag, "", nil)
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	case "plans":
 		if len(rest) != 1 {
 			fmt.Fprintln(os.Stderr, "[updater] plans needs a tree: plans <dir>")
@@ -272,6 +302,10 @@ func manualRollback(k *kit) int {
 	rr, ref := readRerun(k)
 	if ref != nil {
 		r.refuse(ref.Key, ref.Why)
+		return codeRefused
+	}
+	if k.project() == "" {
+		r.refuse("network", "the kit must record one DENDRA_NETWORK in its .env (mainnet or testnet).")
 		return codeRefused
 	}
 	r.rr = rr

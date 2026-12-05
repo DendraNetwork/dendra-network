@@ -64,13 +64,13 @@ opened from your own account (WSL, the clone and the logon task belong to the ac
   ... -Network testnet   the network to join (install.sh --network): the mainnet by default once it is declared,
                          the testnet before
   ... -Yes -Owner dendra1...                           required for a miner outside the testnet; the model follows
-      [-Judge|-NoJudge] [-Model <name>]                the card and the judge seat the memory unless named
-      [-StakeMax <udndr>]                              here; relayed as --owner, --judge, --model and --stake-max
+      [-Judge|-NoJudge]                the card and the judge seat the memory unless named
+      [-StakeMax <udndr>]                              here; relayed as --owner, --judge and --stake-max
   ... -Yes -NoNode       no node next to the miner (install.sh --no-node; the node runs by default)
   ... -Yes -NoUpnp       do not ask the router to open the node's port (also install.sh --no-upnp)
   ... -Yes -NoAutoStake  no automatic staking (install.sh --no-auto-stake)
   ... -Yes -NoGpu        give the engine no NVIDIA card, for a PC whose Docker cannot hand the card over, or one that
-                         only judges (install.sh --no-gpu)
+                         only judges (install.sh --no-gpu). --no-gpu is accepted here too.
   ... -Yes -PayoutAddress dendra1...   (testnet) where the Final Testnet Season pays this miner (install.sh
                          --payout-address, then join.sh, which verifies its checksum before anything changes; a key
                          not on this PC)
@@ -126,7 +126,7 @@ Exit codes: 0 done, or a step that needs you (restart, first launch, re-run) and
               floor, changes needed without -Yes; and install.sh's or uninstall.sh's own refusals)
             3 not measurable
 #>
-[CmdletBinding()]
+[CmdletBinding(PositionalBinding = $false)]
 param(
   [switch]$Yes,
   [switch]$Light,
@@ -154,8 +154,23 @@ param(
   [string]$PayoutAddress = "",
   [string]$Model = "",
   [string]$Owner = "",
-  [string]$StakeMax = ""
+  [string]$StakeMax = "",
+  [ValidateRange(1024, 65535)][int]$PeerPort = 26656,
+  [ValidateRange(1024, 65535)][int]$WanPort,
+  [ValidateScript({ [int](($_ -split ':')[-1]) -ge 1024 -and [int](($_ -split ':')[-1]) -le 65535 })]
+  [ValidatePattern('^([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\]):[1-9][0-9]{0,4}\z')][string]$ExternalAddress,
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$RemainingArguments
 )
+
+# PowerShell reads a double-dash option as a positional argument.
+if ($RemainingArguments.Count -gt 0) {
+  if ($RemainingArguments.Count -ne 1 -or $RemainingArguments[0] -cne "--no-gpu") {
+    Write-Error "Use named installer options. The only double-dash option accepted here is --no-gpu."
+    exit 2
+  }
+  $NoGpu = $true
+}
 
 # begin network functions
 function Get-NetworkDeclaration([string]$name) {
@@ -204,8 +219,8 @@ function Test-NetworkOptions([bool]$judge, [bool]$noJudge, [string]$model, [stri
 function Test-MinerOptions([string]$network, $bound) {
   # "" when the miner's options fit this network, else why not: what deploy/install.sh would refuse, said before
   # anything on Windows changes. $bound is $PSBoundParameters. The Go miner (a miner of another network than the
-  # testnet) is not installed without the served model, the owner's address and the judge seat, and takes no option of
-  # the testnet kit; the testnet kit takes neither -Model nor -StakeMax.
+  # The mainnet miner needs the owner's address and takes no option of the testnet kit.
+  # The testnet kit takes neither -Model nor -StakeMax.
   if ($bound["Uninstall"]) { return "" }
   if ($network -ceq "testnet" -or $bound["Validator"]) {
     foreach ($name in @("Model", "StakeMax")) {
@@ -217,8 +232,7 @@ function Test-MinerOptions([string]$network, $bound) {
     if ($bound[$name]) { return "-$name is an option of the testnet kit: the miner of network $network does not take it." }
   }
   $missing = @()
-  # Without -Model, install.sh names the model from the card (R213); without -Judge or -NoJudge, it sets the seat from
-  # the memory WSL sees. An explicit "auto" is still refused: the Go miner needs the model named.
+  # The signed kit names the model from the card and the judge seat from RAM when neither seat option was passed.
   if ($bound["Model"] -ceq "auto") { $missing += "-Model <model id> (the served model, named: not auto), or no -Model" }
   if (-not $bound["Owner"]) { $missing += "-Owner dendra1... (the wallet that owns the miner and is paid its income, made on your own computer: the site's wallet)" }
   if ($missing.Count -gt 0) { return "a miner of network $network needs " + ($missing -join ", ") + "." }
@@ -387,6 +401,9 @@ function Get-ResumeArguments {
   if ($Model) { $t += @("-Model", $Model) }
   if ($Owner) { $t += @("-Owner", $Owner) }
   if ($StakeMax) { $t += @("-StakeMax", $StakeMax) }
+  if ($PeerPort -and $PeerPort -ne 26656) { $t += @("-PeerPort", $PeerPort.ToString()) }
+  if ($WanPort) { $t += @("-WanPort", $WanPort.ToString()) }
+  if ($ExternalAddress) { $t += @("-ExternalAddress", $ExternalAddress) }
   return $t
 }
 
@@ -461,6 +478,10 @@ function Install-ResumeCopy([string]$source) {
   return ""
 }
 
+function Get-ScheduledTaskUser {
+  return [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+}
+
 function Register-ResumeTask([string]$source) {
   # "" when the task is in place for the next logon, else why not. Nothing is registered unless the copy is.
   # $source is the file this run was started from.
@@ -470,7 +491,7 @@ function Register-ResumeTask([string]$source) {
   $why = Install-ResumeCopy $source
   if ($why) { return $why }
   $line = '-NoProfile -ExecutionPolicy Bypass -NoExit -File "' + $ResumeFile + '" ' + (ConvertTo-TaskArguments $tok) + ' -Resume'
-  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $me = Get-ScheduledTaskUser
   try {
     $existing = $null
     try { $existing = Get-ScheduledTask -TaskName $ResumeTaskName -ErrorAction Stop } catch { }
@@ -578,8 +599,11 @@ function Exit-SingleRun {
 # -Uninstall reads inside the distribution.
 # The judge's floor is the one deploy/hw_probe.sh applies (MOE_CPU_MIN_RAM_MB); with the node next to it, 3 GB more.
 $JudgeRamMB = 26000
-$JudgeNodeRamMB = 29000
+$JudgeNodeRamMB = 29 * 1024
 $P2PPort = 26656
+if ($PeerPort) { $P2PPort = $PeerPort }
+$RouterPort = $P2PPort
+if ($WanPort) { $RouterPort = $WanPort }
 $ForwardTaskName = "Dendra node port forward"
 $FirewallRuleName = "Dendra node P2P"
 $HyperVRuleName = "DendraNodeP2P"
@@ -736,8 +760,12 @@ function Get-PortForwardMode {
   return "nat"
 }
 
+function Get-NetshPath {
+  return (Join-Path ([Environment]::GetFolderPath("System")) "netsh.exe")
+}
+
 function Invoke-Netsh([string[]]$a) {
-  return (& (Join-Path ([Environment]::GetFolderPath("System")) "netsh.exe") @a 2>&1)
+  return (& (Get-NetshPath) @a 2>&1)
 }
 
 function Get-UpnpCollection {
@@ -754,14 +782,101 @@ function Get-LanAddress {
   } catch { return "" }
 }
 
-function Get-ForwardFile {
+function Test-InstalledNode([ValidateSet("on","off")][string]$mode = "on") {
+  $line = WslRun @("-d", $Distro, "--exec", "sh", "-c", ('grep -x DENDRA_NODE_MODE=' + $mode + ' $HOME/dendra-miner/' + $ChainId + '/.env'))
+  return ($script:WslRc -eq 0 -and $line -ceq ("DENDRA_NODE_MODE=" + $mode))
+}
+
+function Write-WanCandidate {
+  # Only the mapping to this PC can supply the node's WAN address.
+  $port = $P2PPort
+  $address = Get-LanAddress
+  if (-not $NoUpnp) {
+    try {
+      $m = (Get-UpnpCollection).Item($RouterPort, "TCP")
+      if ($m.InternalClient -eq $address -and $m.InternalPort -eq $P2PPort -and $m.Enabled) {
+        $address = [string]$m.ExternalIPAddress
+        $port = $RouterPort
+      }
+    } catch { }
+  }
+  $ip = $null
+  $value = ""
+  if ([System.Net.IPAddress]::TryParse($address, [ref]$ip) -and $ip.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+    $value = $ip.ToString() + ":" + $port
+  }
+  $write = 'd=$HOME/dendra-miner/CHAIN/windows; test -d "$d" || exit 1; umask 022; f=$(mktemp "$d/address.XXXXXX") || exit 1; echo VALUE > "$f" && chmod 0644 "$f" && mv -f "$f" "$d/address"'
+  if ((WslSh "" ($write.Replace("CHAIN", $ChainId).Replace("VALUE", $value))) -ne 0) { Warn "the WAN candidate could not be saved in WSL" }
+}
+
+function Get-AppShortcutPath {
+  return (Join-Path ([Environment]::GetFolderPath("Programs")) ("Dendra Miner (" + $Distro + ").lnk"))
+}
+function Install-AppShortcut {
+  $winScript = (& $Wsl -d $Distro --cd "~" --exec wslpath -w "$CloneDir/deploy/app/open_windows.ps1" | Select-Object -First 1)
+  if ($LASTEXITCODE -ne 0 -or !$winScript) { Fail "the miner app path could not be read from $Distro" }
+  $link = Get-AppShortcutPath
+  $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+  $shortcut.TargetPath = $SelfRunner
+  $shortcut.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $winScript.Trim() + '" -Distro "' + $Distro + '"'
+  $shortcut.Save()
+}
+
+function Get-AppLan {
+  $lan = Get-LanAddress
+  $parsed = [Net.IPAddress]::None
+  if ($lan -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' -and [Net.IPAddress]::TryParse($lan, [ref]$parsed)) { return $lan }
+  return ""
+}
+
+function Remove-AppForward {
+  $name = "Dendra Miner App $Distro"
+  $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
+  $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+  if ($task) {
+    Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction Stop
+  }
+  if ($rule) {
+    foreach ($ip in @(($rule | Get-NetFirewallAddressFilter).LocalAddress)) {
+      if ($ip -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)') {
+        [void](Invoke-Netsh @("interface","portproxy","delete","v4tov4","listenaddress=$ip","listenport=47860"))
+      }
+    }
+    Remove-NetFirewallRule -Name $name -ErrorAction Stop
+  }
+  if ((Get-Command Get-NetFirewallHyperVRule -ErrorAction SilentlyContinue) -and (Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue)) {
+    Remove-NetFirewallHyperVRule -Name $name -ErrorAction Stop
+  }
+  $scriptFile = Get-ForwardFile ("app-forward-" + $Distro + ".ps1")
+  if ($scriptFile -and (Test-Path -LiteralPath $scriptFile)) { Remove-Item -LiteralPath $scriptFile -Force }
+}
+
+function Open-AppForward([string]$lan) {
+  Remove-AppForward
+  if (!$lan) { return }
+  $name = "Dendra Miner App $Distro"
+  if (Test-MirroredNetworking) {
+    New-NetFirewallHyperVRule -Name $name -DisplayName $name -Direction Inbound -VMCreatorId $WslVmCreatorId -Protocol TCP -LocalPorts 47860 -LocalAddresses $lan -RemoteAddresses LocalSubnet -ErrorAction Stop | Out-Null
+  } else {
+    $forward = @(Invoke-Netsh @("interface","portproxy","show","v4tov4")) -join "`n"
+    if ($forward -match ("(?m)^\s*(?:" + [regex]::Escape($lan) + "|0\.0\.0\.0)\s+47860\s")) {
+      throw "An existing TCP 47860 forward uses this address. The Windows shortcut opens the app directly in WSL."
+    }
+    New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Protocol TCP -LocalPort 47860 -LocalAddress $lan -RemoteAddress LocalSubnet -Profile Private,Domain -Action Allow -ErrorAction Stop | Out-Null
+    $why = Register-PortForward $lan 47860 $name ("app-forward-" + $Distro + ".ps1")
+    if ($why) { throw $why }
+  }
+}
+
+function Get-ForwardFile([string]$fileName = "port-forward.ps1") {
   # The script the forwarding task runs, next to the copy of this file kept for the resume, in the folder only
   # administrators can change. "" when the system gives no such folder.
   if (-not $ResumeFile) { return "" }
-  return (Join-Path (Split-Path -Parent $ResumeFile) "port-forward.ps1")
+  return (Join-Path (Split-Path -Parent $ResumeFile) $fileName)
 }
 
-function Get-ForwardScript([string]$wslPath, [string]$netshPath, [string]$distribution, [int]$port) {
+function Get-ForwardScript([string]$wslPath, [string]$netshPath, [string]$distribution, [int]$port, [string]$listen = "0.0.0.0") {
   # The text of that script: every minute, while the distribution runs (it never starts it), the PC's port is
   # forwarded to the address the distribution has now, which changes when WSL restarts.
   function q([string]$s) { return "'" + $s.Replace("'", "''") + "'" }
@@ -773,17 +888,39 @@ function Get-ForwardScript([string]$wslPath, [string]$netshPath, [string]$distri
     ('$netsh = ' + (q $netshPath)),
     ('$distro = ' + (q $distribution)),
     ('$port = ' + $port),
+    ('$P2PPort = ' + $P2PPort),
+    ('$RouterPort = ' + $RouterPort),
+    ('$ChainId = ' + (q $ChainId)),
+    ('$NoUpnp = $' + ([bool]$NoUpnp).ToString()),
+    ('$mirrored = $' + (Test-MirroredNetworking).ToString()),
+    ('function Get-LanAddress {' + ${function:Get-LanAddress}.ToString() + '}'),
+    ('function Get-UpnpCollection {' + ${function:Get-UpnpCollection}.ToString() + '}'),
+    ('function WslSh {' + ${function:WslSh}.ToString() + '}'),
+    ('function WslRun {' + ${function:WslRun}.ToString() + '}'),
+    ('function Test-InstalledNode {' + ${function:Test-InstalledNode}.ToString() + '}'),
+    ('function Write-WanCandidate {' + ${function:Write-WanCandidate}.ToString() + '}'),
+    'function Warn([string]$s) { Write-Warning $s }',
+    ('function Add-RouterMapping {' + ${function:Add-RouterMapping}.ToString() + '}'),
+    'function Say([string]$s) { Write-Verbose $s }',
+    ('$UpnpDescription = ' + (q $UpnpDescription)),
+    ('$listen = ' + (q $listen)),
     'while ($true) {',
     '  $running = @(& $wsl --list --running --quiet 2>$null | ForEach-Object { ([string]$_).Trim() })',
-    '  if ($running -contains $distro) {',
-    '    $out = (@(& $wsl -d $distro --exec ip -4 -o addr show dev eth0 2>$null) -join " ")',
-    '    if ($out -match ''inet ((?:[0-9]{1,3}\.){3}[0-9]{1,3})/'') {',
-    '      $ip = $Matches[1]',
-    '      $now = ""',
-    '      foreach ($x in @(& $netsh interface portproxy show v4tov4)) { if ([string]$x -match (''^\s*0\.0\.0\.0\s+'' + $port + ''\s+(\S+)\s+'' + $port + ''\s*$'')) { $now = $Matches[1] } }',
-    '      if ($now -ne $ip) {',
-    '        if ($now) { & $netsh interface portproxy delete v4tov4 "listenport=$port" listenaddress=0.0.0.0 | Out-Null }',
-    '        & $netsh interface portproxy add v4tov4 "listenport=$port" listenaddress=0.0.0.0 "connectport=$port" "connectaddress=$ip" | Out-Null',
+    '  if (($running -contains $distro) -and ($listen -ne "0.0.0.0" -or (Test-InstalledNode))) {',
+    '    if ($listen -eq "0.0.0.0") {',
+    '      if (-not $NoUpnp) { Add-RouterMapping }',
+    '      Write-WanCandidate',
+    '    }',
+    '    if (-not $mirrored) {',
+    '      $out = (@(& $wsl -d $distro --exec ip -4 -o addr show dev eth0 2>$null) -join " ")',
+    '      if ($out -match ''inet ((?:[0-9]{1,3}\.){3}[0-9]{1,3})/'') {',
+    '        $ip = $Matches[1]',
+    '        $now = ""',
+    '        foreach ($x in @(& $netsh interface portproxy show v4tov4)) { if ([string]$x -match (''^\s*'' + [regex]::Escape($listen) + ''\s+'' + $port + ''\s+(\S+)\s+'' + $port + ''\s*$'')) { $now = $Matches[1] } }',
+    '        if ($now -ne $ip) {',
+    '          if ($now) { & $netsh interface portproxy delete v4tov4 "listenport=$port" "listenaddress=$listen" | Out-Null }',
+    '          & $netsh interface portproxy add v4tov4 "listenport=$port" "listenaddress=$listen" "connectport=$port" "connectaddress=$ip" | Out-Null',
+    '        }',
     '      }',
     '    }',
     '  }',
@@ -811,13 +948,13 @@ function Remove-PortForward {
   }
 }
 
-function Register-PortForward {
+function Register-PortForward([string]$listen = "0.0.0.0", [int]$port = $P2PPort, [string]$taskName = $ForwardTaskName, [string]$fileName = "port-forward.ps1") {
   # "" when the task forwards the port, else why it does not. It runs with administrator rights (a port proxy needs
   # them), so its script is written where only administrators can change it, and read back as such.
-  $f = Get-ForwardFile
+  $f = Get-ForwardFile $fileName
   if (-not $f) { return "the system gives no ProgramData folder for this account" }
   $dir = Split-Path -Parent $f
-  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $me = Get-ScheduledTaskUser
   try {
     if (Test-Path -LiteralPath $dir) {
       $item = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
@@ -826,8 +963,8 @@ function Register-PortForward {
       New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
     }
     if (-not (Protect-AdminOnly $dir $true)) { return "the folder $dir does not read back as changeable by administrators alone" }
-    $netsh = Join-Path ([Environment]::GetFolderPath("System")) "netsh.exe"
-    [IO.File]::WriteAllText($f, (Get-ForwardScript $Wsl $netsh $Distro $P2PPort), [Text.Encoding]::ASCII)
+    $netsh = Get-NetshPath
+    [IO.File]::WriteAllText($f, (Get-ForwardScript $Wsl $netsh $Distro $port $listen), [Text.Encoding]::ASCII)
     if (-not (Protect-AdminOnly $f $false)) {
       Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
       return "the script does not read back as changeable by administrators alone"
@@ -836,9 +973,9 @@ function Register-PortForward {
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
     $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Stop-ScheduledTask -TaskName $ForwardTaskName -ErrorAction SilentlyContinue
-    Register-ScheduledTask -TaskName $ForwardTaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName $ForwardTaskName -ErrorAction Stop
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
   } catch {
     return $_.Exception.Message
   }
@@ -854,15 +991,16 @@ function Add-RouterMapping {
     return
   }
   $e = $null
-  try { $e = $c.Item($P2PPort, "TCP") } catch { }
-  if ($e -and $e.Description -cne $UpnpDescription) {
-    Warn "the router already forwards TCP $P2PPort ('$($e.Description)', to $($e.InternalClient)): it is left as it is."
+  try { $e = $c.Item($RouterPort, "TCP") } catch { }
+  if ($e -and ($e.Description -cne $UpnpDescription -or $e.InternalClient -ne $ip -or $e.InternalPort -ne $P2PPort)) {
+    Warn "the router already forwards TCP $RouterPort ('$($e.Description)', to $($e.InternalClient)): it is left as it is."
     return
   }
   try {
-    if ($e) { $c.Remove($P2PPort, "TCP") }
-    [void]$c.Add($P2PPort, "TCP", $P2PPort, $ip, $true, $UpnpDescription)
-    Say "  [OK] the router forwards TCP $P2PPort to this PC ($ip), asked over UPnP"
+    if ($e -and $e.Enabled) { return }
+    if ($e) { $c.Remove($RouterPort, "TCP") }
+    [void]$c.Add($RouterPort, "TCP", $P2PPort, $ip, $true, $UpnpDescription)
+    Say "  [OK] the router forwards TCP $RouterPort to this PC ($ip), asked over UPnP"
   } catch {
     Warn "the router refused to forward TCP $P2PPort over UPnP ($($_.Exception.Message)): set it in the router's settings."
   }
@@ -878,6 +1016,8 @@ function Open-NodePort {
       if (-not (Get-NetFirewallHyperVRule -Name $HyperVRuleName -ErrorAction SilentlyContinue)) {
         New-NetFirewallHyperVRule -Name $HyperVRuleName -DisplayName $FirewallRuleName -Direction Inbound -VMCreatorId $WslVmCreatorId -Protocol TCP -LocalPorts $P2PPort -ErrorAction Stop | Out-Null
       }
+      $why = Register-PortForward
+      if ($why) { Warn "the WAN address cannot be refreshed: $why" }
       Say "  [OK] mirrored networking: the Hyper-V firewall lets TCP $P2PPort into WSL"
     } else {
       if (-not (Get-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue)) {
@@ -917,9 +1057,9 @@ function Close-NodePort {
   $c = Get-UpnpCollection
   if ($null -ne $c) {
     $e = $null
-    try { $e = $c.Item($P2PPort, "TCP") } catch { }
-    if ($e -and $e.Description -ceq $UpnpDescription) {
-      try { $c.Remove($P2PPort, "TCP"); Say "  [OK] the router no longer forwards TCP $P2PPort" }
+    try { $e = $c.Item($RouterPort, "TCP") } catch { }
+    if ($e -and $e.Description -ceq $UpnpDescription -and $e.InternalClient -eq (Get-LanAddress) -and $e.InternalPort -eq $P2PPort) {
+      try { $c.Remove($RouterPort, "TCP"); Say "  [OK] the router no longer forwards TCP $P2PPort" }
       catch { Warn "the router's forwarding of TCP $P2PPort could not be removed: $($_.Exception.Message)" }
     }
   }
@@ -1191,6 +1331,11 @@ if ($Uninstall) {
     Say "  alive may still be running."
     Summary ("uninstall_linux_exit_" + $rc); exit $rc
   }
+  if ($Network -ceq "mainnet") {
+    Remove-AppForward
+    $link = Get-AppShortcutPath
+    if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+  }
   # Another network's kit may still run in there: the task that keeps the VM up stays for it.
   $left = 0
   if ($DistroState -eq "ready") { $left = Get-RunningKitCount }
@@ -1211,6 +1356,11 @@ if ($Uninstall) {
   }
   Summary "uninstalled"; exit 0
 }
+$TestnetMinerKit = "retired"
+if ($TestnetMinerKit -ceq "retired" -and $Network -ceq "testnet" -and -not $Validator) {
+  Refuse "The testnet miner kit has been retired. Use -Network mainnet to install a miner. Nothing was changed."
+  Summary "refused"; exit 2
+}
 if ($DistroState -eq "registered" -and $DistroVersion -ne "2") {
   Refuse "$Distro runs as WSL $DistroVersion. systemd and Docker need WSL 2. Run: wsl --set-version $Distro 2 (this converts the distribution; it can take a while), then run this file again."
   Summary "refused"; exit 2
@@ -1227,10 +1377,10 @@ if ($Role -ne "validator") {
     Say "      CPU, and -Miner is refused; with less, deploy/install.sh refuses. A judge needs the judge's disk floor"
     Say "      (DENDRA_MIN_DISK_GB_JUDGE in deploy/install.sh) on ${DriveLetter}:, a miner that cannot judge the miner floor."
   } else {
-    Say "  [i] on $Network, deploy/install.sh needs an NVIDIA card that WSL can use, for a miner and for a judge, and"
-    Say "      refuses before installing anything otherwise. Give this file -Owner (the address of your own wallet, which"
-    Say "      the miner is bound to). The model follows the card and the judge seat the memory; -Model, -Judge or"
-    Say "      -NoJudge name them yourself, and -StakeMax caps the stake."
+    Say "  [i] mining on $Network requires an NVIDIA card accessible to WSL. The kit selects the model from the card."
+    Say "      Without a usable card, kit v1.0.2 can run a CPU judge if WSL has enough memory."
+    Say "      Give -Owner the address of your wallet. On a GPU rig, the kit selects the judge seat from system memory."
+    Say "      -Judge and -NoJudge set the seat explicitly. -StakeMax caps the stake."
   }
 }
 if ([math]::Floor($HostRamMB / 2) -lt $MinRamMB) {
@@ -1298,7 +1448,7 @@ if ($Network -cne "testnet" -and -not $NoNode -and -not $Validator) {
 if (-not $NoKeepAlive -and $KeepAliveState -ne "registered") { $Plan += "after install.sh, unless it refuses this PC: register the logon task '$TaskName' (keeps the WSL VM alive while you are logged on)" }
 if ($Driver -eq "missing") {
   if ($Network -ceq "testnet") { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, and no mining model runs on the CPU: this PC then joins as a judge on the CPU if the WSL VM has the RAM deploy/hw_probe.sh asks for (MOE_CPU_MIN_RAM_MB), and is refused otherwise. Install the driver from nvidia.com first if this PC has an NVIDIA card." }
-  else { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, and on $Network deploy/install.sh refuses a PC without a card it can use, for a judge too. Install the driver from nvidia.com first if this PC has an NVIDIA card." }
+  else { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, so GPU mining is unavailable. Kit v1.0.1 also requires a usable card for the judge. Kit v1.0.2 can run the judge on the CPU with enough WSL memory. Install the driver from nvidia.com if this PC has an NVIDIA card." }
 }
 Say ""
 Say "== [install] plan =="
@@ -1426,17 +1576,33 @@ set -e
 d="$HOME/CLONE_DIR"; m="$d/.git/dendra-fresh-clone"; x="$d/.git/dendra-installer"
 if [ -d "$d/.git" ]; then
   echo "clone already present: $d"
-  if [ -f "$m" ]; then
-    sed -i 's/^token=.*/token=FRESH_TOKEN/' "$m"
-    echo "it carries the marker of a clone this file made: install.sh checks that it is still as git clone left it"
-  fi
   s="$d/docker/RELEASE_SIGNERS"; rec=""; have=""
-  for e in "$d/deploy/testnet-miner/.env" "$d/deploy/testnet-node/.env" "$HOME/dendra-miner/CHAIN_ID/.env"; do
-    [ -r "$e" ] || continue
-    rec="$rec $(sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' "$e" | head -1 | tr -cd '0-9a-f')"
+  legacy="$d/deploy/testnet-node"; current="$d/deploy/node-kit"; node="$legacy/.env"
+  if { [ -e "$current/.env" ] || [ -L "$current/.env" ]; } &&
+     { [ ! -L "$legacy/docker-compose.yml" ] || [ ! -r "$legacy/docker-compose.yml" ]; }; then
+    node="$current/.env"
+  fi
+  for e in "$d/deploy/testnet-miner/.env" "$node" "$HOME/dendra-miner/CHAIN_ID/.env"; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    if [ ! -f "$e" ] || [ ! -r "$e" ] || ! v="$(sed -n 's/^DENDRA_RELEASE_SIGNERS_SHA256=//p' "$e")"; then
+      echo "refused: cannot read the kit settings in $e to check the recorded release signers."
+      exit 1
+    fi
+    v="$(printf '%s\n' "$v" | tr -d '\r')"
+    if [ -n "$v" ] || grep -q '^DENDRA_RELEASE_SIGNERS_SHA256=' "$e"; then
+      if ! printf '%s\n' "$v" | grep -qxE '[0-9a-f]{64}' || [ "${#v}" -ne 64 ]; then
+        echo "refused: the recorded release signers in $e are malformed."
+        exit 1
+      fi
+      rec="$rec $v"
+    fi
   done
-  [ -r "$s" ] && have="$(sha256sum "$s" | cut -d' ' -f1)"
-  if [ -n "$have" ] && [ -n "$(echo $rec)" ]; then
+  if [ -n "$rec" ]; then
+    if [ ! -f "$s" ] || [ ! -r "$s" ] || ! have="$(sha256sum "$s")"; then
+      echo "refused: the clone's docker/RELEASE_SIGNERS cannot be read to verify its recorded signers."
+      exit 1
+    fi
+    have="${have%% *}"
     for v in $rec; do
       if [ "$v" != "$have" ]; then
         echo "refused: docker/RELEASE_SIGNERS of this clone (sha256 $have) is not the file this kit recorded ($v): the trust root changed under the kit, and the installer is not taken from a tag verified with another file. ACCEPT_SIGNERS --accept-new-signers records a new one on purpose. Nothing was changed."
@@ -1471,6 +1637,10 @@ if [ -d "$d/.git" ]; then
     git -C "$d" fetch -q REPO_URL main
     r=FETCH_HEAD; src="main (this clone has no recorded signers: there is no trust root to verify a tag with)"
   fi
+  if [ -f "$m" ]; then
+    sed -i 's/^token=.*/token=FRESH_TOKEN/' "$m"
+    echo "it carries the marker of a clone this file made: install.sh checks that it is still as git clone left it"
+  fi
 else
   git clone REPO_URL "$d"
   { echo "token=FRESH_TOKEN"; echo "head=$(git -C "$d" rev-parse HEAD)"; } > "$m"
@@ -1500,17 +1670,35 @@ $env:DENDRA_FRESH_CLONE = $FreshToken
 $share = "CONFIG_URL/u:DENDRA_WSL_HOST_MOUNT/u:DENDRA_FRESH_CLONE/u"
 # Read again on every run, the one after a restart included: the networking mode can change between two runs.
 $PortForward = Get-PortForwardMode
+if ($Network -ceq "mainnet" -and -not $Validator) {
+  $env:DENDRA_APP_LAN = Get-AppLan
+  $share += ":DENDRA_APP_LAN/u"
+}
 if ($PortForward) { $env:DENDRA_WINDOWS_PORT_FORWARD = $PortForward; $share = $share + ":DENDRA_WINDOWS_PORT_FORWARD/u" }
+if ($PortForward) {
+  $env:DENDRA_P2P_PORT = [string]$P2PPort
+  $env:DENDRA_WAN_PORT = [string]$RouterPort
+  $share += ":DENDRA_P2P_PORT/u:DENDRA_WAN_PORT/u"
+  if ($ExternalAddress) { $env:DENDRA_EXTERNAL_ADDRESS = $ExternalAddress; $share += ":DENDRA_EXTERNAL_ADDRESS/u" }
+}
 if ($env:WSLENV) { $env:WSLENV = $env:WSLENV + ":" + $share } else { $env:WSLENV = $share }
 $cmd = "bash $CloneDir/.git/dendra-installer/install.sh " + $flags
-& $Wsl -d $Distro --cd "~" -- bash -lc $cmd
+$joinedUnmeasured = $false
+& $Wsl -d $Distro --cd "~" -- bash -lc $cmd | ForEach-Object {
+  if ([string]$_ -match '^DENDRA_INSTALL_SUMMARY .* action=join_unmeasured$') { $joinedUnmeasured = $true }
+  $_
+}
 $rc = $LASTEXITCODE
+$applied = $rc -eq 0 -or ($rc -eq 3 -and $joinedUnmeasured)
 
 # The node inside WSL is reached from outside through Windows. Opened for a network other than the testnet, whose node
 # the miner's install runs unless -NoNode; never after a refusal, which started nothing.
-if ($rc -ne 2 -and $Network -cne "testnet" -and -not $NoNode -and -not $Validator) {
+if ($applied -and $Network -cne "testnet" -and -not $NoNode -and -not $Validator -and (Test-InstalledNode)) {
   Step "letting other nodes reach the node on TCP $P2PPort"
   Open-NodePort
+  Write-WanCandidate
+} elseif ($applied -and $Network -cne "testnet" -and -not $Validator -and (Test-InstalledNode "off") -and (Test-NodePort)) {
+  Close-NodePort
 }
 
 # The logon task comes after the role, which install.sh decides (deploy/hw_probe.sh --role): registered earlier,
@@ -1545,11 +1733,17 @@ $HealthScript = "$CloneDir/deploy/testnet-miner/miner_health.sh"
 $HealthAlert = "$CloneDir/deploy/testnet-miner/miner-health.ALERT"
 if ($Validator) {
   $HealthScript = "$CloneDir/deploy/validator_health.sh"
-  $HealthAlert = "$CloneDir/deploy/testnet-node/validator-health.ALERT"
+  $HealthKit = "node-kit"
+  if ($rc -ne 2) {
+    $probe = 'd="$HOME/{0}/deploy"; if [ -r "$d/testnet-node/docker-compose.yml" ] && {{ [ -L "$d/testnet-node/docker-compose.yml" ] || [ ! -r "$d/node-kit/docker-compose.yml" ]; }}; then echo testnet-node; fi' -f $CloneDir
+    $kit = WslRun @("-d", $Distro, "--exec", "sh", "-c", $probe)
+    if ($script:WslRc -eq 0 -and $kit -cmatch "(?m)^testnet-node$") { $HealthKit = "testnet-node" }
+  }
+  $HealthAlert = "$CloneDir/deploy/$HealthKit/validator-health.ALERT"
 }
 $HealthLines = @(
   "",
-  "  Health, from Windows (the hourly check runs inside $Distro, and nothing on the Windows desktop shows it):",
+  "  Health, from Windows (the hourly check runs inside $Distro):",
   ("    wsl -d {0} --cd ~ -- bash -lc 'bash {1}'" -f $Distro, $HealthScript),
   ("    its alert file exists only while something is wrong: ~/{0} inside {1}" -f $HealthAlert, $Distro),
   ("    (in File Explorer: \\wsl.localhost\{0}, then your Linux home folder)" -f $Distro)
@@ -1558,21 +1752,18 @@ $HealthLines = @(
 if ($Network -cne "testnet" -and -not $Validator) {
   $HealthLines = @(
     "",
-    "  The miner, from Windows (it runs inside $Distro, and nothing on the Windows desktop shows it):",
+    "  The miner, from Windows (it runs inside $Distro, open its browser app from the Start menu):",
     ("    wsl -d {0} --cd ~ -- bash -lc 'docker compose -p dendra-miner-{1} ps'" -f $Distro, $Network),
     ("    wsl -d {0} --cd ~ -- bash -lc 'docker compose -p dendra-miner-{1} logs --tail 100 miner'" -f $Distro, $Network)
   )
 }
-# The desktop application runs in the distribution and opens in the Windows browser (deploy/app/open_windows.ps1).
-if (-not $Validator) {
-  $what = "  The application, in your Windows browser (from a PowerShell window opened from the Start menu):"
-  if ($Network -cne "testnet") { $what = "  The application, in your Windows browser (it shows this miner, read only; from a PowerShell window of the Start menu):" }
-  $distroArg = ""; if ($Distro -cne "Ubuntu") { $distroArg = " -Distro $Distro" }
-  $HealthLines += @(
-    "",
-    $what,
-    ('    powershell -ExecutionPolicy Bypass -File "$(wsl -d {0} --cd ~ --exec wslpath -w {1}/deploy/app/open_windows.ps1)" -AppPath {1}/deploy/app/dendra_app.py{2}' -f $Distro, $CloneDir, $distroArg)
-  )
+# Each shortcut reads the current address from the selected distribution when opened.
+if ($rc -eq 0 -and -not $Validator -and $Network -ceq "mainnet") {
+  Install-AppShortcut
+  Open-AppForward $env:DENDRA_APP_LAN
+  $HealthLines += "  Open Dendra Miner ($Distro) from the Windows Start menu."
+} elseif (-not $Validator -and $Network -ceq "testnet") {
+  $HealthLines += ('  powershell -ExecutionPolicy Bypass -File "$(wsl -d {0} --cd ~ --exec wslpath -w {1}/deploy/testnet-app/open_windows.ps1)" -AppPath {1}/deploy/testnet-app/dendra_app.py -Distro {0}' -f $Distro,$CloneDir)
 }
 
 if ($rc -ne 0) {

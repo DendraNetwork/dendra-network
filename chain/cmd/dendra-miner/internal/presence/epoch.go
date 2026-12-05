@@ -351,7 +351,7 @@ func (k *KitCLI) Predates(mid, what string) {
 		k.Note("kit_cli", map[string]any{"predates_plan": append([]string{}, k.said...)})
 	}
 	if k.Log != nil {
-		k.Log(fmt.Sprintf("[daemon] %s: the kit's dendrad predates the plan %s: it has no %s. Update the kit (deploy/testnet-miner/kit_update.sh, or the automatic update). This process does not try it again: its dendrad cannot change while it runs. Said once.", mid, Epoch15Plan, what))
+		k.Log(fmt.Sprintf("[daemon] %s: the installed dendrad predates the plan %s and lacks %s. Run bash deploy/mainnet-miner/kit_update.sh or wait for the next automatic update if enabled. The miner checks again on restart.", mid, Epoch15Plan, what))
 	}
 }
 

@@ -898,9 +898,18 @@ if command -v dendra-vrf >/dev/null 2>&1; then
 # A chain answer is parsed, never grepped. proto3 omits a zero, so on a successful transaction `code` is
 # absent, and a textual predicate would read that as "never included", re-broadcast an anchoring that
 # already worked and report it as not confirmed. `txhash` proves an answer arrived; once it is there, an
-# absent `code` is a zero. `jq` is not a new dependency: this image installs it (`docker/Dockerfile.chain`).
+# absent `code` is a zero. The answer is read from its first `{`, so a line printed before it (a warning) does
+# not hide it; deploy/testnet/join_validator.sh::tx_code reads it the same way. `python3` is not a new
+# dependency: this image installs it (`docker/Dockerfile.chain`).
 tx_code() { # reads a `query tx` answer on stdin; prints its code, or nothing
-  jq -r 'if type=="object" and ((.txhash // "") != "") then (.code // 0) else empty end' 2>/dev/null
+  python3 -c '
+import json, sys
+t = sys.stdin.read(); i = t.find("{")
+if i < 0: sys.exit(0)
+try: d, _ = json.JSONDecoder().raw_decode(t[i:])
+except Exception: sys.exit(0)
+if isinstance(d, dict) and d.get("txhash"): print(d.get("code", 0))
+' 2>/dev/null
 }
 
           QCODE=$(printf '%s' "$QOUT" | tx_code)

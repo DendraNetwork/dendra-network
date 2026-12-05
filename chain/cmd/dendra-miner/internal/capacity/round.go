@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"path/filepath"
@@ -107,6 +106,9 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	if code == 0 {
 		return done(Unreachable, fmt.Sprintf("%s did not answer (%s)", url, pwhy))
 	}
+	if code == http.StatusNotFound {
+		return done(Refused, "the network's capacity registry is unavailable (HTTP 404)", "http_code", code)
+	}
 	return done(Refused, fmt.Sprintf("%s refused the report (HTTP %d)", url, code), "http_code", code)
 }
 
@@ -156,18 +158,25 @@ func Post(tlsConfig *tls.Config) func(string, []byte, map[string]string) (int, s
 		if r.StatusCode != 200 {
 			return r.StatusCode, "", ""
 		}
-		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
+		b, err := wire.ReadBounded(r.Body, 4096)
+		if err != nil {
+			return 0, clip(err.Error(), 200), ""
+		}
 		return 200, "", strings.ToValidUTF8(string(b), string(utf8.RuneError))
 	}
 }
 
-// LineOf is capacity_sender.py::line_of: the log line of one round.
+// LineOf formats the log line of one round.
 func LineOf(r Result, next time.Duration) string {
+	pay := strings.ToUpper(PayNote[:1]) + PayNote[1:]
+	if r["http_code"] == http.StatusNotFound {
+		return fmt.Sprintf("Capacity report paused: %s. %s.", r["why"], pay)
+	}
 	nxt := fmt.Sprintf("next round in %d min", max(1, int(math.RoundToEven(next.Seconds()/60))))
 	if r.Outcome() == Sent {
 		return fmt.Sprintf("sent: %s (kit %s, judge role %s); %s", r["why"], pyValue(r["kit_version"]), pyValue(r["judge_role"]), nxt)
 	}
-	return fmt.Sprintf("not sent (%s): %s. %s%s; %s", r.Outcome(), r["why"], strings.ToUpper(PayNote[:1]), PayNote[1:], nxt)
+	return fmt.Sprintf("not sent (%s): %s. %s; %s", r.Outcome(), r["why"], pay, nxt)
 }
 
 func pyValue(v any) string {
@@ -201,6 +210,7 @@ type Sender struct {
 	Log                   func(string)
 	failures              int
 	sentAt, proven        any
+	registryUnavailable   bool
 }
 
 // First is the wait before the first round.
@@ -229,8 +239,10 @@ func (s *Sender) Round() (Result, time.Duration) {
 			s.Log(fmt.Sprintf("the status file %s could not be written (%s): check C8 will not see this round", s.Status, "write refused"))
 		}
 	}
-	if s.Log != nil {
+	unavailable := res.Outcome() == NoURL || res["http_code"] == http.StatusNotFound
+	if s.Log != nil && (!unavailable || !s.registryUnavailable) {
 		s.Log(LineOf(res, delay))
 	}
+	s.registryUnavailable = unavailable
 	return res, delay
 }

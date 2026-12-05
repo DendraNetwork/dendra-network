@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig"
 )
@@ -63,6 +64,25 @@ type Settings struct {
 	sources    map[string]string
 	effective  map[string]string
 	SourcePath string
+}
+
+// Nodes resolves the public chain address and the optional local RPC. Older settings
+// used node= for a local RPC before local_node= was introduced.
+var witnessURL = regexp.MustCompile(`^https://(?:\[[A-Fa-f0-9:]+\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?/[a-zA-Z0-9_./-]+$`)
+
+func (s *Settings) Nodes(n *Network) (remote, local string) {
+	remote, local = n.Node, s.LocalNode
+	if s.Node == "" {
+		return remote, local
+	}
+	u, err := url.Parse(s.Node)
+	if err == nil && wire.LocalHost(u.Hostname()) {
+		if local == "" {
+			local = s.Node
+		}
+		return remote, local
+	}
+	return s.Node, local
 }
 
 // Defaults are the values an absent key takes.
@@ -326,10 +346,15 @@ func Parse(path string, data []byte) (*Settings, error) {
 			s.AppListen = v
 		}
 	}
-	if s.Engine == s.JudgeEngine {
+	if s.Engine == s.JudgeEngine && !s.CPUJudgeOnly() {
 		return nil, &Error{File: path, Key: "judge_engine", Line: lines["judge_engine"], Why: "the judge needs its own engine, not the miner's"}
 	}
 	return s, nil
+}
+
+// CPUJudgeOnly shares the judge engine for verification and presence on a machine without a mining card.
+func (s *Settings) CPUJudgeOnly() bool {
+	return s.Judge == "on" && s.Engine == s.JudgeEngine && len(s.Models) == 1 && s.Models[0] == judgerole.DefaultModel
 }
 
 func digitsOnly(v string) bool {
@@ -375,7 +400,7 @@ type Network struct {
 	StateSyncRPC                                                                 []string
 	AccountURL                                                                   string
 	GenesisURL, GenesisSHA256                                                    string
-	Seeds                                                                        []string
+	Seeds, PersistentPeers, Witnesses                                            []string
 }
 
 // MaxSeeds bounds the seeds line of a network file.
@@ -385,10 +410,10 @@ var (
 	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	// seedPeer is a CometBFT peer address: the node id (40 lowercase hex digits), a DNS name or an IPv4 address,
 	// and a port.
-	seedPeer = regexp.MustCompile(`^[0-9a-f]{40}@[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:([0-9]{1,5})$`)
+	seedPeer = regexp.MustCompile(`^[0-9a-f]{40}@([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[a-fA-F0-9:]+\]):([0-9]{1,5})$`)
 )
 
-// seedList reads the seeds line: distinct peers of the form seedPeer, a port from 1 to 65535, MaxSeeds at most.
+// seedList reads the seeds line: distinct peers of the form seedPeer, a port from 1024 to 65535, MaxSeeds at most.
 func seedList(v string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
@@ -398,13 +423,17 @@ func seedList(v string) ([]string, error) {
 		if m == nil {
 			return nil, errors.New("not a list of <node id>@<host>:<port> peers")
 		}
-		if n, e := strconv.Atoi(m[2]); e != nil || n < 1 || n > 65535 || !digitsOnly(m[2]) {
-			return nil, errors.New("a peer has no port from 1 to 65535")
+		if n, e := strconv.Atoi(m[2]); e != nil || n < 1024 || n > 65535 || !digitsOnly(m[2]) {
+			return nil, errors.New("a peer has no port from 1024 to 65535")
 		}
-		if seen[p] {
+		if strings.HasPrefix(m[1], "[") && net.ParseIP(strings.Trim(m[1], "[]")) == nil {
+			return nil, errors.New("invalid IPv6 peer")
+		}
+		id, _, _ := strings.Cut(p, "@")
+		if seen[id] {
 			return nil, errors.New("a peer is named twice")
 		}
-		seen[p] = true
+		seen[id] = true
 		out = append(out, p)
 	}
 	if len(out) > MaxSeeds {
@@ -486,7 +515,7 @@ func parseNetwork(dir, name string) (*Network, []byte, error) {
 		return nil, nil, &Error{File: path, Why: "network file unreadable: " + err.Error()}
 	}
 	known := map[string]bool{"chain_id": true, "node": true, "relay": true, "capacity_url": true, "config_url": true, "hw_report_url": true,
-		"min_gas_price": true, "statesync_rpc": true, "account_url": true, "genesis_url": true, "genesis_sha256": true, "seeds": true}
+		"min_gas_price": true, "statesync_rpc": true, "account_url": true, "genesis_url": true, "genesis_sha256": true, "seeds": true, "persistent_peers": true, "p2p_witnesses": true}
 	given, lines, err := pairs(path, data, known)
 	if err != nil {
 		return nil, nil, err
@@ -557,12 +586,25 @@ func parseNetwork(dir, name string) (*Network, []byte, error) {
 		}
 		return nil, nil, &Error{File: path, Line: lines[key], Key: key, Why: "genesis_url and genesis_sha256 are declared together or not at all"}
 	}
-	if v := given["seeds"]; v != "" {
-		seeds, e := seedList(v)
-		if e != nil {
-			return nil, nil, &Error{File: path, Line: lines["seeds"], Key: "seeds", Why: e.Error()}
+	for key, dest := range map[string]*[]string{"seeds": &n.Seeds, "persistent_peers": &n.PersistentPeers} {
+		if v := given[key]; v != "" {
+			peers, e := seedList(v)
+			if e != nil {
+				return nil, nil, &Error{File: path, Line: lines[key], Key: key, Why: e.Error()}
+			}
+			*dest = peers
 		}
-		n.Seeds = seeds
+	}
+	if v := given["p2p_witnesses"]; v != "" {
+		keys := map[string]bool{}
+		for _, entry := range strings.Split(v, ",") {
+			uri, key, found := strings.Cut(entry, "#")
+			if !found || keys[key] || !witnessURL.MatchString(uri) || !sha256Hex.MatchString(key) || httpsURL(uri) != nil || len(n.Witnesses) >= 4 {
+				return nil, nil, &Error{File: path, Line: lines["p2p_witnesses"], Key: "p2p_witnesses", Why: "expected up to four HTTPS endpoints with an Ed25519 public key"}
+			}
+			keys[key] = true
+			n.Witnesses = append(n.Witnesses, entry)
+		}
 	}
 	return n, data, nil
 }

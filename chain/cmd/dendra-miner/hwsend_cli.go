@@ -57,6 +57,10 @@ func hwsendCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "invalid hwsend arguments")
 		return exitRefused
 	}
+	if verbSettings == nil && *registryTo == "" {
+		fmt.Fprintln(os.Stderr, "the report requires a signed network declaration")
+		return exitRefused
+	}
 	if *registryTo != "" && (os.Getenv("DENDRA_ALLOW_MOCK") != "1" || !hwsend.BenchTarget(*registryTo)) {
 		fmt.Fprintln(os.Stderr, "--registry-to is a bench option: a loopback address, with DENDRA_ALLOW_MOCK=1")
 		return exitRefused

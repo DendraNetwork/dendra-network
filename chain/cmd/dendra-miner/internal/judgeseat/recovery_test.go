@@ -1,0 +1,255 @@
+package judgeseat
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gofrs/flock"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
+)
+
+type recoveryNode struct {
+	declared         uint64
+	down             bool
+	eligible         bool
+	sends            []string
+	declarationReads int
+}
+
+func (n *recoveryNode) NodeFlags() []string { return nil }
+func (n *recoveryNode) Run(args ...string) presence.Answer {
+	if args[len(args)-1] == "--help" {
+		return runner(nil)(args...)
+	}
+	if len(args) > 2 && args[2] == ReadVerb {
+		n.declarationReads++
+	}
+	if n.down {
+		return presence.Answer{Ran: true, Code: 1}
+	}
+	var out string
+	switch {
+	case args[0] == "status":
+		out = `{"sync_info":{"latest_block_height":"300"}}`
+	case args[2] == "params":
+		out = `{"params":{"judge_missed_draws_max":"1"}}`
+	case n.eligible:
+		out = fmt.Sprintf(`{"declared":true,"declared_height":"%d"}`, n.declared)
+	case n.declared > 0:
+		out = fmt.Sprintf(`{"declared":true,"declared_height":"%d","missed_draws":"1"}`, n.declared)
+	default:
+		out = "{}"
+	}
+	return presence.Answer{Out: out, Ran: true}
+}
+func (n *recoveryNode) Tx(_ string, pos, _ []string) (string, error) {
+	n.sends = append(n.sends, pos[1])
+	n.declared++
+	return "sent", nil
+}
+func (n *recoveryNode) Fate(string) (uint64, bool) { return n.declared, true }
+
+func TestHeldSeatNeedsObservedRecovery(t *testing.T) {
+	for _, cause := range []string{"relay", "node"} {
+		t.Run(cause, func(t *testing.T) {
+			n := &recoveryNode{declared: 100}
+			ready := ReadyYes
+			reads := 0
+			s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: func() (Ready, string) { reads++; return ready, "probe" }, Ready: func() (Ready, string) { return ReadyYes, "ready" }}
+			now := time.Unix(100, 0)
+			turn := func(d time.Duration) string {
+				now = now.Add(d)
+				return s.Turn(now, presence.EpochApplied, true, false, true)
+			}
+			if turn(0) != "true" {
+				t.Fatal("the first exclusion was not recovered")
+			}
+			if turn(TurnEvery) != "" {
+				t.Fatal("a repeated miss cleared itself")
+			}
+			if cause == "relay" {
+				ready = ReadyUnknown
+			} else {
+				n.down = true
+			}
+			if turn(TurnEvery) != "" {
+				t.Fatal("declared during outage")
+			}
+			if turn(2*TurnEvery) != "" {
+				t.Fatal("declared during continuing outage")
+			}
+			before := reads
+			n.down = false
+			ready = ReadyYes
+			if turn(time.Second) != "" || reads != before {
+				t.Fatal("ignored the retry delay")
+			}
+			if turn(6*TurnEvery) != "true" || len(n.sends) != 2 {
+				t.Fatalf("still held after %s recovered: sends %v", cause, n.sends)
+			}
+			if turn(6*TurnEvery) != "" {
+				t.Fatal("old outage cleared a new missed draw")
+			}
+		})
+	}
+}
+
+func TestHeldProbeBacksOff(t *testing.T) {
+	n := &recoveryNode{declared: 100}
+	count := 0
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: func() (Ready, string) { return ReadyYes, "relay" }, Ready: func() (Ready, string) { count++; return ReadyYes, "ready" }}
+	start := time.Unix(100, 0)
+	for i := 0; i <= 4; i++ {
+		s.Turn(start.Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, false, true)
+	}
+	if count != 4 {
+		t.Fatalf("readiness probes = %d, want 4 at turns 0, 1, 2 and 4", count)
+	}
+}
+
+func TestDeclarationRequiresReadableRelay(t *testing.T) {
+	n := &recoveryNode{}
+	ready := ReadyUnknown
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: func() (Ready, string) { return ready, "relay" }}
+	turn := func(i int, drain bool) string {
+		return s.Turn(time.Unix(100, 0).Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, drain, true)
+	}
+	if turn(0, false) != "" {
+		t.Fatal("declared before the relay was readable")
+	}
+	ready = ReadyYes
+	if turn(1, false) != "true" {
+		t.Fatal("did not declare after recovery")
+	}
+	ready = ReadyNo
+	if turn(2, true) != "false" || strings.Join(n.sends, ",") != "true,false" {
+		t.Fatalf("drain sends %v", n.sends)
+	}
+}
+
+func TestHeldNodeProbeBacksOffAndCaps(t *testing.T) {
+	n := &recoveryNode{declared: 100}
+	yes := func() (Ready, string) { return ReadyYes, "ready" }
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: yes, Ready: yes}
+	now := time.Unix(100, 0)
+	turn := func(i int) { s.Turn(now.Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, false, true) }
+	turn(0)
+	turn(1)
+	n.down = true
+	before := n.declarationReads
+	for i := 2; i <= 20; i++ {
+		turn(i)
+	}
+	if got := n.declarationReads - before; got != 5 {
+		t.Fatalf("unavailable node probed %d times, want 5 at turns 2, 4, 8, 14 and 20", got)
+	}
+}
+
+func TestHealthyDeclarationEndsAnEarlierNodeOutage(t *testing.T) {
+	n := &recoveryNode{declared: 100}
+	yes := func() (Ready, string) { return ReadyYes, "ready" }
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: yes, Ready: yes}
+	turn := func(i int) string {
+		return s.Turn(time.Unix(100, 0).Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, false, true)
+	}
+	if turn(0) != "true" {
+		t.Fatal("initial exclusion was not recovered")
+	}
+	n.down = true
+	turn(1)
+	n.down, n.eligible = false, true
+	turn(2)
+	n.eligible = false
+	if turn(3) != "" {
+		t.Fatal("an old node outage cleared a later missed draw")
+	}
+}
+
+func TestHeldSeatRecoversWhenRegistrationAlsoGoesUnread(t *testing.T) {
+	for _, down := range []bool{false, true} {
+		t.Run(fmt.Sprintf("node_down_%t", down), func(t *testing.T) {
+			n := &recoveryNode{declared: 100}
+			yes := func() (Ready, string) { return ReadyYes, "ready" }
+			s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: yes, Ready: yes}
+			turn := func(i int, registered bool) string {
+				return s.Turn(time.Unix(100, 0).Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, false, registered)
+			}
+			if turn(0, true) != "true" || turn(1, true) != "" {
+				t.Fatal("initial declarations do not establish a held seat")
+			}
+			n.down = down
+			if turn(2, false) != "" {
+				t.Fatal("declared without registration")
+			}
+			n.down = false
+			if got := turn(6, true); (got == "true") != down {
+				t.Fatalf("return after registration recovered = %q, node outage = %t", got, down)
+			}
+		})
+	}
+}
+
+func TestRecoveryBetweenProbes(t *testing.T) {
+	n := &recoveryNode{declared: 100}
+	yes := func() (Ready, string) { return ReadyYes, "ready" }
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: yes, Ready: yes}
+	start := time.Unix(100, 0)
+	turn := func(i int) string {
+		return s.Turn(start.Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, false, true)
+	}
+	if turn(0) != "true" {
+		t.Fatal("first exclusion was not recovered")
+	}
+	n.eligible = true
+	if turn(1) != "" {
+		t.Fatal("fresh declaration was sent twice")
+	}
+	// A draw closes unanswered during an outage entirely between two probes.
+	n.eligible = false
+	for i := 2; i <= 20; i++ {
+		if turn(i) == "true" {
+			if i < 6 {
+				t.Fatalf("retried a repeated exclusion too soon at turn %d", i)
+			}
+			return
+		}
+	}
+	t.Fatal("second exclusion persists after twenty healthy turns")
+}
+
+func TestUpdateWithdrawsUntilInstallerUnlocks(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "jury-lock")
+	const token = "12345678-1234-1234-1234-123456789012"
+	if err := os.WriteFile(path, []byte(token), 0644); err != nil {
+		t.Fatal(err)
+	}
+	lock := flock.New(path)
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	n := &recoveryNode{declared: 100}
+	yes := func() (Ready, string) { return ReadyYes, "ready" }
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: yes, Ready: yes}
+	task := Task{Seat: &s, Epoch: &presence.Epoch{Acting: presence.EpochApplied}, Drain: &Drain{Dir: dir}, Role: true}
+	t.Setenv("DENDRA_JUDGE_UPDATE_LOCK", path)
+	now := time.Now()
+	task.Pass(now, true)
+	task.Pass(now.Add(TurnEvery), true)
+	if strings.Join(n.sends, ",") != "false" {
+		t.Fatalf("declarations during install = %v", n.sends)
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	n.declared = 0
+	if task.Pass(now.Add(2*TurnEvery), true) != "true" {
+		t.Fatal("judge did not return after unlock")
+	}
+}

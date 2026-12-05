@@ -266,10 +266,11 @@ type sealedState struct {
 	// passing: a pass's relay reads or judgements are under way on its job list jobs, which the duties run between
 	// those reads and during an engine call read (judgeWorker.sealedPass, sealedTick). every: their turn (0:
 	// sealedEvery); last: when the last turn ended.
-	passing bool
-	jobs    []judgeJob
-	every   time.Duration
-	last    time.Time
+	passing      bool
+	jobs         []judgeJob
+	every        time.Duration
+	orphanCursor int
+	last         time.Time
 }
 
 type sealedClockCache struct {
@@ -321,11 +322,7 @@ func (c *chain) juryAnchor(job string, redo bool) (members []string, anchored in
 }
 
 func (c *chain) latestHeight() (int64, error) {
-	h, ok := uintValue(c.status()["latest_block_height"])
-	if !ok || h == 0 || h > 0x7fffffffffffffff {
-		return 0, errors.New("latest height unreadable")
-	}
-	return int64(h), nil
+	return c.LiveHeight()
 }
 
 func (c *chain) blockEvents(h int64) ([]blockEvent, error) {
@@ -431,6 +428,10 @@ func sealedClip(s string, n int) string {
 
 // sealedStepOne moves one seat one step: a seal, a reveal, or nothing.
 func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
+	latest, err := w.chain.latestHeight()
+	if err != nil {
+		return err
+	}
 	members, anchored, absent, err := w.chain.juryAnchor(r.Seat.JobID, r.Seat.Jury == sealbox.JuryRedo)
 	if err != nil || absent {
 		return err
@@ -441,10 +442,6 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 	}
 	if !seated {
 		return nil
-	}
-	latest, err := w.chain.latestHeight()
-	if err != nil {
-		return err
 	}
 	c, err := w.juryClockAt(r.Seat, anchored, latest)
 	if err != nil {
@@ -503,25 +500,20 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 	return nil
 }
 
-// sealedDuties moves every seat this judge holds a record for, and forgets the seats of the jobs that are
-// no longer under dispute (their juries are purged when the audit concludes).
+// A node catching up can omit a job, or still see it before the dispute. Only a
+// resolved job can retire a vote whose reveal the chain has yet to confirm.
 func (w *judgeWorker) sealedDuties(jobs []judgeJob) error {
-	open := map[string]bool{}
-	for _, j := range jobs {
-		open[j.id] = open[j.id] || j.disputed
+	states := make(map[string]judgeJob, len(jobs))
+	for _, job := range jobs {
+		states[job.id] = job
 	}
-	return w.sealedMove(func(job string) bool { return open[job] })
+	return w.sealedMove(states)
 }
 
-// sealedKeep moves every seat this judge holds a record for and forgets none: the list of jobs did not read, and a
-// reveal phase does not wait for it.
-func (w *judgeWorker) sealedKeep() error {
-	return w.sealedMove(func(string) bool { return true })
-}
+// sealedKeep moves recorded seats even when the list cannot be read.
+func (w *judgeWorker) sealedKeep() error { return w.sealedMove(nil) }
 
-// sealedMove moves the seats of this chain and this miner that hold a record, and forgets those whose job is not
-// disputed. The records of another chain or another miner are neither moved nor forgotten.
-func (w *judgeWorker) sealedMove(disputed func(job string) bool) error {
+func (w *judgeWorker) sealedMove(states map[string]judgeJob) error {
 	box, err := w.sealedBox()
 	if err != nil {
 		return err
@@ -530,12 +522,14 @@ func (w *judgeWorker) sealedMove(disputed func(job string) bool) error {
 	if err != nil {
 		return err
 	}
+	var orphans []*sealbox.Record
 	for i := range records {
 		r := &records[i]
 		if r.Seat.ChainID != w.chain.ChainID || r.Seat.MinerID != w.chain.ID {
 			continue
 		}
-		if !disputed(r.Seat.JobID) {
+		job := states[r.Seat.JobID]
+		if states != nil && (job.resolved || (r.Revealed && !job.disputed)) {
 			if err := box.Remove(r.Seat); err != nil {
 				return err
 			}
@@ -546,11 +540,26 @@ func (w *judgeWorker) sealedMove(disputed func(job string) bool) error {
 		if r.Revealed {
 			continue
 		}
-		if err := w.sealedStepOne(r); err != nil {
-			fmt.Printf("[judge] %s %s jury of %s: %v\n", w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, err)
+		if states != nil && !job.disputed {
+			orphans = append(orphans, r)
+			continue
 		}
+		w.resumeRecord(r)
+	}
+	// A partial page can omit a live seat. Give those records a rotating turn
+	// after the listed disputes, with one lookup per pass for the entire backlog.
+	if len(orphans) > 0 {
+		i := w.sealed.orphanCursor % len(orphans)
+		w.resumeRecord(orphans[i])
+		w.sealed.orphanCursor = (i + 1) % len(orphans)
 	}
 	return nil
+}
+
+func (w *judgeWorker) resumeRecord(r *sealbox.Record) {
+	if err := w.sealedStepOne(r); err != nil {
+		fmt.Printf("[judge] %s %s jury of %s: %v\n", w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, err)
+	}
 }
 
 // sendSealed fixes the verdict of every sealed jury this judge sits on for one job and moves those seats at
@@ -693,10 +702,14 @@ func (w *judgeWorker) sealedAbstentions(jobs []judgeJob) {
 		}
 		o := judgeObservation{judgeJob: j, audit: a}
 		var due func(juryClock, int64) bool
-		if !a.abstainFinal {
+		vote := a.abstainVote
+		if fixed, ok := sealedVote(a.vote); ok {
+			// A transport retry can outlast the commit phase. Seal the verdict already reached.
+			vote = fixed
+		} else if !a.abstainFinal {
 			due = sealedAbstainDue
 		}
-		_, pending, err := w.sendSealedVote(o, a.abstainVote, due)
+		_, pending, err := w.sendSealedVote(o, vote, due)
 		if err != nil {
 			fmt.Printf("[judge] %s sealed abstention for %s: %v\n", w.chain.ID, j.id, err)
 			continue

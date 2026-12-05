@@ -38,6 +38,33 @@ func TestChildEnvironmentIsClosed(t *testing.T) {
 	}
 }
 
+func TestCommandBoundsChildGoParallelism(t *testing.T) {
+	fake(t, `printf '%s' "${GOMAXPROCS-unset}"`)
+	for _, tc := range []struct{ name, parent, want string }{
+		{"unset", "", "4"},
+		{"empty", "", "4"},
+		{"invalid", "many", "4"},
+		{"zero", "0", "4"},
+		{"negative", "-1", "4"},
+		{"oversized", "384", "4"},
+		{"lower", "2", "2"},
+		{"at bound", "4", "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOMAXPROCS", tc.parent)
+			if tc.name == "unset" {
+				if err := os.Unsetenv("GOMAXPROCS"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, stderr, err := Command("", "query", "jobs", "get-miner")
+			if err != nil || out != tc.want {
+				t.Fatalf("child GOMAXPROCS = %q, want %q (%v, stderr %q)", out, tc.want, err, stderr)
+			}
+		})
+	}
+}
+
 func TestRunnerPinsAbsoluteBinary(t *testing.T) {
 	dir := fake(t, "printf first")
 	r, err := NewRunner()

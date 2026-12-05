@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"sort"
 	"strconv"
@@ -151,7 +152,7 @@ func parseFile(b []byte) ([]slotSeries, error) {
 	if err := dec.Decode(&top); err != nil {
 		return nil, fmt.Errorf("not JSON: %v", err)
 	}
-	if dec.More() {
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
 		return nil, fmt.Errorf("not one JSON document")
 	}
 	root, ok := asObject(top)
@@ -187,9 +188,16 @@ func parseFile(b []byte) ([]slotSeries, error) {
 		}
 		return out, nil
 	}
-	slot := 0 // a top-level report without a slot field is slot 0
-	if n, ok := slotOf(root); ok {
-		slot = n
+	slot := 0
+	if value, present := root["slot"]; present {
+		number, _ := value.(json.Number)
+		n, ok := new(big.Rat).SetString(number.String())
+		if !ok || !n.IsInt() || !n.Num().IsInt64() || n.Sign() < 0 || n.Num().Int64() > 999 {
+			return nil, fmt.Errorf("invalid report slot")
+		}
+		slot = int(n.Num().Int64())
+	} else if _, versioned := root["schema"]; versioned {
+		return nil, fmt.Errorf("report is missing its slot")
 	}
 	return []slotSeries{parseSlotDoc(root, slot)}, nil
 }
@@ -371,4 +379,76 @@ func render(slots []slotSeries, readErrs map[string]int64) string {
 	}
 
 	return b.String()
+}
+
+// readAggregate reads small integer-only files which their writers replace atomically.
+func readAggregate(path string, now int64) map[string]int64 {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, 4097))
+	var fields map[string]*int64
+	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	data := make(map[string]int64, len(fields))
+	for key, value := range fields {
+		if value == nil {
+			return nil
+		}
+		data[key] = *value
+	}
+	at, ok := data["checked_at"]
+	if !ok || at > now || now-at >= 180 {
+		return nil
+	}
+	return data
+}
+
+func cohortMetrics(path string, now int64) string {
+	data := readAggregate(path, now)
+	for _, key := range []string{"registered", "enabled", "disabled", "unmeasured"} {
+		if v, ok := data[key]; !ok || v < 0 {
+			return "dendra_node_inventory_current 0\n"
+		}
+	}
+	if data["registered"] != data["enabled"]+data["disabled"]+data["unmeasured"] {
+		return "dendra_node_inventory_current 0\n"
+	}
+	var out strings.Builder
+	out.WriteString("dendra_node_inventory_current 1\n")
+	for _, key := range []string{"registered", "enabled", "disabled", "unmeasured"} {
+		fmt.Fprintf(&out, "dendra_miner_nodes_%s %d\n", key, data[key])
+	}
+	return out.String()
+}
+
+// meshMetrics exports only anonymous counts from the private witness summary.
+func meshMetrics(path string, now int64) string {
+	const unknown = "# TYPE dendra_mesh_report_current gauge\ndendra_mesh_report_current 0\n"
+	data := readAggregate(path, now)
+	for _, key := range []string{"checked_at", "edges", "reachable", "reporting", "expected"} {
+		if value, ok := data[key]; !ok || value < 0 {
+			return unknown
+		}
+	}
+	n := data["reporting"]
+	if n > 128 || n > data["expected"] || data["reachable"] > n || data["edges"] > n*(n-1)/2 {
+		return unknown
+	}
+	var out strings.Builder
+	out.WriteString("# TYPE dendra_mesh_report_current gauge\ndendra_mesh_report_current 1\n")
+	complete := 0
+	if n >= 2 && n == data["expected"] && n == data["reachable"] && data["edges"] == n*(n-1)/2 {
+		complete = 1
+	}
+	fmt.Fprintf(&out, "# TYPE dendra_mesh_complete gauge\ndendra_mesh_complete %d\n", complete)
+	for _, field := range [][2]string{{"edges", "confirmed_edges"}, {"reporting", "reporting_nodes"}, {"reachable", "reachable_nodes"}, {"expected", "observed_nodes"}, {"isolated", "isolated_nodes"}, {"lateral", "kit_edges"}, {"access_edges", "access_edges"}, {"missing_access", "missing_access_nodes"}, {"with_peers", "nodes_with_peers"}} {
+		if value, ok := data[field[0]]; ok && value >= 0 {
+			fmt.Fprintf(&out, "# TYPE dendra_mesh_%s gauge\ndendra_mesh_%s %d\n", field[1], field[1], value)
+		}
+	}
+	return out.String()
 }

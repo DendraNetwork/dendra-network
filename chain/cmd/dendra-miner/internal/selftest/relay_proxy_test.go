@@ -7,9 +7,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
 // C5 reads the queue with the relay token, through the network client, which never hands a clear request to the
@@ -20,7 +23,15 @@ import (
 // process: the read runs in a child process that starts with them set.
 func TestQueueCheckGivesTheTokenToNoProxyInClear(t *testing.T) {
 	if os.Getenv("KIT_TLS_C5_CHILD") == "1" {
-		c := &Ctx{Env: Env{"DENDRA_RELAY": os.Getenv("KIT_TLS_C5_RELAY"), "DENDRA_RELAY_TOKEN": "bench-token"}}
+		endpoint := os.Getenv("KIT_TLS_C5_RELAY")
+		path := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(path, []byte("bench-token"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := relay.ConfigureToken(path, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		c := &Ctx{Env: Env{"DENDRA_RELAY": endpoint}}
 		if r := c5Queue(context.Background(), c); r.State != OK {
 			t.Fatalf("C5 through the bench relay: %+v", r)
 		}

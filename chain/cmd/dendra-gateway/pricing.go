@@ -1,8 +1,7 @@
 package main
 
 import (
-	"math"
-	"math/big"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
 
 // The price of a question on a registered model. The registry holds three prices per text or
@@ -17,14 +16,15 @@ import (
 
 // modelInfo is one work model in force as the registry describes it.
 type modelInfo struct {
-	id         string
-	kind       string
-	minFee     int64 // 0 when absent or unreadable
-	priceIn    int64
-	priceOut   int64
-	paramCount int64
-	license    string
-	priced     bool // a text model whose three prices were read and are above zero
+	quoteHeight int64 // block that supplied the private floor
+	id          string
+	kind        string
+	minFee      int64 // 0 when absent or unreadable
+	priceIn     int64
+	priceOut    int64
+	paramCount  int64
+	license     string
+	priced      bool // a text model whose three prices were read and are above zero
 }
 
 // readModelInfo reads the registry fields of one work row's model object. A price is read only
@@ -62,27 +62,14 @@ func readModelInfo(id string, model map[string]any) modelInfo {
 // on the model, and false when the model is not priced, a count is not above zero, or the fee
 // does not fit in an int64.
 func questionFee(inTok, outMax int64, m modelInfo) (int64, bool) {
-	if !m.priced || inTok <= 0 || outMax <= 0 {
+	if !m.priced {
 		return 0, false
 	}
-	million := big.NewInt(1_000_000)
-	ceilPart := func(tokens, price int64) *big.Int {
-		n := new(big.Int).Mul(big.NewInt(tokens), big.NewInt(price))
-		n.Add(n, big.NewInt(999_999))
-		return n.Quo(n, million)
-	}
-	fee := new(big.Int).Add(ceilPart(inTok, m.priceIn), ceilPart(outMax, m.priceOut))
-	if min := big.NewInt(m.minFee); fee.Cmp(min) < 0 {
-		fee = min
-	}
-	if !fee.IsInt64() || fee.Int64() <= 0 || fee.Int64() == math.MaxInt64 {
-		return 0, false
-	}
-	return fee.Int64(), true
+	return workloadbudget.QuestionFee(inTok, outMax, m.minFee, m.priceIn, m.priceOut)
 }
 
 // promptTokens is the input estimate the gateway has always used: about four characters per
 // token, at least one (job.go::quickMetered).
 func promptTokens(prompt string) int64 {
-	return max64(1, int64(runeLen(prompt))/4)
+	return workloadbudget.PromptTokens(prompt)
 }

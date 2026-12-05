@@ -103,11 +103,22 @@ try:
 except Exception:
     sys.exit(3)
 
-peers = net.get("peers") or []
-# A peer this node dialled is `is_outbound: true`. One it accepted is inbound, and inbound is the only
-# evidence that anybody out there can reach this address at all.
-inbound = sum(1 for p in peers if not p.get("is_outbound"))
-outbound = len(peers) - inbound
+peers = net.get("peers")
+if not isinstance(peers, list):
+    sys.exit(3)
+directions = {}
+for peer in peers:
+    if not isinstance(peer, dict) or not isinstance(peer.get("node_info"), dict):
+        sys.exit(3)
+    peer_id = peer["node_info"].get("id")
+    direction = peer.get("is_outbound")
+    if not isinstance(peer_id, str) or not peer_id or type(direction) is not bool:
+        sys.exit(3)
+    if peer_id in directions and directions[peer_id] != direction:
+        sys.exit(3)
+    directions[peer_id] = direction
+outbound = sum(directions.values())
+inbound = len(directions) - outbound
 
 ni = st.get("node_info") or {}
 listen = ni.get("listen_addr") or ""
@@ -227,13 +238,13 @@ elif [ "$ADVERTISED" = "loopback" ] || [ "$ADVERTISED" = "private" ] || [ "$ADVE
   RC=1
 elif [ "$INBOUND" -eq 0 ]; then
   CASE=no-inbound
-  echo "  [FAIL] An address is advertised, but nothing has ever connected in."
+  echo "  [FAIL] An address is advertised, but no inbound session is open."
   echo "    '$LISTEN' is a real address, so the remaining explanation is that it does not answer from"
   echo "    outside: the port is not forwarded, a firewall drops it, or the operator is behind CGNAT"
   echo "    and cannot receive at all. Verify from another machine, not from this one."
   RC=1
 else
-  echo "  [OK] $INBOUND node(s) reached this one: it is a genuine relay for the network, not only a consumer."
+  echo "  [OK] $INBOUND node(s) reached this one: the current peer list shows an inbound session."
 fi
 
 # A separate hazard, and a costlier one. The kit publishes 26657 next to 26656. An operator who forwards

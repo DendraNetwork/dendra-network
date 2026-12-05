@@ -143,7 +143,7 @@ def inventory_path(keydir: str) -> str:
 def read_inventory(path: str) -> tuple:
     """(inventory, why). The inventory is the probe's flat JSON object as publish-capacity.sh checked it. Its
     gpu_count feeds that check, so an inventory without a whole gpu_count is refused, never read as zero cards."""
-    hint = ("the host writes it: bash deploy/testnet-miner/publish-capacity.sh --inventory (deploy/join.sh runs it); "
+    hint = ("the host writes it: publish-capacity.sh --inventory, in the testnet kit (deploy/join.sh runs it); "
             "on a rented pod, docker/cloud-start.sh writes it at each start")
     try:
         with open(path, encoding="utf-8") as f:
@@ -159,7 +159,8 @@ def read_inventory(path: str) -> tuple:
     if not isinstance(doc, dict):
         return None, f"the hardware inventory {path} is not a JSON object; {hint}"
     gc = doc.get("gpu_count")
-    if type(gc) is not int or gc < 0:
+    unknown = gc == "?" and doc.get("source") == "go_hardware_probe"
+    if not unknown and (type(gc) is not int or gc < 0):
         return None, f"the hardware inventory {path} carries no readable gpu_count; {hint}"
     nid = doc.get("node_id")
     if not isinstance(nid, str) or not nid.strip():
@@ -429,7 +430,8 @@ def write_status(res: dict, sent_at, next_at: int, proven=None) -> None:
 
 def run_forever(asked: str, keydir: str, env, deps: Deps, sleep=time.sleep, rounds=None) -> list:
     """Rounds until the process stops (or `rounds` of them, for a bench). Returns the results."""
-    results, failures, sent_at, proven, delay = [], 0, None, None, FIRST_DELAY_S
+    delay = 0 if env.get("DENDRA_INVENTORY_CLOUD_POD") == "yes" else FIRST_DELAY_S
+    results, failures, sent_at, proven = [], 0, None, None
     while rounds is None or len(results) < rounds:
         sleep(delay)
         try:

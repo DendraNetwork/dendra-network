@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/ecdh"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -30,14 +29,7 @@ func openPresence(id, dir string, note func(string, map[string]any), log func(st
 	if err != nil {
 		return nil, err
 	}
-	// The public key is computed before the secret is cleared: the gate compares it with the anchored one
-	// (miner.py::main, mypub; presence.go::presenceAllowed computes it the same way).
-	enc, encErr := ecdh.X25519().NewPrivateKey(sk)
-	clear(sk)
-	if encErr != nil {
-		return nil, fmt.Errorf("encryption identity unreadable")
-	}
-	local := hex.EncodeToString(enc.PublicKey().Bytes())
+	defer clear(sk)
 	raw, err := loadSecret(filepath.Join(dir, id+".vrf"), c.Pass, "dendra-vrf", "")
 	if err != nil {
 		return nil, err
@@ -63,7 +55,13 @@ func openPresence(id, dir string, note func(string, map[string]any), log func(st
 	// One reader for the challenge and the epoch: both carry the node flags, as every query of the reference
 	// does. The help of this kit's dendrad reads no node (miner.py::KitCli.has), nor does KitCLI.
 	read := presence.Reader(cli)
-	gate := &presence.Gate{ID: id, Local: local, Read: func() identity.Registration { return identity.Registry(&ch, id) }}
+	keyring := identity.Keyring{Dir: c.KeyDir, Backend: c.Backend, Pass: c.Pass}
+	state, address := keyring.ReadKey(id)
+	if state != identity.KeyPresent {
+		clear(vsk)
+		return nil, fmt.Errorf("signing identity unreadable: %s", address)
+	}
+	gate := proofGate(&ch, address, sk, vsk)
 	p := &presence.Prover{ID: id, Dir: dir, VSK: vsk, Chain: cli, Probe: rec.Run, Prove: vrfProve, Note: note, Log: log,
 		Hold: presence.DrainHold(dir), Allowed: gate.Allowed}
 	return &presence.Task{Prover: p, Epoch: &presence.Epoch{Run: read, Note: note, Log: log},

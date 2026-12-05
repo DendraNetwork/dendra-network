@@ -1,8 +1,11 @@
 package chaincli
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -207,5 +210,53 @@ func TestLocalStatusReadsTheRPC(t *testing.T) {
 	defer gone.Close()
 	if _, err := LocalStatus("tcp://" + strings.TrimPrefix(gone.URL, "http://")); err == nil {
 		t.Fatal("a 503 was read as a status")
+	}
+}
+
+func TestFailedLocalReadUsesRemoteImmediately(t *testing.T) {
+	fake(t, `case "$*" in *127.0.0.1*) echo "connection refused" >&2; exit 1 ;; *) echo '{"challenge":"live"}';; esac`)
+	n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://rpc.example", ChainID: benchChain, Status: func(string) ([]byte, error) { return statusDoc(benchChain, "9", time.Now(), "false"), nil }}
+	Choose(n)
+	t.Cleanup(func() { Choose(nil) })
+	if n.Node() != n.Local {
+		t.Fatal("local RPC was not ready")
+	}
+	out, _, err := Command("", "query", "jobs", "get-avail-challenge", "--node", n.Remote)
+	if err != nil || !strings.Contains(out, "live") || n.Node() != n.Remote {
+		t.Fatalf("challenge after local outage: %q, %v, node %s", out, err, n.Node())
+	}
+}
+
+func TestHTTPSLocalStatus(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = &http.Transport{DialTLSContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr != "localhost:8443" {
+			return nil, fmt.Errorf("unexpected address %s", addr)
+		}
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			r, err := http.ReadRequest(bufio.NewReader(server))
+			if err == nil && r.URL.Path == "/rpc/status" {
+				fmt.Fprint(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+			}
+		}()
+		return client, nil
+	}}
+	doc, err := LocalStatus("https://localhost:8443/rpc")
+	if err != nil || string(doc) != "{}" {
+		t.Fatalf("HTTPS loopback status: %q, %v", doc, err)
+	}
+}
+
+func TestLocalNotFoundDoesNotSwitchRPC(t *testing.T) {
+	fake(t, `case "$*" in *127.0.0.1*) echo 'Error: rpc error: code = NotFound desc = miner not found' >&2; exit 1 ;; *) echo '{}';; esac`)
+	n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://rpc.example", ChainID: benchChain, Status: func(string) ([]byte, error) { return statusDoc(benchChain, "9", time.Now(), "false"), nil }}
+	Choose(n)
+	t.Cleanup(func() { Choose(nil) })
+	_, _, err := Command("", "query", "jobs", "get-miner", "--node", n.Remote)
+	if err == nil || n.Node() != n.Local {
+		t.Fatalf("valid local absence switched to %s", n.Node())
 	}
 }

@@ -1027,6 +1027,351 @@
     "colorMode": "background",
     "graphMode": "area"
    }
+  },
+  {
+   "id": 58,
+   "type": "stat",
+   "title": "Current witness report",
+   "gridPos": {
+    "x": 0,
+    "y": 59,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_report_current",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 59,
+   "type": "stat",
+   "title": "Reporting full nodes",
+   "gridPos": {
+    "x": 8,
+    "y": 59,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_reporting_nodes",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 60,
+   "type": "stat",
+   "title": "Nodes with public peers",
+   "gridPos": {
+    "x": 16,
+    "y": 59,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_nodes_with_peers",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 61,
+   "type": "stat",
+   "title": "Verified reachable nodes",
+   "gridPos": {
+    "x": 0,
+    "y": 63,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_reachable_nodes",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 62,
+   "type": "stat",
+   "title": "Confirmed peer connections",
+   "gridPos": {
+    "x": 8,
+    "y": 63,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_confirmed_edges",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 63,
+   "type": "stat",
+   "title": "Confirmed connections between kits",
+   "gridPos": {
+    "x": 16,
+    "y": 63,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_kit_edges",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 64,
+   "type": "stat",
+   "title": "Registered miners with a full node enabled",
+   "gridPos": {
+    "x": 0,
+    "y": 67,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_miner_nodes_enabled",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 65,
+   "type": "stat",
+   "title": "Registered miners with the node disabled",
+   "gridPos": {
+    "x": 8,
+    "y": 67,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_miner_nodes_disabled",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 66,
+   "type": "stat",
+   "title": "Registered miners with no current node setting",
+   "gridPos": {
+    "x": 16,
+    "y": 67,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_miner_nodes_unmeasured",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 67,
+   "type": "stat",
+   "title": "Registered miners in the current inventory",
+   "gridPos": {
+    "x": 0,
+    "y": 71,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_miner_nodes_registered",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 68,
+   "type": "stat",
+   "title": "Confirmed connections involving access nodes",
+   "gridPos": {
+    "x": 8,
+    "y": 71,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_access_edges",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ]
+  },
+  {
+   "id": 69,
+   "type": "stat",
+   "title": "Full mesh across all previously observed nodes",
+   "gridPos": {
+    "x": 16,
+    "y": 71,
+    "w": 8,
+    "h": 4
+   },
+   "datasource": {
+    "type": "prometheus",
+    "uid": "dendra-prom"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "dendra_mesh_complete",
+     "datasource": {
+      "type": "prometheus",
+      "uid": "dendra-prom"
+     },
+     "legendFormat": "{{instance}}"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "Unmeasured",
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "Incomplete",
+         "color": "red"
+        },
+        "1": {
+         "text": "Complete",
+         "color": "green"
+        }
+       }
+      }
+     ]
+    }
+   }
   }
  ]
 }

@@ -473,6 +473,9 @@ func judgeEngine(ctx context.Context, env Env, procRoot string) judgeDetail {
 // unknown) and why. workers is the set of the tasks running, nil when none could be read; both readings are
 // made only when the role is requested. Mute wins over unknown, and active needs every part read.
 func judgeRole(env Env, workers func() map[string]bool, engine func() judgeDetail) (string, string) {
+	if env["DENDRA_MINER_JUDGE"] == "?" {
+		return "unknown", "the judge role is unread"
+	}
 	if env.Get("DENDRA_MINER_JUDGE", "0") != "1" {
 		return "off", "the judge role is not requested (DENDRA_MINER_JUDGE is not 1)"
 	}
@@ -509,6 +512,30 @@ func judgeRole(env Env, workers func() map[string]bool, engine func() judgeDetai
 		return "unknown", strings.Join(unread, "; ")
 	}
 	return "active", "the judge task running; " + orText(measured, "the judge engine holds its model") + "; " + d.pinnedWhy
+}
+
+func (c *Ctx) judgeReading(ctx context.Context) judgeDetail {
+	c.judgeOnce.Do(func() { c.judge = judgeEngine(ctx, c.Env, "/proc") })
+	return c.judge
+}
+
+func c10JudgeEngine(ctx context.Context, c *Ctx) Result {
+	d := c.judgeReading(ctx)
+	return result("C10", Names["C10"], d.engineState, d.engineMeasured, "", "")
+}
+
+func c11JudgeRole(ctx context.Context, c *Ctx) Result {
+	role, why := judgeRole(c.Env, func() map[string]bool { return runningTasks(c) }, func() judgeDetail {
+		return c.judgeReading(ctx)
+	})
+	state := Unmeasured
+	switch role {
+	case "active", "off":
+		state = OK
+	case "mute":
+		state = KO
+	}
+	return result("C11", Names["C11"], state, role+": "+why, "", "")
 }
 
 // runningTasks is the set of the tasks the state document says are running, nil when it was not read.

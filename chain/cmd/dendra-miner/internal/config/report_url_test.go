@@ -42,8 +42,15 @@ func TestNetworkEnvCarriesTheHardwareRegistry(t *testing.T) {
 	if err != nil || got[HWReportURLEnv] != "https://hw.example.invalid/r" {
 		t.Fatalf("got %v, %v", got, err)
 	}
+	// The signed declaration names where the private hardware report goes: an address left in the environment
+	// never replaces it (main.go applies every value of the answer, an empty one included).
 	got, err = NetworkEnv(conf, nets, envOf(map[string]string{HWReportURLEnv: "http://127.0.0.1:9/r"}))
-	if _, set := got[HWReportURLEnv]; err != nil || set {
-		t.Fatalf("an address already in the environment (a bench's double) is overridden: %v, %v", got, err)
+	if err != nil || got[HWReportURLEnv] != "https://hw.example.invalid/r" {
+		t.Fatalf("an address in the environment replaced the declared one: %v, %v", got, err)
+	}
+	conf, nets = fabricated(t, "network=net9\n", "net9", declared)
+	got, err = NetworkEnv(conf, nets, envOf(map[string]string{HWReportURLEnv: "https://stale.example.invalid/r"}))
+	if v, set := got[HWReportURLEnv]; err != nil || !set || v != "" {
+		t.Fatalf("a declaration without hw_report_url left the environment's address in place: %v, %v", got, err)
 	}
 }

@@ -191,7 +191,7 @@ def test_an_unexpected_flag_value_REFUSES_instead_of_falling_back_to_permissive(
     permissive default would turn a typo (`DENDRA_PUBLIC=ture`) into a silent exposure: the service
     starts with its guards disarmed while believing itself public."""
     import pytest
-    # "oui" (French yes) and "ture" (a typo) are deliberate: the vocabulary is closed.
+    # The flag accepts only its documented values. This case checks the French word for yes and a typo.
     for absurd in ("2", "oui", "ture", "true!", "-1"):
         with pytest.raises(rs.InvalidFlag):
             rs.public_enabled(absurd)

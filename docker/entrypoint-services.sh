@@ -4,6 +4,10 @@
 set -e
 ROLE="${1:-relay}"; shift 2>/dev/null || true
 RELAY="${DENDRA_RELAY:-http://relay:8645}"
+# The Go programs of the image (dendrad, dendra-miner, dendra-vrf) run on four threads unless the environment
+# says otherwise: on a machine with 192 threads the Go runtime would otherwise size itself to all of them. Set here
+# and not by an ENV of the Dockerfile, so that the build environment stays the one the pinning guard can prove.
+export GOMAXPROCS="${GOMAXPROCS:-4}"
 
 # >>> service-key
 # One key per service exposed to the internet. The faucet signs with DENDRA_FAUCET_FROM and the gateway with the

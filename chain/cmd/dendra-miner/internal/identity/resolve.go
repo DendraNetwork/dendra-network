@@ -234,7 +234,7 @@ func OpenKeyring(dir string) (*Keyring, error) {
 	k.Backend = BackendTest
 	clearNote := "the miner's keyring is the test keyring (" + filepath.Join(dir, backendDir(BackendTest)) + "): its key is stored unencrypted, in the miner-keys volume and in every backup of it."
 	if state == BackendTest && source == "file" {
-		clearNote += " A passphrase is available: bash deploy/testnet-miner/encrypt-keys.sh encrypts the existing key."
+		clearNote += " A passphrase is available. Review the migration with dendra-miner keys plan " + dir + "."
 	} else if state == "none" {
 		clearNote += " No passphrase file at " + path + ", so a new key is created unencrypted."
 	}

@@ -22,8 +22,8 @@ const (
 	CausePhraseNotKept    = "a new key without its recovery phrase" // found after a creation
 )
 
-const secretsHint = "the kit mounts the directory named by DENDRA_SECRETS_DIR (deploy/testnet-miner/.env) " +
-	"read-only at /run/dendra-secrets; deploy/join.sh writes that line and creates the file keyring-passphrase in it"
+const secretsHint = "the kit mounts DENDRA_SECRETS_DIR from the installation's .env at /run/dendra-secrets. " +
+	"Restore the keyring-passphrase file that belongs with this key volume"
 
 // Hints, as modea/keyring.py writes them. A {word} is filled from the error (KeyringError.Fill), so that a
 // command given is complete, with no value left to replace; {keydir} defaults to DefaultKeyDir.

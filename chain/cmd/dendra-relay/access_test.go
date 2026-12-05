@@ -12,6 +12,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -259,6 +262,99 @@ func TestAccessOffAndObserveLetUnsignedThrough(t *testing.T) {
 	code, _, _ = postBody(t, srv.URL, "res/jobC__dm1honest", []byte(`{"ct":"z"}`), nil)
 	if code != http.StatusUnauthorized {
 		t.Fatalf("the same client without the token: %d", code)
+	}
+}
+
+func TestPublicSignedRequestPrice(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, price, body string
+	}{
+		{"active", "enforce", "2000", `{"request_price_udndr":2000}`},
+		{"large", "enforce", "10000000000000000001", `{"request_price_udndr":10000000000000000001}`},
+		{"unset", "enforce", "", `{"request_price_udndr":null}`},
+		{"disabled", "off", "2000", `{"request_price_udndr":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, srv := accessRelay(t, tc.mode, newFakeRegistry(nil), strings.Repeat("t", 32), func(r *relay) {
+				r.cfg.requestPrice, _ = requestPriceFromEnv(tc.price)
+				if tc.name == "large" {
+					r.cfg.requestPriceLarge = tc.price
+				}
+			})
+			code, body, header := getBody(t, srv.URL, "request-price", nil)
+			if code != 200 || string(body) != tc.body || header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("price: %d %s, cache=%q", code, body, header.Get("Cache-Control"))
+			}
+			if code, _, _ := postBody(t, srv.URL, "request-price", []byte("{}"), nil); code != 401 {
+				t.Fatalf("price write without a token: %d", code)
+			}
+			if code, _, _ := getBody(t, srv.URL, "request-price/extra", nil); code != 401 {
+				t.Fatalf("unknown price subroute without a token: %d", code)
+			}
+			if code, _, _ := getBody(t, srv.URL, "request-price?extra=1", nil); code != 400 {
+				t.Fatalf("price with a query: %d", code)
+			}
+			if code, _, _ := getBody(t, srv.URL, "stats", nil); code != 401 {
+				t.Fatalf("stats without a token: %d", code)
+			}
+		})
+	}
+}
+
+func TestSignedRequestGuideUsesLiveRelay(t *testing.T) {
+	_, srv := accessRelay(t, "enforce", newFakeRegistry(nil), strings.Repeat("t", 32), func(r *relay) {
+		r.cfg.requestPrice = 2000
+	})
+	guides, err := filepath.Glob("../../../docs/QUICKSTART-*.md")
+	if err != nil || len(guides) > 1 {
+		t.Fatalf("could not select the integrator quickstart: %v (%v)", guides, err)
+	}
+	guidePath := "../../../docs/INTEGRATOR-QUICKSTART.md"
+	if len(guides) == 1 {
+		guidePath = guides[0]
+	}
+	guide, err := os.ReadFile(guidePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, block, found := strings.Cut(string(guide), "```bash\nsigned_request_fee() (")
+	block, _, closed := strings.Cut(block, "\n```")
+	if !found || !closed {
+		t.Fatal("the guide has no signed_request_fee shell block")
+	}
+	script := `
+DENDRA_NODE=http://127.0.0.1:26657
+MODEL=text-8gb
+curl() {
+    if [ "$*" = "-fsS https://api.dendranetwork.com/network-info.txt" ]; then
+        printf 'REQUEST_PRICE_UDNDR=%s\n' "$PUBLISHED_PRICE"
+    elif [ "$*" = "-fsS $DENDRA_RELAY/request-price" ]; then
+        command curl --noproxy '*' "$@"
+    else
+        return 99
+    fi
+}
+dendrad() {
+    printf '%s\n' '{"model":{"id":"text-8gb","min_job_fee_udndr":"1200"}}'
+}
+signed_request_fee() (` + block + `
+FEE=$(signed_request_fee) && printf 'Escrow %s\n' "$FEE"
+`
+	for _, tc := range []struct {
+		name, published, output string
+		success                 bool
+	}{
+		{"matching", "2000", "Escrow 2000", true},
+		{"stale", "1000", "The active relay price does not match the published price.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "DENDRA_RELAY="+srv.URL, "PUBLISHED_PRICE="+tc.published)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.success || strings.TrimSpace(string(out)) != tc.output {
+				t.Fatalf("guide with the live relay: %v, %s", err, out)
+			}
+		})
 	}
 }
 

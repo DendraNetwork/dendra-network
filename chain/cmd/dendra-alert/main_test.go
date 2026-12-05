@@ -106,6 +106,7 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(f.hook.Close)
 	env := map[string]string{
 		"HOME":       f.home,
+		setDiskPath:  f.home,
 		setRPC:       f.srv.URL + "/rpc",
 		setCapacity:  f.srv.URL + "/capacity",
 		setProgramme: f.srv.URL + "/programme",
@@ -122,10 +123,11 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.app = newApp(cfg, io.Discard)
+	f.app.nodeRoot = f.home
 	f.app.allowLoopback = true
 	// A disk with plenty of room, so that the disk check, which every pass runs, says nothing; its own tests inject theirs.
 	f.app.statfs = func(string) (diskStat, error) {
-		return diskStat{blockSize: 4096, blocks: 1 << 28, free: 1 << 27, avail: 1 << 27}, nil
+		return diskStat{device: 1, blockSize: 4096, blocks: 1 << 28, free: 1 << 27, avail: 1 << 27}, nil
 	}
 	f.app.procRoot = filepath.Join(f.home, "proc")
 	f.app.now = func() time.Time { return f.clock }

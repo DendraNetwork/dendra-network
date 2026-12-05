@@ -344,6 +344,7 @@ func TestSealedDutiesRunWhenAPassEndsEarly(t *testing.T) {
 			if k == "list unreadable" {
 				f.set("list-unreadable", 1)
 			} else {
+				w.relay = absentRevealRelay(t)
 				t.Setenv("DENDRA_JUDGE_TWOSTAGE_NOREVEAL", "1")
 				f.set("commit-e0__reveals__dm1primary", "not json")
 			}

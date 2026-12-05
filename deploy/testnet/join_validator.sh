@@ -253,13 +253,13 @@ bond_check(){
 # the blocks below that plan's height were produced under the rules before it, and that binary refuses them: its
 # consensus epoch guard refuses a state from before the plan, the genesis dendra-testnet started from included
 # (chain/app/epoch_guard.go), and x/upgrade stops it while the plan is pending. So, before any gesture, the plans are read by the kit's own
-# reader (deploy/testnet-miner/kit_update.sh --plans, on a copy of that one file) and each is asked of the remote
+# reader (deploy/shared/upgrade-plans.sh, on a copy of that one file) and each is asked of the remote
 # chain. A height refuses and names the way that works; no answer, or plans that cannot be read, refuse too, since
 # nothing then says whether the replay can work; no plan, or 0 for every plan, goes on.
 # applied_height_via_rpc <rpc> <plan> -> the height a chain RPC answers for the plan (x/upgrade AppliedPlan, asked by
 # /abci_query): a positive integer once applied, 0 when the answer carries no height (proto3 omits a zero: never
 # applied), ? when the RPC did not answer, refused the query or answered something else (neither curl nor python3 on
-# this host gives ?). The same text, byte for byte, as deploy/testnet-miner/kit_update.sh::applied_height_via_rpc.
+# this host gives ?). The same text, byte for byte, as deploy/shared/upgrade-plans.sh::applied_height_via_rpc.
 applied_height_via_rpc(){
   local rpc="$1" data doc v
   case "$rpc" in tcp://*) rpc="http://${rpc#tcp://}" ;; http://*|https://*) : ;; *) printf '?'; return 0 ;; esac
@@ -305,14 +305,14 @@ upgrade_gate(){
   local clone="" r out state plans why p h tmp unk=""
   UPGRADE_GATE_WHY=""
   for r in "$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" "$PWD"; do
-    [ -n "$r" ] && [ -r "$r/deploy/testnet-miner/kit_update.sh" ] && { clone="$r"; break; }
+    [ -n "$r" ] && [ -r "$r/deploy/shared/upgrade-plans.sh" ] && { clone="$r"; break; }
   done
-  [ -n "$clone" ] || { UPGRADE_GATE_WHY="the plan reader deploy/testnet-miner/kit_update.sh was not found: run this script from the root of a clone"; return 1; }
+  [ -n "$clone" ] || { UPGRADE_GATE_WHY="the plan reader deploy/shared/upgrade-plans.sh was not found: run this script from the root of a clone"; return 1; }
   [ -r "$HOME/dendra/app/upgrades.go" ] || { UPGRADE_GATE_WHY="$HOME/dendra/app/upgrades.go, the upgrade plans of the binary this script builds, cannot be read"; return 1; }
   tmp="$(mktemp -d)" || { UPGRADE_GATE_WHY="no temporary directory to read the plans in"; return 1; }
   out=""
   if mkdir -p "$tmp/chain/app" && cp "$HOME/dendra/app/upgrades.go" "$tmp/chain/app/upgrades.go"; then
-    out="$(bash "$clone/deploy/testnet-miner/kit_update.sh" --plans "$tmp" 2>/dev/null)"
+    out="$(bash "$clone/deploy/shared/upgrade-plans.sh" "$tmp" 2>/dev/null)"
   fi
   rm -rf "$tmp"
   state="$(sed -n 's/^plans_state=//p' <<< "$out" | head -1)"

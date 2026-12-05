@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,16 +208,7 @@ func (w *judgeWorker) modelFlags() []string {
 func (w *judgeWorker) verdictKey(id string) string { return id + "__verdict__" + w.chain.ID }
 
 func (w *judgeWorker) relayGet(kind, key string) object {
-	headers := map[string]string{}
-	if token := os.Getenv("DENDRA_RELAY_TOKEN"); token != "" {
-		headers["X-Dendra-Token"] = token
-	}
-	b, status, err := relay.Call("GET", w.relay+"/"+kind+"/"+url.PathEscape(key), nil, headers, 10*time.Second, relay.MaxItem)
-	if err != nil || status >= 400 {
-		time.Sleep(300 * time.Millisecond)
-		return nil
-	}
-	d, _ := parse(b)
+	d, _ := relay.ReadItem(w.relay, kind, key)
 	return d
 }
 
@@ -283,8 +273,26 @@ func (w *judgeWorker) pass() error {
 		if a.first.IsZero() {
 			a.first = now
 		}
-		rev := obj(judgeOpenReveal(w.sk, w.relayGet("reveal", job.id+"__"+w.chain.ID+"__"+job.primary)))
+		envelope, status := relay.ReadItem(w.relay, "reveal", job.id+"__"+w.chain.ID+"__"+job.primary)
+		rev := obj(judgeOpenReveal(w.sk, envelope))
 		_, readable := rev["prompt"]
+		if !readable && a.vote == judgeUnknown && !a.redoVector {
+			a.vote = a.redoPending // the vote already reached on the same answer
+		}
+		if !readable && a.vote != judgeUnknown {
+			slow = append(slow, judgeObservation{judgeJob: job, audit: a, now: now})
+			continue
+		}
+		if !readable && status != 404 {
+			// A failed read cannot establish absence, even under the two-stage policy.
+			o := judgeObservation{judgeJob: job, audit: a}
+			if w.ledger.abstain(job.id, "relay-unreadable") {
+				w.writeTrace(o, judgeResult{Stage: "relay-unreadable"})
+				fmt.Printf("[judge] %s: the reveal for %s could not be read, retrying on the next pass\n", w.chain.ID, job.id)
+			}
+			w.noteAbstention(o, "relay-unreadable", false)
+			continue
+		}
 		if readable {
 			seen[job.primary]++
 		} else {
@@ -601,6 +609,7 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	cfg := w.config
 	cfg.ambiguityVote = cfg.ambiguityVote && !o.audit.agreed
 	var r judgeResult
+	started := time.Now()
 	w.whileEngine(func() {
 		r, err = w.memo.revealed(o.id, o.primary, w.model, o.reveal, limit, cfg, w.engine.calls(&w.chain))
 	})
@@ -617,6 +626,7 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 		w.abstainOn(o, r)
 		return
 	}
+	w.engine.telemetry.Add("audit", time.Since(started), 0, 0)
 	o.audit.vote = r.Verdict
 	w.ledger.answered(o.id)
 	w.send(o, r.Verdict, false)

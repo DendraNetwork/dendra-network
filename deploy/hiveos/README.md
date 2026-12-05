@@ -6,12 +6,18 @@ package does not carry a miner of its own: it runs [`deploy/install.sh`](../inst
 installer as on any Linux host — on the **release tag** it was built for, hands it the reference of that
 release's miner image (see *Disk* below), then follows the miner's logs.
 
+## Mainnet v1.0.1
+
+The v1.0.1 package defaults to the 8 GB model and enables the judge. For new rigs, see the
+[flight-sheet status](https://miner.dendranetwork.com/#hiveos) before using a package. The fields below explain
+how an existing flight sheet is applied.
+
 ## The flight sheet
 
 | Field | Value |
 |---|---|
 | Coin | any name of your choice (the wallet below belongs to it) |
-| Wallet | your **payout address**, `dendra1…`: where the Final Testnet Season pays this rig's miner. The public address of a key you keep; never a recovery phrase or a private key — a value that looks like either is refused, and not printed. |
+| Wallet | Your public `dendra1…` payout address. In owner mode, use the address of the wallet that holds the signing key. Keep recovery words and private keys on your own computer. |
 | Miner | **Custom** |
 | Installation URL | the URL of `dendra-<version>.tar.gz` in the latest release; while a governed upgrade is pending, in the release of the epoch `network-info.txt` declares (see *A new consensus epoch* below) |
 | Wallet and worker template | `%WAL%` — the address alone, no worker name |
@@ -31,9 +37,11 @@ release's miner image (see *Disk* below), then follows the miner's logs.
   miner, and the package runs the installer again with the new role. The mainnet's miner serves its model on an
   NVIDIA card: a rig without a usable one is refused, whatever the role (`deploy/hw_probe.sh --role`, read
   before anything is installed).
-- The wallet is passed as the miner's owner (`install.sh --owner`): the address the chain pays this miner's
-  income to. The package passes no lock on it (the mainnet's miner installer refuses `--payout-lock`).
-  `h-config.sh` and `h-run.sh` print it before anything starts; check it before `YES=1`.
+- `OWNER_SIGNS=1` enables [offline owner registration](#offline-owner-registration). The wallet signs the
+  registration, bonds the stake and receives the pay. The rig holds the operator key.
+- `OWNER_SIGNS=0` is the default. The rig registers with its own key and uses its earnings to build its stake.
+  The flight sheet wallet receives the pay once the rig reaches the stake required for its role.
+  Check the wallet address in the miner's log before setting `YES=1`.
 - The rig does not update itself: the package passes `DENDRA_AUTO_UPDATE=0`, and the clone stays on the tag
   its package names. Updating means the package of a newer release (below).
 - `LIGHT=1` — read the chain from the network's node instead of running a node on the rig (the package passes
@@ -57,6 +65,22 @@ clone to the package's tag before `join.sh` decides anything, so the package for
 soon as a new one starts. Going back to the previous package's Installation URL therefore installs that release
 again.
 
+## Offline owner registration
+
+Use the public address of your wallet in the Wallet field and add `OWNER_SIGNS=1` to Extra config. Review the
+plan, then add `YES=1` and restart the miner. Use a fresh rig or restore the operator key for this wallet's
+miner. The kit refuses to change the identity of a machine-mode miner while it is registered.
+
+1. Wait for the miner's log to show the unsigned registration and its commands. You can read the log on the
+   rig with `docker compose -p dendra-miner-mainnet logs miner`.
+2. Run the printed copy command on the rig and transfer the unsigned JSON to your own computer. Check that it
+   contains a single registration with the expected wallet, operator, payout address, stake and fee. Check the
+   chain ID in the printed `dendrad tx sign` command, then sign offline using the keyring that holds your wallet.
+   Keep the keyring and recovery words on your own computer.
+3. Transfer the signed JSON to the rig and run the printed broadcast command. If the operator has no account,
+   send it the opening transfer of 0.000001 DNDR from your own computer. Check the registered operator and
+   payout address before relying on the rig. The wallet receives the miner's earnings from its first paid job.
+
 ## Check the archive before you use its URL
 
 The flight sheet has no field for a checksum: HiveOS installs what the Installation URL serves. Download the
@@ -65,6 +89,10 @@ archive yourself first. Verify the list's signature with the signers file of the
 then compare `sha256sum dendra-<version>.tar.gz` with the line in `SHA256SUMS.hiveos` of the same release.
 
 ## Turn the hashrate watchdog off
+
+The flight sheet defaults to `LIGHT=0`. Set `WAN_PORT` per rig when several rigs share a router.
+For an existing manual forward, set `EXTERNAL_ADDRESS` to the public address and WAN port. Changing either
+value reapplies the flight sheet. The miner statistics include the latest incoming P2P verdict when available.
 
 An inference miner computes no hashes. The package reports **`khs` = 0** and **`hs` = [0]** — never a
 number of requests or tokens dressed up as a hashrate. HiveOS therefore shows 0 H/s, and **its hashrate
@@ -115,11 +143,9 @@ their multi-platform index and installs its Python packages from `docker/miner-r
 
 ## Keys: back them up, and restore them after a reflash
 
-The rig's identity is its key: the chain derives the miner id from the key's address
-(`chain/x/jobs/types/miner_id.go::DeriveMinerID`). Same key, same address, same identity. **A lost key
-is a lost identity**: its stake, and the season points it would go on earning. Points already earned are
-paid to the payout address their rows name (`services/final_season_payout.py::parse_day`), which the
-key does not hold.
+The chain derives the miner ID from the account that registers it. In machine mode that is the rig's key,
+which also holds its stake. In owner mode that is the wallet. If the operator key is lost in owner mode,
+the wallet can sign an offline update to name a replacement key for the same miner.
 
 Where things live on the rig:
 
@@ -150,19 +176,16 @@ file system with or without hard links).
 Without its passphrase nobody can open it, you included. Every time HiveOS applies the flight sheet, the
 miner's log names the latest backup on the rig, or says there is none.
 
-**After a reflash**, restore before the miner first starts, since a miner that starts on an empty volume
-creates a new key, and so a new identity:
+If the mainnet installer was also used to bind several cards, run `docker volume ls -q` and repeat the backup for each secondary key volume. Append its exact name, for example `--volume dendra-mainnet-g1-miner-keys`, to the backup and restore commands. Keep every archive off the rig. Save the private slot settings, including the hidden `.env` files under the chain directory, to recover the GPU UUID bindings.
+
+**After a reflash**, restore before the miner first starts to keep the same rig key:
 
 1. install the package with the same flight sheet, **without** `YES=1`;
 2. install Docker Engine and Compose v2 by hand (<https://docs.docker.com/engine/install/>): the package's
    installer would install it where it can, and it waits for `YES=1`, which must come after the restore;
 3. copy the archive onto the rig, and run `sudo bash <package directory>/lib/backup-keys.sh restore <archive> --network mainnet`:
    the package carries the tool, so the restore needs no clone;
-4. then set `YES=1`.
-
-The mainnet miner has one key per rig, in that one volume: `--network mainnet` names it, and refuses any
-other `--volume`. `deploy/uninstall.sh --delete-keys` writes its key backup in the same encrypted format,
-and the same restore puts it back.
+4. on a multi-card installation, restore each remaining archive to its original volume and restore the saved slot bindings before setting `YES=1`. On a single-card installation, set `YES=1` after the primary restore.
 
 The restore checks the whole archive in memory before it writes anything: a wrong passphrase or an altered
 byte is refused, and nothing is touched. It creates the volume (as the volume of the compose project
@@ -207,18 +230,13 @@ the package confirms no halt and relays no plan on its own.
 
   Then read the plan (it changes nothing):
 
-      bash /root/dendra-network-mainnet/deploy/uninstall.sh --network mainnet --dir /root/dendra-miner --delete-keys
+      bash /root/dendra-network-mainnet/deploy/uninstall.sh --network mainnet --dir /root/dendra-miner
 
   and remove:
 
-      bash /root/dendra-network-mainnet/deploy/uninstall.sh --network mainnet --dir /root/dendra-miner --delete-keys --yes
+      bash /root/dendra-network-mainnet/deploy/uninstall.sh --network mainnet --dir /root/dendra-miner --yes
 
-  It asks for an archive passphrase twice, on the terminal (or reads it from `--passphrase-fd <n>`; with
-  neither, it refuses and removes nothing), and first writes one encrypted archive of the key and its keyring
-  passphrase into `/root/dendra-backup-<UTC time>`, read back and opened before anything goes. Then it removes
-  the containers and images of `dendra-miner-mainnet`, its model volumes, its keys volume, its state volume
-  and the passphrase file; no other compose project and no other volume is touched, and the clone, the
-  settings file and Docker stay. Copy the archive off the rig: it restores as above, with
-  `--network mainnet`. A miner still registered on the chain is refused, with the reason, and so is one whose
-  registration cannot be read (the containers not started); nothing is removed then. Without `--delete-keys`,
-  the key, its passphrase and the state volume stay, and the plan prints the command that backs them up.
+  This removes the miner's containers and model weights. Its key volume, keyring passphrase, settings,
+  state and node data remain on the rig. The plan prints their names and the command to back up the
+  keys. A registered miner or an unreadable registration requires an explicit `--keep-registration`.
+  Back up the keys using the command above before removing the flight sheet or reflashing the rig.

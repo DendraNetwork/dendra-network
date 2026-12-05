@@ -14,8 +14,8 @@ check the repository and the chain.
 
 - **GPU (NVIDIA): mine.** The kit's hardware probe, [`deploy/hw_probe.sh`](../deploy/hw_probe.sh), reads the card's
   memory and gives the class of open model it can serve.
-- **Judge: beside your miner.** `--judge on` adds the judge, and a miner whose judge is on can be drawn onto a
-  jury. The network's judge model, a mixture-of-experts, runs on the CPU and needs at least `MOE_CPU_MIN_RAM_MB` of
+- **Judge: beside your miner.** Pass `--judge` to the Linux bootstrap to add the judge or `--no-judge` to leave it off.
+  A miner with the judge enabled can be drawn onto a jury. The network's judge model, a mixture-of-experts, runs on the CPU and needs at least `MOE_CPU_MIN_RAM_MB` of
   system RAM (the floor [`deploy/hw_probe.sh`](../deploy/hw_probe.sh) applies;
   `bash deploy/hw_probe.sh --judge-floor-mb` prints it; under Windows, the RAM of WSL 2).
 - **No NVIDIA card:** the mainnet kit installs no miner and no judge on a machine without a usable NVIDIA card. No
@@ -56,7 +56,7 @@ cheating negative-EV wherever an audit can conclude. The jury floor is a rule: `
 that are present and eligible, besides the miner under audit, which the jury excludes; below it, a drawn job is
 refunded to its client after `audit_unwind_blocks` and nobody is slashed. On a missing reveal the shipped juror
 abstains (`chain/cmd/dendra-miner/judge_sealed.go::judgeAbstainVote`), since it cannot be told apart from a relay
-outage; the audit unwinds after `audit_unwind_blocks` and the held fee returns to the client. The audit judge is an
+outage. When the audit unwinds, the held fee returns to the client. The audit judge is an
 **LLM-as-judge** (an embedding cosine cannot judge correctness: it accepts both word-salads and fluent false facts).
 The audit committee is **drawn and anchored on-chain** at sampling time, stake-weighted, and **only its summoned
 members can vote**. A hard slash requires **at least two thirds of the anchored seats** to return "invalid" and a
@@ -101,8 +101,7 @@ absent from the output, selects the compiled 4 through `effectiveSlashFloor`), b
 excludes the miner under audit. It refuses a job below that floor unless the chain runs optimistic
 verification (`verification_mode` 1) with `audit_unwind_blocks` above 0 and `hold_bps` at 10000. With
 all three, the floor drops to one present miner: an audited job no jury can conclude then ends with its
-client refunded after `audit_unwind_blocks`, so no selected job is paid unverified and nothing is held
-for ever. The second floor is the seed floor above, applied to the audit draw:
+client refunded after `audit_unwind_blocks` if it is stalled. A selected job needs a verdict before its fee can be paid to the miner. The second floor is the seed floor above, applied to the audit draw:
 `dendrad query jobs committee-seed-health -o json` returns `latest_contributors` and the floor side by
 side; only a bonded validator moves it, never a miner registration. On a block below either bar no
 sampled audit is drawn and the due jobs are deferred (the chain logs each deferral), so a proposer gains
@@ -127,7 +126,7 @@ resolves within `audit_unwind_blocks` returns to the client, cut included. The m
 | **The served genesis matches the one this repository pins.** The pinned digest, [`docker/GENESIS_SHA256`](../docker/GENESIS_SHA256), reaches you through the repository host, and `deploy/join.sh` refuses a served genesis that differs from it, so a truncated download and a forged genesis host are both caught. | `curl -s -o g.json https://api.dendranetwork.com/genesis.json && sha256sum g.json`, then compare with `GENESIS_SHA256` in `https://api.dendranetwork.com/network-info.txt` and with the line of this chain in `docker/GENESIS_SHA256` of your clone (`<chain_id>=<sha256>`); all three must agree. |
 | **The active validator set is read from the chain.** Bonded validators that are not jailed order the blocks; those that anchored a VRF key also contribute to the randomness beacon. The staking registry can also list a **jailed** validator, which keeps its stake but produces no blocks and contributes nothing to the beacon, so the active set is the one to read. Jail for downtime costs stake, which is why [`deploy/README.md`](../deploy/README.md#becoming-a-validator-read-this-first) states the cost of the role before you bond. | Active set: `curl -s https://api.dendranetwork.com/rpc/validators`, then read `result.total` and compare the `voting_power` values. Registry: `curl -s https://api.dendranetwork.com/rest/cosmos/staking/v1beta1/validators`, then read `status` and `jailed` on each; a validator in the active set is `BOND_STATUS_BONDED` with `jailed: false`. |
 | **A draw needs a validator VRF seed, counted block by block.** The launch genesis sets `committee_seed_source=1`, so a work assignment or a sampled audit draw happens only on a block where at least `committee_min_vrf_contributors` validators carried a VRF vote-extension ([`chain/x/jobs/keeper/audit_sampling.go`](../chain/x/jobs/keeper/audit_sampling.go), the `committee_seed_source == 1` branch), and only if those contributors carry at least two thirds of the committing power. Contributors are counted **per block**, so this reads as a rate: a validator contributes on the blocks its vote-extension reaches the proposer, and a jailed validator does not contribute. Jobs that found no seed are re-queued for a later block (the chain logs each deferral and emits an `audit_draw_deferred` event), and one whose retention reaches `audit_unwind_blocks` is refunded to its client. Deferral is **fail-closed** throughout: no retained payment released to the miner, no slash fired. | `dendrad query jobs committee-seed-health -o json`: compare `latest_contributors` against `committee_min_vrf_contributors`; a draw runs only when the first reaches the second, **for that block**. In `dendrad query jobs audit-deferred -o json`, `job_ids` lists the jobs the lottery selected whose jury was below the floor (`deferred_no_jury`); jobs deferred for want of a seed are not listed there, so read `dendrad query jobs held-summary -o json` (the retained total and the age of the oldest retention). `audits_opened` counts each job's first selection, whether deferred or anchored, plus human disputes. |
-| **The jury floor is set by a parameter.** An audit's jurors are drawn from the **declared judges** among the miners present in the job's frozen pool (availability proved in the current or previous window; a judge declares itself on chain and stays eligible while it answers), the jury excludes the miner under audit, and a verdict needs votes at the jury bar (`audit_min_quorum` when set, else the compiled floor, and at least two thirds of the anchored seats, `chain/x/jobs/keeper/antievasion.go::auditRelativeBar`), so an audit can only conclude once **at least `audit_min_quorum` declared judges are eligible and present, besides the miner under audit**. An audit that cannot conclude is refunded to its client after `audit_unwind_blocks`: fee and protocol cut return, and the miner is neither paid nor slashed. Read both numbers from the chain. | `dendrad query jobs list-miner -o json`: `pagination.total` is the registered count, a ceiling on the present one · `dendrad query jobs miner-judge <miner_id>`: `declared` for one miner (no query lists the judges: read the miners you care about) · `dendrad query jobs params -o json`: read `audit_min_quorum` and `audit_unwind_blocks` · `dendrad query jobs held-summary -o json` shows what is retained and for how long. Over plain HTTP: `curl -s https://api.dendranetwork.com/rest/dendra/jobs/v1/miner` and `.../dendra/jobs/v1/params` |
+| **The jury floor is set by a parameter.** An audit's jurors are drawn from the **declared judges** among the miners present in the job's frozen pool (availability proved in the current or previous window; a judge declares itself on chain and stays eligible while it answers), the jury excludes the miner under audit, and a verdict needs votes at the jury bar (`audit_min_quorum` when set, else the compiled floor, and at least two thirds of the anchored seats, `chain/x/jobs/keeper/antievasion.go::auditRelativeBar`), so an audit can only conclude once **at least `audit_min_quorum` declared judges are eligible and present, besides the miner under audit**. When an audit unwinds, the client gets the retained fee and protocol cut back and the miner keeps its stake. A stalled audit can unwind after `audit_unwind_blocks`. A sealed jury that finishes below the threshold can unwind sooner, and its votes may qualify the miner for a Reserve payment. Read the parameters from the chain. | `dendrad query jobs list-miner -o json`: `pagination.total` is the registered count, a ceiling on the present one · `dendrad query jobs miner-judge <miner_id>`: `declared` for one miner (no query lists the judges: read the miners you care about) · `dendrad query jobs params -o json`: read `audit_min_quorum` and `audit_unwind_blocks` · `dendrad query jobs held-summary -o json` shows what is retained and for how long. Over plain HTTP: `curl -s https://api.dendranetwork.com/rest/dendra/jobs/v1/miner` and `.../dendra/jobs/v1/params` |
 | **A miner's bond stays in place while it has a retained fee.** A held payment counts as an open obligation, and the same guard that refuses a voluntary exit also blocks eviction ([`chain/x/jobs/keeper/msg_server_miner.go`](../chain/x/jobs/keeper/msg_server_miner.go), the open-obligations branch). The bond stays locked until that audit concludes, or until `audit_unwind_blocks` elapses and the fee returns to the client. Stake an amount you are happy to leave in place while audits resolve. | `dendrad query jobs held-summary -o json` |
 
 **An empty answer is an answer.** On a fresh genesis `audit-deferred` returns `{}` and `list-miner` an
@@ -223,7 +222,7 @@ For your own job, put its `job_id` (and its `miner_id`) in these paths:
 The chain appends markers to `state`. `+paid+optimistic`: settled. `+disputed`: an audit is open, drawn
 by the lottery or by a dispute. `+resolved+vindicated+quorum`: the jury upheld the answer.
 `+resolved+clawed+quorum`: the jury convicted the miner, which is slashed, and the fee goes back to the
-client. `+resolved+unwound`: no verdict within `audit_unwind_blocks`, fee returned, nobody slashed.
+client. `+resolved+unwound`: the audit closed without a verdict, the retained fee is returned, and the miner keeps its stake.
 `+expired+refunded`: no miner served the job. A settled job without `+disputed` was either passed over
 by the audit lottery or is still waiting for its draw: `/audit_deferred` lists the drawn jobs waiting for
 a jury. A field missing from any of these answers holds zero.
@@ -231,8 +230,7 @@ a jury. A field missing from any of these answers holds zero.
 **What verification covers.** A share `audit_sample_bps` of settled jobs is drawn for audit, and the
 drawn job's jury, judges running the judge model, reads the prompt and the answer and votes
 ([Verification & security model](#verification--security-model)). It checks the miner's answer to the
-prompt the gateway sealed. A job the lottery passes over is not judged, and a drawn job whose jury
-cannot conclude within `audit_unwind_blocks` is refunded with no verdict. The chain stores no prompt or
+prompt the gateway sealed. A job the lottery passes over is not judged. When a drawn audit unwinds without a verdict, the client receives the retained fee back. The chain stores no prompt or
 answer text, and the gateway builds the response you receive, `dendra` object included: reading the
 job shows that a job was opened, served by the named miner, committed and settled, and leaves open
 whether the text you received is the one the miner committed.
@@ -245,17 +243,17 @@ a time.
 ### Join the public network
 
 **The mainnet kit ships with release `v1.0.0`, which follows the genesis.** The `v0.x` releases are the testnet's and
-do not join the mainnet. Before `v1.0.0` is published, the installer refuses the mainnet. The commands are in the
-repository's README; [`deploy/mainnet-miner/install.sh`](../deploy/mainnet-miner/install.sh) prints its plan and
-changes nothing without `--yes`.
+do not join the mainnet. For v1.0.1, follow the [mainnet install guide](https://miner.dendranetwork.com/#install).
+The bootstrap supplies the model and judge settings required by the signed release it installs. It prints its plan
+and changes nothing without `--yes` (`-Yes` on Windows).
 
 How a machine joins the mainnet:
 
 - **Account.** The kit makes its own key. The project's account service sends a new address 0.000001 DNDR, enough
   for the account to exist and sign, to at most 50 new addresses a day in all and 2 a day for each internet
   connection. The kit asks for it itself.
-- **Wallet.** The mainnet kit asks for the address of your wallet, and can make a new wallet at install on a machine
-  you own. The wallet needs no DNDR to join.
+- **Wallet.** The bootstrap asks for the address of your wallet. Make it on your own computer. The wallet needs
+  no DNDR to join.
 - **Stake.** None for the first 30 days. The stake the chain asks then rises until day 60, to 20 DNDR for a miner
   and 10 DNDR for a judge that does not mine; a machine that does both needs 20 DNDR. Except in owner mode, the
   kit builds that stake from your pay: until the stake reaches the minimum of your role, your pay stays on the
@@ -403,13 +401,13 @@ one, the checkpoint resolves each job one of two ways:
 - a job the lottery **does** select waits for its jury. An upheld verdict pays it; a conviction slashes
   the miner and refunds the client.
 
-**Held is retained: not cancelled, not forfeited, and not held for ever.** A selected job waits for its
-jury, and if none concludes within `audit_unwind_blocks` blocks, the retention returns to the client,
-fee and cut together. The miner is neither paid nor penalised, and its stake stays intact
-([`audit_unwind.go`](../chain/x/jobs/keeper/audit_unwind.go), `unwindStrandedRetention`). A settled
-job whose audit draw waits for a seed unwinds the same way. Releasing the payment because the audit
-could not run would hand an abstaining validator the power to push jobs through unverified; refunding it
-instead means nothing is held for ever and nothing unverified reaches the miner.
+**An audit that unwinds returns the retained fee to the client, including the protocol cut.** The
+miner keeps its stake. A stalled audit can unwind after `audit_unwind_blocks` blocks from settlement.
+This includes a draw still waiting for a seed. A sealed jury that finishes voting without a verdict can
+unwind when voting closes ([`audit_unwind.go`](../chain/x/jobs/keeper/audit_unwind.go)).
+The miner can then qualify for a separate Reserve payment of `unwound_honest_pay_bps` of its retained
+share, subject to the [eligibility rules](https://explorer.dendranetwork.com/#unwind-pay) and the
+Reserve's outflow cap ([`judge_pay.go`](../chain/x/jobs/keeper/judge_pay.go), `unwoundHonestDue`).
 
 This is the protocol failing closed. A payment that cannot be verified is not released, and it is not
 destroyed either: it goes back to the client who paid it. `held-summary` reports the age of the oldest
@@ -462,8 +460,7 @@ Every mechanism below ships in this repository and is covered by its tests.
 
 - **Optimistic verification + LLM-as-judge** (two-stage: coherence, then same-fact).
 - **Anti-evasion**: a silent primary earns nothing. The shipped juror abstains on a missing reveal, so the held fee
-  unwinds to the client after `audit_unwind_blocks` and the stake is untouched
-  (`audit_unwind.go::unwindStrandedRetention`). The parameter `silence_slash_bps` has no effect: the only code that
+  returns to the client on an unwind and the stake is untouched. The parameter `silence_slash_bps` has no effect: the only code that
   reads it, `chain/x/jobs/keeper/antievasion.go::clawbackPayment`, has no production caller.
 - **Fee-hold v2** ("never the bond"): clawbacks come from the withheld fee, never from the security bond.
 - **Pro-honest floor** before any hard slash: "invalid" from **≥2/3 of the anchored committee seats** and a strict

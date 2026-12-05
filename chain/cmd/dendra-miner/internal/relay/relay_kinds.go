@@ -12,7 +12,7 @@ import (
 
 // GetKind reads one stored object of a kind, or nil (relay_client.py::get).
 func (c *Client) GetKind(kind, key string) wire.Object {
-	b, status, err := Call("GET", c.URL+"/"+kind+"/"+url.PathEscape(key), nil, Headers(), 15*time.Second, MaxItem)
+	b, status, err := Call("GET", c.URL+"/"+kind+"/"+url.PathEscape(key), nil, Headers(c.URL), 15*time.Second, MaxItem)
 	if err != nil || status >= 400 {
 		return nil
 	}
@@ -41,7 +41,7 @@ func (c *Client) PutStatus(kind, key string, body wire.Object, kit *uint64, s *S
 	if err != nil {
 		return Refused
 	}
-	h := Headers()
+	h := Headers(c.URL)
 	signed, err := s.Sign(kind, key, b)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "relay deposit not sent, signing failed:", err)

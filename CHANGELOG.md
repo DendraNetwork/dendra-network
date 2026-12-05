@@ -19,6 +19,49 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.2
+
+`kit_version` moves from 5 to 6; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. The
+`v1.0.1` kit does not update itself: a miner takes this release once by hand, with
+`bash deploy/mainnet-miner/kit_update.sh --plan` to read the plan and `bash deploy/mainnet-miner/kit_update.sh` to
+apply it, or by running its install command again. The run replays the options of the first installation, and the
+installer of this release then schedules the daily update (see below). From then on the update needs no gesture.
+
+### The miner kit
+
+- **A judge without a card.** A host with enough system memory can run the judge seat alone on the CPU, with no
+  usable GPU (`deploy/README.md`, `deploy/mainnet-miner/README.md`). Mining still needs an NVIDIA card. `bash
+  deploy/hw_probe.sh --judge-floor-mb` prints the memory floor.
+- **The kit chooses the model and the judge seat.** It reads the cards and the system memory, picks the work model
+  that fits each card, and takes the judge seat when the memory allows it, unless you set `--judge on` or `--judge off`
+  yourself (`deploy/mainnet-miner/hardware-policy.sh`). On an update it reads the cards again and removes an outgoing
+  work model once its replacement is declared (`deploy/mainnet-miner/model-cleanup.sh`).
+- **A daily update, on by default.** When cron is running, the installer adds one daily entry that runs
+  `kit_update.sh --cron`; where systemd can start cron, `--yes` enables and starts it, and otherwise the plan prints
+  the command to run by hand. The update keeps the bounds of a manual run: a signed release tag of the same consensus
+  epoch, never a change of signing keys, and a return to the previous release if the replay fails. Pass
+  `--no-auto-update` (`-NoAutoUpdate` on Windows) at installation to update by hand; the uninstaller removes the
+  entry. The last scheduled visit is written in UTC to `kit-update.last` beside `kit-update.log`, and the miner app
+  says "not running" before the first visit and after 48 hours without one.
+- **The miner app runs as a service.** The installer starts the local miner app as a systemd service, or keeps it
+  running from the installing user's crontab on a host without systemd. It serves HTTPS on TCP port 47860, on a
+  private interface or on loopback. It reads the status, the earnings and the logs, and its controls need a token that
+  `~/.local/bin/dendra --token` prints on the rig. On first connection, compare the rig's certificate fingerprint
+  (`~/.local/bin/dendra --fingerprint`) with the one in your browser.
+- **A card memory check.** An hourly task tests the free memory of an idle card after the miner proves its presence,
+  then lets the miner resume. The result helps to diagnose faults, changes no payment and accepts modified cards;
+  `memtest.ALERT` in the chain directory names a failure.
+- **The node is easier to reach.** The kit checks the router mapping every minute, accepts a manual forward through
+  `DENDRA_EXTERNAL_ADDRESS` and `DENDRA_WAN_PORT`, and takes `DENDRA_LAN_PEERS` for rigs behind one router. The
+  `p2p` section of `dendra-miner status --json` shows the candidate address and the last callback.
+- **A disk budget for the node.** The installer counts the models of each card and a single 20 GiB reserve for the
+  local node. If the models fit and the node would not, the miner and the judge keep running on the project's public
+  RPC, after the installer checks over HTTPS that it is synced on the declared chain.
+- **Smaller changes.** The miner bounds its Go threads to 4 and sizes its process limits from them, so a machine with
+  many threads stays within its process limits. Its messages are written for the mainnet, and a registry answer of
+  404 is logged once until it recovers. Uninstalling removes each card's project, and the image of a rented pod
+  carries the Go miner of the mainnet.
+
 ## v1.0.1
 
 `kit_version` moves from 4 to 5; `consensus_epoch` stays at 16. Nodes and validators change nothing. The `v1.0.0`
@@ -62,6 +105,10 @@ one as at install. The miner keeps its identity (read back from its `.env`) and 
   sets the three together with `MsgSetModelPrice`. The module moves to version 2: its migration gives each stored work
   model a quarter of its output price (`chain/x/modelregistry/keeper/migrations.go::Migrator.Migrate1to2`),
   and runs with the upgrade that brings this release.
+
+### Security
+
+- Thanks to darkmatter for privately reporting three issues fixed in this release.
 
 ## v0.3.0
 

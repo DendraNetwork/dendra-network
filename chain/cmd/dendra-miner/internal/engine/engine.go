@@ -20,6 +20,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
 // Engine is one inference engine and the model it serves. NumCtx is the context every generation asks for
@@ -30,28 +31,42 @@ type Engine struct {
 	Name, Endpoint, Model, EmbedMode, EmbedModel string
 	APIKey                                       string `json:"-"`
 	NumCtx                                       int
+	Telemetry                                    *telemetry.Samples `json:"-"`
+}
+
+// Load requests the work model with the same context the next generation will use.
+func (e *Engine) Load() bool {
+	body, err := GenerationRequest(e.Model, "", 1, e.NumCtx)
+	if err != nil {
+		return false
+	}
+	_, status, err := wire.HTTPJSON("POST", strings.TrimRight(e.Endpoint, "/")+"/api/generate", body, nil, max(time.Second, inferenceTimeout()))
+	return err == nil && status >= 200 && status < 300
+}
+
+func inferenceTimeout() time.Duration {
+	return time.Duration(config.IntEnv("OLLAMA_TIMEOUT", 600)) * time.Second
 }
 
 // Generate asks for a greedy answer to prompt, capped at limit tokens, within bound.
 func (e *Engine) Generate(prompt string, limit int, bound time.Duration) (string, int, int, error) {
+	return e.generate(prompt, limit, bound, wire.HTTPJSON)
+}
+
+func (e *Engine) generate(prompt string, limit int, bound time.Duration, request func(string, string, []byte, map[string]string, time.Duration) ([]byte, int, error)) (string, int, int, error) {
 	if e.Name == "mock" {
 		out := fmt.Sprintf("[mock:%s] simulated answer to the request (length %d).", wire.Digest([]byte(prompt))[:8], utf8.RuneCountInString(prompt))
 		return out, max(1, utf8.RuneCountInString(prompt)/4), max(1, utf8.RuneCountInString(out)/4), nil
 	}
 	if bound == 0 {
-		bound = time.Duration(config.IntEnv("OLLAMA_TIMEOUT", 600)) * time.Second
+		bound = inferenceTimeout()
 	}
-	if limit == 0 {
-		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
+	b, err := GenerationRequest(e.Model, prompt, limit, e.NumCtx)
+	if err != nil {
+		return "", 0, 0, err
 	}
-	limit = min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
-	options := wire.Object{"temperature": 0.0, "top_k": 1, "seed": 0, "num_predict": limit}
-	if e.NumCtx > 0 {
-		options["num_ctx"] = e.NumCtx
-	}
-	payload := wire.Object{"model": e.Model, "prompt": prompt, "stream": false, "options": options}
-	b, _ := json.Marshal(payload)
-	out, status, err := wire.HTTPJSON("POST", strings.TrimRight(e.Endpoint, "/")+"/api/generate", b, nil, bound)
+	started := time.Now()
+	out, status, err := request("POST", strings.TrimRight(e.Endpoint, "/")+"/api/generate", b, nil, bound)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -62,11 +77,9 @@ func (e *Engine) Generate(prompt string, limit int, bound time.Duration) (string
 	if err != nil {
 		return "", 0, 0, err
 	}
-	answer, ok := d["response"].(string)
-	if !ok {
-		if _, has := d["response"]; has {
-			return "", 0, 0, errors.New("invalid inference response")
-		}
+	answer, err := FinalResponse(d)
+	if err != nil {
+		return "", 0, 0, err
 	}
 	inTok, err := wire.PythonInt(d["prompt_eval_count"])
 	if err != nil {
@@ -76,6 +89,14 @@ func (e *Engine) Generate(prompt string, limit int, bound time.Duration) (string
 	if err != nil {
 		return "", 0, 0, err
 	}
+	tokens, tOK := wire.UintValue(d["eval_count"])
+	nanos, dOK := wire.UintValue(d["eval_duration"])
+	if !tOK || !dOK || tokens > 1<<31 || nanos > uint64((24*time.Hour).Nanoseconds()) {
+		tokens, nanos = 0, 0
+	}
+	model, _ := d["model"].(string)
+	e.Telemetry.NoteRate(model, tokens, time.Duration(nanos), time.Now())
+	e.Telemetry.Add("generation", time.Since(started), int(tokens), time.Duration(nanos))
 	if inTok == 0 {
 		inTok = max(1, utf8.RuneCountInString(prompt)/4)
 	}
@@ -86,6 +107,64 @@ func (e *Engine) Generate(prompt string, limit int, bound time.Duration) (string
 	// engine_speed.note); a note that fails never fails a job.
 	hwsend.NoteSpeed(hwsend.SpeedFile(os.Getenv), e.Model, out, time.Now())
 	return answer, inTok, outTok, nil
+}
+
+// GenerationRequest builds the same deterministic request for jobs and presence probes.
+func GenerationRequest(model, prompt string, limit, numCtx int) ([]byte, error) {
+	if limit == 0 {
+		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
+	}
+	limit = min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
+	options := wire.Object{"temperature": 0.0, "top_k": 1, "seed": 0, "num_predict": limit}
+	if numCtx > 0 {
+		options["num_ctx"] = numCtx
+	}
+	payload := wire.Object{"model": model, "prompt": prompt, "stream": false, "think": false, "options": options}
+	return json.Marshal(payload)
+}
+
+// ErrNoFinalAnswer means the engine returned no usable text.
+var ErrNoFinalAnswer = errors.New("inference engine returned no final answer")
+
+// FinalResponse reads the model's final answer from a generation result.
+func FinalResponse(d wire.Object) (string, error) {
+	answer, ok := d["response"].(string)
+	if _, present := d["response"]; !ok && present {
+		return "", errors.New("invalid inference response")
+	}
+	return finalAnswer(answer)
+}
+
+// finalAnswer also handles models whose template leaves reasoning markers in response.
+func finalAnswer(s string) (string, error) {
+	const (
+		startThink = "<think>"
+		endThink   = "</think>"
+		channel    = "<|channel|>"
+		final      = channel + "final<|message|>"
+	)
+	leading := strings.TrimLeft(s, " \t\r\n")
+	switch {
+	case strings.HasPrefix(leading, startThink):
+		_, rest, closed := strings.Cut(leading, endThink)
+		if !closed {
+			return "", ErrNoFinalAnswer
+		}
+		s = rest
+	case strings.HasPrefix(leading, channel+"analysis<|message|>"), strings.HasPrefix(leading, final):
+		rest, found := strings.CutPrefix(leading, final)
+		if !found {
+			_, rest, found = strings.Cut(leading, "<|end|><|start|>assistant"+final)
+			if !found {
+				return "", ErrNoFinalAnswer
+			}
+		}
+		s = strings.TrimSuffix(rest, "<|return|>")
+	}
+	if strings.TrimSpace(s) == "" {
+		return "", ErrNoFinalAnswer
+	}
+	return s, nil
 }
 
 var words = regexp.MustCompile(`[a-z0-9\x{00e0}\x{00e2}\x{00e4}\x{00e9}\x{00e8}\x{00ea}\x{00eb}\x{00ee}\x{00ef}\x{00f4}\x{00f6}\x{00f9}\x{00fb}\x{00fc}\x{00e7}]+`)
@@ -128,6 +207,7 @@ func (e *Engine) embedChecked(s string) ([]float64, error) {
 		return nil, errors.New("DENDRA_EMBED_API_MODEL is required")
 	}
 	b, _ := json.Marshal(wire.Object{"model": e.EmbedModel, "prompt": s})
+	started := time.Now()
 	out, status, err := wire.HTTPJSON("POST", strings.TrimRight(e.Endpoint, "/")+"/api/embeddings", b, nil, 120*time.Second)
 	if err != nil {
 		return nil, err
@@ -150,6 +230,7 @@ func (e *Engine) embedChecked(s string) ([]float64, error) {
 	if len(d.Embedding) == 0 {
 		return nil, errors.New("no embedding")
 	}
+	e.Telemetry.Add("embedding", time.Since(started), 0, 0)
 	return d.Embedding, nil
 }
 

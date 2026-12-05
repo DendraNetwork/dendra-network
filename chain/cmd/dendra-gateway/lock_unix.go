@@ -27,3 +27,40 @@ func holdQuotaFile(path string) error {
 	heldQuotaFiles = append(heldQuotaFiles, f)
 	return nil
 }
+
+// A released journal lock proves that the previous handler can no longer issue transactions.
+func lockWorkloadJournal(path string) (*os.File, bool, error) {
+	return flockPath(path, syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+// A shared root lock also excludes a serial gateway from the previous release.
+func shareWorkloadJournal(path string) (*os.File, bool, error) {
+	return flockPath(path, syscall.LOCK_SH|syscall.LOCK_NB)
+}
+
+func lockWorkloadBudget(root string) (*os.File, error) {
+	f, err := os.OpenFile(root+"/budget.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func flockPath(path string, mode int) (*os.File, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if err = syscall.Flock(int(f.Fd()), mode); err != nil {
+		f.Close()
+		if err == syscall.EWOULDBLOCK {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	return f, false, nil
+}

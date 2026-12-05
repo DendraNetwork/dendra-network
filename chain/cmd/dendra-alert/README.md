@@ -1,7 +1,7 @@
 # dendra-alert
 
 `dendra-alert` sends the owner's alerts to a private chat channel through a webhook. It runs on
-the chain host from cron, one pass every few minutes. It reads the node and the services on that
+the chain host every five minutes with the mainnet timer, or from the existing testnet cron. It reads the node and the services on that
 host and posts a message when something needs the owner: the block height stops, the node process
 grows past a memory limit, nodes are still below the kit floor shortly before its deadline, a
 ranked day was left without a grade, or the season payout cron raised its alert or went silent. It
@@ -23,11 +23,54 @@ one message rewritten at every pass with the state of the network, and one summa
 cd chain && go build ./cmd/dendra-alert
 ```
 
+## Mainnet host and outside witness
+
+The mainnet installer takes a role, a locally built Linux binary, and optionally an offline image root.
+Run it locally on each machine. The host role uses the paired mainnet host layout. The witness runs on a
+second machine with its own timer, clock, RPC reading, state and private destination.
+
+| Role | Private state directory | Operation every five minutes |
+| --- | --- | --- |
+| `watch` | `/var/lib/dendra-watch` | Read the node and expected services, deliver changes, update the optional board and write a receipt. |
+| `witness` | `/var/lib/dendra-witness` | Read the receipt and independently sample the RPC height. Report a missing, invalid, future or ten-minute-old receipt. |
+
+1. In each role's state directory (mode 700), the owner places the private chat webhook URL on one line
+   in `webhook` (mode 600). A second file named `board-webhook` enables the host's live board and four-hour
+   UTC summaries. The installer and each pass require an explicit alert destination.
+2. Copy the role's settings from the alerts directory to `settings` in its state directory. On the host, set
+   the accounts and workload address/minimum pairs in udndr, select the expected Compose services for the
+   machine and set `DENDRA_ALERT_PLAN_HEIGHT` for a voted upgrade. The pair profile reads kit announcements
+   from the published network-info file. It warns when the measured block interval differs by more than
+   20 percent from the target. Adjust `DENDRA_ALERT_INTERVAL_TOLERANCE_PCT` to change this threshold.
+3. Provision a private directory on storage independent of the host for the watch receipt. Mount it at
+   `/var/lib/dendra-watch-clock` on both machines, writable by the host and readable by the witness.
+   The writer creates a mode-600 file and replaces it atomically. Use a directory mount with bounded I/O
+   timeouts, or replicate the receipt to a local file on the witness. The two paths are individually
+   configurable. Set the witness RPC to an independently reachable mainnet node.
+4. Run the installer of the mainnet host runbook for each role on its machine, with the role (`watch` or
+   `witness`) and the path of the built `dendra-alert` binary. The installer and its systemd unit files belong
+   to the owner's host runbook and are not part of this repository. Installation preserves the existing
+   settings, webhook and state. An offline image root as the last argument enables the timer in that image.
+   A local installation enables and starts the timer immediately.
+
+The witness receives only a Unix timestamp. It alerts if the host misses two five-minute intervals,
+including when delivery failed or the receipt stopped reaching it. Its alert records whether a recent
+block advanced, the observed height stayed unchanged, or the RPC reading was unavailable. A fresh
+receipt resolves the alert. Inspect the timer with `systemctl list-timers dendra-watch.timer` and its
+pass with `journalctl -u dendra-watch.service`. The witness units are named `dendra-witness`.
+
+The mainnet payout check reads the latest due presence epoch from the governed cadence and checks
+the node's finalization events for `emission_presence_epoch`, including epochs that paid zero coins.
+When the event is missing it verifies the parameters at that block before alerting. Block results
+are read through the local container. The mainnet board omits the testnet season. An unavailable
+proof or capacity feed appears as unknown on the board.
+
 ## Sub-commands
 
 ```
 dendra-alert run      one pass: read, compare with the last pass, post what changed, then
                       rewrite the board and post the summary when it is due
+dendra-alert check-recipient   validate the alert webhook file locally and exit
 dendra-alert status   read everything and print it, the board as it would be sent now
                       included; posts nothing and writes no state
 dendra-alert network  print the state of the testnet or the mainnet (DENDRA_ALERT_NETWORK) read from public
@@ -161,9 +204,9 @@ is refused, or an address that cannot be bound).
 | `payout` | the season payout cron raised its alert file, or wrote nothing to its log for `DENDRA_ALERT_PAYOUT_SILENT_H` hours |
 | `bot` | the Discord bot's container exists and does not run, has restarted three times, or its health check says Discord no longer answers it. No container is quiet (not deployed, or taken down on purpose) unless `DENDRA_ALERT_BOT_EXPECTED=1`: then no container fires `bot-missing`, and a running container that reports no health check fires `bot-blind` |
 | `proof` | two alerts from one read of the proof feed. `proof-stale`: the snapshot the feed serves is older than `DENDRA_ALERT_PROOF_MAX_AGE_S` seconds. `slash-burst`: its slash counters rose by `DENDRA_ALERT_SLASH_BURST_EVENTS` events or more within `DENDRA_ALERT_SLASH_WINDOW_H` hours |
-| `interval` | never fires: it reports the measured time between blocks over `DENDRA_ALERT_INTERVAL_WINDOW_BLOCKS` blocks beside the interval the parameters assume (`chaintime.TargetBlockSeconds`) and their ratio, in the status and on the board |
+| `interval` | alerts outside a configured positive tolerance. It reports the measured time between blocks over `DENDRA_ALERT_INTERVAL_WINDOW_BLOCKS` blocks beside the interval the parameters assume (`chaintime.TargetBlockSeconds`) and their ratio, in the status and on the board |
 | `balance` | the udndr balance of the accounts key or of the workload key is under its threshold, or cannot be read. Each key is watched when its address and its threshold are both set (`DENDRA_ALERT_ACCOUNTS_ADDRESS` with `DENDRA_ALERT_ACCOUNTS_MIN_UDNDR`, `DENDRA_ALERT_WORKLOAD_ADDRESS` with `DENDRA_ALERT_WORKLOAD_MIN_UDNDR`); neither has a default, and the check is quiet while no key is set |
-| `disk` | the file system of `DENDRA_ALERT_DISK_PATH` is `DENDRA_ALERT_DISK_MAX_USED_PCT` percent used or more (early warning), or has fewer than `DENDRA_ALERT_DISK_MIN_FREE_GIB` GiB free (urgent), or cannot be read |
+| `disk` | a node filesystem or the configured disk path reaches `DENDRA_ALERT_DISK_MAX_USED_PCT` percent used (early warning), has fewer than `DENDRA_ALERT_DISK_MIN_FREE_GIB` GiB free (urgent), or cannot be read |
 | `front` | the public https front does not answer a node: the GET of `DENDRA_ALERT_FRONT_URL` (in practice `https://api.dendranetwork.com/rpc/status`) fails to connect, times out, fails TLS, answers anything but HTTP 200, or answers JSON with no `result.sync_info.latest_block_height` as a string of digits. It is an error of the check, not a finding: the unreadable alert `front-unreadable` fires after `DENDRA_ALERT_UNKNOWN_PASSES` passes, as for the node. Off while `DENDRA_ALERT_FRONT_URL` is empty |
 
 The balance check reads `/cosmos/bank/v1beta1/balances/<address>/by_denom?denom=udndr` from `DENDRA_ALERT_REST_URL` and
@@ -174,13 +217,12 @@ as a zero: the alert says the balance is `?`, at the first pass, and it changes 
 without being resolved in between. An address that is not a valid `dendra1` bech32 address (checksum included), a
 threshold that is not a whole number above zero, or half a pair refuses the start with a message naming the setting.
 
-The disk check reads the file system with `statfs`, as `df` does: free space is what a process that is not root may
-still write, and the percentage is used over used plus free, rounded up. Its message gives the path, the percentage
-used, the GiB free and the days of blocks left at 250 MB a day (the growth of the access node, which keeps every
-block). Used at or above the limit is the early alert; free space under the floor is the urgent one and replaces it
-while it lasts. A path that cannot be read is an alert whose figures are `?`. The defaults, 75 percent and 10 GiB,
-are the thresholds of `check_disk` in `dendra_host.sh` (warn at 75 percent, fail under 10 GiB), and a test compares
-them.
+The disk check discovers the node and validator homes and their data directories under `/srv/dendra`. It also
+reads `DENDRA_ALERT_DISK_PATH` and discovers any node homes under that path. Each filesystem has one reported reading and
+its own alert. Free space from `statfs` is what a process without root privileges can write. The used percentage
+is used space divided by used plus available space, rounded up as in `df`. Used at or above the limit produces an
+early alert. Free space under the floor takes precedence and produces an urgent alert. An unreadable path gives
+`?`. A test compares the default thresholds of 75 percent and 10 GiB with the decisions of `dendra_host.sh`.
 
 The front check reads the public front the way the world does, with one GET of `DENDRA_ALERT_FRONT_URL`, from this host,
 because every other check reads the node on loopback and stays green when the front (the web server, with the RPC gate, the REST
@@ -206,7 +248,9 @@ upgrade plan in `DENDRA_ALERT_PLAN_HEIGHT`: the node then stops at the block bef
 planned when the last height the blocks check saw is exactly that one (the node has usually exited, so
 this is the height of the last answer kept in `state.json`), for `DENDRA_ALERT_PLAN_GRACE_H` hours from the
 moment that height was first seen. Past the grace, or once the chain has moved on, or with no height ever
-seen, nothing is excused. The blocks, memory and payout checks do not read the plan yet.
+seen, normal alerting applies. If the mainnet node exited between polls, the host can read the exact
+halt height in its upgrade-info.json and bounds the grace from that file's timestamp. The mainnet
+profile holds alarms caused by the node stopping during this window. Disk and service checks continue.
 
 A check that cannot read its source does not fire at once: after `DENDRA_ALERT_UNKNOWN_PASSES`
 failed passes in a row it raises an unreadable alert. A check named in `DENDRA_ALERT_SKIP_CHECKS`
@@ -335,7 +379,7 @@ to an absolute path.
 | `DENDRA_ALERT_REST_URL` | `http://127.0.0.1:1317` | REST of the chain node on this host, read by the balance check |
 | `DENDRA_ALERT_ACCOUNTS_ADDRESS`, `DENDRA_ALERT_ACCOUNTS_MIN_UDNDR` | (not set) | `dendra1` address of the key of the accounts service and the udndr balance under which it alerts; both or neither |
 | `DENDRA_ALERT_WORKLOAD_ADDRESS`, `DENDRA_ALERT_WORKLOAD_MIN_UDNDR` | (not set) | the same for the client key of the project workload |
-| `DENDRA_ALERT_DISK_PATH` | `/srv/dendra` | folder that holds both node homes |
+| `DENDRA_ALERT_DISK_PATH` | `/srv/dendra` | additional path to check and optional root of node homes |
 | `DENDRA_ALERT_DISK_MAX_USED_PCT` | `75` | percent used from which the disk alert fires |
 | `DENDRA_ALERT_DISK_MIN_FREE_GIB` | `10` | GiB free under which the disk alert is urgent |
 | `DENDRA_ALERT_FRONT_URL` | (not set) | absolute `https://` URL of the public front, read by the front check (`https://api.dendranetwork.com/rpc/status`); empty leaves the check off |

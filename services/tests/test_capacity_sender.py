@@ -766,16 +766,15 @@ def _cloud_fn():
     return "\n".join(lines[i:j + 1])
 
 
-def test_the_rented_pod_stores_the_inventory_its_sender_reads(tmp_path):
+def test_the_rented_pod_seeds_capacity_from_the_card(tmp_path):
     b = tmp_path / "pbin"
     b.mkdir()
-    for t in ("bash", "tail", "mv", "grep"):
-        os.symlink(shutil.which(t), b / t)
+    for tool in ("bash", "mv"):
+        os.symlink(shutil.which(tool), b / tool)
     os.symlink(sys.executable, b / "python3")
     probe, kd = tmp_path / "probe.sh", tmp_path / "keys"
     kd.mkdir()
-    script = ("cloud_say(){ printf '[cloud] %s' \"$*\"; echo; }\n" + _cloud_fn() +
-              '\ncloud_store_inventory "$KD" m-pod; echo "RC=$?"\n')
+    script = _cloud_fn() + '\ncloud_store_inventory "$KD" m-pod; echo "RC=$?"\n'
 
     def run(probe_out, smi=False):
         probe.write_text("#!/usr/bin/env bash\necho '" + probe_out + "'\n")
@@ -800,12 +799,21 @@ def test_the_rented_pod_stores_the_inventory_its_sender_reads(tmp_path):
     for bad, smi in (('{"node_id":"m-pod"}', False), ("not json", False), ('{"node_id":"m-pod","gpu_count":"1"}', False),
                      ('{"node_id":"m-pod","gpu_count":0}', True)):
         out, inv = run(bad, smi)
-        assert "RC=1" in out and inv is None and PAY in out.lower(), (bad, out)
+        assert "RC=1" in out and inv is None, (bad, out)
     out, inv = run('{"node_id":"m-pod","gpu_count":0}', False)
     assert "RC=0" in out and inv is not None, out
-    # the pod calls it before the miner starts, and hands the sender a registry address
+
+
+def test_the_rented_pod_stores_the_inventory_its_sender_reads(tmp_path):
+    # The public probe seeds the inventory. The private Go reader then
+    # refreshes it using the signed mainnet declaration before mining starts.
     src = CLOUD.read_text(encoding="utf-8")
-    call = src.index('\ncloud_store_inventory "$CLOUD_KEYS" "$MINER_ID"\n')
-    start = src.index('exec setsid env "${CLOUD_MINER_ENV[@]}"')
-    assert call < start and '  DENDRA_CAPACITY_URL="$CLOUD_CAPACITY_URL"\n' in src
-    assert 'CLOUD_CAPACITY_URL="$(capacity_url)"' in src
+    seed = src.index("cloud_store_inventory /data/keys pod")
+    reader = src.index('probe --hw --out "$DENDRA_HW_DIR" --once')
+    initial = src.index("dendra-miner inventory --network mainnet --keydir /data/keys --once")
+    assert seed < reader < initial < src.index("setsid dendra-miner run")
+    path = tmp_path / CS.INVENTORY_NAME
+    for value in (0, 3, "?"):
+        path.write_text(json.dumps({"node_id": "pod", "source": "go_hardware_probe", "gpu_count": value}))
+        inventory, why = CS.read_inventory(str(path))
+        assert inventory["gpu_count"] == value and why == ""

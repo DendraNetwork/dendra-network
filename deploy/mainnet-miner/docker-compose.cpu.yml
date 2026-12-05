@@ -1,0 +1,16 @@
+# Both the verification embedder and the judge weights live in the CPU engine.
+services:
+  ollama:
+    profiles: ["work"]
+  model-init:
+    environment:
+      OLLAMA_HOST: "http://ollama-cpu:11434"
+      DENDRA_CPU_JUDGE: "1"
+    volumes:
+      - "ollama-judge-models:/engine-models"
+  miner:
+    depends_on:
+      judge-model-init:
+        condition: service_completed_successfully
+    volumes:
+      - "ollama-judge-models:/engine-models:ro"

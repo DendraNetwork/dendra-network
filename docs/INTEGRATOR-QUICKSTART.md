@@ -52,7 +52,7 @@ The `base_url` is `https://api.dendranetwork.com/v1`. In the free tier the API k
 
 `GET /v1/free/status` says whether the tier is open (`open`), why not (`reason`) and when it reopens (`reopens_at`). The tier has a daily budget and daily allowances, and the day's budget reopens at 00:00 UTC. A gateway you run yourself takes your own key.
 
-**The model must be one the chain's registry names.** `GET /v1/models` lists them; in the free tier, pick one whose `free` field is not `false`. A request with no model, or with the alias `dendra-network`, is refused with `400 model_not_accepted` and the accepted ids; one too costly for the free tier with `400 model_not_free`.
+**The model must be one the chain's registry names.** `GET /v1/models` lists them. For the trial, use a model whose `free` field is `true`. A request with no model, or with the alias `dendra-network`, is refused with `400 model_not_accepted` and the accepted ids; one too costly for the free tier with `400 model_not_free`.
 
 ```python
 import hashlib
@@ -77,8 +77,8 @@ while int.from_bytes(hashlib.sha256(f"{c['challenge']}:{n}".encode()).digest(), 
     n += 1
 token = call("/free/token", {"challenge": c["challenge"], "nonce": str(n)})["token"]
 
-client = OpenAI(base_url=API, api_key=token, timeout=600.0)
-model = next(m.id for m in client.models.list().data if getattr(m, "free", True) is not False)
+client = OpenAI(base_url=API, api_key=token, timeout=600.0, max_retries=0)
+model = next(m.id for m in client.models.list().data if getattr(m, "free", False) is True)
 
 r = client.chat.completions.create(
     model=model,
@@ -139,6 +139,9 @@ sits beside an `error` text. The request guards of the paragraphs above answer `
 | 403 | `illegal_content` | the content filter refused the prompt or the answer |
 | 429 | `quota_exhausted`, `free_budget_daily` | an allowance or the day's budget is used up |
 | 502 | `upstream_error`, `no_result` | the job could not be run to an answer |
+| 502 | `work_pool_unavailable`, `jury_pool_unavailable` | the opening pool lacks enough eligible model servers or audit participants, respectively |
+| 502 | `job_fee_below_minimum` | the gateway offered less than the model's minimum fee |
+| 502 | `no_covering_miner` | the chain could not establish coverage by an eligible miner across its open jobs |
 | 503 | `free_busy`, `free_budget_empty`, `quota_unavailable`, `models_unavailable` | retry later, or read `/v1/free/status` |
 | 504 | `no_committee_response` | no answer came back in time |
 
@@ -267,7 +270,7 @@ All on `https://api.dendranetwork.com`:
 | `GET /rest/dendra/jobs/v1/params` | the parameters in force | none |
 | `/rpc` | the chain's RPC | none |
 
-No audit feed is served on the mainnet.
+The proof feed is enabled separately. The job and parameter endpoints above read directly from the chain.
 
 ## 6. Paying with your own wallet: signed requests on the relay
 
@@ -277,7 +280,8 @@ signed with the key that paid. No relay token and no gateway key are involved.
 
 You need a clone of release `v1.0.0` or later (published after the genesis), which carries the network's
 declaration in `deploy/networks/mainnet.conf`; `dendrad`; and a key with a balance that covers the fee and the
-gas. Run these from the root of the clone, so there is nothing to fill in:
+gas. Open Bash in the root of the clone. Enter an ID from the list of active work models.
+An empty or unreadable list ends this shell before the fee lookup.
 
 ```bash
 conf(){ sed -n "s/^$1=//p" deploy/networks/mainnet.conf; }
@@ -287,24 +291,58 @@ export DENDRA_RPC_URL=$(conf node)
 export DENDRA_REST_URL=https://api.dendranetwork.com/rest
 export DENDRA_RELAY=$(conf relay)
 export DENDRA_MIN_GAS_PRICES=$(conf min_gas_price)
-PRICE=$(curl -fsS https://api.dendranetwork.com/network-info.txt | sed -n 's/^REQUEST_PRICE_UDNDR=//p')
-MODEL=text-8gb
+set -o pipefail
+WORK_IDS=$(dendrad query modelregistry current-models --node "$DENDRA_NODE" --output json |
+  python3 -c 'import json, re, sys
+doc = json.load(sys.stdin)
+rows = doc.get("work")
+if not re.fullmatch(r"[1-9][0-9]*", str(doc.get("height"))) or not isinstance(rows, list) or not rows:
+    sys.exit("No readable list of active work models.")
+ids = [row["model"]["id"] for row in rows]
+if not all(isinstance(mid, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", mid) for mid in ids):
+    sys.exit("Unreadable work model ID.")
+print("\n".join(ids))') || exit 1
+printf '%s\n' "$WORK_IDS"
+read -r -p 'Active work model ID: ' MODEL || exit 1
+grep -Fxq -- "$MODEL" <<<"$WORK_IDS" || { echo 'Choose an ID from the list above.' >&2; exit 1; }
 dendrad query modelregistry model "$MODEL" --node "$DENDRA_NODE"
 ```
 
 **The price.** The relay accepts a signed request when the job is still open on chain and escrowed at
 least the relay's request price, in udndr: one price per request, whatever the model. A fee above the price
-is accepted. `network-info.txt` publishes the price under `REQUEST_PRICE_UDNDR`; if `PRICE` comes out empty,
-the network publishes no signed path, so stop there. The chain also asks at least the model's
-`min_job_fee_udndr`, which the last command prints. Set the fee to the larger of the two:
+is accepted. The helper checks that the price published as `REQUEST_PRICE_UDNDR` in `network-info.txt`
+matches the price served by the active relay at `GET /request-price`. It returns the larger of that
+price and the chain's `min_job_fee_udndr` for the model. The commands below run the check just before
+opening a job and stop if a source is unreadable or the prices disagree.
 
 ```bash
-FEE=$PRICE   # raise it to the model's min_job_fee_udndr when that is larger
+signed_request_fee() (
+  set -o pipefail
+  NETWORK=$(curl -fsS https://api.dendranetwork.com/network-info.txt) || exit 1
+  LIVE=$(curl -fsS "$DENDRA_RELAY/request-price") || exit 1
+  dendrad query modelregistry model "$MODEL" --node "$DENDRA_NODE" --output json |
+    python3 -c 'import json, sys
+prefix = "REQUEST_PRICE_UDNDR="
+prices = [line[len(prefix):] for line in sys.argv[1].splitlines() if line.startswith(prefix)]
+if len(prices) != 1 or not prices[0].isascii() or not prices[0].isdecimal() or prices[0].startswith("0"):
+    sys.exit("Expected one positive request price in network-info.txt.")
+price = json.loads(sys.argv[2])["request_price_udndr"]
+if type(price) is not int or price <= 0 or price != int(prices[0]):
+    sys.exit("The active relay price does not match the published price.")
+model = json.load(sys.stdin)["model"]
+if model["id"] != sys.argv[3]:
+    sys.exit("The registry returned a different model.")
+minimum = str(model.get("min_job_fee_udndr", 0))
+if not minimum.isascii() or not minimum.isdecimal():
+    sys.exit("The model fee is invalid.")
+print(max(price, int(minimum)))' "$NETWORK" "$LIVE" "$MODEL"
+)
 ```
 
-The chain refuses a fee too high for the stake of every miner that could serve the job; the refusal says to
-lower the fee. A deposit refused on the price says so in the `why` field of its `401`, with both amounts
-(`UNDERPAID`).
+The reference client explains opening refusals from the model fee floor, the server pool and the audit pool.
+The optimistic coverage check can give the same refusal for an empty work pool, insufficient coverage of
+open jobs, or an unreadable check. A deposit refused on the relay's price reports both amounts in the
+`why` field of its `401` (`UNDERPAID`).
 
 **With the reference client** (`services/cli.py`, after `pip install -r requirements.txt` in
 that directory), which opens the job, seals the prompt to the on-chain key of each assigned miner
@@ -314,9 +352,28 @@ ready to expose that way. It reads the chain through `DENDRA_RPC_URL` and `DENDR
 mainnet serves both behind one https front, at paths the client cannot derive from `DENDRA_NODE` alone.
 
 ```bash
-export DENDRA_SIGN_KEY=mykey          # the key that pays: it must be the one passed to --client
-cd services
-python3 cli.py submit "Capital of Australia? Answer in one word." --client mykey --fee "$FEE" --model "$MODEL"
+export DENDRA_SIGN_KEY=mykey          # replace mykey with the name of your funded key
+(cd services && python3 cli.py submit --help)
+```
+
+For the CLI, pass your prompt, the active work model in `MODEL`, your signing key as the client,
+and the result of `signed_request_fee` as the fee. The same request through the reference client library is:
+
+```bash
+FEE=$(signed_request_fee) && (cd services &&
+  python3 - "$MODEL" "$FEE" <<'PYTHON'
+import os
+import sys
+from client import quick
+
+result = quick("Capital of Australia? Answer in one word.", fee=int(sys.argv[2]), reward=1500,
+               relay_url=os.environ["DENDRA_RELAY"], client=os.environ["DENDRA_SIGN_KEY"],
+               model=sys.argv[1], timeout=240)
+if "error" in result:
+    sys.exit(result["error"])
+print(result["answer"])
+PYTHON
+)
 ```
 
 `DENDRA_SIGN_KEY` and `--client` name the same key on purpose: the relay attributes the request to the
@@ -325,7 +382,7 @@ address that signed it, and accepts it only when that address is the client the 
 **By hand**, the order is the same:
 
 1. Choose a job id (letters, digits and underscores, no `__`) and open the job with
-   `JOB=job_$(date +%s); dendrad tx jobs open-job "$JOB" "$FEE" --model-id "$MODEL" --from mykey --keyring-backend test --chain-id "$DENDRA_CHAIN_ID" --node "$DENDRA_NODE" --gas auto --gas-adjustment 1.6 --gas-prices "$DENDRA_MIN_GAS_PRICES"`.
+   `JOB=job_$(date +%s) && FEE=$(signed_request_fee) && dendrad tx jobs open-job "$JOB" "$FEE" --model-id "$MODEL" --from mykey --keyring-backend test --chain-id "$DENDRA_CHAIN_ID" --node "$DENDRA_NODE" --gas auto --gas-adjustment 1.6 --gas-prices "$DENDRA_MIN_GAS_PRICES"`.
 2. Read the committee: `dendrad query jobs assigned-committee "$JOB" --node "$DENDRA_NODE"`. Its `members`
    are the miner ids; the next two steps run once per member, with that id in `MID`.
 3. Seal the prompt to the member's anchored encryption key (`/rest/dendra/jobs/v1/miner`, field `enc_pubkey`)
@@ -354,5 +411,16 @@ The checks before the last one record nothing: a deposit refused on one of them 
 unchanged once the cause is gone. A relay that does not read signatures answers `401` with `why` starting
 `off`. Every deposit key is write-once: a second, different request for the same `<job_id>__<mid>` is
 refused `409`.
+
+## 7. Reading external demand
+
+When the mainnet proof feed is enabled, `GET /proof` carries `external_demand`. It counts paid or
+settled jobs still in the mainnet listing at `read_at_height`. It excludes refunds, unwinds, clawbacks
+and adjudications. The chain uses the same adjudication marker for refunds and releases.
+`project_chat_jobs` and `project_workload_jobs` count the declared current and retired payers for each
+service. `external_jobs` and `external_clients` count jobs and distinct addresses outside those
+payer histories. `external_share_bps` divides those jobs by `settled_jobs_listed`. The share is null
+for an empty listing. Missing payer coverage gives null counts with an explanation in
+`unmeasured_reason`. If the job listing cannot be verified, `refresh.current` is false.
 
 See also: [`deploy/README.md`](../deploy/README.md) to run a miner.

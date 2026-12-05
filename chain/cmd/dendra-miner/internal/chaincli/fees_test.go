@@ -236,6 +236,41 @@ func TestOnlyTheSDKFeeRefusalPays(t *testing.T) {
 	}
 }
 
+func TestTxRetryReportsTheFinalAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name, last, wantError string
+	}{
+		{"failed retry", "printf 'connection refused' >&2; exit 2", "exit status 2: connection refused"},
+		{"successful retry", okTx, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(GasPriceEnv, "")
+			dir := argvFake(t, `if [ ! -e "$0.retried" ]; then
+				touch "$0.retried"
+				printf 'account sequence mismatch' >&2
+				exit 1
+			fi
+			`+tc.last)
+			c := &Chain{ID: "m", ChainID: testnetChainID, Backend: "test"}
+			out, err := c.TxRetry("create-commit", nil, nil, func(out string) bool {
+				return strings.Contains(out, "account sequence mismatch")
+			})
+			if calls := recorded(t, dir); len(calls) != 2 {
+				t.Fatalf("got %d attempts, want 2", len(calls))
+			}
+			if tc.wantError != "" {
+				if err == nil || err.Error() != tc.wantError || out != "connection refused" {
+					t.Fatalf("output %q, error %v, want the final attempt's failure", out, err)
+				}
+				return
+			}
+			if _, code, ok := Transaction(out); err != nil || !ok || code != 0 {
+				t.Fatalf("output %q, error %v, want a successful broadcast", out, err)
+			}
+		})
+	}
+}
+
 // The kit's free list is the chain's: every message the kit signs is sent free first exactly when
 // x/jobs/keeper/free_work.go::freeWorkMiner names its type. The chain's switch is read from the source, so
 // a type added to or removed from the exemption fails here until the kit follows.

@@ -142,7 +142,7 @@ func TestWalletSettingIsThePayoutRule(t *testing.T) {
 func runEnv(t *testing.T, tr *installerTree, env []string, args ...string) (int, string, string) {
 	t.Helper()
 	cmd := exec.Command("bash", append([]string{filepath.Join(tr.root, "deploy", "mainnet-miner", "install.sh")}, args...)...)
-	cmd.Env = append([]string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "CALLS=" + tr.calls}, env...)
+	cmd.Env = append([]string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "TMPDIR=" + tr.home, "CALLS=" + tr.calls}, env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()

@@ -15,7 +15,7 @@ BODY = "func check[T any](value T) {\n    if allowed(value) {\n        unsafe()\
 
 
 def run_filter(directory, tool, *, above=False, outside=False, guard=False, whitespace=False, new=False, reason=None, category=None,
-               scanner_exit=1, malformed=False):
+               scanner_exit=1, malformed=False, line_text=None):
     source = directory / "fixture.go"
     code = BODY.replace("allowed(value)", "true") if guard else BODY
     if whitespace:
@@ -31,7 +31,7 @@ def run_filter(directory, tool, *, above=False, outside=False, guard=False, whit
     accepted.write_text(json.dumps(entry)+"\n", encoding="utf-8", newline="\n")
     line = 5 if above or outside else 4
     if tool == "gosec":
-        raw = dict(Issues=[dict(file=str(source), line=str(line), column="9", rule_id=entry["rule"])], Stats=dict(files=1), **{"Golang errors": {}})
+        raw = dict(Issues=[dict(file=str(source), line=line_text or str(line), column="9", rule_id=entry["rule"])], Stats=dict(files=1), **{"Golang errors": {}})
         if new:
             raw["Issues"].append(dict(raw["Issues"][0], rule_id="G104"))
         text = json.dumps(raw)
@@ -179,6 +179,23 @@ class StaticFindingsFilterTest(unittest.TestCase):
 
     def test_new_finding_fails(self):
         self.run_cases(1, "accepted=1 unaccepted=1 stale=0", new=True)
+
+    def gosec_case(self, line_text):
+        with tempfile.TemporaryDirectory() as directory:
+            return run_filter(Path(directory), "gosec", line_text=line_text)
+
+    def test_gosec_statement_range_is_read_at_its_first_line(self):
+        # gosec gives a statement spanning several lines (a multi-line SQL string) as "first-last".
+        result = self.gosec_case("4-6")
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertIn("accepted=1 unaccepted=0 stale=0", result.stdout)
+
+    def test_gosec_malformed_line_is_unmeasured(self):
+        for text in ("4-x", "6-4", "-4", "4-", ""):
+            with self.subTest(line=text):
+                result = self.gosec_case(text or " ")
+                self.assertEqual(result.returncode, 2, result.stdout+result.stderr)
+                self.assertIn("invalid finding line", result.stdout)
 
     def test_meaningless_reason_is_refused(self):
         self.run_cases(2, "needs a valid source reference", reason="x"*40)

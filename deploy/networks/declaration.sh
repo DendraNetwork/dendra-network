@@ -37,7 +37,7 @@ gas_price_form(){
 }
 
 # seeds_form <value>: one to sixteen distinct peers, comma separated, each <node id>@<host>:<port> with a node id
-# of 40 lowercase hex digits and a port from 1 to 65535, as config.go::seedList reads them.
+# of 40 lowercase hex digits and a port from 1024 to 65535, as config.go::seedList reads them.
 seeds_form(){
   local v seen=" "
   local -a peers
@@ -46,17 +46,21 @@ seeds_form(){
   [ "${#peers[@]}" -le 16 ] || return 1
   for v in "${peers[@]}"; do
     v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
-    [[ $v =~ ^[0-9a-f]{40}@[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:([0-9]{1,5})$ ]] || return 1
-    [ $((10#${BASH_REMATCH[2]})) -ge 1 ] && [ $((10#${BASH_REMATCH[2]})) -le 65535 ] || return 1
-    case "$seen" in *" $v "*) return 1 ;; esac
-    seen="$seen$v "
+    [[ $v =~ ^[0-9a-f]{40}@([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[a-fA-F0-9:]+\]):([0-9]{1,5})$ ]] || return 1
+    [ $((10#${BASH_REMATCH[3]})) -ge 1024 ] && [ $((10#${BASH_REMATCH[3]})) -le 65535 ] || return 1
+    if [[ $v == *@\[* ]]; then
+      local ipv6="${v#*@\[}"; ipv6="${ipv6%%\]*}"
+      python3 -Ic 'import ipaddress,sys; ipaddress.IPv6Address(sys.argv[1])' "$ipv6" 2>/dev/null || return 1
+    fi
+    case "$seen" in *" ${v%%@*} "*) return 1 ;; esac
+    seen="$seen${v%%@*} "
   done
 }
 
 network_declaration(){
   local dir="$1" name="$2" f n=0 line k v seen=" " size
   D_chain_id=""; D_node=""; D_relay=""; D_capacity_url=""; D_config_url=""; D_hw_report_url=""; D_min_gas_price=""
-  D_statesync_rpc=""; D_account_url=""; D_genesis_url=""; D_genesis_sha256=""; D_seeds=""
+  D_statesync_rpc=""; D_account_url=""; D_genesis_url=""; D_genesis_sha256=""; D_seeds=""; D_persistent_peers=""; D_p2p_witnesses=""
   local -a ss
   [[ $name =~ ^[a-z0-9][a-z0-9-]{0,49}$ ]] || { echo "'$name' is not a network name (lowercase letters, digits and -)"; return 2; }
   f="$dir/$name.conf"
@@ -72,7 +76,7 @@ network_declaration(){
     k="${k%"${k##*[![:space:]]}"}"; v="${v#"${v%%[![:space:]]*}"}"
     case "$k" in
       chain_id|node|relay|capacity_url|config_url|hw_report_url|min_gas_price|statesync_rpc|account_url) ;;
-      genesis_url|genesis_sha256|seeds) ;;
+      genesis_url|genesis_sha256|seeds|persistent_peers|p2p_witnesses) ;;
       '') echo "$name.conf:$n: line is not key=value"; return 2 ;;
       *) echo "$name.conf:$n: $k: unknown key"; return 2 ;;
     esac
@@ -125,7 +129,22 @@ network_declaration(){
   if [ "${D_genesis_url:+given}" != "${D_genesis_sha256:+given}" ]; then
     echo "$name.conf: genesis_url and genesis_sha256 are declared together or not at all"; return 2
   fi
-  if [ -n "$D_seeds" ] && ! seeds_form "$D_seeds"; then
+  local witness witness_keys witness_format
+  local -a witnesses
+  if [ -n "$D_p2p_witnesses" ]; then
+    [[ $D_p2p_witnesses != *, ]] || { echo "$name.conf: invalid p2p_witnesses"; return 2; }
+    IFS=',' read -r -a witnesses <<< "$D_p2p_witnesses"
+    [ "${#witnesses[@]}" -le 4 ] || { echo "$name.conf: invalid p2p_witnesses"; return 2; }
+    witness_keys=" "
+    witness_format='^https://(\[[a-fA-F0-9:]+\]|[a-zA-Z0-9.-]+)(:[0-9]{1,5})?/[a-zA-Z0-9_./-]+#[a-f0-9]{64}$'
+    for witness in "${witnesses[@]}"; do
+      case "$witness_keys" in *" ${witness##*#} "*) { echo "$name.conf: invalid p2p_witnesses"; return 2; } ;; esac
+      witness_keys+="${witness##*#} "
+      [[ $witness =~ $witness_format ]] || { echo "$name.conf: invalid p2p_witnesses"; return 2; }
+    done
+  fi
+
+  if { [ -n "$D_seeds" ] && ! seeds_form "$D_seeds"; } || { [ -n "$D_persistent_peers" ] && ! seeds_form "$D_persistent_peers"; }; then
     echo "$name.conf: seeds: not a list of distinct <node id>@<host>:<port> peers, sixteen at most"; return 2
   fi
   return 0

@@ -4,7 +4,7 @@
 // memory limit, nodes are still below the kit floor shortly before its deadline, a ranked day was left
 // without a grade, or the season payout cron raised its alert or went silent. The proof feed serves a snapshot
 // that is too old or whose slash counters burst, or the Discord bot, once reinstalled, is missing or cannot be
-// watched. The block interval is only reported, beside the one the parameters assume (intervalwatch.go).
+// watched. The mainnet host profile also reports deviations from the configured block interval tolerance.
 //
 // An alert is posted once when it starts, again when its content changes or after the reminder delay,
 // and once more when it ends. What the last pass saw lives in state.json under the state directory
@@ -47,6 +47,8 @@ type app struct {
 	client        *http.Client
 	runCmd        func(ctx context.Context, name string, args ...string) ([]byte, error)
 	procRoot      string
+	nodeRoot      string
+	mountInfo     string
 	statfs        func(path string) (diskStat, error)
 	allowLoopback bool
 	out           io.Writer
@@ -64,17 +66,20 @@ func newApp(cfg config, out io.Writer) *app {
 		runCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).Output()
 		},
-		procRoot: "/proc",
-		statfs:   statfsPath,
-		out:      out,
+		procRoot:  "/proc",
+		nodeRoot:  nodeDiskRoot,
+		mountInfo: "/proc/self/mountinfo",
+		statfs:    statfsPath,
+		out:       out,
 	}
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `usage: dendra-alert run | status | network | dashboard [--listen ADDR] | baseline | test | help
+	fmt.Fprint(w, `usage: dendra-alert run | check-recipient | status | network | dashboard [--listen ADDR] | baseline | test | help
 
   run      one pass: read the node and the services, post the alerts that started, changed or ended,
            then rewrite the board message and post the summary when it is due
+  check-recipient   validate the private alert destination without sending a message
   status   read everything and print it, the board as it would be sent now included; posts nothing
            and writes no state
   network  print the state of the public testnet read from public endpoints only: height, block
@@ -138,6 +143,11 @@ func main() {
 	a := newApp(cfg, os.Stdout)
 	var code int
 	switch os.Args[1] {
+	case "check-recipient":
+		if _, err := readWebhook(cfg.dir, webhookFile, false); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			code = 2
+		}
 	case "run":
 		code = a.cmdRun()
 	case "status":
@@ -179,18 +189,25 @@ type namedResult struct {
 
 // evaluate runs the checks that are not skipped, in a fixed order. st.Blocks is updated.
 func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
+	if a.cfg.witnessFile != "" {
+		return []namedResult{{"watch", a.checkWatchReceipt(ctx, st)}}
+	}
 	var out []namedResult
+	var blocks checkResult
+	view := viewOf(st)
 	if a.cfg.skip["proof"] {
 		st.Slashes = nil // the readings of a check that no longer runs go with it
 	}
 	for _, name := range checkNames {
-		if a.cfg.skip[name] {
+		if a.cfg.skip[name] || (a.cfg.mainnet && name == "grading") {
 			continue
 		}
 		var r checkResult
 		switch name {
 		case "blocks":
 			r = a.checkBlocks(ctx, st)
+			blocks = r
+			view = a.haltView(st, r.Err != nil)
 		case "memory":
 			r = a.checkMemory(ctx)
 		case "kit":
@@ -198,13 +215,20 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 		case "grading":
 			r = a.checkGrading(ctx)
 		case "payout":
-			r = a.checkPayout()
+			if a.cfg.mainnet {
+				if a.cfg.skip["blocks"] {
+					blocks = a.checkBlocks(ctx, st)
+				}
+				r = a.checkEpochPayout(ctx, blocks)
+			} else {
+				r = a.checkPayout()
+			}
 		case "bot":
 			r = a.checkBot(ctx)
 		case "proof":
-			r = a.checkProof(ctx, st, viewOf(st))
+			r = a.checkProof(ctx, st, view)
 		case "interval":
-			r = a.checkInterval(ctx, viewOf(st))
+			r = a.checkInterval(ctx, view)
 		case "balance":
 			r = a.checkBalances(ctx)
 		case "disk":
@@ -212,9 +236,12 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 		case "front":
 			r = a.checkFront(ctx)
 		}
+		if planned, why := a.stopPlanned(view); a.cfg.mainnet && planned && expectedDuringStop(name, r) {
+			r = checkResult{Note: why, paused: true, fig: r.fig}
+		}
 		out = append(out, namedResult{name, r})
 	}
-	return out
+	return append(out, a.checkServices(ctx, view)...)
 }
 
 func (a *app) cmdTest() int {
@@ -349,19 +376,21 @@ func (a *app) cmdStatus() int {
 		fmt.Fprintf(a.out, "posted   %s since %s, last message %s\n", k,
 			time.Unix(r.Since, 0).UTC().Format("2006-01-02 15:04"), time.Unix(r.LastSent, 0).UTC().Format("2006-01-02 15:04"))
 	}
-	// The board as it would be sent now, whether its webhook is set or not, so that it can be read
-	// first. The alerts it names count each failed read as the next run would, this one included.
-	unknown := map[string]int{}
-	for _, nr := range results {
-		if nr.res.Err != nil {
-			unknown[nr.name] = st.Unknown[nr.name] + 1
+	if a.cfg.witnessFile == "" {
+		// The board as it would be sent now, whether its webhook is set or not, so that it can be read
+		// first. The alerts it names count each failed read as the next run would, this one included.
+		unknown := map[string]int{}
+		for _, nr := range results {
+			if nr.res.Err != nil {
+				unknown[nr.name] = st.Unknown[nr.name] + 1
+			}
 		}
-	}
-	b := a.composeBoard(ctx, firingKeys(&st, results, unknown, a.cfg.unknownN), results)
-	a.printBoard(b)
-	// Its sources are judged only when the board is on: a board that is off is not a finding.
-	if boardOn && (len(b.errs) > 0 || len(b.stale) > 0) {
-		bad = true
+		b := a.composeBoard(ctx, firingKeys(&st, results, unknown, a.cfg.unknownN), results)
+		a.printBoard(b)
+		// Its sources are judged only when the board is on: a board that is off is not a finding.
+		if boardOn && (len(b.errs) > 0 || len(b.stale) > 0) {
+			bad = true
+		}
 	}
 	if bad {
 		return 1
@@ -424,7 +453,7 @@ func (a *app) cmdRun() int {
 		return 2
 	}
 	// The board comes once the alerts and their state are safe, so that it never delays or blocks one.
-	if a.runBoard(ctx, &st, results) {
+	if a.cfg.witnessFile == "" && a.runBoard(ctx, &st, results) {
 		failed = true
 	}
 	if err := saveState(a.cfg.dir, st); err != nil {
@@ -433,6 +462,12 @@ func (a *app) cmdRun() int {
 	}
 	if failed {
 		return 1
+	}
+	if a.cfg.receiptFile != "" {
+		if err := a.writeWatchReceipt(); err != nil {
+			a.logf("cannot write the completed pass: %v", err)
+			return 2
+		}
 	}
 	return 0
 }
@@ -458,6 +493,19 @@ func (a *app) reconcile(ctx context.Context, hook string, st *alertState, result
 	for _, nr := range results {
 		ran[nr.name] = true
 		r := nr.res
+		if r.paused {
+			a.logf("%s: %s", nr.name, r.Note)
+			continue
+		}
+		// A disk alert stored under one of the aliases moves to the disk's current key, unless that key already has one.
+		for old, key := range r.diskAliases {
+			if rec, ok := st.Alerts[old]; ok && rec.Check == "disk" && old != key {
+				if _, exists := st.Alerts[key]; !exists {
+					st.Alerts[key] = rec
+				}
+				delete(st.Alerts, old)
+			}
+		}
 		firing := map[string]finding{}
 		if r.Err != nil {
 			st.Unknown[nr.name]++

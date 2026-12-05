@@ -93,6 +93,7 @@ type relay struct {
 	listCache  *listCache
 	counters   *counterSet
 	antireplay *Antireplay
+	admissions binaryAdmissions
 
 	registry        MinerRegistry
 	jobs            JobRegistry
@@ -118,6 +119,7 @@ func newRelay(cfg config) *relay {
 	clock := timeNowSeconds
 	r := &relay{
 		cfg:          cfg,
+		admissions:   binaryAdmissions{miners: make(map[string]binarySession)},
 		store:        newStoreSet(),
 		listCache:    newListCache(),
 		counters:     newCounterSet(),
@@ -359,6 +361,9 @@ func (s *relay) signRefusalsSnapshot() map[string]int64 {
 // policy answers the access class of one route. Unknown routes get the strictest one, and an
 // unqualified open would hand POST /list the permission of its GET, so the method answers too.
 func (s *relay) policy(parts []string, method string) string {
+	if len(parts) == 1 && parts[0] == "request-price" && method == http.MethodGet {
+		return policyOpen
+	}
 	if len(parts) > 0 && parts[0] == "list" {
 		if method == http.MethodGet {
 			return policyOpen
@@ -367,6 +372,10 @@ func (s *relay) policy(parts []string, method string) string {
 	}
 	if len(parts) > 0 && parts[0] == "stats" {
 		return policyToken
+	}
+	if len(parts) == 2 && parts[0] == "admission" && (method == http.MethodGet || method == http.MethodPost) {
+		// The challenge is public. The proof always needs the registered operator's signature.
+		return policyOpen
 	}
 	if len(parts) == 2 {
 		if _, ok := s.store.kinds[parts[0]]; ok {
@@ -477,7 +486,7 @@ func (s *relay) addRefusal(reason string) {
 // refusal words the route layer adds. The address, when it answers one, is the one the chain names
 // for this deposit key.
 func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byte) (string, string) {
-	if s.cfg.signMode == "off" {
+	if s.cfg.signMode == "off" && kind != "admission" {
 		return "", "off"
 	}
 	var missing []string
@@ -516,7 +525,7 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 		s.bumpSign(func(st *signStatSet) { st.signedKO++ })
 		s.addRefusal(reasonKeyMismatch)
 		targetRepr := pyRepr(target, 0)
-		if kind != "pub" && kind != "attest" && !strings.Contains(key, "__") {
+		if !keyIsTheMiner[kind] && !strings.Contains(key, "__") {
 			targetRepr = "None"
 		}
 		return "", fmt.Sprintf("%s (the key files this deposit under %s, the header announces %s)",
@@ -524,7 +533,9 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 	}
 
 	s.refreshRegistry(false)
-	s.refreshJobs()
+	if kind != "admission" {
+		s.refreshJobs()
+	}
 
 	// head=nil: the relay has no chain head, so the replay guard runs in its degraded mode, since
 	// a halted chain must not destroy audit evidence.
@@ -533,21 +544,19 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 	if kf, _ := floorInForce(s.cfg.kit.floor, s.cfg.kit.deadlineTS, s.now()); kf != 0 {
 		kitFloor = kf
 	}
-	var pre *preReplayGuard
+	var guard replayGuard = s.antireplay
 	if kind == "req" {
-		pre = &preReplayGuard{relay: s, antireplay: s.antireplay, key: key}
+		guard = &preReplayGuard{relay: s, antireplay: s.antireplay, key: key}
+	} else if kind == "admission" {
+		guard = binaryProof{relay: s, miner: key, body: body}
 	}
 
 	doVerify := func() writeResult {
 		if heightRange != "" && len(pub) == 33 && len(sig) > 0 {
 			return writeResult{reason: reasonMalformed, detail: "canonical message impossible: height out of U64 range: " + heightRange}
 		}
-		var guard replayGuard = s.antireplay
-		if pre != nil {
-			guard = pre
-		}
 		return s.verifyWrite(kind, key, body, miner, height, pub, sig, verif,
-			s.registry, s.jobs, head, kitFloor, false, guard)
+			s.registry, s.jobs, head, kitFloor, kind == "admission", guard)
 	}
 	res := doVerify()
 	// A miner the copy does not know may have registered since the last read: one re-read, under
@@ -568,6 +577,9 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			return "", fmt.Sprintf("%s (accepted with no address for role %s)", reasonEmptyAttribution, pyRepr(res.role, 0))
 		}
 		s.bumpSign(func(st *signStatSet) { st.attributed++ })
+		if kind == "admission" {
+			return address, res.detail
+		}
 		return address, "signed"
 	}
 	s.addRefusal(res.reason)
@@ -583,6 +595,9 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			// Verified and attributed to the payer, refused on what the job paid or where it is
 			// filed.
 			s.bumpSign(func(st *signStatSet) { st.signedOK++; st.requestRefused++ })
+		} else if kind == "admission" && res.reason == reasonNotAttested {
+			// A refused measurement still belongs to the operator who signed it.
+			s.bumpSign(func(st *signStatSet) { st.signedOK++; st.attributed++ })
 		} else {
 			// The signature verified and the binding refused. Counting this as a bad signature
 			// would send an operator to check its key material over a write filed under a name
@@ -846,6 +861,16 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		s.send(w, http.StatusNotFound, []byte(`{"error":"route"}`))
 		return
 	}
+	if parts[0] == "admission" {
+		writer, why := s.verifyWriteRequest(r, parts[0], parts[1], data)
+		fmt.Printf("[relay] binary admission mode=%s miner=%.128q proof=%.256q\n", s.cfg.binary.mode, parts[1], why)
+		if writer == "" {
+			s.send(w, http.StatusForbidden, mustJSON(map[string]string{"error": why}))
+			return
+		}
+		s.send(w, http.StatusOK, []byte(`{"ok":true}`))
+		return
+	}
 	if _, ok := s.store.kinds[parts[0]]; !ok {
 		s.send(w, http.StatusNotFound, []byte(`{"error":"route"}`))
 		return
@@ -886,6 +911,10 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 	}
 	// The attestation gate runs after the authorisation, so a caller who may not write cannot
 	// read from a 403 whether a miner is attested.
+	if parts[0] == "req" && writer == "" && !s.binaryAssignment(minerNamedByKey("req", parts[1])) {
+		s.send(w, http.StatusForbidden, refusalBody("binary admission required", helpField, helpRelayRefusals))
+		return
+	}
 	if s.cfg.attestRequire && parts[0] == "req" {
 		mid := ""
 		if i := strings.Index(parts[1], "__"); i >= 0 {
@@ -949,6 +978,19 @@ func (s *relay) doGet(w http.ResponseWriter, r *http.Request, parts []string, qu
 	}
 	if query != "" {
 		s.send(w, http.StatusBadRequest, []byte(`{"error":"this route takes no query parameter"}`))
+		return
+	}
+	if len(parts) == 2 && parts[0] == "admission" {
+		s.binaryChallenge(w, parts[1])
+		return
+	}
+	if len(parts) == 1 && parts[0] == "request-price" {
+		price := json.RawMessage("null")
+		if s.cfg.signMode != "off" && s.cfg.requestPrice != 0 {
+			price = json.RawMessage(s.cfg.requestPriceValue().String())
+		}
+		s.send(w, http.StatusOK, mustJSON(map[string]json.RawMessage{"request_price_udndr": price}),
+			"Cache-Control", "no-store")
 		return
 	}
 	if len(parts) == 1 && parts[0] == "stats" {

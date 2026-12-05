@@ -67,25 +67,9 @@
 #   node's is kept. A jailed validator also reads 0: its keys are in the backup. --keep-node leaves the node
 #   kit entirely as it is.
 #
-# --network mainnet is the Go miner installed by deploy/mainnet-miner/install.sh, a project of its own
-# (dendra-miner-mainnet, volumes dendra-mainnet-*, files under <dir>/<chain id>/). That run removes it and nothing
-# of the testnet kit:
-#   - without --delete-keys: its containers and images (docker compose -p <project> down --rmi all, never -v) and
-#     its two model volumes. The miner's keys, its state volume, any other volume of that network, its settings and
-#     its keyring passphrase stay, and the command that backs the keys up is printed. No sudo is needed;
-#   - --delete-keys: only after an encrypted archive of the keys volume and of the passphrase file, which
-#     backup-keys.sh reports as holding that file; then the keys volume, the state volume and the passphrase file
-#     go. The passphrase belongs to the miner image's user, so this needs sudo;
-#   - the registration is read through the running miner (dendra-miner reading registration), in three states.
-#     Registered: --yes is refused (2) unless --keep-registration, and --delete-keys is refused whatever is asked.
-#     Unknown (the miner does not run, or has not read the chain): --yes is refused (3) unless --keep-registration,
-#     and --delete-keys then also needs an owner= in the settings file: that wallet holds the stake and the income,
-#     and this machine's key holds neither;
-#   - a node service running in that project is held to the validator rule above;
-#   - when the installed kit carries upnp.sh, `upnp.sh remove --dir <dir>` runs before the containers go, so the router
-#     stops forwarding to the node. It is bounded; if it fails, the removal goes on and ends with the command to run.
-# A project started from another clone is left alone, volumes included. The crontab is only read: that kit writes no
-# line there, and a line added by hand that runs its kit_update.sh is named, since it would install the miner again.
+# Mainnet uninstall checks all installed card projects before stopping any service. It keeps every
+# key, passphrase, state volume and card binding. Each signer must be deregistered unless the operator
+# chooses --keep-registration. The kit removes its daily update schedule and leaves hand-written lines.
 # The application goes only when nothing of this clone's testnet kit is left on the host.
 #
 # Usage:
@@ -95,7 +79,7 @@
 #   bash deploy/uninstall.sh --yes --keep-node   # remove the miner side only
 #   bash deploy/uninstall.sh --yes --keep-registration   # a miner still registered: remove the kit, keep its keys
 #   --passphrase-fd <n>   the backup's passphrase from file descriptor <n> (its first line) instead of the terminal
-#   bash deploy/uninstall.sh --network mainnet [--yes] [--delete-keys] [--keep-registration]   # the Go miner
+#   bash deploy/uninstall.sh --network mainnet [--yes] [--keep-registration]   # the Go miner
 #   --network <name>   testnet (the default: the testnet kit) or mainnet (the Go miner of deploy/mainnet-miner)
 #   --dir <path>       with --network mainnet: where its install.sh wrote (default $HOME/dendra-miner)
 #
@@ -138,7 +122,20 @@ fail(){ printf '  [FAILED] %s\n' "$*" >&2; exit 1; }
 REPO="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
 [ -n "$REPO" ] && [ -f "$REPO/deploy/join.sh" ] || { echo "[uninstall] the repository is not around this file (no deploy/join.sh)."; exit 3; }
 REPO_P="$(cd "$REPO" && pwd -P)"
-MINER_KIT="$REPO/deploy/testnet-miner"; NODE_KIT="$REPO/deploy/testnet-node"
+MINER_KIT="$REPO/deploy/testnet-miner"; LEGACY_NODE_KIT="$REPO/deploy/testnet-node"
+NODE_KIT="$LEGACY_NODE_KIT"
+if [ -r "$REPO/deploy/node-kit/docker-compose.yml" ] &&
+   { [ ! -L "$NODE_KIT/docker-compose.yml" ] || [ ! -r "$NODE_KIT/docker-compose.yml" ]; }; then
+  NODE_KIT="$REPO/deploy/node-kit"
+fi
+SECRETS_CHECK="$REPO/deploy/shared/passphrase-dir.sh"
+
+node_kit_containers(){
+  printf '%s\n' "$CTRS" | awk -F'|' -v legacy="$LEGACY_NODE_KIT" -v current="$REPO/deploy/node-kit" \
+    -v legacy_p="$REPO_P/deploy/testnet-node" -v current_p="$REPO_P/deploy/node-kit" -v foreign="${1:-}" '
+      { owned = ($2 == legacy || $2 == current || $2 == legacy_p || $2 == current_p) }
+      foreign == "" ? owned : !owned && $1 == foreign'
+}
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dendra"
 APP_BIN="$HOME/.local/bin/dendra"
 APP_DESK="$HOME/.local/share/applications/dendra.desktop"
@@ -221,35 +218,12 @@ _pp_get(){
 # this block always exits: nothing of the testnet kit below runs.
 if [ "$NETWORK" = mainnet ]; then
   GP="dendra-miner-$NETWORK"; GV="dendra-$NETWORK"; GKIT="$REPO/deploy/mainnet-miner"
-  GKEYS="$GV-miner-keys"; GSTATE="$GV-miner-state"; KEYTOOL="$MINER_KIT/backup-keys.sh"
+  [ "$DELETE_KEYS" = 0 ] || { refuse "Mainnet uninstall keeps every key. Omit --delete-keys."; exit 2; }
+  KEYTOOL="$REPO/deploy/shared/backup-keys.sh"
   [ "$KEEP_NODE" = 0 ] || { refuse "--keep-node belongs to the testnet node kit: the $NETWORK miner is one project. Nothing was changed."; exit 2; }
   [ -n "$GDIR" ] || GDIR="$HOME/dendra-miner"
   case "$GDIR" in /*) : ;; *) GDIR="$PWD/$GDIR" ;; esac
   say "== [uninstall] reading this host for the $NETWORK miner (clone: $REPO) =="
-  CTRS=""; VOLS=""
-  if [ "$DOCKER" = up ]; then
-    CTRS="$(docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.service"}}|{{.State}}|{{.Names}}' 2>/dev/null)" \
-      || unmeasurable "docker ps failed: the containers cannot be listed."
-    VOLS="$(docker volume ls -q 2>/dev/null)" || unmeasurable "docker volume ls failed: the volumes cannot be listed."
-  fi
-  # The project's containers, and whether another directory started it: then it is another clone's.
-  GCTRS="$(printf '%s\n' "$CTRS" | awk -F'|' -v p="$GP" '$1 == p')"
-  GOTHER="$(printf '%s\n' "$GCTRS" | awk -F'|' -v a="$GKIT" -v b="$REPO_P/deploy/mainnet-miner" 'NF && $2 != a && $2 != b { print $2 }' | sort -u | head -1)"
-  [ -z "$GOTHER" ] || GCTRS=""
-  GNAMES="$(printf '%s\n' "$GCTRS" | awk -F'|' 'NF { print $5 }' | tr '\n' ' ')"
-  # Volumes by their names: the two model volumes go, the keys and the state only with --delete-keys, and any other
-  # volume of the network is kept and named.
-  GMODELS=""; GOTHERVOLS=""; GHAS_KEYS=0; GHAS_STATE=0
-  if [ -z "$GOTHER" ]; then
-    for v in $(printf '%s\n' "$VOLS" | grep -- "^$GV-" | sort); do
-      case "$v" in
-        "$GV-ollama-models"|"$GV-ollama-judge-models") GMODELS="${GMODELS:+$GMODELS }$v" ;;
-        "$GKEYS") GHAS_KEYS=1 ;;
-        "$GSTATE") GHAS_STATE=1 ;;
-        *) GOTHERVOLS="${GOTHERVOLS:+$GOTHERVOLS }$v" ;;
-      esac
-    done
-  fi
   # The directories the installer wrote for this network, one per chain id.
   GCHAINS=""
   for _e in "$GDIR"/*/.env; do
@@ -261,9 +235,59 @@ if [ "$NETWORK" = mainnet ]; then
   GN="$(printf '%s\n' "$GCHAINS" | grep -c .)"
   GCHAIN=""; [ "$GN" = 1 ] && GCHAIN="$GCHAINS"
   GOWNER=""
-  [ -n "$GCHAIN" ] && GOWNER="$(sed -n 's/^[[:space:]]*owner[[:space:]]*=[[:space:]]*//p' "$GCHAIN/dendra-miner.conf" 2>/dev/null | head -1 | tr -d '\r[:space:]')"
-  # An owner wallet as install.sh accepts one (an ordinary account); anything else names no wallet.
-  [[ $GOWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || GOWNER=""
+  if [ "$YES" = 1 ] && [ -n "$GCHAIN" ]; then
+    exec 9>>"$GCHAIN/.kit-update.lock" && flock -xn 9 || { refuse "The kit update lock is busy or unavailable."; exit 2; }
+  fi
+  CTRS=""; VOLS=""
+  if [ "$DOCKER" = up ]; then
+    CTRS="$(docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.service"}}|{{.State}}|{{.Names}}' 2>/dev/null)" \
+      || unmeasurable "docker ps failed: the containers cannot be listed."
+    VOLS="$(docker volume ls -q 2>/dev/null)" || unmeasurable "docker volume ls failed: the volumes cannot be listed."
+  fi
+  slots="$(printf '%s\n' "$CTRS" | sed -nE 's/^dendra-miner-mainnet-g([1-9][0-9]?)[|].*/\1/p'
+    printf '%s\n' "$VOLS" | sed -nE 's/^dendra-mainnet-g([1-9][0-9]?)-.*/\1/p')"
+  projects=(); model_volumes=(); kept_volumes=(); keys=(); key_dirs=()
+  GCTRS=""; blocked=""; blocked_project=""; blocked_miner=""; blocked_why=""
+  for slot in $(printf '%s\n' 0 "$slots" | sort -run); do
+    [[ $slot =~ ^(0|[1-9][0-9]?)$ ]] && [ "$slot" -le 63 ] || continue
+    suffix=""; slot_dir="$GCHAIN"
+    if [ "$slot" != 0 ]; then suffix="-g$slot"; slot_dir="${GCHAIN:+$GCHAIN/gpu/$slot}"; fi
+    GP="dendra-miner-mainnet$suffix"; GV="dendra-mainnet$suffix"
+    rows="$(printf '%s\n' "$CTRS" | awk -F'|' -v p="$GP" '$1 == p')"
+    GOTHER="$(printf '%s\n' "$rows" | awk -F'|' -v a="$GKIT" -v b="$REPO_P/deploy/mainnet-miner" 'NF && $2 != a && $2 != b { print $2 }' | sort -u | head -1)"
+    if [ -n "$GOTHER" ]; then
+      say "  other clone  : $GP was started from $GOTHER. Its containers and volumes are kept."
+      continue
+    fi
+    [ -z "$rows" ] || { projects+=("$GP"); GCTRS+="$rows"$'\n'; }
+    GHAS_KEYS=0
+    while IFS= read -r v; do
+      case "$v" in
+        "$GV-miner-keys") GHAS_KEYS=1; keys+=("$v"); key_dirs+=("$slot_dir") ;;
+        "$GV-ollama-models"|"$GV-ollama-judge-models") model_volumes+=("$v") ;;
+        "$GV-"*) [[ $v =~ ^dendra-mainnet-g[0-9]+- ]] && [ "$slot" = 0 ] || kept_volumes+=("$v") ;;
+      esac
+    done <<< "$VOLS"
+    GMINER="$(printf '%s\n' "$rows" | awk -F'|' '$3 == "miner" && $4 == "running" { print $5; exit }')"
+    if [ "$GHAS_KEYS" = 0 ] && [ -z "$GMINER" ]; then continue; fi
+    GREG=unknown; GWHY="the miner is stopped or its registration could not be read"
+    if [ -n "$GMINER" ] && reading="$(docker exec "$GMINER" /usr/local/bin/dendra-miner reading registration 2>/dev/null)"; then
+      case "$reading" in
+        registered) GREG=registered ;;
+        refused|deferred:*|mismatch) GREG=no ;;
+        pending|unread) GWHY="the miner answers '$reading'" ;;
+      esac
+    fi
+    say "  registration : $GP $GREG"
+    if [ "$GREG" = registered ] || { [ "$GREG" = unknown ] && [ -z "$blocked" ]; }; then
+      blocked="$GREG"; blocked_project="$GP"; blocked_miner="$GMINER"; blocked_why="$GWHY"
+      GOWNER=""
+      if [ -n "$slot_dir" ] && [ -f "$slot_dir/dendra-miner.conf" ]; then
+        GOWNER="$(sed -n 's/^[[:space:]]*owner[[:space:]]*=[[:space:]]*//p' "$slot_dir/dendra-miner.conf" | head -1 | tr -d '\r[:space:]')"
+        [[ $GOWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || GOWNER=""
+      fi
+    fi
+  done
   # A node of this project that runs is a node like any other: stopping a bonded validator jails and slashes it.
   while IFS='|' read -r _ _ _s _st _c; do
     [ "$_s" = node ] && [ "$_st" = running ] || continue
@@ -276,60 +300,20 @@ if [ "$NETWORK" = mainnet ]; then
   done <<EOF
 $GCTRS
 EOF
-  # The registration of this machine's miner, as the running miner reads it, in three states.
-  GREG=none; GWHY=""; GMINER=""
-  if [ "$GHAS_KEYS" = 1 ]; then
-    GREG=unknown
-    GMINER="$(printf '%s\n' "$GCTRS" | awk -F'|' '$3 == "miner" && $4 == "running" { print $5; exit }')"
-    if [ -z "$GMINER" ]; then
-      GWHY="the miner does not run, and its registration is read through it"
-    elif _r="$(docker exec "$GMINER" /usr/local/bin/dendra-miner reading registration 2>/dev/null)"; then
-      _r="$(printf '%s\n' "$_r" | head -1 | tr -d '\r')"
-      case "$_r" in
-        registered) GREG=registered ;;
-        refused|deferred:*|mismatch) GREG=no; GWHY="the miner answers '$_r'" ;;
-        pending|unread) GWHY="the miner answers '$_r'" ;;
-        *) GWHY="the miner gave no registration state" ;;
-      esac
-    else
-      GWHY="'dendra-miner reading registration' failed in $GMINER"
-    fi
-  fi
-  # The passphrase directory: the one the installer writes beside the .env, and no other is guessed.
-  GSD=""
-  if [ "$DELETE_KEYS" = 1 ]; then
-    [ "$GHAS_KEYS" = 1 ] || { refuse "--delete-keys, but no volume $GKEYS of this clone's miner is on this host: there is nothing to back up, so nothing to delete."; exit 2; }
-    [ "$GN" = 1 ] || { refuse "--delete-keys, and $GN directories under $GDIR are written for network $NETWORK where exactly one is required, since it holds the keyring passphrase: pass --dir. Nothing was changed."; exit 2; }
-    GSD="$(sed -n 's/^DENDRA_SECRETS_DIR=//p' "$GCHAIN/.env" 2>/dev/null | head -1 | tr -d '\r')"
-    [ "$GSD" = "$GCHAIN/secrets" ] || { refuse "--delete-keys, and DENDRA_SECRETS_DIR of $GCHAIN/.env is not $GCHAIN/secrets: which passphrase opens these keys is not guessed. Nothing was changed."; exit 2; }
-    if [ "$GREG" = registered ]; then
-      refuse "--delete-keys, and this miner is still registered on the chain: delete it with its owner wallet first${GOWNER:+ ($GOWNER)}. Nothing was changed."
-      exit 2
-    fi
-    if [ "$GREG" = unknown ] && [ -z "$GOWNER" ]; then
-      unmeasurable "--delete-keys, whether this miner is registered could not be read ($GWHY), and its settings name no owner wallet: keys that may hold a stake are not deleted on an unknown. Nothing was changed."
-    fi
-  fi
   # The application is shared with the testnet kit of this clone: it goes only when nothing of that kit is left.
   GTESTNET=0
-  printf '%s\n' "$CTRS" | awk -F'|' -v a="$MINER_KIT" -v b="$REPO_P/deploy/testnet-miner" -v c="$NODE_KIT" -v d="$REPO_P/deploy/testnet-node" '$2 == a || $2 == b || $2 == c || $2 == d { f = 1 } END { exit f ? 0 : 1 }' && GTESTNET=1
+  [ -z "$(node_kit_containers)" ] || GTESTNET=1
+  printf '%s\n' "$CTRS" | awk -F'|' -v a="$MINER_KIT" -v b="$REPO_P/deploy/testnet-miner" '$2 == a || $2 == b { f = 1 } END { exit f ? 0 : 1 }' && GTESTNET=1
   printf '%s\n' "$VOLS" | grep -qE '^dendra-miner(-g[0-9]+)?_miner-keys$' && GTESTNET=1
 
   say "  docker       : $DOCKER"
-  say "  miner        : $GP, ${GNAMES:-no container from this clone}"
-  [ -z "$GOTHER" ] || say "  other clone  : $GP was started from $GOTHER: its containers and volumes are left alone; uninstall it from that clone"
-  say "  volumes      : keys $( [ "$GHAS_KEYS" = 1 ] && printf '%s' "$GKEYS" || printf none ) | models ${GMODELS:-none} | state $( [ "$GHAS_STATE" = 1 ] && printf '%s' "$GSTATE" || printf none ) | other ${GOTHERVOLS:-none}"
+  say "  projects     : ${projects[*]:-none}"
   say "  settings     : ${GCHAINS:-none under $GDIR}"
-  say "  owner wallet : ${GOWNER:-not named in the settings}"
-  case "$GREG" in
-    none) say "  registration : no miner keys volume from this clone, so no identity of this host to read" ;;
-    no) say "  registration : not registered on the chain ($GWHY)" ;;
-    registered) say "  registration : still registered on the chain: uninstalling does not take a miner off the network" ;;
-    *) say "  registration : unknown ($GWHY), and that is never 'not registered'" ;;
-  esac
   [ "${#APP_FILES[@]}" -gt 0 ] && [ "$GTESTNET" = 1 ] && { say "  application  : kept, the testnet kit of this clone is still on this host"; APP_FILES=(); }
-  # The kit writes no crontab line. One added by hand to run its kit_update.sh would install the miner again at a
-  # later release, so it is named, and the table is only read. A table that cannot be read is said to be unread.
+  if [ -n "$GCHAIN" ] && grep -Fxq "root='$GCHAIN'" "$APP_BIN" 2>/dev/null && grep -Fxq '# Dendra mainnet browser launcher' "$APP_BIN"; then
+    APP_FILES+=("$APP_BIN" "$APP_DESK" "$APP_ICON")
+  fi
+  # Hand-written schedule entries are reported for manual removal.
   GCRON=none; GCRON_LINES=""
   if command -v crontab >/dev/null 2>&1; then
     _ce="$(mktemp)"
@@ -357,35 +341,47 @@ EOF
   # miner is being removed and the installed kit carries the file; a kit without it has nothing to call. It is told
   # the miner's directory, where it keeps the record of what it opened: in its default one it would find nothing.
   GUPNP=""; GUPNP_ARGS=(remove --dir "$GDIR" --network "$NETWORK")
-  if { [ -n "$GNAMES$GMODELS" ] || [ "$DELETE_KEYS" = 1 ]; } && [ -f "$GKIT/upnp.sh" ]; then GUPNP="$GKIT/upnp.sh"; fi
+  if [[ " ${projects[*]} " == *" dendra-miner-mainnet "* || " ${model_volumes[*]} " == *" dendra-mainnet-ollama-"* ]] && [ -f "$GKIT/upnp.sh" ]; then GUPNP="$GKIT/upnp.sh"; fi
   GUPNP_CMD="bash$(printf ' %q' "$GUPNP" "${GUPNP_ARGS[@]}")"
 
   PLAN=""
   add(){ PLAN="${PLAN}  - $1
 "; }
   [ -n "$GUPNP" ] && add "$GUPNP_CMD   (closes the node's port on the router, if it was opened, before the containers go; the removal goes on if this fails)"
-  [ -n "$GNAMES" ] && add "docker compose -p $GP down --rmi all   (containers and their images; volumes are not removed by it)"
-  [ -n "$GMODELS" ] && add "docker volume rm $GMODELS   (model weights: downloaded again on a next install)"
-  if [ "$DELETE_KEYS" = 1 ]; then
-    add "first, back up $GKEYS and the keyring passphrase file into the folder dendra-backup-<UTC> of your home, encrypted with a passphrase asked once, and open the archive again (needs sudo)"
-    add "docker volume rm $GKEYS$( [ "$GHAS_STATE" = 1 ] && printf ' %s' "$GSTATE" )   (--delete-keys: only after that backup is verified)"
-    add "remove the keyring passphrase $(printf '%q' "$GSD/keyring-passphrase"), then its directory if nothing else is in it   (needs sudo)"
+  down_args(){
+    down=(docker compose -p "$1" down)
+    # All cards share images. Remove them after the last project releases them.
+    [ "$1" != "${projects[-1]}" ] || down+=(--rmi all)
+  }
+  for GP in "${projects[@]}"; do
+    down_args "$GP"
+    add "${down[*]}   (keeping volumes)"
+  done
+  for v in "${model_volumes[@]}"; do add "docker volume rm $v   (model weights)"; done
+  managed_cron=0
+  if [ -n "$GCHAIN" ] && [ -r "$GKIT/update-cron.sh" ] && [[ $GCRON_LINES == *"# dendra-kit-update:$NETWORK:"* ]]; then
+    managed_cron=1
+    add "Remove the daily update schedule for $GDIR"
   fi
   [ "${#APP_FILES[@]}" -gt 0 ] && add "remove the application files: $(_list "${APP_FILES[@]}")"
   GWORK="$PLAN"
 
   _kept(){
-    say "  Kept -- remove them yourself if you mean to:"
-    if [ "$GHAS_KEYS" = 1 ] && [ "$DELETE_KEYS" = 0 ]; then
-      say "    miner keys : docker volume rm $GKEYS   (only once its backup is somewhere safe)"
-      if [ -n "$GCHAIN" ]; then
-        say "    back it up : sudo bash $(printf '%q' "$KEYTOOL") backup --network $NETWORK --volume $GKEYS --secrets-dir $(printf '%q' "$GCHAIN/secrets") --to $(printf '%q' "$HOME/dendra-backup")"
-        say "    passphrase : $(printf '%q' "$GCHAIN/secrets/keyring-passphrase")   (the keyring does not open without it: keep both together)"
+    say "  Retained on this host:"
+    for i in "${!keys[@]}"; do
+      say "    miner keys : ${keys[i]}"
+      if [ -n "${key_dirs[i]}" ]; then
+        say "    back it up : sudo bash $(printf '%q' "$KEYTOOL") backup --network $NETWORK --volume ${keys[i]} --secrets-dir $(printf '%q' "${key_dirs[i]}/secrets") --to $(printf '%q' "$HOME/dendra-backup")"
+        say "    passphrase : $(printf '%q' "${key_dirs[i]}/secrets/keyring-passphrase")"
       fi
-    fi
-    [ "$GHAS_STATE" = 1 ] && [ "$DELETE_KEYS" = 0 ] && say "    state      : docker volume rm $GSTATE   (nothing to back up)"
-    for v in $GOTHERVOLS; do say "    volume     : docker volume rm $v   (not removed by this file)"; done
-    [ -z "$GCHAINS" ] || say "    settings   : $(printf '%s\n' "$GCHAINS" | tr '\n' ' ')"
+    done
+    for v in "${kept_volumes[@]}"; do
+      case "$v" in
+        *-miner-state|*-hw-detail|*-node-data) say "    volume     : docker volume rm $v   (after backing up any needed data)" ;;
+        *) say "    volume     : $v (contents unknown)" ;;
+      esac
+    done
+    [ -z "$GCHAINS" ] || say "    settings   : $GCHAINS (including card bindings and secrets)"
     say "    this clone, Docker and the apt repositories"
   }
 
@@ -397,12 +393,8 @@ EOF
     _scheduled
     exit 0
   fi
-  if [ "$GREG" = registered ] && [ "$KEEP_REG" = 0 ]; then
-    say "  - First, delete this miner with its owner wallet: --yes is refused while it is registered"
-  elif [ "$GREG" = unknown ] && [ "$KEEP_REG" = 0 ]; then
-    say "  - First, read the registration again once the miner answers: --yes is refused while it is unknown"
-  elif [ "$KEEP_REG" = 1 ] && [ "$GREG" != no ] && [ "$GREG" != none ]; then
-    say "  - Keep the registration (--keep-registration): what the chain records for this miner stays as it is"
+  if [ -n "$blocked" ] && [ "$KEEP_REG" = 0 ]; then
+    say "  - $blocked_project: registration is $blocked. Resolve it first, or pass --keep-registration."
   fi
   printf '%s' "$PLAN"
   say ""
@@ -413,67 +405,37 @@ EOF
     say "  Nothing was done. Re-run with --yes to apply the plan above."
     exit 2
   fi
-  if [ "$GREG" = registered ] && [ "$KEEP_REG" = 0 ]; then
-    refuse "this miner is still registered on the chain, and uninstalling does not take it off the network."
-    say "         Delete it with its owner wallet${GOWNER:+ ($GOWNER)}, restart the miner so that it reads the chain again"
-    say "         (docker restart $GMINER), then run this again. A restarted miner that finds no registration waits for"
-    say "         one and reads as unknown: --yes --keep-registration removes it then, and keeps the keys."
-    say "         To remove it now and keep the keys: --yes --keep-registration. Nothing was done."
-    exit 2
-  fi
-  if [ "$GREG" = unknown ] && [ "$KEEP_REG" = 0 ]; then
-    unmeasurable "whether this miner is registered could not be read ($GWHY). An unknown is not 'not registered': start the miner and run this again, or remove it and keep the keys: --yes --keep-registration. Nothing was done."
-  fi
-
-  # The backup first, verified, before anything is removed. The passphrase file belongs to the image's user
-  # (65532), so it is read through sudo, and the backup is handed back to this account.
-  GBACKUP=""
-  if [ "$DELETE_KEYS" = 1 ]; then
-    step "backing up the $NETWORK miner's keys, encrypted"
-    priv(){ if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
-    if [ "$(id -u)" != 0 ]; then
-      command -v sudo >/dev/null 2>&1 || fail "sudo is not installed and the keyring passphrase is readable by root only: run this as root. Nothing was removed."
-      priv true || fail "sudo did not run (see above): nothing was removed."
-    fi
-    [ -r "$KEYTOOL" ] || fail "$KEYTOOL is missing: the keys are backed up only through it, encrypted. Nothing was removed."
-    BK_MIN="$(awk -F= '$1 == "BK_MIN_PASSPHRASE" { print $2; exit }' "$KEYTOOL")"
-    case "$BK_MIN" in ""|*[!0-9]*) fail "BK_MIN_PASSPHRASE cannot be read from $KEYTOOL. Nothing was removed." ;; esac
-    for _t in python3 openssl; do
-      command -v "$_t" >/dev/null 2>&1 || unmeasurable "$_t is not on this machine, and the keys are backed up only encrypted. Nothing was removed."
-    done
-    if priv test -L "$GSD" || priv test -L "$GSD/keyring-passphrase"; then
-      refuse "$GSD or its passphrase file is a symbolic link: nothing is read or removed through it. Nothing was changed."; exit 2
-    fi
-    priv test -f "$GSD/keyring-passphrase" || fail "there is no passphrase file $GSD/keyring-passphrase: a backup without it would not open the keys. Nothing was removed."
-    # An image of this project that carries tar reads the volume; with none left, the volume is read in place.
-    GIMG=""
-    for _c in $(printf '%s\n' "$GCTRS" | awk -F'|' '$3 == "ollama" || $3 == "ollama-cpu" || $3 == "model-init" { print $5 }'); do
-      _i="$(docker inspect --format '{{.Config.Image}}' "$_c" 2>/dev/null)"
-      [ -n "$_i" ] && docker image inspect "$_i" >/dev/null 2>&1 && { GIMG="$_i"; break; }
-    done
-    if [ -z "$GIMG" ]; then
-      _i="$(sed -n 's/^x-ollama-image: &ollama-image "\([^"]*\)".*$/\1/p' "$GKIT/docker-compose.yml" 2>/dev/null | head -1)"
-      [ -n "$_i" ] && docker image inspect "$_i" >/dev/null 2>&1 && GIMG="$_i"
-    fi
-    _pp_get; _prc=$?
-    case "$_prc" in
-      0) : ;;
-      2) refuse "the keys are backed up only encrypted, and there is no terminal here to ask the archive passphrase on: give --passphrase-fd <n>. Nothing was removed."; exit 2 ;;
-      3) refuse "the two passphrases differ. Nothing was removed."; exit 2 ;;
-      4) refuse "the archive passphrase needs at least $BK_MIN characters (BK_MIN_PASSPHRASE of backup-keys.sh). Nothing was removed."; exit 2 ;;
-      *) refuse "no archive passphrase was given, and an unencrypted copy of the keys is never written. Nothing was removed."; exit 2 ;;
+  if [ "$KEEP_REG" = 0 ]; then
+    case "$blocked" in
+      registered)
+        refuse "$blocked_project is still registered on the chain. Delete it with its owner wallet${GOWNER:+ ($GOWNER)}, then read its registration again (docker restart $blocked_miner), or use --keep-registration."
+        exit 2 ;;
+      unknown) unmeasurable "The registration of $blocked_project could not be read ($blocked_why). Read it again or pass --keep-registration." ;;
     esac
-    GBACKUP="$HOME/dendra-backup-$(date -u +%Y%m%dT%H%M%SZ)"
-    case "$GBACKUP/" in "$REPO/"*|"$REPO_P/"*) fail "the backup would land inside the clone ($GBACKUP), which is published: nothing was removed.";; esac
-    ( umask 077; mkdir -p "$GBACKUP" ) || fail "cannot create $GBACKUP: nothing was removed."
-    chmod 700 "$GBACKUP"
-    # The passphrase on standard input: sudo closes the other descriptors, and asks its own password on the terminal.
-    _bo="$(printf '%s\n' "$DKB_PP" | priv bash "$KEYTOOL" backup --network "$NETWORK" --volume "$GKEYS" ${GIMG:+--via-image "$GIMG"} --to "$GBACKUP" --secrets-dir "$GSD" --passphrase-fd 0 2>&1)"; _grc=$?
-    DKB_PP=""
-    printf '%s\n' "$_bo" | sed 's/^/  /'
-    priv chown -R "$(id -u):$(id -g)" "$GBACKUP" || warn "$GBACKUP stays owned by root: sudo chown -R $(id -un) $GBACKUP"
-    [ "$_grc" = 0 ] || fail "the encrypted backup of $GKEYS failed (backup-keys.sh exited $_grc, see above): nothing was removed."
-    grep -qF 'with the keyring passphrase file' <<<"$_bo" || fail "the backup does not say it holds the keyring passphrase file: nothing was removed."
+  fi
+  remove_app=0
+  if [ -n "$GCHAIN" ] && [ -f /etc/systemd/system/dendra-miner-app.service ] &&
+     grep -Fxq "ExecStart=$GCHAIN/app/dendra-miner app --installation $GCHAIN" /etc/systemd/system/dendra-miner-app.service; then
+    elevate=(); [ "$(id -u)" = 0 ] || elevate=(sudo)
+    "${elevate[@]}" systemctl disable --now dendra-miner-app.service || fail "cannot stop the miner app"
+    "${elevate[@]}" rm -f /etc/systemd/system/dendra-miner-app.service || fail "cannot remove the miner app unit"
+    "${elevate[@]}" systemctl daemon-reload || fail "cannot reload systemd"
+    remove_app=1
+  elif [ -n "$GCHAIN" ] && [ -f "$GCHAIN/app/cron-managed" ]; then
+    source "$REPO/deploy/mainnet-miner/app-cron.sh" || fail "cannot read the app schedule helper"
+    app_cron_entry "$GCHAIN" remove || fail "cannot remove the miner app schedule"
+    remove_app=1
+  fi
+  if [ "$remove_app" = 1 ]; then
+    rm -f -- "$GCHAIN/app/cron-managed" "$GCHAIN/app/run.lock" "$GCHAIN/app-public/url" "$GCHAIN/app-public/local-url" "$GCHAIN/app/access-token" "$GCHAIN/app/https.pem" "$GCHAIN/app/fingerprint" "$GCHAIN/app/started" "$GCHAIN/app/install_app.sh" "$GCHAIN/app/dendra.svg" "$GCHAIN/app/dendra-miner" || fail "cannot remove the miner app files"
+  fi
+  if [ "$managed_cron" = 1 ]; then
+    source "$GKIT/update-cron.sh" || fail "cannot read the kit's schedule helper"
+    # shellcheck disable=SC2034  # install_kit_update_cron, from the sourced update-cron.sh, reads these three
+    { DIR="$GDIR"; KITDIR="$GKIT"; AUTO_UPDATE=0; }
+    install_kit_update_cron || fail "cannot remove the update schedule. Check crontab -l."
+    GCRON_LINES="$(crontab -l | grep -v '^[[:space:]]*#' | grep -F 'mainnet-miner/kit_update.sh' || true)"
+    [ -n "$GCRON_LINES" ] || GCRON=none
   fi
 
   # Before the containers go, since the script may need the miner's image. It is bounded, reads nothing from the
@@ -485,25 +447,15 @@ EOF
     ( cd / && "${_bound[@]}" bash "$GUPNP" "${GUPNP_ARGS[@]}" </dev/null ) || GUPNP_RC=$?
     [ "$GUPNP_RC" = 0 ] || warn "upnp.sh remove exited $GUPNP_RC (see above): the removal goes on."
   fi
-  if [ -n "$GNAMES" ]; then
+  for GP in "${projects[@]}"; do
     step "removing the miner project $GP"
-    ( cd / && docker compose -p "$GP" down --rmi all ) || fail "docker compose -p $GP down --rmi all failed (see above)."
-  fi
-  GRM="$GMODELS"
-  if [ "$DELETE_KEYS" = 1 ]; then
-    GRM="$GRM $GKEYS"
-    [ "$GHAS_STATE" = 1 ] && GRM="$GRM $GSTATE"
-  fi
-  for v in $GRM; do
+    down_args "$GP"
+    ( cd / && "${down[@]}" ) || fail "docker compose -p $GP down failed."
+  done
+  for v in "${model_volumes[@]}"; do
     docker volume rm "$v" >/dev/null 2>&1 || fail "docker volume rm $v failed (still used by a container?)."
     say "  [OK] volume $v removed"
   done
-  # The passphrase goes after the keys it opens, the file first and its directory only when empty.
-  if [ "$DELETE_KEYS" = 1 ]; then
-    priv rm -f -- "$GSD/keyring-passphrase" || fail "the keyring passphrase could not be removed: $GSD/keyring-passphrase"
-    priv rmdir -- "$GSD" 2>/dev/null || say "  [i] $GSD is kept: something else is in it"
-    say "  [OK] keyring passphrase removed; its copy is in the encrypted backup"
-  fi
   if [ "${#APP_FILES[@]}" -gt 0 ]; then
     rm -f -- "${APP_FILES[@]}"
     rmdir "$CONFIG_DIR" 2>/dev/null || true
@@ -511,12 +463,6 @@ EOF
   fi
   say ""
   say "  Done."
-  if [ -n "$GBACKUP" ]; then
-    say "  The keys are backed up in $GBACKUP, encrypted with your passphrase. Copy them somewhere safe."
-    say "  They go back with: sudo bash $(printf '%q' "$KEYTOOL") restore <archive> --network $NETWORK --volume $GKEYS --secrets-dir $(printf '%q' "$GSD")"
-  elif [ "$GHAS_KEYS" = 1 ]; then
-    say "  The miner's keys are kept in the volume $GKEYS${GCHAIN:+, their passphrase in $GCHAIN/secrets}."
-  fi
   if [ "$GUPNP_RC" != 0 ]; then
     say "  The router's port opening was not confirmed removed: remove it on the router, or run"
     say "    $GUPNP_CMD"
@@ -528,7 +474,7 @@ fi
 # Containers of this clone's kits, by the labels compose writes (project, working directory, service,
 # state). The working directory is what ties a project to this clone: two clones share the miner's
 # fixed project name, and only the one that started it owns it.
-CTRS=""; MINER_PROJ=""; NODE_PROJ=""; NODE_RUNNING=""
+CTRS=""; NODE_CTRS=""; MINER_PROJ=""; NODE_PROJ=""; NODE_RUNNING=""
 if [ "$DOCKER" = up ]; then
   CTRS="$(docker ps -a --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.service"}}|{{.State}}|{{.Names}}' 2>/dev/null)" \
     || unmeasurable "docker ps failed: the containers cannot be listed."
@@ -536,16 +482,21 @@ if [ "$DOCKER" = up ]; then
     printf '%s\n' "$CTRS" | awk -F'|' -v a="$1" -v b="$2" '$1!="" && ($2==a || $2==b) {print $1}' | sort -u
   }
   MINER_PROJ="$(_proj_of "$MINER_KIT" "$REPO_P/deploy/testnet-miner")"
-  NODE_PROJ="$(_proj_of "$NODE_KIT" "$REPO_P/deploy/testnet-node")"
+  NODE_CTRS="$(node_kit_containers)"
+  NODE_PROJ="$(printf '%s\n' "$NODE_CTRS" | awk -F'|' '$1 != "" { print $1 }' | sort -u)"
   # Every running node container of this clone, one "<project>|<container>" per line. Not the first one:
   # docker ps lists the newest first, and a second node project started from the same kit (a try-out next
   # to a validator) would hide the validator behind it.
-  NODE_RUNNING="$(printf '%s\n' "$CTRS" | awk -F'|' -v a="$NODE_KIT" -v b="$REPO_P/deploy/testnet-node" '($2==a || $2==b) && $3=="node" && $4=="running" {print $1 "|" $5}')"
+  NODE_RUNNING="$(printf '%s\n' "$NODE_CTRS" | awk -F'|' '$3=="node" && $4=="running" {print $1 "|" $5}')"
 fi
 # Volumes are not labelled with a directory: they are named <project>_<volume>. The miner's project name
 # is fixed by its compose file; the node's comes from the node kit (DENDRA_PROJECT), read the way compose
 # resolves it. A project with no container left still has its volumes found this way.
-NODE_NAME_CFG="$( cd "$NODE_KIT" 2>/dev/null && docker compose config 2>/dev/null | sed -n 's/^name:[[:space:]]*//p' | head -1 | tr -d '[:space:]"' )"
+NODE_COMPOSE=(docker compose)
+if [ ! -e "$NODE_KIT/.env" ] && [ -f "$LEGACY_NODE_KIT/.env" ]; then
+  NODE_COMPOSE+=(--env-file "$LEGACY_NODE_KIT/.env")
+fi
+NODE_NAME_CFG="$( cd "$NODE_KIT" 2>/dev/null && "${NODE_COMPOSE[@]}" config 2>/dev/null | sed -n 's/^name:[[:space:]]*//p' | head -1 | tr -d '[:space:]"' )"
 VOLS=""
 if [ "$DOCKER" = up ]; then
   VOLS="$(docker volume ls -q 2>/dev/null)" || unmeasurable "docker volume ls failed: the volumes cannot be listed."
@@ -557,7 +508,7 @@ _foreign(){ # _foreign <project> <kit> <kit, physical path> -> 0 when another di
   printf '%s\n' "$CTRS" | awk -F'|' -v p="$1" -v a="$2" -v b="$3" '$1==p && $2!=a && $2!=b {f=1} END{exit f?0:1}'
 }
 NODE_DEFAULT="${NODE_NAME_CFG:-dendra-node}"; MINER_DEFAULT=dendra-miner; FOREIGN=""
-if _foreign "$NODE_DEFAULT" "$NODE_KIT" "$REPO_P/deploy/testnet-node"; then FOREIGN="$NODE_DEFAULT"; NODE_DEFAULT=""; fi
+if [ -n "$(node_kit_containers "$NODE_DEFAULT")" ]; then FOREIGN="$NODE_DEFAULT"; NODE_DEFAULT=""; fi
 if _foreign "$MINER_DEFAULT" "$MINER_KIT" "$REPO_P/deploy/testnet-miner"; then FOREIGN="${FOREIGN:+$FOREIGN }$MINER_DEFAULT"; MINER_DEFAULT=""; fi
 # One identity per card: the project of every slot k the miner kit's machine files name, read through the kit's
 # slot library, with or without a container: a slot whose containers are gone still has its miner-keys
@@ -622,6 +573,28 @@ _measured_zero(){ case " $VP_ZERO " in *" $1 "*) return 0;; esac; return 1; }
 
 # Crontab, three states: a table (possibly empty), no table ("no crontab for <user>" is a reading), or
 # unread. An unread table is never written back: `crontab <file>` replaces the whole table.
+kit_cron_lines(){
+  awk -v mode="$1" -v root="$REPO" -v physical="$REPO_P" -v keep_node="$KEEP_NODE" '
+    function kit_job(cmd, path,   sh, arg) {
+      sh = "bash " path "/deploy/"
+      arg = cmd
+      sub(/^DENDRA_NODE=[^ ]+ /, "", arg)
+      if (arg == sh "validator_health.sh --cron " path "/deploy/testnet-node/validator-health.ALERT\047" ||
+          arg == sh "validator_health.sh --cron " path "/deploy/node-kit/validator-health.ALERT\047")
+        return keep_node != 1
+      return cmd == sh "testnet-miner/miner_health.sh --cron " path "/deploy/testnet-miner/miner-health.ALERT\047" ||
+             cmd == sh "testnet-miner/kit_update.sh --cron\047" ||
+             cmd == sh "testnet-miner/node_upgrade_watch.sh --cron\047" ||
+             index(cmd, sh "testnet-miner/publish-capacity.sh\047 >> ") == 1
+    }
+    {
+      cmd = $0
+      owned = $0 !~ /^[[:space:]]*#/ &&
+              sub(/^[[:space:]]*([^[:space:]]+[[:space:]]+){5}bash -lc \047/, "", cmd) &&
+              (kit_job(cmd, root) || kit_job(cmd, physical))
+      if ((mode == "owned" && owned) || (mode == "keep" && !owned)) print $0
+    }'
+}
 CRON=absent; CRON_ALL=""; CRON_MINE=""
 if command -v crontab >/dev/null 2>&1; then
   _ce="$(mktemp)"
@@ -629,12 +602,7 @@ if command -v crontab >/dev/null 2>&1; then
   elif grep -qi 'no crontab' "$_ce" 2>/dev/null; then CRON=read; CRON_ALL=""
   else CRON=unread; fi
   rm -f "$_ce"
-  # A line of this clone names a path inside it: "<clone>/" with its slash, so a sibling clone whose
-  # path merely starts the same way is not taken.
-  [ "$CRON" = read ] && CRON_MINE="$(printf '%s\n' "$CRON_ALL" | grep -F -- "$REPO/" || true)"
-  if [ "$CRON" = read ] && [ "$KEEP_NODE" = 1 ]; then
-    CRON_MINE="$(printf '%s\n' "$CRON_MINE" | grep -v 'validator_health\.sh' || true)"
-  fi
+  [ "$CRON" = read ] && CRON_MINE="$(printf '%s\n' "$CRON_ALL" | kit_cron_lines owned)"
 fi
 
 # The miner self-test's files, next to the miner kit (deploy/testnet-miner/miner_health.sh --cron, and the
@@ -677,7 +645,7 @@ done
 # or in a directory that holds other files, is refused. A check that cannot be loaded decides nothing.
 SECRETS_WHY=""
 if [ "$SECRETS_PRESENT" = 1 ]; then
-  if [ -r "$MINER_KIT/passphrase-dir.sh" ] && . "$MINER_KIT/passphrase-dir.sh" && declare -F dendra_secrets_dir_check >/dev/null 2>&1; then
+  if [ -r "$SECRETS_CHECK" ] && . "$SECRETS_CHECK" && declare -F dendra_secrets_dir_check >/dev/null 2>&1; then
     if SECRETS_WHY="$(dendra_secrets_dir_check "$SECRETS_DIR" "$REPO")"; then SECRETS_WHY=""
     else SECRETS_WHY="${SECRETS_WHY:-refused by the directory check}"; fi
   else
@@ -829,7 +797,7 @@ if [ "$DELETE_KEYS" = 1 ] && [ -z "$KEYS_VOL" ]; then
   exit 2
 fi
 if [ "$DELETE_KEYS" = 1 ] && [ "$SECRETS_WHY" = "?" ]; then
-  unmeasurable "--delete-keys, and the check of the passphrase directory ($MINER_KIT/passphrase-dir.sh) cannot be loaded: whether $SECRETS_DIR is a directory of its own is not known. Nothing was changed."
+  unmeasurable "--delete-keys, and the check of the passphrase directory ($SECRETS_CHECK) cannot be loaded: whether $SECRETS_DIR is a directory of its own is not known. Nothing was changed."
 fi
 if [ "$DELETE_KEYS" = 1 ] && [ -n "$SECRETS_OTHERS" ]; then
   refuse "--delete-keys, and the slots of this machine name more than one passphrase directory ($SECRETS_DIR, and:"
@@ -928,6 +896,9 @@ fi
 [ "$CRON" = read ] && [ -n "$CRON_MINE" ] && add "remove $(printf '%s\n' "$CRON_MINE" | grep -c .) crontab line(s) that run a file of this clone; every other line is kept as it is"
 [ "$CRON" = unread ] && add "crontab not read: it is left untouched -- check it yourself for lines naming $REPO/ (crontab -l)"
 [ "${#HEALTH_FILES[@]}" -gt 0 ] && add "remove the miner self-test's files: $(_list "${HEALTH_FILES[@]}")"
+if grep -qF "$REPO/deploy/testnet-app/dendra_app.py" "$HOME/.local/bin/dendra-testnet" 2>/dev/null; then
+  APP_FILES+=("$HOME/.local/bin/dendra-testnet" "$HOME/.local/share/applications/dendra-testnet.desktop" "$HOME/.local/share/icons/hicolor/scalable/apps/dendra-testnet.svg")
+fi
 [ "${#APP_FILES[@]}" -gt 0 ] && add "remove the application files: $(_list "${APP_FILES[@]}")"
 
 say ""
@@ -986,14 +957,14 @@ fi
 # passphrase that opens them would hand the key to anyone who reads the disk: without a passphrase to
 # encrypt with, nothing is removed.
 BACKUP=""; SECRETS_IN_BACKUP=0
-KEYTOOL="$MINER_KIT/backup-keys.sh"
+KEYTOOL="$REPO/deploy/shared/backup-keys.sh"
 # The image that reads the keys is the kit's own. It runs with the miner-keys volume mounted, and the
 # archive it writes is all that stands before --delete-keys, so it is taken from the containers of this
 # clone's kits only, never from another project on the host, and nothing is pulled.
 _tar_image(){ # an image already present here that carries tar: never a pull during an uninstall
   local i
-  for i in $(printf '%s\n' "$CTRS" | awk -F'|' -v m1="$MINER_KIT" -v m2="$REPO_P/deploy/testnet-miner" \
-               -v n1="$NODE_KIT" -v n2="$REPO_P/deploy/testnet-node" '$2==m1 || $2==m2 || $2==n1 || $2==n2 {print $5}') ; do
+  for i in $({ printf '%s\n' "$NODE_CTRS"; printf '%s\n' "$CTRS" |
+               awk -F'|' -v m1="$MINER_KIT" -v m2="$REPO_P/deploy/testnet-miner" '$2==m1 || $2==m2'; } | cut -d'|' -f5); do
     docker inspect --format '{{.Config.Image}}' "$i" 2>/dev/null
   done | sort -u | while read -r i; do [ -n "$i" ] && docker image inspect "$i" >/dev/null 2>&1 && { echo "$i"; break; }; done
 }
@@ -1120,10 +1091,7 @@ if [ "$CRON" = read ] && [ -n "$CRON_MINE" ]; then
   # Read again, into a file: the lines that stay are copied from the table itself, byte for byte, and a
   # read that fails now stops here rather than writing back a table that was never read.
   crontab -l > "$_cdir/before" 2>/dev/null || { rm -rf "$_cdir"; fail "the crontab could not be read again: it was not changed."; }
-  grep -vF -- "$REPO/" "$_cdir/before" > "$_cdir/after"
-  if [ "$KEEP_NODE" = 1 ]; then
-    grep -F -- "$REPO/" "$_cdir/before" | grep 'validator_health\.sh' >> "$_cdir/after"
-  fi
+  kit_cron_lines keep < "$_cdir/before" > "$_cdir/after" || { rm -rf "$_cdir"; fail "the crontab could not be filtered: it was not changed."; }
   crontab "$_cdir/after" || { rm -rf "$_cdir"; fail "crontab could not be written; the table was not changed by this file."; }
   crontab -l > "$_cdir/check" 2>/dev/null
   if ! cmp -s "$_cdir/after" "$_cdir/check"; then

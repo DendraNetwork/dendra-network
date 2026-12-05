@@ -90,7 +90,15 @@ var notFound = regexp.MustCompile(`^(?:Error: )?rpc error: code = NotFound\b`)
 // state the Python's own documentation gives it ("a node that does not answer is never not registered"):
 // a named difference of the bench.
 func Registry(c *chaincli.Chain, mid string) Registration {
+	return RegistryAt(c, mid, 0)
+}
+
+// RegistryAt reads the registration at a specified block. Height zero selects the latest block.
+func RegistryAt(c *chaincli.Chain, mid string, height uint64) Registration {
 	args := []string{"query", "jobs", "get-miner", "--output", "json"}
+	if height > 0 {
+		args = append(args, "--height", strconv.FormatUint(height, 10))
+	}
 	args = append(args, c.NodeFlags()...)
 	args = append(append(args, "--"), mid)
 	out, stderr, err := chaincli.Command("", args...)
@@ -139,11 +147,11 @@ func IdentityMismatchText(mid, operator, addr, slot, creator, region string) str
 	var where string
 	switch {
 	case s == "0":
-		where = "this kit's keys volume (dendra-miner_miner-keys)"
+		where = "this installation's primary miner keys volume"
 	case s != "" && strings.Trim(s, "0123456789") == "" && !strings.HasPrefix(s, "0"):
-		where = fmt.Sprintf("the keys volume of card slot %s (dendra-miner-g%s_miner-keys)", s, s)
+		where = fmt.Sprintf("the miner keys volume of card slot %s", s)
 	default:
-		where = fmt.Sprintf("this identity's keys volume (its slot is not known here, DENDRA_SLOT='%s': bash deploy/testnet-miner/slots.sh list names each card's identity)", s)
+		where = "the miner keys volume for the identity shown in the miner app"
 	}
 	who := creator
 	if who == "" {

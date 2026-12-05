@@ -3,8 +3,8 @@
 #
 #   bash deploy/mainnet-miner/upnp.sh remove [--dir DIR] [--network mainnet|testnet]
 #
-# The node's upnp service asks the router to forward the peer port (TCP 26656) to this machine, for good (a lease of
-# 0), and keeps what it posed in <dir>/<chain id>/upnp/forward.json (upnp_cli.go::upnpCLI, --trace): the gateway, the
+# The node's upnp service asks the router to forward the peer port (TCP 26656) to this machine. It renews a five-minute lease
+# and keeps the mapping in <dir>/<chain id>/upnp/forward.json (upnp_cli.go::upnpCLI, --trace): the gateway, the
 # external port, the internal address. `remove` takes off that forward and no other:
 #   * it does nothing when the kit runs under Windows that forwards the port itself (DENDRA_WINDOWS_PORT_FORWARD in
 #     the kit's .env): no UPnP request is made from Linux there;
@@ -66,7 +66,7 @@ command -v docker >/dev/null 2>&1 || failed "Docker is not installed: the forwar
 
 say "taking off the forward this kit kept in $TRACE, with $IMAGE."
 docker run --rm --pull missing --network host --user 65532:65532 --read-only --cap-drop ALL \
-  --security-opt no-new-privileges:true -v "$UPD:/data/trace" "$IMAGE" upnp --remove --trace /data/trace/forward.json
+  --security-opt no-new-privileges:true -e GOMAXPROCS=4 -v "$UPD:/data/trace" "$IMAGE" upnp --remove --trace /data/trace/forward.json
 rc=$?
 [ "$rc" = 0 ] || failed "the forward kept in $TRACE was not taken off (exit $rc): it stays kept; run this again, or take it off on the router's page"
 exit 0

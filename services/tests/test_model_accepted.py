@@ -248,6 +248,43 @@ def test_a_pool_refusal_of_the_chain_stays_a_retryable_502(real_gateway, monkeyp
     assert len(sent) == 1
 
 
+@pytest.mark.parametrize(("wire", "message"), [
+    ("fee too high for the optimistic Nash equilibrium: no miner that could be drawn stakes enough over "
+     "its open jobs, lower the fee", "found no eligible miner that could cover this fee together with its open jobs"),
+    ("job refused: 0 miner(s) serving model text-a and embedder embed-a (min_model_pool)",
+     "enough eligible miners serving the requested model and its embedding model"),
+    ("job refused: 0 eligible miner(s) (and present, when availability windows are armed)",
+     "enough eligible audit participants"),
+    ("fee 12 below the minimum job fee 1200 of model text-a", "below the minimum for the requested model"),
+    ("unchanged refusal", "unchanged refusal"),
+])
+def test_reference_client_explains_the_opening_guard(real_gateway, monkeypatch, wire, message):
+    _, client = real_gateway
+    monkeypatch.setattr(client, "_open_job_flags", lambda model: ())
+    raw = json.dumps({"code": 18, "raw_log": wire, "txhash": "A" * 64})
+    monkeypatch.setattr(client, "tx_from", lambda *a, **k: raw)
+
+    def unexpected_committee(*a):
+        pytest.fail("the client tried to read a committee for a refused job")
+
+    monkeypatch.setattr(client, "assigned_committee", unexpected_committee)
+    refused = client.submit_job("hi", 12, "https://example.test", k=1, model="text-a")
+    assert message in refused["error"]
+    assert "lower the fee" not in refused["error"]
+
+
+def test_reference_client_explains_simulation_errors_after_the_sdk_prefix(real_gateway, monkeypatch):
+    _, client = real_gateway
+    monkeypatch.setattr(client, "_open_job_flags", lambda model: ())
+    raw = ("Error: rpc error: code = Unknown desc = " + "x" * 140 + ": failed to execute message; "
+           "message index: 0: fee 12 below the minimum job fee 1200 of model text-a")
+    monkeypatch.setattr(client, "tx_from", lambda *a, **k: raw)
+
+    refused = client.submit_job("hi", 12, "https://example.test", k=1, model="text-a")
+    assert "below the minimum for the requested model" in refused["error"]
+    assert "xxxxxxxx" not in refused["error"]
+
+
 def models_of(body):
     return [m["id"] for m in body["data"]]
 

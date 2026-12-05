@@ -15,6 +15,9 @@
 
 {
 	email hello@dendranetwork.com
+	log default {
+		exclude http.log.error http.handlers.reverse_proxy
+	}
 }
 
 # Shared security headers. Declared as a snippet and imported at site level (outside the `handle_path`
@@ -135,19 +138,31 @@ testnet-api.dendranetwork.com {
 		respond @preflight 204
 		reverse_proxy chain:1317
 	}
-	# Network capacity registry: nodes POST their hardware probe here, and the /network page GETs the
-	# aggregate. `handle`, not `handle_path`: the upstream serves the /capacity path itself.
-	handle /capacity* {
-		# Read-only public aggregate, like /rpc and /rest: no key, no secret. The /network page and the
-		# chat's capacity panel both GET it from the browser.
-		@preflight method OPTIONS
-		header {
-			>Access-Control-Allow-Origin "*"
-			>Access-Control-Allow-Methods "GET, OPTIONS"
-			>Access-Control-Allow-Headers "Content-Type"
+	# The testnet pod sends its signed, network-scoped inventory to the private
+	# collector on the front's bridge. Only the collector can read its database.
+	@pod_writes path /capacity /hw-report /hw-report/v1/report /hw-report/v1/enroll /hw-report/v1/capacity
+	handle @pod_writes {
+		@pod_browser header Origin *
+		respond @pod_browser 403
+		@pod_read not method POST
+		respond @pod_read 404
+		request_body {
+			max_size 128KiB
 		}
-		respond @preflight 204
-		reverse_proxy capacity:8092
+		reverse_proxy {$DENDRA_TELEMETRY_UPSTREAM:collector:8096} {
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+	@pod_health {
+		path /hw-report/health
+		method GET
+	}
+	handle @pod_health {
+		reverse_proxy {$DENDRA_TELEMETRY_UPSTREAM:collector:8096}
+	}
+	@private_inventory path /view /metrics /capacity/* /hw-report/*
+	handle @private_inventory {
+		respond 404
 	}
 	# Final Testnet Season programme. Read-mostly public data; every write is signed by a
 	# miner's operator key, so "*" grants nothing a page could abuse. `handle`, not `handle_path`: the

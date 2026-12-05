@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	relayclient "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -52,17 +53,14 @@ func c5Queue(ctx context.Context, c *Ctx) Result {
 	relay := strings.TrimRight(c.Env.Get("DENDRA_RELAY", ""), "/")
 	if relay == "" {
 		return result(id, name, KO, "DENDRA_RELAY is empty", "a miner without a relay is never handed a job",
-			"re-run deploy/join.sh: it writes DENDRA_RELAY into the miner kit's .env")
+			"check relay in the network's signed declaration")
 	}
 	// The read carries the relay token: held to the transport rule before anything is sent (G76).
 	if err := wire.CheckTransport(relay); err != nil {
 		return result(id, name, KO, "the relay address is refused: "+clip(err.Error(), 240),
 			"the relay token and the work queue would cross the network unencrypted", "declare the relay over https")
 	}
-	hdr := map[string]string{}
-	if t := c.Env["DENDRA_RELAY_TOKEN"]; t != "" {
-		hdr["X-Dendra-Token"] = t
-	}
+	hdr := relayclient.Headers(relay)
 	code, body, err := httpGetWith(ctx, wire.NetworkClient(3*relayTimeout, nil), relay+"/list", hdr, relayTimeout)
 	if err != nil {
 		return result(id, name, KO, "the relay "+relay+" did not answer", clip(err.Error(), 240),
@@ -132,19 +130,18 @@ func c6Write(ctx context.Context, c *Ctx) Result {
 		if strings.ToLower(stored) != strings.ToLower(anchored) {
 			return result(id, name, KO, "the relay serves a different key for "+c.MID+" than the chain anchors; nothing was written",
 				"clients cross-check the relay's copy against the chain and refuse a mismatch; this check never writes over it",
-				"find who wrote it before anything else: the daemon deposits its key at start (docker compose -p dendra-miner logs miner | grep pubkey)")
+				"check the miner's logs for the key deposit at startup")
 		}
 		before = "the relay's copy equals the chain's"
 		if !c.Opts.Write {
 			return result(id, name, OK, before+"; nothing was written",
-				"read only: the signed write path is tested on request (miner_health.sh --write)", "")
+				"the read confirmed that the relay's copy matches the chain", "")
 		}
 	case 404:
 		before = "the relay held no copy (a cache it forgets after its retention, or the start-up deposit was refused)"
 		if !c.Opts.Write {
 			return result(id, name, OK, before+"; nothing was written",
-				"clients seal every job to the key the chain anchors; the relay's copy is only cross-checked. "+
-					"To put it back, signed: bash deploy/testnet-miner/miner_health.sh --write", "")
+				"clients use the key anchored on chain. Check the miner's logs for the key deposit at startup", "")
 		}
 	default:
 		return result(id, name, KO, fmt.Sprintf("the relay answered HTTP %d to a read of pub/%s; nothing was written", code, c.MID), "", "")

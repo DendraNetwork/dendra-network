@@ -12,8 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/capacity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/confine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
@@ -44,7 +47,7 @@ func processEnv() selftest.Env {
 func selftestCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner selftest", flag.ContinueOnError)
 	asJSON := flags.Bool("json", false, "one JSON document")
-	host := flags.Bool("host", false, "the line protocol of miner_health.sh")
+	host := flags.Bool("host", false, "the host health check's line protocol")
 	quick := flags.Bool("quick", false, "skip the model probe (C7) and the relay check (C6)")
 	write := flags.Bool("write", false, "let C6 re-deposit, signed, the key the chain anchors (not ported yet: unmeasured)")
 	noWrite := flags.Bool("no-write", false, "skip C6")
@@ -64,8 +67,8 @@ func selftestCLI(args []string) int {
 	networkInfo := flags.String("network-info", "", "a network-info text already fetched, read instead of the URL, for --kit")
 	nowFlag := flags.Int64("now", 0, "the instant of --kit, in UTC seconds (default: now)")
 	confinement := flags.Bool("confinement", false, "apply the process confinement to this process and print what held (JSON)")
-	judgeRole := flags.Bool("judge-role", false, "the judge role this identity declares, two lines (publish-capacity.sh, miner_health.sh)")
-	judgeMemory := flags.Bool("judge-memory", false, "the judge's memory mode and memory-guard abstentions, four lines (publish-capacity.sh, miner_health.sh)")
+	judgeRole := flags.Bool("judge-role", false, "the judge role this identity declares, two lines")
+	judgeMemory := flags.Bool("judge-memory", false, "the judge's memory mode and memory-guard abstentions, four lines")
 	procRoot := flags.String("proc-root", "/proc", "the directory the processes are read under (--judge-role; the equivalence bench's fabricated one)")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -102,9 +105,6 @@ func selftestCLI(args []string) int {
 		return refuse("--write and --no-write are two answers to one question: pick one")
 	}
 	env := processEnv()
-	if *guard {
-		return selftest.GuardFromEnv(env).Decide(os.Stdout, nil)
-	}
 	if *kitMode {
 		return kitCLI(*configURL, *networkInfo, *nowFlag)
 	}
@@ -116,6 +116,22 @@ func selftestCLI(args []string) int {
 	opts := selftest.Options{Quick: *quick, Write: *write, NoWrite: *noWrite, ReferenceRPC: *reference,
 		CapacityURL: *capacityURL, NodeID: *nodeID, ID: *id, Keydir: *keydir, StatusPath: *statusPath, Compose: *compose,
 		HeightWait: selftest.Seconds(*heightWait), Deadline: selftest.Seconds(*deadline)}
+	if verbSettings != nil {
+		settingsSelftestEnv(env, opts, verbSettings)
+	}
+	if *guard {
+		return selftest.GuardFromEnv(env).Decide(os.Stdout, nil)
+	}
+	if verbNodes != nil {
+		opts.PrivateCapacity = env.Get(config.HWReportURLEnv, "") != "" && verbSettings != nil && *capacityURL == ""
+		if opts.ReferenceRPC == "" {
+			opts.ReferenceRPC = verbNodes.Remote
+		}
+		if opts.CapacityURL == "" {
+			opts.CapacityURL, _ = capacity.RegistryURL(env)
+		}
+		env[config.NodeEnv] = verbNodes.Node()
+	}
 	// The two probes run before the one-at-a-time lock, as miner_selftest.py::main runs them: a reading of the
 	// container, not a self-test.
 	if *judgeRole || *judgeMemory {
@@ -171,6 +187,51 @@ func selftestCLI(args []string) int {
 		}
 	}
 	return report.RC
+}
+
+func settingsSelftestEnv(e selftest.Env, opts selftest.Options, s *config.Settings) {
+	defaults := map[string]string{"OLLAMA_ENDPOINT": s.Engine, "DENDRA_JUDGE_ENDPOINT": s.JudgeEngine,
+		"DENDRA_MINER_OWNER": s.Owner, "DENDRA_EMBED_MODE": deployedEmbedMode, "DENDRA_EMBED_API_MODEL": deployedEmbedModel}
+	if len(s.Models) != 0 {
+		defaults["OLLAMA_MODEL"] = s.Models[0]
+	}
+	if s.CPUJudgeOnly() {
+		defaults["DENDRA_JUDGE_MODEL_ID"] = judgerole.DefaultModel
+	}
+	for k, v := range defaults {
+		if _, ok := e[k]; !ok {
+			e[k] = v
+		}
+	}
+	if _, ok := e["DENDRA_MINER_JUDGE"]; ok {
+		return
+	}
+	role := judgerole.Role(s.Judge)
+	if s.Judge == "auto" {
+		role = judgerole.Unread
+		id := capacity.Identity(opts.Keydir, opts.ID)
+		if safeKey.MatchString(id) {
+			rec, _ := judgerole.ReadRecord(judgerole.RecordPath(opts.StatusPath, id))
+			switch rec {
+			case judgerole.RecordOn:
+				role = judgerole.On
+			case judgerole.RecordOff:
+				role = judgerole.Off
+			}
+		}
+	}
+	setSelftestRole(e, role)
+}
+
+func setSelftestRole(e selftest.Env, role judgerole.Role) {
+	switch role {
+	case judgerole.On:
+		e["DENDRA_MINER_JUDGE"] = "1"
+	case judgerole.Off:
+		e["DENDRA_MINER_JUDGE"] = "0"
+	default:
+		e["DENDRA_MINER_JUDGE"] = "?"
+	}
 }
 
 // kitCLI prints this kit against the network's (miner.py::kit_status, kit_banner) and the floor the

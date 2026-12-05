@@ -121,40 +121,67 @@ func LocalReady(doc []byte, chainID string, now time.Time, maxLag time.Duration)
 	if err != nil {
 		return "its status is not a JSON object"
 	}
+	_, why := syncedHeight(d, chainID, now, maxLag)
+	return why
+}
+
+// syncedHeight checks the chain identity, sync state and block time before returning the height.
+func syncedHeight(d wire.Object, chainID string, now time.Time, maxLag time.Duration) (uint64, string) {
 	if r := wire.Obj(d["result"]); r != nil {
 		d = r
 	}
 	info, sync := wire.Obj(d["node_info"]), wire.Obj(d["sync_info"])
 	if info == nil || sync == nil {
-		return "its status carries no node_info and sync_info"
+		return 0, "its status carries no node_info and sync_info"
 	}
 	if net := wire.Text(info["network"]); net == "" || net != chainID {
-		return fmt.Sprintf("it serves the network %q, not %q", net, chainID)
+		return 0, fmt.Sprintf("it serves the network %q, not %q", net, chainID)
 	}
 	catching, ok := sync["catching_up"].(bool)
 	if !ok {
-		return "its status does not say whether it is catching up"
+		return 0, "its status does not say whether it is catching up"
 	}
 	if catching {
-		return "it is catching up"
+		return 0, "it is catching up"
 	}
 	h, ok := wire.UintValue(sync["latest_block_height"])
 	if !ok || h == 0 {
-		return "it has no block yet"
+		return 0, "it has no block yet"
 	}
 	at, err := time.Parse(time.RFC3339Nano, wire.Text(sync["latest_block_time"]))
 	if err != nil {
-		return "its newest block carries no readable time"
+		return 0, "its newest block carries no readable time"
 	}
 	if lag := now.Sub(at); lag > maxLag {
-		return fmt.Sprintf("its newest block (height %d) is %s old", h, lag.Round(time.Second))
+		return 0, fmt.Sprintf("its newest block (height %d) is %s old", h, lag.Round(time.Second))
 	}
 	// A block dated further ahead than maxLag says nothing of the node's progress: this machine's clock runs behind,
 	// and a node that stopped would look synced until the clock caught up. The network's node is used then.
 	if ahead := at.Sub(now); ahead > maxLag {
-		return fmt.Sprintf("its newest block (height %d) is dated %s ahead of this machine's clock", h, ahead.Round(time.Second))
+		return 0, fmt.Sprintf("its newest block (height %d) is dated %s ahead of this machine's clock", h, ahead.Round(time.Second))
 	}
-	return ""
+	return h, ""
+}
+
+// LiveHeight retries a stale local status on the configured network RPC. The
+// height drives a verdict deadline, so the final RPC must pass the same checks.
+func (c *Chain) LiveHeight() (int64, error) {
+	out, _, err := command("", true, append([]string{"status"}, c.NodeFlags()...)...)
+	if err != nil {
+		return 0, err
+	}
+	d, err := wire.Parse([]byte(out))
+	if err != nil {
+		return 0, err
+	}
+	h, why := syncedHeight(d, c.ChainID, time.Now(), NodeMaxLag)
+	if why != "" {
+		return 0, errors.New(why)
+	}
+	if h > 0x7fffffffffffffff {
+		return 0, errors.New("latest height out of range")
+	}
+	return int64(h), nil
 }
 
 // LocalStatus reads the status document of this machine's node over its RPC: tcp:// is the RPC's HTTP, to a
@@ -164,10 +191,13 @@ func LocalStatus(local string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme != "tcp" && u.Scheme != "http" {
-		return nil, errors.New("not a tcp:// or http:// node address")
+	if !wire.LocalHost(u.Hostname()) {
+		return nil, errors.New("the local node requires a loopback host")
 	}
-	b, code, err := wire.NetworkJSON("GET", "http://"+u.Host+"/status", nil, nil, NodeStatusTimeout, nodeStatusBound)
+	if u.Scheme == "tcp" {
+		u.Scheme = "http"
+	}
+	b, code, err := wire.NetworkJSON("GET", u.JoinPath("status").String(), nil, nil, NodeStatusTimeout, nodeStatusBound)
 	if err != nil {
 		return nil, err
 	}

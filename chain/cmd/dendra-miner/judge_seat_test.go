@@ -12,6 +12,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
 // The judge of `run` reads the memory decision its process publishes, never the daemon's file; the `judge`
@@ -96,5 +97,43 @@ func TestJudgeSeatFeedsTheJudgeMemory(t *testing.T) {
 	if _, off := openJudgeSeat(judgeSeatOptions{id: "dm1x", dir: root, chain: &chaincli.Chain{}, epoch: &presence.Epoch{},
 		cli: &presence.KitCLI{}, memory: &judgeseat.Memory{}, judge: judge}); off != nil {
 		t.Fatal("a process without the judge role runs a memory guard")
+	}
+}
+
+func TestSeatReadsTheConfiguredRevealRoute(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "relay-token")
+	if err := os.WriteFile(path, []byte("test-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = relay.ConfigureToken(path+".absent", "") })
+	for _, c := range []struct {
+		status int
+		body   string
+		want   judgeseat.Ready
+	}{
+		{404, `{"error":"not found"}`, judgeseat.ReadyYes},
+		{403, `{"error":"forbidden"}`, judgeseat.ReadyNo},
+		{503, `{"error":"unavailable"}`, judgeseat.ReadyUnknown},
+		{404, `{"error":"route"}`, judgeseat.ReadyUnknown},
+		{200, `{"client_eph_pk":"ab","nonce":"01","ct":"cd"}`, judgeseat.ReadyYes},
+		{200, "not JSON", judgeseat.ReadyUnknown},
+		{200, `{"status":"ok"}`, judgeseat.ReadyUnknown},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/reveal/judge-readiness" || r.Header.Get("X-Dendra-Token") != "test-token" {
+				t.Error("wrong relay probe")
+			}
+			w.WriteHeader(c.status)
+			_, _ = w.Write([]byte(c.body))
+		}))
+		if err := relay.ConfigureToken(path, srv.URL); err != nil {
+			t.Fatal(err)
+		}
+		task, _ := openJudgeSeat(judgeSeatOptions{relay: srv.URL, role: true, judge: &judgeseat.Judge{}})
+		got, _ := task.Seat.Relay()
+		srv.Close()
+		if got != c.want {
+			t.Errorf("status %d %s: readiness %v, want %v", c.status, c.body, got, c.want)
+		}
 	}
 }

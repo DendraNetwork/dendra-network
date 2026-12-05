@@ -44,3 +44,31 @@ groups:
           description: >-
             No metrics are arriving, so DendraChainStalled cannot fire either: it has nothing to measure.
             Treat this as "we do not know whether the chain is producing", never as "the chain is fine".
+
+  - name: dendra-mesh
+    rules:
+      - alert: DendraMeshWitnessStale
+        expr: (up{job="dendra-mesh"} == 0) or (dendra_mesh_report_current == 0) or (up{job="dendra-mesh"} == 1 unless on(instance, job) dendra_mesh_report_current)
+        for: 3m
+        labels: {severity: warning}
+        annotations: {summary: "The witness has no current observation."}
+      - alert: DendraMeshNodeMissing
+        expr: dendra_mesh_reporting_nodes < dendra_mesh_observed_nodes
+        for: 3m
+        labels: {severity: warning}
+        annotations: {summary: "Previously observed nodes have stopped reporting."}
+      - alert: DendraMeshNodeIsolated
+        expr: dendra_mesh_isolated_nodes > 0
+        for: 3m
+        labels: {severity: warning}
+        annotations: {summary: "A reporting full node has no public peers."}
+      - alert: DendraMeshNoLateralPeers
+        expr: (dendra_mesh_kit_edges == 0) and (dendra_mesh_reporting_nodes > 3)
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "The witness sees no confirmed connection between kits."}
+      - alert: DendraMeshAccessLost
+        expr: dendra_mesh_missing_access_nodes > 0
+        for: 3m
+        labels: {severity: warning}
+        annotations: {summary: "A configured access node has no current callback proof."}

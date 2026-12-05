@@ -80,10 +80,12 @@ func TestNetworkFileGenesisAndSeeds(t *testing.T) {
 		{"seeds=" + idA + "\n", "seeds"},
 		{"seeds=" + idA + "@seed.example\n", "seeds"},
 		{"seeds=" + idA + "@seed.example:0\n", "seeds"},
+		{"seeds=" + idA + "@seed.example:1023\n", "seeds"},
 		{"seeds=" + idA + "@seed.example:70000\n", "seeds"},
 		{"seeds=" + strings.ToUpper(idA) + "@seed.example:26656\n", "seeds"},
 		{"seeds=" + idA + "@seed.example:26656,\n", "seeds"},
 		{"seeds=" + idA + "@seed.example:26656," + idA + "@seed.example:26656\n", "seeds"},
+		{"seeds=" + idA + "@seed.example:26656," + idA + "@alias.example:26656\n", "seeds"},
 		{"seeds=" + idA + "@seed example:26656\n", "seeds"},
 		{"seeds=" + idA + "@-seed.example:26656\n", "seeds"},
 	} {
@@ -105,5 +107,31 @@ func TestNetworkFileGenesisAndSeeds(t *testing.T) {
 	write(base + "seeds=" + strings.Join(many[:MaxSeeds], ",") + "\n")
 	if n, err := LoadNetwork(dir, "mainnet"); err != nil || len(n.Seeds) != MaxSeeds {
 		t.Fatalf("refused %d seeds: %v", MaxSeeds, err)
+	}
+}
+
+func TestSignedPeerDirectorySettings(t *testing.T) {
+	dir := t.TempDir()
+	peer := strings.Repeat("a", 40) + "@[2001:db8::1]:28000"
+	data := "chain_id=dendra\nnode=https://rpc.example\nrelay=https://relay.example\npersistent_peers=" + peer + "\np2p_witnesses=https://observer.example/mesh#" + strings.Repeat("ab", 32) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "mainnet.conf"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	netsigtest.Sign(t, dir, "mainnet")
+	if _, err := LoadNetwork(dir, "mainnet"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWitnessesNeedDistinctKeys(t *testing.T) {
+	key := strings.Repeat("a", 64)
+	dir := t.TempDir()
+	data := "chain_id=dendra\nnode=https://rpc.example\nrelay=https://relay.example\np2p_witnesses=https://one.example/mesh#" + key + ",https://two.example/mesh#" + key + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "mainnet.conf"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	netsigtest.Sign(t, dir, "mainnet")
+	if _, err := LoadNetwork(dir, "mainnet"); err == nil {
+		t.Fatal("one witness counted twice")
 	}
 }

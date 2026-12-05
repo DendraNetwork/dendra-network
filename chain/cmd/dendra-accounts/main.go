@@ -91,7 +91,14 @@ func boot(cfg config, ch chain, now func() time.Time, logf func(string, ...any))
 	return s, nil
 }
 
+// version is stamped by the release build.
+var version = "dev"
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("dendra-accounts", version)
+		return
+	}
 	logger := log.New(os.Stderr, "dendra-accounts ", log.LstdFlags|log.LUTC)
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {

@@ -461,6 +461,10 @@ func imagePin(args []string, rt http.RoundTripper) (*imagePinResult, *pinFail) {
 	if err != nil {
 		return nil, pinUnmeasured("the signers file %s is not one this tool verifies with: %v", a.signers, err)
 	}
+	return imagePinWithSigners(a, rt, set)
+}
+
+func imagePinWithSigners(a *imagePinArgs, rt http.RoundTripper, set *signerSet) (*imagePinResult, *pinFail) {
 	if len(set.Keys) == 0 {
 		return nil, pinUnmeasured("the signers file %s names no key", a.signers)
 	}
