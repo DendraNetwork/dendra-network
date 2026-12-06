@@ -806,7 +806,12 @@ print("containerd" if types else "classic")
                  "$image_root/io.containerd.content.v1.content/blobs/sha256" "$snapshot" "$snapshot/snapshots"; do
       DISK_PATH="Docker's containerd image store at $store"
       parent="$image_root"
-      if [[ $store == "$snapshot" || $store == "$snapshot/snapshots" ]]; then parent="$snapshot"; fi
+      # A snapshotter root inside the containerd root (the default, /var/lib/containerd/io.containerd.snapshotter.v1.*)
+      # is probed from that root: Docker 29 keeps /var/lib/containerd at 0700 root, so a member of the docker group
+      # cannot see the snapshotter's own directory, and the probe climbs to the containerd root, never across a mount.
+      if [[ $store == "$snapshot" || $store == "$snapshot/snapshots" ]] && [[ $snapshot != "$image_root"/* ]]; then
+        parent="$snapshot"
+      fi
       path="$(disk_probe_path "$store" "$parent")" || return 1
       measure_disk "$path" "$DISK_PATH" || return 1
       image_disks[$device]=1

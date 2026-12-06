@@ -56,23 +56,38 @@ def verify_runner(record):
         require(result.returncode == 0, "invalid battery runner signature")
 
 
-# R312 (owner, 2026-12-05): v1.0.2 alone is published from a battery whose skipped checks are counted but not
-# required to be zero; reds, missing stages and the exit code stay zero. From v1.0.3 a skip refuses again.
-SKIPS_ALLOWED = ("v1.0.2",)
-# R313 (owner, 2026-12-06): v1.0.2 alone stands on the signed whole battery of the commit named here when every
-# commit after it changes only the files listed below. The benches of the battery that read these files are replayed
-# by hand on the sealed commit before the tag. From v1.0.3 the battery runs on the exact commit again.
-REUSED_BATTERY = {"v1.0.2": "a9d50db75e91e604218f8c31cc1c6f1e6c1ed68e"}
+# R312 (owner, 2026-12-05): v1.0.2 is published from a battery whose skipped checks are counted but not required
+# to be zero; reds, missing stages and the exit code stay zero. R315 (owner, 2026-12-06) extends this to v1.0.3, the
+# installer fix of v1.0.2. From v1.0.4 a skip refuses again.
+SKIPS_ALLOWED = ("v1.0.2", "v1.0.3")
+# R313 (owner, 2026-12-06): v1.0.2 stands on the signed whole battery of the commit named here when every commit
+# after it changes only the files listed below. The benches of the battery that read these files are replayed by hand
+# on the sealed commit before the tag. R315 extends this to v1.0.3 with the files of its fix. From v1.0.4 the battery
+# runs on the exact commit again.
+REUSED_BATTERY = {"v1.0.2": "a9d50db75e91e604218f8c31cc1c6f1e6c1ed68e",
+                  "v1.0.3": "a9d50db75e91e604218f8c31cc1c6f1e6c1ed68e"}
 REUSE_FILES = (".github/workflows/release.yml", ".github/release_proof.py",
                "dendra/onchain-staging/test_v102_release_matrix.py",
                "dendra/onchain-staging/release_publication_cases.py",
                "chain/cmd/dendra-updater/equivalence_test.go", "chain/cmd/dendra-updater/lock_test.go",
                ".github/check_image.py")
-# Three private planning documents of the source repository, which the public mirror does not carry, named by the
+# v1.0.3 adds the installer fix and its bench, the kit version, the release notes and the release script.
+REUSE_FILES_BY_TAG = {"v1.0.2": REUSE_FILES,
+                      "v1.0.3": REUSE_FILES + ("deploy/mainnet-miner/install.sh",
+                                               "dendra/onchain-staging/dendra_mainnet_installer_test.sh",
+                                               "docker/KIT_VERSION", "public-assets/CHANGELOG.md",
+                                               "publish_release.sh")}
+# Private planning documents of the source repository, which the public mirror does not carry, named by the
 # SHA-256 of their path so that their names stay private.
 REUSE_PRIVATE = frozenset({"0d9189938871284b4dbe14c8ca5d4239f18525d8ab5daa9a40f61e8fbd4ce39d",
                            "5cbb17d4587b3199554cd595de1019f8ce8bdc09a100d3e634887980b767c195",
                            "183eea62519ecbcdd78e53bbfc401b478fb3e01b1acfab33e8dc1057dde7e250"})
+REUSE_PRIVATE_BY_TAG = {"v1.0.2": REUSE_PRIVATE,
+                        "v1.0.3": REUSE_PRIVATE | {"210668cbe9558bffe4f21249751a22bb5930fb0b17b2e0a6776be306655dc65a",
+                                                   "05ad64c366a1e471191b0e8a3ac267f820d5a10a5cd071cb3cdc55b79b8ee9be",
+                                                   "7638c83c54c6459eee475df07e5ab1f2c093ac4e6e5bcff47300d5cc58fbbc47",
+                                                   "45d6acb02c79c7b138192bc12c1bc7eec5cdecdd2040e04cbecfbc03ab5e8658",
+                                                   "b8fe94beefcf7ab8edf180838d3d75faeca8394aab88429027c687490b61c430"}}
 
 
 def tested_commit(repo, source, tag, identities):
@@ -85,8 +100,8 @@ def tested_commit(repo, source, tag, identities):
     changed = subprocess.check_output(["git", "-C", repo, "-c", "diff.ignoreSubmodules=none", "diff-tree", "-r", "-z",
                                        "--no-renames", "--name-only", reused, source], text=True).split("\0")
     changed = [path for path in changed if path]
-    outside = sorted(path for path in set(changed) if path not in REUSE_FILES and
-                     hashlib.sha256(path.encode()).hexdigest() not in REUSE_PRIVATE)
+    outside = sorted(path for path in set(changed) if path not in REUSE_FILES_BY_TAG[tag] and
+                     hashlib.sha256(path.encode()).hexdigest() not in REUSE_PRIVATE_BY_TAG[tag])
     require(not outside, "commits after the reused battery change " + ", ".join(outside))
     return reused
 

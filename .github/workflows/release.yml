@@ -207,18 +207,19 @@ jobs:
         # R313 (owner, 2026-12-06): v1.0.2 alone is released with the gaps measured on 2026-12-06 listed, not refused:
         # exactly 22 unpinned dependencies and 3 unset deployment image inputs, read on the summary line the tool prints
         # last. One more gap, a dependency that could not be measured, is too young or is rejected, or any other exit
-        # code still stops it. From v1.0.3 the report must be clean again.
+        # code still stops it. R315 (owner, 2026-12-06) extends this to v1.0.3, the installer fix of v1.0.2. From
+        # v1.0.4 the report must be clean again.
         run: |
           code=0
           report="$(python3 dendra/ops/dendra_offchain_deps.py --release-build)" || code=$?
           printf '%s\n' "$report"
           [ "$code" = 0 ] && exit 0
-          [ "$VERSION" = v1.0.2 ] || exit "$code"
+          case "$VERSION" in v1.0.2|v1.0.3) ;; *) exit "$code" ;; esac
           case "$code" in 1|2) ;; *) exit "$code" ;; esac
           last="${report##*$'\n'}"
           admitted='^OFFCHAIN_DEPS mature=[0-9]+ pinned=0 unpinned=22 young=0 rejected=0 unknown=0 input=3 deferred=0 generated=0 context=[0-9]+$'
-          [[ "$last" =~ $admitted ]] || { echo "v1.0.2: the dependency report differs from the gaps admitted by R313: $last"; exit "$code"; }
-          echo "v1.0.2 (R313): the 22 unpinned and 3 input entries above are listed, not refused"
+          [[ "$last" =~ $admitted ]] || { echo "$VERSION: the dependency report differs from the gaps admitted by R313: $last"; exit "$code"; }
+          echo "$VERSION (R313, R315): the 22 unpinned and 3 input entries above are listed, not refused"
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
@@ -1725,7 +1726,7 @@ jobs:
           [ -s "$signers" ] || { echo "$signers is absent from the tagged tree"; exit 1; }
           lists=(SHA256SUMS SHA256SUMS.hiveos)
           case "$VERSION" in
-            v0.*|v1.0.0|v1.0.1|v1.0.2) ;;
+            v0.*|v1.0.0|v1.0.1|v1.0.2|v1.0.3) ;;
             *)
               # The lab can install a draft using its signed checksum lists.
               # Publication also needs the verdict for this commit and build.
@@ -1777,7 +1778,7 @@ jobs:
           grep -qxF SHA256SUMS.binaries <<< "$listed" || { echo "SHA256SUMS does not list SHA256SUMS.binaries: the signature does not cover it"; exit 1; }
           printf '%s\n' "$listed" "$hv" SHA256SUMS SHA256SUMS.sig SHA256SUMS.hiveos SHA256SUMS.hiveos.sig | sort > expected.txt
           case "$VERSION" in
-            v0.*|v1.0.0|v1.0.1|v1.0.2) ;;
+            v0.*|v1.0.0|v1.0.1|v1.0.2|v1.0.3) ;;
             *) echo RELEASE-ACCEPTANCE.sig >> expected.txt; sort -o expected.txt expected.txt ;;
           esac
           [ "$(ls -1 draft | sort)" = "$(cat expected.txt)" ] || { echo "the downloaded files are not the expected ones:"; diff expected.txt <(ls -1 draft | sort) || true; exit 1; }

@@ -19,6 +19,19 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.3
+
+`kit_version` moves from 6 to 7; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A
+`v1.0.2` kit takes this release through its daily update. A `v1.0.1` kit takes it by hand, as described under `v1.0.2`.
+
+### The miner kit
+
+- **The installer measures the disk under Docker's containerd image store.** Docker 29 keeps its images in containerd
+  by default, and only root can read `/var/lib/containerd`. The `v1.0.2` installer could not measure the free disk
+  under the snapshotter directory, so it refused to install or update; an update then returned to the previous release
+  and the miner kept running. The installer now measures the snapshotter from the containerd root, as it already did
+  for the content store, and never across a mount point.
+
 ## v1.0.2
 
 `kit_version` moves from 5 to 6; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. The
