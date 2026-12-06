@@ -20,7 +20,13 @@ import (
 
 func kitUpdateScript(t *testing.T) (string, []byte) {
 	t.Helper()
-	p, _ := filepath.Abs(filepath.Join("..", "..", "..", "deploy", "testnet-miner", "kit_update.sh"))
+	dir, _ := filepath.Abs(filepath.Join("..", "..", "..", "deploy", "testnet-miner"))
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		// The published tree drops the retired testnet kit whole: the script these tests compare against is not there.
+		// A kit folder present without its script still fails below.
+		t.Skip("this tree carries no deploy/testnet-miner (the published tree drops the retired testnet kit)")
+	}
+	p := filepath.Join(dir, "kit_update.sh")
 	b, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatalf("kit_update.sh: %v", err)
@@ -110,12 +116,17 @@ func TestPlansLayoutAgainstScript(t *testing.T) {
 	script, _ := kitUpdateScript(t)
 	const plans = "var upgradePlans = []string{\"v2\"}\n"
 	for name, files := range map[string][]string{
-		"chain only":          {"chain/app/upgrades.go"},
-		"chain only":      {"chain/app/upgrades.go"},
-		"both":                {"chain/app/upgrades.go", "chain/app/upgrades.go"},
-		"chain is empty":  {"chain/app/upgrades.go", "chain/other"},
-		"chain is a file": {"chain/app/upgrades.go"},
+		// Case names never spell a folder: the public tree names both folders chain, and two equal keys would not compile.
+		"plain folder only":       {"chain/app/upgrades.go"},
+		"source folder only":      {"chain/app/upgrades.go"},
+		"both":                    {"chain/app/upgrades.go", "chain/app/upgrades.go"},
+		"source folder is empty":  {"chain/app/upgrades.go", "chain/other"},
+		"source folder is a file": {"chain/app/upgrades.go"},
 	} {
+		const sourceDir, plainDir = "chain", "chain"
+		if name == "source folder is a file" && sourceDir == plainDir {
+			continue // a tree with a single folder name has no source folder to replace by a file
+		}
 		tree := t.TempDir()
 		for _, f := range files {
 			if err := os.MkdirAll(filepath.Dir(filepath.Join(tree, f)), 0o755); err != nil {
@@ -125,8 +136,8 @@ func TestPlansLayoutAgainstScript(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if name == "chain is a file" {
-			if err := os.WriteFile(filepath.Join(tree, "chain"), []byte("x"), 0o644); err != nil {
+		if name == "source folder is a file" {
+			if err := os.WriteFile(filepath.Join(tree, sourceDir), []byte("x"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -65,7 +65,8 @@ SKIPS_ALLOWED = ("v1.0.2",)
 REUSED_BATTERY = {"v1.0.2": "a9d50db75e91e604218f8c31cc1c6f1e6c1ed68e"}
 REUSE_FILES = (".github/workflows/release.yml", ".github/release_proof.py",
                "dendra/onchain-staging/test_v102_release_matrix.py",
-               "dendra/onchain-staging/release_publication_cases.py")
+               "dendra/onchain-staging/release_publication_cases.py",
+               "chain/cmd/dendra-updater/equivalence_test.go", "chain/cmd/dendra-updater/lock_test.go")
 # Three private planning documents of the source repository, which the public mirror does not carry, named by the
 # SHA-256 of their path so that their names stay private.
 REUSE_PRIVATE = frozenset({"0d9189938871284b4dbe14c8ca5d4239f18525d8ab5daa9a40f61e8fbd4ce39d",

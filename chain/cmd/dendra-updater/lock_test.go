@@ -14,10 +14,7 @@ import (
 // before LOCK_WAS_STALE=0): the bench runs the shipped text, never a copy of it.
 func shellLockFunctions(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "testnet-miner", "kit_update.sh"))
-	if err != nil {
-		t.Fatalf("kit_update.sh: %v", err)
-	}
+	_, b := kitUpdateScript(t)
 	var out []string
 	in := false
 	for _, l := range strings.Split(string(b), "\n") {
