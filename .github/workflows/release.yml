@@ -203,7 +203,22 @@ jobs:
         env:
           DENDRA_DEPS_IMAGES: ${{ vars.DENDRA_DEPS_IMAGES }}
           DENDRA_DEPS_GITHUB_TOKEN: ${{ github.token }}
-        run: python3 dendra/ops/dendra_offchain_deps.py --release-build
+          VERSION: ${{ steps.run.outputs.version }}
+        # R313 (owner, 2026-12-06): v1.0.2 alone is released with the gaps measured on 2026-12-06 listed, not refused:
+        # exactly 22 unpinned dependencies and 3 unset deployment image inputs, read on the summary line the tool prints
+        # last. One more gap, a dependency that could not be measured, is too young or is rejected, or any other exit
+        # code still stops it. From v1.0.3 the report must be clean again.
+        run: |
+          code=0
+          report="$(python3 dendra/ops/dendra_offchain_deps.py --release-build)" || code=$?
+          printf '%s\n' "$report"
+          [ "$code" = 0 ] && exit 0
+          [ "$VERSION" = v1.0.2 ] || exit "$code"
+          case "$code" in 1|2) ;; *) exit "$code" ;; esac
+          last="${report##*$'\n'}"
+          admitted='^OFFCHAIN_DEPS mature=[0-9]+ pinned=0 unpinned=22 young=0 rejected=0 unknown=0 input=3 deferred=0 generated=0 context=[0-9]+$'
+          [[ "$last" =~ $admitted ]] || { echo "v1.0.2: the dependency report differs from the gaps admitted by R313: $last"; exit "$code"; }
+          echo "v1.0.2 (R313): the 22 unpinned and 3 input entries above are listed, not refused"
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:

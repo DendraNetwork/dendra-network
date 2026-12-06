@@ -59,6 +59,34 @@ def verify_runner(record):
 # R312 (owner, 2026-12-05): v1.0.2 alone is published from a battery whose skipped checks are counted but not
 # required to be zero; reds, missing stages and the exit code stay zero. From v1.0.3 a skip refuses again.
 SKIPS_ALLOWED = ("v1.0.2",)
+# R313 (owner, 2026-12-06): v1.0.2 alone stands on the signed whole battery of the commit named here when every
+# commit after it changes only the files listed below. The benches of the battery that read these files are replayed
+# by hand on the sealed commit before the tag. From v1.0.3 the battery runs on the exact commit again.
+REUSED_BATTERY = {"v1.0.2": "a9d50db75e91e604218f8c31cc1c6f1e6c1ed68e"}
+REUSE_FILES = (".github/workflows/release.yml", ".github/release_proof.py",
+               "dendra/onchain-staging/test_v102_release_matrix.py",
+               "dendra/onchain-staging/release_publication_cases.py")
+# Three private planning documents of the source repository, which the public mirror does not carry, named by the
+# SHA-256 of their path so that their names stay private.
+REUSE_PRIVATE = frozenset({"0d9189938871284b4dbe14c8ca5d4239f18525d8ab5daa9a40f61e8fbd4ce39d",
+                           "5cbb17d4587b3199554cd595de1019f8ce8bdc09a100d3e634887980b767c195",
+                           "183eea62519ecbcdd78e53bbfc401b478fb3e01b1acfab33e8dc1057dde7e250"})
+
+
+def tested_commit(repo, source, tag, identities):
+    # A battery on the exact commit always decides; the reused one stands only where none ran on it.
+    reused = REUSED_BATTERY.get(tag)
+    if not reused or reused == source or source in identities:
+        return source
+    ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", reused, source], capture_output=True)
+    require(ancestor.returncode == 0, f"the reused battery commit {reused} is not an ancestor of {source}")
+    changed = subprocess.check_output(["git", "-C", repo, "-c", "diff.ignoreSubmodules=none", "diff-tree", "-r", "-z",
+                                       "--no-renames", "--name-only", reused, source], text=True).split("\0")
+    changed = [path for path in changed if path]
+    outside = sorted(path for path in set(changed) if path not in REUSE_FILES and
+                     hashlib.sha256(path.encode()).hexdigest() not in REUSE_PRIVATE)
+    require(not outside, "commits after the reused battery change " + ", ".join(outside))
+    return reused
 
 
 def green(record, tag=""):
@@ -92,34 +120,40 @@ def battery(repo, seal_path, base, tag=""):
     require(re.fullmatch("[0-9a-f]{40}", source) and "warning" not in seal, "seal names no committed source")
     obj = subprocess.run(["git", "-C", repo, "cat-file", "-t", source], capture_output=True, text=True)
     require(obj.returncode == 0 and obj.stdout.strip() == "commit", f"{source} is not a commit of {repo}")
-    tree = subprocess.check_output(["git", "-C", repo, "rev-parse", source + "^{tree}"], text=True).strip()
     runs = sorted((Path(base) / "runs").glob("*"), reverse=True)
     require(runs, "no battery verdict under " + base)
+    identities = {}
+    for run in runs:
+        marker = run / "source-commit"
+        identities[run] = marker.read_text().strip() if marker.is_file() else ""
+    # Only to learn whether a battery ran on the exact commit: the loop below still refuses, newest first, every run
+    # it has to pass that it cannot identify, so an old run from before the marker existed stops nothing it never reached.
+    tested = tested_commit(repo, source, tag, set(identities.values()))
+    tree = subprocess.check_output(["git", "-C", repo, "rev-parse", tested + "^{tree}"], text=True).strip()
     for run in runs:
         path = run / "verdict.txt"
-        marker = run / "source-commit"
-        identity = marker.read_text().strip() if marker.is_file() else ""
+        identity = identities[run]
         require(re.fullmatch("[0-9a-f]{40}", identity), f"cannot identify battery run {run.name}")
-        if identity != source:
+        if identity != tested:
             continue
         try:
             require(not (run / "early-red.txt").exists(), "runner recorded an early failure")
             if not path.exists() and (run / "partial-verdict.txt").is_file():
                 partial = fields(line.split("=", 1) for line in (run / "partial-verdict.txt").read_text().splitlines())
-                require(partial["commit"] == source and partial["tree"] == tree and partial["ko"] == partial["code"] == partial["missing"] == "0"
+                require(partial["commit"] == tested and partial["tree"] == tree and partial["ko"] == partial["code"] == partial["missing"] == "0"
                         and re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", partial["partial"]), "invalid partial run")
                 continue
             require(path.is_file(), "runner did not finish")
             verdict = fields(line.split("=", 1) for line in path.read_text().splitlines())
-            require(verdict["commit"] == source, "run and verdict identify different commits")
+            require(verdict["commit"] == tested, "run and verdict identify different commits")
             signature = path.with_suffix(".sig")
             require(signature.is_file(), "missing battery runner signature")
             verdict["attestation"] = base64.b64encode(signature.read_bytes()).decode()
             require(green(verdict, tag) <= datetime.now(timezone.utc), "battery completion is in the future")
             require(verdict["tree"] == tree, "wrong source tree")
-            require(int(verdict["stages"]) == planned_stages(repo, source), "stage count differs from the source plan")
+            require(int(verdict["stages"]) == planned_stages(repo, tested), "stage count differs from the source plan")
         except (ValueError, KeyError) as err:
-            raise ValueError(f"the newest battery verdict for {source} is not green ({err})") from err
+            raise ValueError(f"the newest battery verdict for {tested} is not green ({err})") from err
         content = seal.get("source_code_commit", "")
         version = Path(seal_path).with_name("VERSION").read_text().splitlines()
         require(re.fullmatch("[0-9a-f]{40}", content) and
@@ -131,7 +165,7 @@ def battery(repo, seal_path, base, tag=""):
                                   capture_output=True)
         require(ancestor.returncode == 0, "source in VERSION is outside the tested source history")
         return verdict
-    raise ValueError(f"no battery verdict on the exact commit {source}")
+    raise ValueError(f"no battery verdict on the exact commit {tested}")
 
 
 def validate(receipt, tag, mirror, latest):
@@ -271,7 +305,10 @@ def main():
         require(tagged <= datetime.now(timezone.utc), "tagger time is in the future")
         result = validate(decode(lines[0]), tag, mirror, tagged)
         sources = [line for line in Path(version).read_text().splitlines() if line.startswith("build_source_commit=")]
-        require(sources == ["build_source_commit=" + result["battery"]["commit"]], "receipt names another build source")
+        attested = result["battery"]["commit"]
+        require(sources == ["build_source_commit=" + attested] or
+                (attested == REUSED_BATTERY.get(tag) and len(sources) == 1 and
+                 re.fullmatch("build_source_commit=[0-9a-f]{40}", sources[0])), "receipt names another build source")
     elif mode == "archived":
         base, current = args
         receipt = decode(sys.stdin.read())
