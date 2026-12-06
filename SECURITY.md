@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Status: mainnet, chain id `dendra`.** The mainnet starts on 1 December 2026, 12:00 UTC, from a fresh genesis, on a permanent chain. The mainnet kit is release `v1.0.0`, published after the genesis; before it the installers refuse the mainnet. The software is young, and beyond what the chain does this repository makes no promise.
+> **Status: mainnet, chain id `dendra`.** The mainnet starts on 1 December 2026, 12:00 UTC, from a fresh genesis, on a permanent chain. The first mainnet kit, `v1.0.0`, was published after the genesis; the [latest release](https://github.com/DendraNetwork/dendra-network/releases/latest) is the one to install, and the `v0.x` releases of the testnet do not join the mainnet. The software is young, and beyond what the chain does this repository makes no promise.
 
 > **What the public host serves.** The project's public host is `https://api.dendranetwork.com`: the gateway (`/v1`), the chain's RPC (`/rpc`) and REST API (`/rest`), the genesis file (`/genesis.json`), the network description (`/network-info.txt`) and the account service (`/account/v1/open`).
 >

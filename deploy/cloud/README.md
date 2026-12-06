@@ -4,7 +4,7 @@ Use the mainnet cloud image on a RunPod, Vast or octa.space rental that supports
 
 ## Choose the image on your own computer
 
-The v1.0.1 cloud image was built for the retired testnet. Choose a mainnet pod release that has passed the pod rehearsal. Its release assets include `cloud-image.txt`, `SHA256SUMS` and `SHA256SUMS.sig`.
+The cloud images of the earliest releases were built for the retired testnet, and the verifier below refuses them. Choose a mainnet pod release that has passed the pod rehearsal. Its release assets include `cloud-image.txt`, `SHA256SUMS` and `SHA256SUMS.sig`.
 
 From a trusted Dendra checkout on your computer, use the kit's `dendra-updater` on your PATH. If needed, build the binary with the Go toolchain named in the checkout. The public checkout places the Go sources under `chain/`.
 

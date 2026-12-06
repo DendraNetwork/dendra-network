@@ -4,6 +4,6 @@
 # source_commit   : last commit that touched published content, not the internal HEAD.
 kit_version=7
 consensus_epoch=16
-source_commit=17c979786959f3f10f778768aa38ab2dfd1c853d
-build_source_commit=17c979786959f3f10f778768aa38ab2dfd1c853d
-published_at=2026-12-06T09:38:47Z
+source_commit=17ec5f97f1b5fe10c37d76a2feab57b46fe62bb4
+build_source_commit=d89c84d124826606e780360fa06bfe55cf34da4d
+published_at=2026-12-06T12:42:06Z

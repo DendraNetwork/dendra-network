@@ -6,11 +6,12 @@ package does not carry a miner of its own: it runs [`deploy/install.sh`](../inst
 installer as on any Linux host — on the **release tag** it was built for, hands it the reference of that
 release's miner image (see *Disk* below), then follows the miner's logs.
 
-## Mainnet v1.0.1
+## Which package to use
 
-The v1.0.1 package defaults to the 8 GB model and enables the judge. For new rigs, see the
-[flight-sheet status](https://miner.dendranetwork.com/#hiveos) before using a package. The fields below explain
-how an existing flight sheet is applied.
+A package that predates the kit choosing the model defaults to the 8 GB model and enables the judge. For new rigs,
+see the [flight-sheet status](https://miner.dendranetwork.com/#hiveos) before using a package: it says which
+package selects the model and the judge seat from the rig's hardware. The fields below explain how an existing
+flight sheet is applied.
 
 ## The flight sheet
 

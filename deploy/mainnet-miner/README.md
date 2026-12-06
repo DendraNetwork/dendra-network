@@ -21,7 +21,7 @@ directory for failures or unread measurements. The log is in `dendra-miner.conf.
 
 ## Prerequisites
 
-- A Linux host with an NVIDIA card and the NVIDIA container toolkit for GPU mining. In v1.0.2, a host with enough RAM can run a CPU judge without a GPU.
+- A Linux host with an NVIDIA card and the NVIDIA container toolkit for GPU mining. A host with enough RAM can instead run a CPU judge without a GPU.
 - systemd or a running user crontab for the browser service.
 - Docker with Compose v2, plus `git`, `curl` and `ssh-keygen`, and root or `sudo`.
 - Python 3 to verify the public RPC when disk space rules out a local node.
@@ -30,20 +30,20 @@ directory for failures or unread measurements. The log is in `dendra-miner.conf.
 - Disk room for the model weights. With the judge on, a second model of about 19 GB is downloaded once.
 - With the judge on, enough system memory: `bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB.
 
-In v1.0.2, pass `--no-auto-update` at installation to remove the daily entry from your crontab and update by hand.
+Pass `--no-auto-update` (`-NoAutoUpdate` on Windows) at installation to remove the daily entry from your crontab and
+update by hand.
 
 ## Install
 
-For v1.0.1, follow the [mainnet install guide](https://miner.dendranetwork.com/#install). The bootstrap reads your cards
-and system memory and supplies the model and judge settings required by the release kit. The options below
-describe the kit that the bootstrap calls.
+Follow the [mainnet install guide](https://miner.dendranetwork.com/#install). The kit reads your cards and system
+memory and selects the model and the judge seat itself. The options below describe the kit that the bootstrap calls.
 Without `--yes`, the bootstrap prints the plan and changes nothing.
 
 | Option | Effect |
 |---|---|
 | `--network mainnet` | Required. The network is read from `deploy/networks/mainnet.conf` of the clone. |
-| Model | The v1.0.1 bootstrap picks the model that fits the smallest card. In v1.0.2 the kit makes that selection. |
-| `--judge on` or `--judge off` | In v1.0.1 the bootstrap supplies this kit option from system memory or your role flag. In v1.0.2 the kit enables the seat when there is room in RAM for the judge and node unless you set it explicitly. |
+| Model | The kit picks the model that fits the smallest card. |
+| `--judge on` or `--judge off` | The kit enables the seat when there is room in RAM for the judge and node unless you set it explicitly. |
 | `--wallet <address>` | The wallet that is paid. `--wallet new` makes one on your terminal: 24 words, shown once. |
 | `--owner <address>` | The same as `--wallet` when it is given alone. |
 | `--owner-signs` | The owner's wallet signs the registration, bonds the stake, and alone updates or deletes the miner. |
@@ -107,7 +107,7 @@ Restart the miner after changing the file. The miner reads it from the read-only
 
 ## Open the miner app
 
-Starting with v1.0.2, the installer starts the miner app as a systemd service. A host without systemd, or an unattended migration that cannot install a system unit, uses the installing user’s crontab to keep the app running. On a Linux desktop, open **Dendra** from the applications menu. On Windows, open **Dendra Miner** for the installed WSL distribution from Start. On a headless rig, open the HTTPS address printed at installation in a browser on the same private network. HiveOS also shows it in the miner's version and health line. The address uses TCP port 47860. The app binds to a private interface, or to loopback when the host has none.
+The installer starts the miner app as a systemd service. A host without systemd, or an unattended migration that cannot install a system unit, uses the installing user’s crontab to keep the app running. On a Linux desktop, open **Dendra** from the applications menu. On Windows, open **Dendra Miner** for the installed WSL distribution from Start. On a headless rig, open the HTTPS address printed at installation in a browser on the same private network. HiveOS also shows it in the miner's version and health line. The address uses TCP port 47860. The app binds to a private interface, or to loopback when the host has none.
 
 ```bash
 ~/.local/bin/dendra --url
@@ -143,14 +143,14 @@ options you recorded, and goes back to the previous release if that run fails. A
 a governed upgrade and is not taken by this script. A change of signing keys is not followed either: it is accepted by
 hand with `--accept-new-signers`. The run is logged in `kit-update.log`, in the kit's directory.
 
-On v1.0.0, run the updater once by hand. The mainnet kit v1.0.1 schedules no automatic updates. The [update guide](https://miner.dendranetwork.com/update/#update)
-shows how to run it by hand. The header of [`kit_update.sh`](kit_update.sh) shows a crontab line with `--cron`, for you
-to add and to remove.
+A kit installed before the daily update existed does not update itself: run the updater by hand once, and the daily
+update takes over. The [update guide](https://miner.dendranetwork.com/update/#update) shows how to run it by hand. The
+header of [`kit_update.sh`](kit_update.sh) describes the daily run and the commands for a manual one.
 
-The v1.0.2 installer adds a daily entry to your crontab when cron is running. If systemd can start cron, the plan names the service and `--yes` enables and starts it. Otherwise the installer prints the update command for your installation.
+The installer adds a daily entry to your crontab when cron is running. If systemd can start cron, the plan names the service and `--yes` enables and starts it. Otherwise the installer prints the update command for your installation.
 The local miner application shows the age of the last scheduled run. It shows “not running” before the first visit and after 48 hours without one. On a headless host you can read the UTC timestamp in `kit-update.last` beside `kit-update.log`. Manual runs leave that timestamp untouched.
 
-On update, the v1.0.2 kit reads the cards again and removes an outgoing work model after the replacement is declared. Pass the same `--dir` as at install if you changed it.
+On update, the kit reads the cards again and removes an outgoing work model after the replacement is declared. Pass the same `--dir` as at install if you changed it.
 
 ## Port
 

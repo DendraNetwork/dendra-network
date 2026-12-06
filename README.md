@@ -8,8 +8,10 @@ An audit concludes only with at least `audit_min_quorum` judges (4 at genesis), 
 audit. A slash needs at least two thirds of the jury's anchored seats, so
 a minority verdict cannot slash an honest miner.
 
-**Mainnet genesis: 1 December 2026, 12:00 UTC.** The mainnet kit is release `v1.0.0`, published after it. Earlier
-releases do not join the mainnet.
+**Mainnet genesis: 1 December 2026, 12:00 UTC.** The first mainnet kit, `v1.0.0`, was published after it. Install the
+[latest release](https://github.com/DendraNetwork/dendra-network/releases/latest): the bootstrap below picks the
+newest signed one that runs the rules the network declares. The `v0.x` releases belong to the testnet and do not
+join the mainnet.
 
 ## Mine
 
@@ -23,7 +25,7 @@ bash install.sh --network mainnet --no-judge --owner dendra1...
 
 The bootstrap asks for the address of your wallet. Put it in place of `dendra1...`.
 The last command prints the plan. Add `--yes` to apply it.
-The bootstrap picks the model that fits the smallest card and installs the kit from a signed release.
+The kit picks the model that fits the smallest card, and the bootstrap installs it from the newest signed release.
 For Windows and the judge role, see the [miner guide](https://miner.dendranetwork.com/#install).
 
 No stake for 30 days; it then rises until day 60, to 20 DNDR for a miner, 10 DNDR for a judge only. Except in owner
@@ -34,10 +36,11 @@ days. [Details](docs/overview.md#join-the-public-network).
 
 ## Verify a kit
 
-In your clone, require a good signature for releases@dendranetwork.com (the signers file comes from that clone):
+In your clone, which sits on the release tag the installer placed it on, require a good signature for
+releases@dendranetwork.com for that tag (the signers file comes from that clone):
 
 ```bash
-git -c gpg.program=/bin/false -c gpg.x509.program=/bin/false -c gpg.ssh.allowedSignersFile=docker/RELEASE_SIGNERS verify-tag refs/tags/v1.0.1
+git -c gpg.program=/bin/false -c gpg.x509.program=/bin/false -c gpg.ssh.allowedSignersFile=docker/RELEASE_SIGNERS verify-tag "refs/tags/$(git describe --tags --exact-match)"
 ```
 
 The `dendra=` line of `docker/GENESIS_SHA256` must equal this digest:

@@ -3,7 +3,8 @@
 Thanks for your interest. Dendra is open to contributions.
 
 **The mainnet starts on 1 December 2026, 12:00 UTC**, with chain id `dendra`, from a fresh genesis, on a
-permanent chain. The mainnet kit is release `v1.0.0`, published after the genesis. At launch there is **one
+permanent chain. The first mainnet kit, `v1.0.0`, was published after the genesis; the
+[latest release](https://github.com/DendraNetwork/dendra-network/releases/latest) is the one to install. At launch there is **one
 validator, run by the project**: it holds all the voting power and orders and finalises every block, so
 consensus tolerates no fault. A validator holding a third or more of the power is a single point of
 failure: if it stops, the chain stops. Surviving the loss of any one validator takes at least four

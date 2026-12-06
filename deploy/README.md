@@ -12,12 +12,15 @@ kit's guide.
 
 ## Joining the mainnet
 
-The install examples below start with release `v1.0.1`. The `v0.x` releases are the testnet's and do not join the mainnet.
+The install examples below install the newest signed release, listed under
+[Releases](https://github.com/DendraNetwork/dendra-network/releases/latest). The `v0.x` releases are the testnet's and
+do not join the mainnet.
 
-In v1.0.1, a machine of the mainnet kit serves a model on an **NVIDIA card**. That release has no judge-only role, and
-`deploy/install.sh` refuses a host without a usable card. A judge is added beside the miner on a machine with enough
-system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). The bootstrap picks the model that fits the smallest card and supplies the kit's required install arguments.
-Use `--judge` or `--no-judge` to set the judge seat explicitly. In v1.0.2, a host with enough RAM can run a CPU judge without a usable card.
+A machine of the mainnet kit serves a model on an **NVIDIA card**. A judge is added beside the miner on a machine with
+enough system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). The kit picks the model that fits
+the smallest card and takes the judge seat when the memory allows it. Use `--judge` or `--no-judge` to set the judge
+seat explicitly. A host with enough RAM can run a CPU judge without a usable card; mining still needs the card, and
+`deploy/install.sh` refuses a host that has neither.
 
 ### Mainnet: install
 
@@ -62,11 +65,14 @@ bash deploy/mainnet-miner/kit_update.sh           # plan, then apply
 
 It moves to the newest signed release tag of the same consensus epoch, replays the options of your install and goes
 back to the previous release if that fails. A release of a higher epoch belongs to a governed upgrade and is not
-taken. Run the updater by hand on v1.0.0. The mainnet kit v1.0.1 schedules no automatic updates. The [update guide](https://miner.dendranetwork.com/update/#update)
-shows the manual steps and the optional crontab you can add yourself.
-The v1.0.2 installer checks for a running cron daemon. It can enable and start the cron service through systemd
-with `--yes`. If scheduling is unavailable, the plan prints the manual command for your installation. The local
-miner application shows the age of the last scheduled visit and reports a missed schedule after 48 hours.
+taken. The installer adds one daily entry to your crontab when cron is running, so the kit updates itself. It checks
+for a running cron daemon and can enable and start the cron service through systemd with `--yes`. If scheduling is
+unavailable, the plan prints the manual command for your installation. Pass `--no-auto-update` (`-NoAutoUpdate` on
+Windows) at installation to update by hand instead. The local miner application shows the age of the last scheduled
+visit and reports a missed schedule after 48 hours.
+
+A kit installed before the daily update existed does not update itself: run the updater by hand once, and the daily
+update takes over. The [update guide](https://miner.dendranetwork.com/update/#update) shows the manual steps.
 
 Removal:
 
