@@ -236,7 +236,8 @@ def grafana_ready(body):
 
 def check_node_startup(cid, entry, mounts):
     if "volume /root/.dendra ro" in mounts:
-        compose = HERE.parent / "deploy/testnet-node/docker-compose.yml"
+        # The node kit's own file: the published tree no longer carries the retired testnet kit that linked to it.
+        compose = HERE.parent / "deploy/node-kit/docker-compose.yml"
         model = json.loads(output("compose", "--env-file", "/dev/null", "-f", compose,
                                   "config", "--format", "json", "preflight"))
         shell, options, script = model["services"]["preflight"]["entrypoint"]
