@@ -11,9 +11,8 @@
 # and replace the tag and the digest together.
 
 # --- Stage 1: chain binary (the miner shells out to dendrad to sign and query through DENDRA_NODE) ---
-FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS chainbuild
-RUN apt-get update && apt-get install -y --no-install-recommends git build-essential ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS chainbuild
+# The Go image supplies Git. The pure Go build needs no system compiler packages.
 
 # The compiler is the one pinned by the `toolchain` directive of chain/go.mod. The official golang
 # images set GOTOOLCHAIN=local, which turns the directive into a no-op, and `auto` would download whatever
@@ -63,7 +62,7 @@ RUN ( CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-vrf ./c
 # --- Stage 2: miner runtime (slim) ---
 RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-X main.processVersion=${VERSION} -X main.processCommit=${COMMIT}" -o /go/bin/dendra-miner ./cmd/dendra-miner
 
-FROM python:3.12.15-slim-trixie@sha256:a0f57064cbdcd6285fa45f51237ab0b35ea8ebaed06a1f5973e89e19dfb86704
+FROM python:3.14.10-slim-trixie@sha256:d712121441a48a45f8452726ccc9fcf7094d8da24ccc2a588bea02fe18d3fb91
 # Only the files the lock lists, by hash, for this platform: --require-hashes refuses a file whose SHA-256
 # is not in the lock, --no-deps installs nothing the lock does not name, and --only-binary=:all:
 # refuses a source archive, whose build would fetch tools that no hash covers.

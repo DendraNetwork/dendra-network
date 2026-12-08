@@ -10,9 +10,11 @@ app_cron_entry() (
     crontab -l > "$1" 2> "$tmp/error" || { [ ! -s "$1" ] && grep -iq '^no crontab for ' "$tmp/error"; }
   }
   line="* * * * * /usr/bin/flock -n -F $root/app/run.lock $root/app/dendra-miner app --installation $root >/dev/null 2>&1 # dendra-miner-app"
+  judge="* * * * * $root/app/dendra-miner app --installation $root --judge-worker >/dev/null 2>&1 # dendra-miner-judge"
   read_tab "$tmp/before"
-  awk -v line="$line" '$0 != line' "$tmp/before" > "$tmp/after"
+  awk -v line="$line" -v judge="$judge" '$0 != line && $0 != judge' "$tmp/before" > "$tmp/after"
   [ "$mode" != install ] || printf '%s\n' "$line" >> "$tmp/after"
+  [ "$mode" = remove ] || printf '%s\n' "$judge" >> "$tmp/after"
   if ! cmp -s "$tmp/before" "$tmp/after"; then
     read_tab "$tmp/current"
     cmp -s "$tmp/before" "$tmp/current" || exit 1

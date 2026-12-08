@@ -775,7 +775,7 @@ MUTANTS = [
     ("missing-counter-read-as-zero", '"audits_opened": part["audits_opened"],' + NL + "           **dict.fromkeys",
      '"audits_opened": part["audits_opened"] or 0,' + NL + "           **dict.fromkeys",
      ["no_counter_no_count"]),
-    ("outcomes-read-at-height-zero", '"audit_outcomes": audit_outcomes(part, height),',
+    ("outcomes-read-at-height-zero", '"audit_outcomes": audit_outcomes(part, height if jobs_height is None else jobs_height),',
      '"audit_outcomes": audit_outcomes(part, 0),', ["each_class_lands_in_one_outcome"]),
     # Nakamoto and heights
     ("nakamoto-half-counts", "if held * 10000 > over_bps * whole:", "if held * 10000 >= over_bps * whole:",

@@ -202,6 +202,26 @@ def test_a_failed_slow_attempt_backs_off_the_same_way(proof, monkeypatch):
     assert waits == [120.0]
 
 
+def test_a_failed_build_is_tried_again_before_a_long_interval_ends(proof, monkeypatch):
+    clock = FakeClock()
+    rows = proof.dc.list_jobs_full
+    waits, n = [], {"n": 0}
+
+    def build():
+        n["n"] += 1
+        monkeypatch.setattr(proof.dc, "list_jobs_full", (lambda: None) if n["n"] <= 2 else rows)
+
+        def read():
+            # The second attempt is slow: the retry still gives the host its time back.
+            clock.advance(2.0 if n["n"] != 2 else 20.0)
+            return proof._read_inputs()
+        proof.publish(proof._CACHE, clock(), read, clock=clock, refresh_s=180.0)
+    proof.build_loop(proof._CACHE, build, 180.0, lambda s: (waits.append(s), clock.advance(s)),
+                     lambda: n["n"] >= 3)
+    assert waits == [30.0, 80.0, 180.0], waits
+    assert served(proof)["current"] is True
+
+
 def test_the_fields_a_reader_already_uses_are_unchanged(proof):
     clock = FakeClock()
     drive(proof, clock, [40.0], 1)

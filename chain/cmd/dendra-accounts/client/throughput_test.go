@@ -155,6 +155,7 @@ func TestParallelAdmission(t *testing.T) {
 func TestResponseLengthQuote(t *testing.T) {
 	w, g, _ := stepSetup(t, "100000", goodAnswer, 200)
 	w.cfg.minTokens, w.cfg.maxTokens = 1023, 1024
+	w.cfg.targetPercent = 1
 	w.cfg.dayBudget, w.cfg.fee, w.cfg.jobMax = 100000, 10000, 10000
 	base := w.http.Transport
 	var quote int64

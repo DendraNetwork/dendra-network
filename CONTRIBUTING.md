@@ -2,7 +2,7 @@
 
 Thanks for your interest. Dendra is open to contributions.
 
-**The mainnet starts on 1 December 2026, 12:00 UTC**, with chain id `dendra`, from a fresh genesis, on a
+**The mainnet started on 1 December 2026, 12:00 UTC**, with chain id `dendra`, from a fresh genesis, on a
 permanent chain. The first mainnet kit, `v1.0.0`, was published after the genesis; the
 [latest release](https://github.com/DendraNetwork/dendra-network/releases/latest) is the one to install. At launch there is **one
 validator, run by the project**: it holds all the voting power and orders and finalises every block, so
@@ -27,7 +27,7 @@ the miner and refunds the client. The launch genesis adds no work subsidy to a f
 
 **The Final Testnet Season ended** on 7 November 2026 at 23:59 UTC. It was a separate reward programme, coded in
 `services/final_season_*.py` with its rules at
-[dendranetwork.com/final-season](https://dendranetwork.com/final-season/), and it paid testnet DNDR by a formula
+[the season archive](docs/snapshots/final-season/README.md), and it paid testnet DNDR by a formula
 published in advance. Each ranked day was published with its evidence, and anyone can recompute it with
 `services/final_season_rank.py`. Each testnet DNDR the season paid becomes one mainnet DNDR, credited in
 the mainnet genesis. Keep the two apart: on-chain pay is computed by the keeper code from parameters readable on a

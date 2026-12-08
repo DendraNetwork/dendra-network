@@ -32,6 +32,7 @@ func main() {
 	upstream := flag.String("upstream", "http://127.0.0.1:26657", "the node's RPC, on its loopback")
 	maxConns := flag.Int("max-conns", 400, "connections held at once; more wait")
 	exitAfter := flag.Duration("exit-after", 60*time.Second, "exit when the node has not answered for this long (0: never)")
+	proofSocket := flag.String("proof-socket", "", "Unix socket for private proof reads")
 	flag.Parse()
 
 	g := newGate(*upstream)
@@ -50,8 +51,36 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
+	if *proofSocket != "" {
+		proof, err := listenProof(*proofSocket)
+		if err != nil {
+			log.Fatalf("listen on proof socket: %v", err)
+		}
+		private := &http.Server{
+			Handler: http.HandlerFunc(g.proofRPC), ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
+		}
+		go func() { log.Fatal(private.Serve(limitListener(proof, 4))) }()
+	}
 	log.Printf("dendra-rpc-gate: %s -> %s, %d methods allowed", *listen, g.upstream, len(allowed))
 	log.Fatal(srv.Serve(limitListener(ln, *maxConns)))
+}
+
+func listenProof(path string) (net.Listener, error) {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0660); err != nil {
+		ln.Close()
+		return nil, err
+	}
+	return ln, nil
 }
 
 // watch asks the node's /health every few seconds and calls quit once it has gone unanswered for `after`. It has a

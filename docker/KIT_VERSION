@@ -1,4 +1,4 @@
-7
+8
 # Kit version: the operator-facing surface, meaning what a joiner downloads and runs.
 #
 # Why this is separate from CONSENSUS_EPOCH, and why the two must stay separate.

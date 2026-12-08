@@ -73,7 +73,7 @@ func inventoryCLI(args []string) int {
 		return sign(body, capacity.Identity(*keys, os.Getenv("DENDRA_SIGN_KEY")), kind, 0, os.Getenv("DENDRA_NODE"))
 	}
 	q := processProbe{endpoint: "http://127.0.0.1:11434", model: model, source: "pod_settings", chainRPC: os.Getenv("DENDRA_NODE"),
-		samples: new(telemetry.Samples), version: kit.Version(env("DENDRA_KIT_VERSION_FILE", kit.VersionFile)), cloud: true}
+		samples: new(telemetry.Samples), version: kit.Version(env("DENDRA_KIT_VERSION_FILE", kit.VersionFile)), cloud: true, cardEngine: true}
 	collect := func(ctx context.Context, k telemetry.Kind) telemetry.Payload {
 		if k == telemetry.Inventory {
 			if err := refreshCapacity(scope, *keys, model); err != nil {

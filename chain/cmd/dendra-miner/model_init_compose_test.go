@@ -617,7 +617,7 @@ func TestModelInitStopsOnAFailedPull(t *testing.T) {
 	}
 }
 
-// The judge's pull failing ends the service in failure at the pull (compose then tries it again, restart on-failure).
+// A failed pull exits so Compose can apply its restart limit.
 func TestJudgeModelInitStopsOnAFailedPull(t *testing.T) {
 	c := newJudgeInitCase(t, "mainnet", judgeInitRoomyKB)
 	c.w.lib(c.tag, c.hexJ, c.srcJ)
@@ -883,6 +883,14 @@ func TestJudgeModelInitServiceShape(t *testing.T) {
 		t.Fatalf("DENDRA_JUDGE_PIN is %q, not the judge model %s, its engine tag and a sha256", env["DENDRA_JUDGE_PIN"], judgerole.DefaultModel)
 	}
 	modelInitShell(t, svc)
+}
+
+func TestJudgeModelPullHasBoundedRetries(t *testing.T) {
+	doc := modelInitCompose(t)
+	init := modelInitService(t, doc, "judge-model-init")
+	if got := init["restart"]; got != "on-failure:3" {
+		t.Fatalf("the judge model pull must stop after three retries: restart = %v", got)
+	}
 }
 
 // judgeInitCase is the shipped judge-model-init run on a world with a fabricated pin.

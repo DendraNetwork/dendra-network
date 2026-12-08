@@ -114,6 +114,7 @@ type writeResult struct {
 	hasHeight      bool
 	client         string
 	role           string
+	digest         []byte // of the message, on an accepted write only
 }
 
 // attributedTo is the address this write is attributed to, by the role the kind requires. Operator
@@ -368,6 +369,7 @@ func (s *relay) verifyWrite(kind, key string, body []byte, minerID string, heigh
 		return res
 	}
 	res.accepted = true
+	res.digest = digest
 	res.replayRegime, res.detail = v.regime, v.detail
 	return res
 }

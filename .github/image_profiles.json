@@ -1,16 +1,16 @@
 {
   "accounts": [
     {"user": "10007:10007", "mounts": ["bind /run/dendra-accounts/keyring ro", "bind /data rw"], "ro": true, "tmpfs": ["/tmp:size=16m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp"}},
-    {"user": "10008:10008", "mounts": ["bind /data rw", "bind /run/workload-day-budget ro", "secret /run/secrets/workload_api_key ro", "secret /run/secrets/workload_database ro"], "ro": true, "tmpfs": ["/tmp:size=1m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}}
+    {"user": "10008:10008", "mounts": ["bind /data rw", "bind /proof-rpc ro", "bind /run/workload-day-budget ro", "secret /run/secrets/workload_api_key ro", "secret /run/secrets/workload_database ro"], "ro": true, "tmpfs": ["/tmp:size=1m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}}
   ],
   "cloud": [
     {"user": "", "mounts": ["bind /workspace rw"], "ro": false, "tmpfs": [], "drop": [], "security": []}
   ],
   "gate": [
-    {"user": "10004:10004", "mounts": [], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}}
+    {"user": "10004:10010", "mounts": ["bind /proof-rpc rw"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}}
   ],
   "gateway-go": [
-    {"user": "10008:10008", "mounts": ["bind /data/home rw", "secret /run/secrets/workload_api_key ro", "secret /run/secrets/relay_token ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp", "DENDRA_HOME": "/data/home"}},
+    {"user": "10008:10008", "mounts": ["bind /data/home rw", "bind /proof-rpc ro", "secret /run/secrets/workload_api_key ro", "secret /run/secrets/relay_token ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp", "DENDRA_HOME": "/data/home"}},
     {"user": "10006:10006", "mounts": ["bind /data/home rw", "bind /data/quota rw", "secret /run/secrets/api_key ro", "secret /run/secrets/relay_token ro", "secret /run/secrets/quota_salt ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp", "DENDRA_HOME": "/data/home"}}
   ],
   "miner": [
@@ -26,7 +26,9 @@
     {"user": "65532:65532", "mounts": ["volume /data/models/engine rw", "volume /data/models/judge rw"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "volumes", "engine_image": "ollama/ollama:0.34.4@sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551"},
     {"user": "65532:65532", "mounts": ["volume /data/keys rw", "bind /data/keys/capacity-inventory.json ro", "volume /data/state rw", "volume /data/telemetry-link rw", "volume /engine-models ro", "volume /judge-models ro", "bind /data/config/dendra-miner.conf ro", "bind /data/config/jury-lock ro", "bind /run/dendra-secrets ro", "volume /data/hw ro"], "ro": true, "tmpfs": ["/tmp:size=64m"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "run"},
     {"user": "65532:65532", "mounts": ["volume /data/hw ro", "volume /data/telemetry-link rw", "volume /data/state rw"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "inventory"},
-    {"user": "65532:65532", "mounts": ["volume /data/hw rw", "bind /host/package-status ro", "bind /host/os-release ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "probe"},
+    {"user": "65532:65532", "mounts": ["volume /data/hw rw", "bind /host/package-status ro", "bind /host/os-release ro", "bind /run/dendra-wsl-disk-probe ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "probe"},
+    {"user": "65532:65532", "mounts": ["volume /data/state rw", "volume /data/hw ro", "bind /data/config/dendra-miner.conf ro"], "ro": true, "tmpfs": ["/tmp:size=64m"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "command": ["node-init", "--home", "/data/state", "--upnp", "/data/hw/upnp.json", "--then-start"]},
+    {"user": "65532:65532", "mounts": ["volume /data/hw rw"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "upnp"},
     {"user": "65532:65532", "mounts": ["volume /data/hw rw", "bind /host/os-release ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "dendra-miner"},
     {"user": "65532:65532", "mounts": ["volume /data/observer rw", "volume /run/dendra-observations ro", "volume /data/hw ro", "bind /host/os-release ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "dendra-observer"},
     {"user": "65532:65532", "mounts": ["volume /data/observer rw", "volume /run/dendra-observations ro", "volume /data/hw ro", "volume /data/observer-link rw", "bind /host/os-release ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "dendra-observer"},

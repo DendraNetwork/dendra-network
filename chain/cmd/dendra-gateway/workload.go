@@ -71,6 +71,7 @@ func (g *gateway) runWorkload(r *http.Request, msgs []chatMessage, model string,
 		return refuse("the model registry is unavailable or disabled")
 	}
 	prompt := messagesToPrompt(msgs)
+	// The driver may pay a miner more than the quote; the escrow ceiling above bounds it.
 	quote := func() (int64, error) {
 		models, err := engine.workModelInfo()
 		if err != nil {
@@ -78,11 +79,11 @@ func (g *gateway) runWorkload(r *http.Request, msgs []chatMessage, model string,
 		}
 		for _, m := range models {
 			quoted, priced := questionFee(promptTokens(prompt), limit, m)
-			if m.id == model && priced && quoted == fee && m.quoteHeight > 0 && m.quoteHeight < math.MaxInt64 {
+			if m.id == model && priced && quoted <= fee && m.quoteHeight > 0 && m.quoteHeight < math.MaxInt64 {
 				return m.quoteHeight + 1, nil
 			}
 		}
-		return 0, errors.New("the reserved escrow differs from the active text model quote")
+		return 0, errors.New("the reserved escrow is below the active text model quote")
 	}
 	if _, err := quote(); err != nil {
 		return refuse(err.Error())
@@ -162,6 +163,10 @@ func (meter *txMeter) updateReceipt(receipt *workloadReceipt) {
 // A process that dies during a CLI call leaves the last possible debit height in
 // its journal. The signer holds the journal lock until every call has returned.
 func (m *txMeter) persistDeadline(home string) error {
+	if m.legacy != nil {
+		dir := filepath.Join(home, "workload-receipts", m.workloadID)
+		return storeJournalJSON(dir, "acknowledged-settlement", m.legacy)
+	}
 	intent := workloadReceipt{JobID: m.workloadID, Interrupted: true, OpenUntil: m.openUntil, DebitUntil: m.debitUntil, Message: "private gateway interrupted during dispatch"}
 	if m.delivery != nil {
 		reply, err := m.delivery.reply(m, intent)
@@ -177,36 +182,42 @@ func (m *txMeter) persistDeadline(home string) error {
 	return storeReply(filepath.Join(home, "workload-receipts", m.workloadID), workloadReply{410, body})
 }
 
-// Called with the account signing lock held on every simulation attempt. Journal
-// the latest possible debit before the CLI sees the corresponding timeout.
-func (c *chainClient) privateSigningDeadline(op string, m *txMeter) (int64, error) {
-	var deadline int64
+// Read the authorization under the account lock after any wait for a committed block.
+func (c *chainClient) privateSigningDeadline(op string, m *txMeter) (head, deadline int64, err error) {
 	switch op {
 	case "open-job":
 		quote, err := m.openingQuote()
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		m.openUntil = quote
-		deadline = quote
+		if quote <= 1 {
+			return 0, 0, errors.New("invalid private opening height")
+		}
+		return quote - 1, quote, nil
 	case "settle-semantic":
-		if m.openUntil <= 1 || m.delivery == nil || m.delivery.Answer == "" {
-			return 0, errors.New("missing private settlement reservation")
+		if m.openUntil <= 1 || m.legacy == nil && (m.delivery == nil || m.delivery.Answer == "") {
+			return 0, 0, errors.New("missing private settlement reservation")
 		}
 		height := answerHeight(c.currentRegistry())
 		if height <= 0 || height > math.MaxInt64-2 {
-			return 0, errors.New(workloadbudget.DeferredSettlement + "missing private settlement height")
+			return 0, 0, errors.New(workloadbudget.DeferredSettlement + "missing private settlement height")
 		}
 		deadline = height + workloadbudget.SettlementBlocks
 		if m.retryUntil > 0 {
 			if height >= m.retryUntil {
-				return 0, errors.New(workloadbudget.DeferredSettlement + "late settlement authorization has expired")
+				return 0, 0, errors.New(workloadbudget.DeferredSettlement + "late settlement authorization has expired")
 			}
 			deadline = min(deadline, m.retryUntil)
 		}
-	default:
-		return 0, errors.New("unsupported private transaction")
+		return height, deadline, nil
 	}
-	m.debitUntil = max(m.openUntil, m.debitUntil, deadline)
-	return deadline, m.persistDeadline(c.cfg.homeDir)
+	return 0, 0, errors.New("unsupported private transaction")
+}
+
+func (m *txMeter) persistSigningDeadline(op, home string, until int64) error {
+	if op == "open-job" {
+		m.openUntil = until
+	}
+	m.debitUntil = max(m.openUntil, m.debitUntil, until)
+	return m.persistDeadline(home)
 }

@@ -19,3 +19,13 @@ func TestDeclarationReceiptChargesOnlyGas(t *testing.T) {
 		t.Fatalf("declaration absent from the job index: %q", ids)
 	}
 }
+
+func TestInterruptedDeclarationMayRetryAfterItsWindow(t *testing.T) {
+	a := (DeclarationAttempt{}).Start(100)
+	if a.CanTry(100+DeclarationWindow) || !a.CanTry(101+DeclarationWindow) {
+		t.Fatalf("unexpected retry window for %+v", a)
+	}
+	if a.Start(110).Start(120).CanTry(200) {
+		t.Fatal("a fourth declaration is ineligible")
+	}
+}

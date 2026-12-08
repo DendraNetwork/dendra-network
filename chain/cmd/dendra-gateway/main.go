@@ -106,6 +106,8 @@ type config struct {
 	powBits           int
 	trialPerBucket    int64
 	trialPerNet48     int64
+	keysPerBucket     int64
+	keysPerNet48      int64
 	trustedProxy      *net.IPNet
 
 	// env is the reader the overrides and the keyring path come from, so a test can name
@@ -429,10 +431,12 @@ type gateway struct {
 
 	// The free budget: the address of the key that pays (read at start), the trial tokens, and
 	// the last balance /v1/free/status read (freebudget.go).
-	gwAddr string
-	trial  *trialIssuer
-	bodies *bodySlots
-	status *statusCache
+	gwAddr      string
+	trial       *trialIssuer
+	freeKeySeal string
+	speed       *freeSpeed
+	bodies      *bodySlots
+	status      *statusCache
 }
 
 func newGateway(c *config, logf func(string, ...any)) *gateway {
@@ -480,6 +484,13 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 			logf("the trial tokens cannot be sealed (%v): the free tier serves nothing", err)
 		} else {
 			g.trial = trial
+		}
+		g.speed = newFreeSpeed()
+		seal, err := prepareFreeKeySeal(c)
+		if err != nil {
+			logf("free API key seal unavailable: %v", err)
+		} else {
+			g.freeKeySeal = seal
 		}
 		// A public free tier pays for every question: a classifier that cannot answer refuses,
 		// whatever DENDRA_GUARD_FAILCLOSED says (conception.md section 6).

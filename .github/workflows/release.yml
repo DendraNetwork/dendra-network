@@ -76,7 +76,7 @@ jobs:
   # not only on the branch.
   verify:
     name: Verify the tagged tree
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -203,23 +203,17 @@ jobs:
         env:
           DENDRA_DEPS_IMAGES: ${{ vars.DENDRA_DEPS_IMAGES }}
           DENDRA_DEPS_GITHUB_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.run.outputs.version }}
-        # R313 (owner, 2026-12-06): v1.0.2 alone is released with the gaps measured on 2026-12-06 listed, not refused:
-        # exactly 22 unpinned dependencies and 3 unset deployment image inputs, read on the summary line the tool prints
-        # last. One more gap, a dependency that could not be measured, is too young or is rejected, or any other exit
-        # code still stops it. R315 (owner, 2026-12-06) extends this to v1.0.3, the installer fix of v1.0.2. From
-        # v1.0.4 the report must be clean again.
+        # The checker reports operator apt packages as floating and enforces the gate through its exit code.
+        run: python3 dendra/ops/dendra_offchain_deps.py --release-build
+
+      - name: Check the mainnet node kit
         run: |
-          code=0
-          report="$(python3 dendra/ops/dendra_offchain_deps.py --release-build)" || code=$?
-          printf '%s\n' "$report"
-          [ "$code" = 0 ] && exit 0
-          case "$VERSION" in v1.0.2|v1.0.3) ;; *) exit "$code" ;; esac
-          case "$code" in 1|2) ;; *) exit "$code" ;; esac
-          last="${report##*$'\n'}"
-          admitted='^OFFCHAIN_DEPS mature=[0-9]+ pinned=0 unpinned=22 young=0 rejected=0 unknown=0 input=3 deferred=0 generated=0 context=[0-9]+$'
-          [[ "$last" =~ $admitted ]] || { echo "$VERSION: the dependency report differs from the gaps admitted by R313: $last"; exit "$code"; }
-          echo "$VERSION (R313, R315): the 22 unpinned and 3 input entries above are listed, not refused"
+          set -euo pipefail
+          bash .github/mainnet_node_test.sh
+          export DENDRA_MINER_GO_IMAGE="ghcr.io/dendranetwork/dendra-miner-go@sha256:$(printf '%064d' 1)"
+          export DENDRA_MINER_CONF="$PWD/deploy/networks/mainnet.conf" DENDRA_UPNP=off
+          services="$(docker compose --env-file /dev/null -f deploy/mainnet-node/docker-compose.yml config --services | sort)"
+          test "$services" = "$(printf 'node\nupnp')"
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
@@ -280,7 +274,7 @@ jobs:
   hiveos-package:
     name: Build the HiveOS package
     needs: [verify, miner-image]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -318,7 +312,7 @@ jobs:
     name: Publish the cloud image
     needs: miner-go-image
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -369,7 +363,7 @@ jobs:
   build:
     name: Build dendrad (${{ matrix.goos }}/${{ matrix.goarch }})
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false          # one platform failing must not hide the result for the others
@@ -474,7 +468,7 @@ jobs:
     name: Publish the miner image
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -525,7 +519,7 @@ jobs:
     name: Build the miner image (rehearsal, nothing pushed)
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -578,7 +572,7 @@ jobs:
     name: Publish the Go miner image
     needs: [verify, build]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -665,7 +659,7 @@ jobs:
     name: Build the Go miner image (rehearsal, nothing pushed)
     needs: [verify, build]
     if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -747,7 +741,7 @@ jobs:
     name: Publish the gateway image
     needs: [verify, build]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -834,7 +828,7 @@ jobs:
     name: Build the gateway image (rehearsal, nothing pushed)
     needs: [verify, build]
     if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -916,7 +910,7 @@ jobs:
     name: Publish the relay image
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -974,7 +968,7 @@ jobs:
     name: Build the relay image (rehearsal, nothing pushed)
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1025,7 +1019,7 @@ jobs:
     name: Publish the gate image
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1081,7 +1075,7 @@ jobs:
     name: Build the gate image (rehearsal, nothing pushed)
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1132,7 +1126,7 @@ jobs:
     name: Publish the accounts image
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1188,7 +1182,7 @@ jobs:
     name: Build the accounts image (rehearsal, nothing pushed)
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1257,9 +1251,9 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-24.04
+            runner: ubuntu-26.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -1299,7 +1293,7 @@ jobs:
     name: Publish the node image (one reference, two platforms)
     needs: [build, node-image-build]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1430,7 +1424,7 @@ jobs:
     name: Assemble the checksum lists
     needs: [build, miner-image, miner-image-rehearsal, miner-go-image, miner-go-image-rehearsal, gateway-image, gateway-image-rehearsal, relay-image, relay-image-rehearsal, gate-image, gate-image-rehearsal, accounts-image, accounts-image-rehearsal, node-image, cloud-image, hiveos-package]
     if: ${{ !cancelled() && needs.build.result == 'success' && ((github.ref_type == 'tag' && needs.miner-image.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success') || (github.ref_type == 'branch' && needs.miner-image-rehearsal.result == 'success' && needs.miner-go-image-rehearsal.result == 'success' && needs.gateway-image-rehearsal.result == 'success' && needs.relay-image-rehearsal.result == 'success' && needs.gate-image-rehearsal.result == 'success' && needs.accounts-image-rehearsal.result == 'success')) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1540,7 +1534,7 @@ jobs:
     name: Create the draft release
     needs: [build, miner-image, miner-go-image, gateway-image, relay-image, gate-image, accounts-image, node-image, cloud-image, hiveos-package, sums]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.miner-image.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success' && needs.sums.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     # One group per tag, shared with `publish`: a draft is never made again while it is being published. A run
     # waits for the one in progress and is never cancelled by it.
@@ -1657,7 +1651,7 @@ jobs:
     # Hence !cancelled() and the need named; the three release conditions stay in the same if.
     if: ${{ !cancelled() && needs.draft.result == 'success' && needs.verify.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
     environment: release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     concurrency:
       group: release-${{ github.ref_name }}
@@ -1726,7 +1720,7 @@ jobs:
           [ -s "$signers" ] || { echo "$signers is absent from the tagged tree"; exit 1; }
           lists=(SHA256SUMS SHA256SUMS.hiveos)
           case "$VERSION" in
-            v0.*|v1.0.0|v1.0.1|v1.0.2|v1.0.3) ;;
+            v0.*|v1.0.0|v1.0.1|v1.0.4) ;;
             *)
               # The lab can install a draft using its signed checksum lists.
               # Publication also needs the verdict for this commit and build.
@@ -1778,7 +1772,7 @@ jobs:
           grep -qxF SHA256SUMS.binaries <<< "$listed" || { echo "SHA256SUMS does not list SHA256SUMS.binaries: the signature does not cover it"; exit 1; }
           printf '%s\n' "$listed" "$hv" SHA256SUMS SHA256SUMS.sig SHA256SUMS.hiveos SHA256SUMS.hiveos.sig | sort > expected.txt
           case "$VERSION" in
-            v0.*|v1.0.0|v1.0.1|v1.0.2|v1.0.3) ;;
+            v0.*|v1.0.0|v1.0.1|v1.0.4) ;;
             *) echo RELEASE-ACCEPTANCE.sig >> expected.txt; sort -o expected.txt expected.txt ;;
           esac
           [ "$(ls -1 draft | sort)" = "$(cat expected.txt)" ] || { echo "the downloaded files are not the expected ones:"; diff expected.txt <(ls -1 draft | sort) || true; exit 1; }

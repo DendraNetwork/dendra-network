@@ -48,7 +48,7 @@ var netSettingDefs = []setting{
 	{setNetwork, netTestnet, "network to read: testnet or mainnet; sets the defaults of the addresses and of the stall limit below"},
 	{setNetRPC, "https://testnet-api.dendranetwork.com/rpc", "public RPC of the validator, for the height and the block interval (mainnet: https://api.dendranetwork.com/rpc)"},
 	{setNetREST, "https://testnet-api.dendranetwork.com/rest", "public REST of the validator, for the governance proposals, the seed health and the VRF key (mainnet: https://api.dendranetwork.com/rest)"},
-	{setNetCapacity, "https://testnet-api.dendranetwork.com/capacity", "public capacity registry (mainnet: none, the lines do not apply)"},
+	{setNetCapacity, "https://testnet-api.dendranetwork.com/capacity", "public capacity registry (mainnet: /hw-report/totals)"},
 	{setNetInfo, "https://testnet-api.dendranetwork.com/network-info.txt", "public network-info file, consensus epoch, kit version and floor (mainnet: https://api.dendranetwork.com/network-info.txt)"},
 	{setNetWindow, "1000", "blocks back from the latest one over which the block interval is measured"},
 	{setNetStallS, "120", "seconds the latest block may be old before the height line is a defect (mainnet: 60)"},
@@ -73,10 +73,11 @@ func netDefaultsOf(network string) (netDefaults, bool) {
 			programme: defaultOf(setProgramme), stallS: "120",
 		}, true
 	case netMainnet:
-		// The mainnet has no capacity registry and no season programme; its blocks come every 5 s.
+		// The mainnet reads hardware totals and has no season programme.
 		return netDefaults{
 			rpc: "https://api.dendranetwork.com/rpc", rest: "https://api.dendranetwork.com/rest",
-			info: "https://api.dendranetwork.com/network-info.txt", stallS: "60",
+			capacity: "https://api.dendranetwork.com/hw-report/totals",
+			info:     "https://api.dendranetwork.com/network-info.txt", stallS: "60",
 		}, true
 	}
 	return netDefaults{}, false
@@ -225,8 +226,7 @@ type capacityState struct {
 	// is unknown.
 	NotApplicable          bool
 	LiveNodes, ProvenNodes fig
-	Registered, Present    fig
-	OnchainMeasured        bool
+	Present                fig
 	Kits                   []kitCount // proven nodes by kit, highest kit first
 	KitsKnown              bool
 	JudgesActive           fig
@@ -421,11 +421,9 @@ func (a *app) readCapacity(ctx context.Context) capacityState {
 		return s
 	}
 	s.LiveNodes, s.ProvenNodes, s.JudgesActive = feed.LiveNodes.fig(), feed.provenNodes(), feed.judgesActive()
-	s.Registered, s.Present, s.OnchainMeasured = feed.onchainFigures()
-	if !s.OnchainMeasured {
-		s.Errs = append(s.Errs, errors.New("the registry did not measure the on-chain figures (registered, present)"))
-	} else if !s.Registered.ok || !s.Present.ok {
-		s.Errs = append(s.Errs, errors.New("the registry could not measure onchain.registered or onchain.present"))
+	s.Present = feed.activeMiners()
+	if !s.Present.ok {
+		s.Errs = append(s.Errs, errors.New("the registry could not read miner presence"))
 	}
 	if feed.Verified.null || feed.Verified.v.Kits.null {
 		s.Errs = append(s.Errs, errors.New("the registry could not measure verified.kit_versions"))
@@ -866,7 +864,7 @@ func (n networkState) rows() []row {
 	out = append(out, n.seedRow(), n.vrfRow())
 
 	if n.Capacity.NotApplicable {
-		for _, name := range []string{"on chain", "nodes", "kits", "judges"} {
+		for _, name := range []string{"active miners", "nodes", "kits", "judges"} {
 			add(name, "capacity", false, notApplicable)
 		}
 	} else {
@@ -960,11 +958,7 @@ func (n networkState) capacityRows() []row {
 		out = append(out, row{name: name, source: "capacity", value: value, unknown: unknown})
 	}
 	k := n.Capacity
-	if k.OnchainMeasured {
-		add("on chain", !k.Registered.ok || !k.Present.ok, k.Registered.String()+" registered, "+k.Present.String()+" present")
-	} else {
-		add("on chain", true, "?")
-	}
+	add("active miners", !k.Present.ok, k.Present.String())
 	add("nodes", !k.LiveNodes.ok || !k.ProvenNodes.ok, k.LiveNodes.String()+" live, "+k.ProvenNodes.String()+" proven")
 	if k.KitsKnown {
 		known := true

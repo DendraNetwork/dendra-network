@@ -198,27 +198,27 @@ func TestProofAndPlannedStop(t *testing.T) {
 		return checkResult{}
 	}
 
-	chainAt(plan - 1)
+	chainAt(plan)
 	oldFeed()
-	if r := eval(time.Hour, plan-1); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "planned stop") {
+	if r := eval(time.Hour, plan); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "planned stop") {
 		t.Errorf("an old feed at the planned stop is not an alert: %+v", r)
 	}
 	f.proof = func() (int, string) { return 503, "" }
-	if r := eval(time.Hour, plan-1); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "not read") {
+	if r := eval(time.Hour, plan); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "not read") {
 		t.Errorf("a feed that is silent at the planned stop is not an alert either, and the note says it was not read: %+v", r)
 	}
 	oldFeed()
-	if r := eval(7*time.Hour, plan-1); len(r.Findings) != 1 {
+	if r := eval(7*time.Hour, plan); len(r.Findings) != 1 {
 		t.Errorf("past the grace the same stop is a failure: %+v", r)
 	}
 	chainAt(plan + 12)
 	if r := eval(time.Hour, plan+12); len(r.Findings) != 1 {
 		t.Errorf("a chain that passed the plan has no stop to excuse: %+v", r)
 	}
-	chainAt(plan - 1)
+	chainAt(plan)
 	f.proof = func() (int, string) { return 503, "" }
 	f.proofOn(map[string]string{setPlanHeight: "4000"})
-	if r := eval(time.Hour, plan-1); r.Err == nil {
+	if r := eval(time.Hour, plan); r.Err == nil {
 		t.Errorf("a stop that is not the planned one is not excused: %+v", r)
 	}
 	// At the stop the node has usually exited: its RPC answers nothing, and the last height it gave is the one
@@ -226,18 +226,18 @@ func TestProofAndPlannedStop(t *testing.T) {
 	f.proofOn(map[string]string{setPlanHeight: "5000"})
 	oldFeed()
 	f.rpc = func() (int, string) { return 500, "" }
-	if r := eval(time.Hour, plan-1); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "planned stop") {
+	if r := eval(time.Hour, plan); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "planned stop") {
 		t.Errorf("a node that exited at the planned stop is that stop: %+v", r)
 	}
-	if r := eval(7*time.Hour, plan-1); len(r.Findings) != 1 {
+	if r := eval(7*time.Hour, plan); len(r.Findings) != 1 {
 		t.Errorf("a node silent past the grace is a failure: %+v", r)
 	}
 	// the blocks check left out: its last reading is all there is, and the grace still bounds it
 	f.proofOn(map[string]string{setPlanHeight: "5000", setSkip: "blocks"})
-	if r := eval(time.Hour, plan-1); len(r.Findings) != 0 {
+	if r := eval(time.Hour, plan); len(r.Findings) != 0 {
 		t.Errorf("the last height seen decides: %+v", r)
 	}
-	if r := eval(7*time.Hour, plan-1); len(r.Findings) != 1 {
+	if r := eval(7*time.Hour, plan); len(r.Findings) != 1 {
 		t.Errorf("and the grace ends it: %+v", r)
 	}
 	// no height was ever seen: nothing is excused

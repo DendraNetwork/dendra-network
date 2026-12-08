@@ -19,15 +19,16 @@ const DeclarationWindow = 3
 const MaxDeclarationAttempts = 3
 
 // DeclarationAttempt is persisted before crossing a boundary where a transaction might be sent.
-// Final blocks retries until the caller has enough evidence to allow another attempt.
+// Final holds an uncertain attempt through its signing window. Done records a terminal result.
 type DeclarationAttempt struct {
 	Height   int64 `json:"height"`
 	Attempts int   `json:"attempts"`
 	Final    bool  `json:"final"`
+	Done     bool  `json:"done,omitempty"`
 }
 
 func (a DeclarationAttempt) CanTry(height int64) bool {
-	return !a.Final && a.Attempts < MaxDeclarationAttempts && height > a.Height
+	return !a.Done && a.Attempts < MaxDeclarationAttempts && height > a.Height && (!a.Final || height-a.Height > DeclarationWindow)
 }
 
 func (a DeclarationAttempt) Start(height int64) DeclarationAttempt {
@@ -68,11 +69,10 @@ func DeclarationJob(ctx context.Context, get ReadJSON, height int64, id, owner s
 // answerAnchorPrefix is the store prefix of x/jobs JobAnswerAnchorKey.
 var answerAnchorPrefix = "job_answer_anchor/value/"
 
-// DeclarationEligibility reads the keeper's actual answer anchor. The opening
-// and beacon heights cannot substitute for it after a deferred reveal or import.
-func DeclarationEligibility(ctx context.Context, get, rpc ReadJSON, height int64, id string, early uint64) (ready, served bool) {
-	if height <= 0 || early == 0 || uint64(height) <= early {
-		return false, false
+// AnswerStart reads the first height at which the drawn committee may commit.
+func AnswerStart(ctx context.Context, rpc ReadJSON, height int64, id string) (int64, bool) {
+	if height <= 0 {
+		return 0, false
 	}
 	key := answerAnchorPrefix + id
 	query := url.Values{
@@ -93,15 +93,28 @@ func DeclarationEligibility(ctx context.Context, get, rpc ReadJSON, height int64
 		}
 	}
 	if rpc(ctx, "/abci_query?"+query.Encode(), 0, &reply) != nil {
-		return false, false
+		return 0, false
 	}
 	row := reply.Result.Response
 	at, err := row.Height.Int64()
 	if (len(row.Code) != 0 && string(row.Code) != "0") || string(row.Key) != key || row.Log != "" || err != nil || at != height || len(row.Value) != 8 {
-		return false, false
+		return 0, false
 	}
 	anchor := binary.BigEndian.Uint64(row.Value)
-	if uint64(height) <= anchor || uint64(height)-anchor-1 < early {
+	if uint64(height) <= anchor {
+		return 0, false
+	}
+	return int64(anchor) + 1, true
+}
+
+// DeclarationEligibility reads the keeper's actual answer anchor. The opening
+// and beacon heights cannot substitute for it after a deferred reveal or import.
+func DeclarationEligibility(ctx context.Context, get, rpc ReadJSON, height int64, id string, early uint64) (ready, served bool) {
+	if height <= 0 || early == 0 || uint64(height) <= early {
+		return false, false
+	}
+	start, ok := AnswerStart(ctx, rpc, height, id)
+	if !ok || uint64(height-start) < early {
 		return false, false
 	}
 	var committee struct{ Members []string }

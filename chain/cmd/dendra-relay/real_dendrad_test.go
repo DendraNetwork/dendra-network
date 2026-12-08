@@ -251,12 +251,12 @@ func TestRealDendradWritesThroughTheRelay(t *testing.T) {
 			if code, got, _ := getBody(t, srv.URL, "res/"+c.key, nil); code != http.StatusOK || string(got) != c.body {
 				t.Errorf("the stored deposit reads back %d %q, want %q", code, got, c.body)
 			}
-			if code, data, _ := postBody(t, srv.URL, "res/"+c.key, body, h); code != http.StatusUnauthorized || whyOf(t, data) != "REPLAY" {
-				t.Errorf("the exact replay at height %d: %d %s, want 401 REPLAY", c.height, code, data)
+			if code, data, _ := postBody(t, srv.URL, "res/"+c.key, body, h); code != http.StatusOK || !strings.Contains(string(data), `"held":true`) {
+				t.Errorf("the exact replay at height %d: %d %s, want 200 and held", c.height, code, data)
 			}
 		}
 		// signed_ok counts the signatures that verified: each honest deposit and its exact replay, which the
-		// anti-replay stage refuses only after the signature passed.
+		// anti-replay stage sees only after the signature passed.
 		if st := signatureStatsOf(t, r); st["signed_ok"] != float64(2*accepted) || accepted != len(cases) {
 			t.Errorf("signed_ok=%v accepted=%d, want %d and %d", st["signed_ok"], accepted, 2*len(cases), len(cases))
 		}

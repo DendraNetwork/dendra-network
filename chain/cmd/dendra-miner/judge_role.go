@@ -11,49 +11,61 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
 )
 
-// judgeRoleReread is how often the role of a judge=auto miner is read again while it is unread (a chosen bound: the
-// reading is cheap, and an unread role holds no seat, so a short wait costs a seat nobody holds yet).
+// judgeRoleReread is how often a judge=auto miner checks its eligibility.
 const judgeRoleReread = 10 * time.Minute
 
-// roleGate holds the judge role of this process. It is unread until a reading decides it on or off, and a decided
-// role holds for the life of the process, as a pass of deploy/join.sh holds the seat it wrote.
+// roleGate holds the last measured role and wakes the seat when it changes.
 type roleGate struct {
-	mu   sync.Mutex
-	role judgerole.Role
-	done chan struct{}
+	mu      sync.Mutex
+	role    judgerole.Role
+	changed chan struct{}
+	on      chan struct{}
+	started sync.Once
 }
 
-func newRoleGate() *roleGate { return &roleGate{role: judgerole.Unread, done: make(chan struct{})} }
+func newRoleGate() *roleGate {
+	return &roleGate{role: judgerole.Unread, changed: make(chan struct{}), on: make(chan struct{})}
+}
 
-// decide fixes the role. Only on and off are decided, and a role already decided is not changed.
+// decide applies a measured role. An unread probe leaves the last decision in place.
 func (g *roleGate) decide(role judgerole.Role) {
 	if role != judgerole.On && role != judgerole.Off {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.role != judgerole.Unread {
+	if g.role == role {
 		return
 	}
 	g.role = role
-	close(g.done)
+	close(g.changed)
+	g.changed = make(chan struct{})
+	if role == judgerole.On {
+		g.started.Do(func() { close(g.on) })
+	}
 }
 
 // current is the role: unread until it is decided.
 func (g *roleGate) current() judgerole.Role {
+	role, _ := g.snapshot()
+	return role
+}
+
+func (g *roleGate) snapshot() (judgerole.Role, <-chan struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.role
+	return g.role, g.changed
 }
 
 // wait blocks until the role is decided (or ctx is done, false) and returns it.
 func (g *roleGate) wait(ctx context.Context) (judgerole.Role, bool) {
 	// A role decided is returned even when ctx is done too: select would pick either at random.
-	if r := g.current(); r != judgerole.Unread {
+	r, changed := g.snapshot()
+	if r != judgerole.Unread {
 		return r, true
 	}
 	select {
-	case <-g.done:
+	case <-changed:
 		return g.current(), true
 	case <-ctx.Done():
 		return judgerole.Unread, false
@@ -71,8 +83,8 @@ func judgeBlock(setting string, role judgerole.Role, why string) map[string]any 
 	return map[string]any{"setting": setting, "role": string(role), "why": why}
 }
 
-// judgeRoleTask is the task that reads the role of a judge=auto miner: at its start, then every `every` while the
-// role is unread. A role read on or off is recorded, published and handed to the gate, which opens the seat.
+// judgeRoleTask reads the role of a judge=auto miner at startup and periodically.
+// A change is recorded, published and handed to the seat.
 //
 // A role on that cannot be recorded stays unread: a seat already taken is on only through its record
 // (judgerole/decide.go::firstSeat), so the next start must find what this one acted on. A role off that cannot be
@@ -96,16 +108,18 @@ type judgeRoleTask struct {
 func (t *judgeRoleTask) run(ctx context.Context, beat func()) error {
 	for {
 		beat()
-		if t.gate.current() == judgerole.Unread {
-			res := t.read()
+		current, res := t.gate.current(), t.read()
+		if current == judgerole.Unread || (res.Role != judgerole.Unread && res.Role != current) {
 			if res.Role != judgerole.Unread {
 				if err := t.record(res.Role); err != nil {
 					if res.Role == judgerole.Off {
 						t.unrecorded, t.unrecordedWhy = res.Role, res.Why
 						res.Why = fmt.Sprintf("%s; the role is applied, but its record was not written (%v): written again every %s", res.Why, err, t.every)
 					} else {
-						res = judgerole.Result{Role: judgerole.Unread, Why: fmt.Sprintf("the role reads %s (%s), but its record was not written (%v): no seat is taken on a role the next start cannot read", res.Role, res.Why, err)}
+						res = judgerole.Result{Role: current, Why: fmt.Sprintf("the role reads %s (%s), but its record was not written (%v): no seat is taken on a role the next start cannot read", res.Role, res.Why, err)}
 					}
+				} else {
+					t.unrecorded, t.unrecordedWhy = "", ""
 				}
 			}
 			t.publish(res.Role, res.Why)
@@ -120,11 +134,6 @@ func (t *judgeRoleTask) run(ctx context.Context, beat func()) error {
 				t.unrecorded, t.unrecordedWhy = "", ""
 			}
 		}
-		if t.gate.current() != judgerole.Unread && t.unrecorded == "" {
-			// Nothing is left to read: the task has no work, and a task that returns is started again.
-			<-ctx.Done()
-			return nil
-		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -137,7 +146,7 @@ func (t *judgeRoleTask) run(ctx context.Context, beat func()) error {
 // drain and the epoch), and the memory guard that only the judge role has (nil without it).
 type judgeParts struct {
 	start func(now time.Time)
-	pass  func(now time.Time, registered bool)
+	pass  func(now time.Time, registered, roleOn bool)
 	watch func(ctx context.Context, beat func()) error
 }
 
@@ -153,42 +162,54 @@ type judgeTaskOptions struct {
 	registered func() bool
 }
 
-// judgeTasks are the seat, the judge's memory guard and the judge, each opened by the role the gate holds. The seat
-// runs for on and for off (off withdraws a declaration it reads); the guard and the judge run for on only. Under an
-// unread role none of them starts, and the seat is opened once for the role decided, whichever task asks first.
+// judgeTasks starts the seat on its first measured role. The memory guard and
+// worker start on the first on reading and keep serving juries already drawn
+// when a later off reading withdraws the declaration.
 func judgeTasks(o judgeTaskOptions) []supervise.Task {
 	var once sync.Once
 	var parts judgeParts
-	opened := func(role judgerole.Role) judgeParts {
-		once.Do(func() { parts = o.open(role == judgerole.On) })
+	opened := func() judgeParts {
+		once.Do(func() { parts = o.open(o.auto || o.gate.current() == judgerole.On) })
 		return parts
 	}
 	idle := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	seat := supervise.Task{Name: "seat", Run: func(ctx context.Context, beat func()) error {
-		role, ok := o.gate.wait(ctx)
+		_, ok := o.gate.wait(ctx)
 		if !ok {
 			return nil
 		}
-		p := opened(role)
+		p := opened()
 		p.start(time.Now())
-		return every(ctx, beat, seatEvery, func() { p.pass(time.Now(), o.registered()) })
+		for {
+			beat()
+			role, changed := o.gate.snapshot()
+			p.pass(time.Now(), o.registered(), role == judgerole.On)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-changed:
+			case <-time.After(seatEvery):
+			}
+		}
 	}}
 	memory := supervise.Task{Name: "judge-memory", Run: func(ctx context.Context, beat func()) error {
-		role, ok := o.gate.wait(ctx)
-		if !ok {
+		select {
+		case <-ctx.Done():
 			return nil
+		case <-o.gate.on:
 		}
-		if p := opened(role); role == judgerole.On && p.watch != nil {
+		if p := opened(); p.watch != nil {
 			return p.watch(ctx, beat)
 		}
 		return idle(ctx)
 	}}
 	worker := supervise.Task{Name: "judge", Run: func(ctx context.Context, beat func()) error {
-		role, ok := o.gate.wait(ctx)
-		if !ok {
+		select {
+		case <-ctx.Done():
 			return nil
+		case <-o.gate.on:
 		}
-		if p := opened(role); role != judgerole.On || p.watch == nil {
+		if p := opened(); p.watch == nil {
 			return idle(ctx)
 		}
 		return o.runJudge(ctx, beat)

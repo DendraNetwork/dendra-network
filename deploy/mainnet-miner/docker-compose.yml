@@ -342,7 +342,7 @@ services:
   # model_init_compose_test.go::TestJudgeModelInitFloorIsTheJudgeGate holds the shell to judgerole.ReadGate). Under the
   # floor it says so and pulls nothing, so that the judge's model is never loaded on that machine, and ends in success:
   # the judge then has no model, which judgeseat/wait.go reports. A memory that cannot be read is not a pass.
-  # A failed pull is tried again, up to three times (restart below).
+  # Docker retries a failed pull up to three times.
   judge-model-init:
     image: *ollama-image
     logging: *logging
@@ -502,7 +502,9 @@ services:
       DENDRA_MOE_CPU_MIN_RAM_MB: "${DENDRA_MOE_CPU_MIN_RAM_MB:-}"
       DENDRA_MOE_CPU_MODEL: "${DENDRA_MOE_CPU_MODEL:-}"
       DENDRA_JUDGE_ALLOWLIST: "${DENDRA_JUDGE_ALLOWLIST:-}"
+      DENDRA_MIN_DISK_GB: "${DENDRA_MIN_DISK_GB:-}"
       DENDRA_MIN_DISK_GB_JUDGE: "${DENDRA_MIN_DISK_GB_JUDGE:-}"
+      DENDRA_WSL_HOST_MOUNT: "${DENDRA_WSL_HOST_MOUNT:-}"
       # The serve gate (internal/models/serve.go): the engines' settings above, and their stores, mounted read-only
       # below, where the miner checks the weights file of each model it serves against the registry.
       DENDRA_ENGINE_PARALLEL_SLOTS: *engine-slots
@@ -589,9 +591,12 @@ services:
       - "hw-detail:/data/hw"
       - "${DENDRA_INVENTORY_PACKAGE_STATUS:-/dev/null}:/host/package-status:ro"
       - "/etc/os-release:/host/os-release:ro"
+      # One directory of the Windows drive, chosen by install.sh, is enough to read the drive's free space.
+      - "${DENDRA_WSL_DISK_PROBE:-/sys/fs/cgroup}:/run/dendra-wsl-disk-probe:ro"
     environment:
       GOMAXPROCS: "4"
       DENDRA_HW_HOST_CONTAINER: "1"
+      DENDRA_WSL_HOST_MOUNT: "${DENDRA_WSL_HOST_MOUNT:-}"
       NVIDIA_DRIVER_CAPABILITIES: "utility"
       DENDRA_INVENTORY_DOCKER: "yes"
       DENDRA_INVENTORY_DOCKER_VERSION: "${DENDRA_INVENTORY_DOCKER_VERSION:-}"

@@ -44,15 +44,17 @@ func governedImage(repo, recorded, plan, tag, base string, rt http.RoundTripper)
 		return nil, fmt.Errorf("list releases: %s", list.both())
 	}
 	tags, _ := parseRemoteTags(list.text())
+	private := "refs/dendra-governed/" + strconv.Itoa(os.Getpid())
+	defer gitIn(repo, "update-ref", "-d", private)
 	for _, t := range tags {
 		ref := "refs/tags/" + t.Name
 		if tag != "" && t.Name != tag || revoked.Tags[t.Name] {
 			continue
 		}
-		if res := gitIn(repo, "fetch", "--no-tags", "origin", ref+":"+ref); !res.ok() {
+		if res := gitIn(repo, "fetch", "--no-tags", "--no-write-fetch-head", "origin", "+"+ref+":"+private); !res.ok() {
 			return nil, fmt.Errorf("fetch %s: %s", t.Name, res.both())
 		}
-		if got := gitIn(repo, "rev-parse", "--verify", ref); !got.ok() || got.text() != t.Obj {
+		if got := gitIn(repo, "rev-parse", "--verify", private); !got.ok() || got.text() != t.Obj {
 			return nil, fmt.Errorf("release %s moved during verification", t.Name)
 		}
 		raw := gitIn(repo, "cat-file", "tag", t.Obj)
@@ -101,6 +103,9 @@ func governedImage(repo, recorded, plan, tag, base string, rt http.RoundTripper)
 		}
 		if pin.ConsensusEpoch != epoch {
 			return nil, fmt.Errorf("%s image has epoch %d, plan needs %d", t.Name, pin.ConsensusEpoch, epoch)
+		}
+		if res := gitIn(repo, "update-ref", ref, t.Obj); !res.ok() {
+			return nil, fmt.Errorf("record verified release %s: %s", t.Name, res.both())
 		}
 		return pin, nil
 	}

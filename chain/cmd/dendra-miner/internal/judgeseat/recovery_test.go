@@ -115,7 +115,8 @@ func TestHeldProbeBacksOff(t *testing.T) {
 func TestDeclarationRequiresReadableRelay(t *testing.T) {
 	n := &recoveryNode{}
 	ready := ReadyUnknown
-	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: func() (Ready, string) { return ready, "relay" }}
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: func() (Ready, string) { return ready, "relay" },
+		Ready: func() (Ready, string) { return ReadyYes, "model ready" }}
 	turn := func(i int, drain bool) string {
 		return s.Turn(time.Unix(100, 0).Add(time.Duration(i)*TurnEvery), presence.EpochApplied, true, drain, true)
 	}
@@ -129,6 +130,58 @@ func TestDeclarationRequiresReadableRelay(t *testing.T) {
 	ready = ReadyNo
 	if turn(2, true) != "false" || strings.Join(n.sends, ",") != "true,false" {
 		t.Fatalf("drain sends %v", n.sends)
+	}
+}
+
+func TestFirstDeclarationWaitsForJudgeReadiness(t *testing.T) {
+	n := &recoveryNode{}
+	ready := ReadyNo
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run},
+		Relay: func() (Ready, string) { return ReadyYes, "relay ready" },
+		Ready: func() (Ready, string) { return ready, "judge model readiness" }}
+	start := time.Unix(100, 0)
+	s.Turn(start, presence.EpochApplied, true, false, true)
+	if len(n.sends) != 0 {
+		t.Fatalf("declared before the judge could answer: %v", n.sends)
+	}
+	ready = ReadyYes
+	s.Turn(start.Add(10*time.Second), presence.EpochApplied, true, false, true)
+	if strings.Join(n.sends, ",") != "true" {
+		t.Fatalf("the ready judge did not declare: %v", n.sends)
+	}
+	n.declared = 0
+	s.Wake()
+	for i, reading := range []Ready{ReadyNo, ReadyYes, ReadyNo, ReadyYes} {
+		ready = reading
+		s.Turn(start.Add(time.Duration(i+2)*10*time.Second), presence.EpochApplied, true, false, true)
+	}
+	if len(n.sends) != 1 {
+		t.Fatalf("readiness changes repeated the declaration too early: %v", n.sends)
+	}
+	ready = ReadyYes
+	s.Turn(start.Add(20*time.Second+TurnEvery), presence.EpochApplied, true, false, true)
+	if strings.Join(n.sends, ",") != "true,true" {
+		t.Fatalf("the ready judge did not retry at the usual interval: %v", n.sends)
+	}
+}
+
+func TestFirstDeclarationRechecksReadinessOnWake(t *testing.T) {
+	n := &recoveryNode{}
+	wake := false
+	yes := func() (Ready, string) { return ReadyYes, "ready" }
+	s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run}, Relay: yes,
+		Ready: func() (Ready, string) {
+			if wake && n.declarationReads == 1 {
+				return ReadyYes, "ready"
+			}
+			return ReadyNo, "judge stopped"
+		}}
+	start := time.Unix(100, 0)
+	s.Turn(start, presence.EpochApplied, true, false, true)
+	wake = true
+	s.Turn(start.Add(10*time.Second), presence.EpochApplied, true, false, true)
+	if n.declarationReads != 2 || len(n.sends) != 0 {
+		t.Fatalf("after the judge stopped during the wake, saw %d declaration reads and sends %v", n.declarationReads, n.sends)
 	}
 }
 

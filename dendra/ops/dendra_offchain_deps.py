@@ -24,6 +24,10 @@ DIGEST = r"[0-9a-f]{64}"
 IMAGE_REF = re.compile(
     rf"(?P<repo>[a-z0-9][a-z0-9._:/-]*?)(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]*))?@(?P<digest>sha256:{DIGEST})"
 )
+LOCAL_REGISTRY = re.compile(
+    rf"[a-z0-9][a-z0-9.-]*[.]invalid(?::[0-9]+)?/[a-z0-9][a-z0-9._/-]*"
+    rf"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:{DIGEST})?"
+)
 COMPOSITE_IMAGE = re.compile(
     r"(?P<repository>[$][{][A-Za-z_][A-Za-z0-9_]*:?[?][^}]*[}])@sha256:[$][{][A-Za-z_][A-Za-z0-9_]*:?[?][^}]*[}]"
 )
@@ -38,13 +42,26 @@ PIP = re.compile(r"pip(?:[0-9.]+)?")
 SHELL_SEPARATORS = "|&;()<>"
 WORKFLOW_DIRS = {".github/workflows", "public-assets/workflows", "chain/.github/workflows"}
 CHAIN_PATHS = ("chain/", "chain/")
+# Builds reached through Compose in the published tree use the current apt archive.
+OPERATOR_DOCKERFILES = {
+    "docker/Dockerfile.chain",
+    "docker/Dockerfile.miner-go",
+    "docker/Dockerfile.node",
+    "docker/Dockerfile.services",
+}
 RELEASE_BASE = "docker/Dockerfile.cloud"
+RELEASE_MINER_MANIFESTS = {
+    "deploy/mainnet-miner/docker-compose.yml",
+    "deploy/mainnet-miner/docker-compose.node.yml",
+    "deploy/mainnet-node/docker-compose.yml",
+}
+RELEASE_TELEMETRY_MANIFEST = "deploy/telemetry/compose.yml"
+DEBIAN_ARCHITECTURES = {"amd64", "arm64", "all"}
 HOST_TOOL = "dendra/ops/hote/mainnet-host/dendra_host.sh"
 SITE_TOOL = "deploy/site/deploy_site.sh"
 HOST_MANIFEST_DIR = "dendra/ops/hote/mainnet-host"
 DEPLOYMENT_IMAGES = {
-    "deploy/mainnet-miner/docker-compose.yml": {"DENDRA_MINER_GO_IMAGE"},
-    "deploy/mainnet-miner/docker-compose.node.yml": {"DENDRA_MINER_GO_IMAGE"},
+    **{path: {"DENDRA_MINER_GO_IMAGE"} for path in RELEASE_MINER_MANIFESTS},
     "community/discord-bot/compose.yml": {"DENDRA_BOT_IMAGE_REPOSITORY"},
     f"{HOST_MANIFEST_DIR}/accounts/compose.yml": {"DENDRA_ACCOUNTS_IMAGE"},
     f"{HOST_MANIFEST_DIR}/accounts/workload.yml": {"DENDRA_GATEWAY_IMAGE", "DENDRA_WORKLOAD_IMAGE"},
@@ -61,6 +78,8 @@ OFFICIAL_IMAGE_HISTORY = {
     ("caddy", "2.11.8-alpine"): "e4a6d3138c748100047720412c918926dd45544a",
     ("golang", "1.26.10-bookworm"): "7f748edfc3f5318e3b6deb7bc9839d4a6f9d53b2",
     ("golang", "1.26.11-bookworm"): "2d1d058f9dd4c2772834f3c0b3e81c4f599c7ba1",
+    ("golang", "1.26.11-trixie"): "9b7822a09b68f225b7a7d0e5ea8f3cef26994a5d",
+    ("python", "3.14.10-slim-trixie"): "6974674ed57907a94bd8d53a5b42bd4b0d55e1be",
 }
 OLLAMA_NOBLE_DIGEST = "sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551"
 UBUNTU_ARCHIVE = "https://api.launchpad.net/1.0/ubuntu"
@@ -161,6 +180,16 @@ def whole_variable(value):
     return match.groups() if match and not depth else None
 
 
+def yaml_blocks(lines):
+    """Yield each direct child line and its indented body from a block mapping."""
+    if not lines:
+        return
+    indent = len(lines[0][1]) - len(lines[0][1].lstrip())
+    starts = [index for index, (_, line) in enumerate(lines) if len(line) - len(line.lstrip()) == indent]
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        yield lines[start], lines[start + 1:end]
+
+
 class Inventory:
     def __init__(self, root, images, source_tree, release_build, *, check_fallbacks=False):
         self.root = root
@@ -180,7 +209,7 @@ class Inventory:
     def add(self, where, kind, name, pin="", state="", note="", hashes=()):
         self.entries[Dependency(kind, name, pin, state, note, hashes)].append(where)
 
-    def image(self, where, value, generated=False):
+    def image(self, where, value, generated=False, *, compose_local=False, allow_local=True):
         # A reference split in two variables (repository and digest) is judged by its repository variable,
         # provided the digest variable is required too: an unset digest makes Compose refuse, never fall back.
         split = COMPOSITE_IMAGE.fullmatch(value)
@@ -190,12 +219,16 @@ class Inventory:
         if variable:
             name, operator, argument = variable
             fallback = operator in ("-", ":-") and argument
-            deployment_names = DEPLOYMENT_IMAGES.get(where.rsplit(":", 1)[0], ())
+            path = where.rsplit(":", 1)[0]
+            deployment_names = DEPLOYMENT_IMAGES.get(path, ())
+            release_input = self.release_build and not split and operator == ":?"
             if name in self.images:
                 self.used_images.add(name)
-                self.image(where, self.images[name])
-            elif generated:
+                self.image(where, self.images[name], allow_local=False)
+            elif generated or (release_input and path in RELEASE_MINER_MANIFESTS and name == "DENDRA_MINER_GO_IMAGE"):
                 self.add(where, "image", name, value, "GENERATED", "same-run release artifact; caller checks its digest")
+            elif release_input and path == RELEASE_TELEMETRY_MANIFEST and name == "DENDRA_TELEMETRY_IMAGE":
+                self.add(where, "image", name, value, "DEFERRED", "the deployment supplies the private collector image")
             elif operator in ("?", ":?") and self.source_tree and name in deployment_names:
                 self.add(where, "image", name, value, "DEFERRED", "provide the deployment reference with --image")
             elif fallback and self.source_tree:
@@ -203,7 +236,11 @@ class Inventory:
             elif not fallback:
                 self.add(where, "image", name, value, "INPUT", "missing deployment reference; use --image")
             if fallback and (self.check_fallbacks or name not in self.images):
-                self.image(where, argument)
+                self.image(where, argument, allow_local=allow_local)
+            return
+        if allow_local and (LOCAL_REGISTRY.fullmatch(value) or compose_local):
+            note = "reserved .invalid registry" if not compose_local else "built in this Compose file; pulls disabled"
+            self.add(where, "image", value, state="LOCAL", note=note)
             return
         image = IMAGE_REF.fullmatch(value)
         if not image or "$" in value or (image["tag"] or "").lower() == "latest":
@@ -215,6 +252,9 @@ class Inventory:
 
     def yaml(self, path, text, workflow):
         anchors = {}
+        local_images = set()
+        if not workflow and COMPOSE_SERVICES.search(text):
+            local_images = self.compose_local_images(text, self.compose_builds(path, text))
         for number, line in enumerate(text.splitlines(), 1):
             if line.lstrip().startswith("#"):
                 continue
@@ -243,11 +283,9 @@ class Inventory:
                         self.add(where, "image", value, state="UNKNOWN", note="image alias has no readable anchor")
                         continue
                     value = anchors["&" + value[1:]]
-                self.image(where, value)
+                self.image(where, value, compose_local=(number, value) in local_images)
         if workflow:
             self.installs(path, text)
-        elif COMPOSE_SERVICES.search(text):
-            self.compose_builds(path, text)
 
     def action(self, where, value, comment):
         if value.startswith("docker://"):
@@ -291,7 +329,42 @@ class Inventory:
             key, raw = match.groups()
             yield key, raw.split(" #", 1)[0].strip(), children
 
+    @staticmethod
+    def compose_local_images(text, builds):
+        lines = [(number, line) for number, line in enumerate(text.splitlines(), 1)
+                 if line.strip() and not line.lstrip().startswith("#")]
+        services = [(row, body) for (_, row), body in yaml_blocks(lines) if COMPOSE_SERVICES.fullmatch(row)]
+        if len(services) != 1 or yaml_value(services[0][0].split(":", 1)[1])[0]:
+            return set()
+        service_rows = list(yaml_blocks(services[0][1]))
+        names = Counter(yaml_value(row.strip().split(":", 1)[0])[0] for (_, row), _ in service_rows)
+        produced = set()
+        never_pull = set()
+        for (_, row), body in service_rows:
+            service = YAML_KEY.fullmatch(row.strip())
+            if not service or yaml_value(service[2])[0] or names[service[1]] != 1:
+                continue
+            fields = defaultdict(list)
+            for (number, row), _ in yaml_blocks(body):
+                field = YAML_KEY.fullmatch(row.strip())
+                if field:
+                    fields[field[1]].append((number, yaml_value(field[2])[0]))
+            if len(fields["image"]) > 1 or len(fields["build"]) > 1:
+                continue
+            if fields["build"] and fields["build"][0][0] in builds:
+                produced.update(builds[fields["build"][0][0]])
+                produced.update(ref for _, ref in fields["image"])
+            if not fields["image"]:
+                continue
+            number, ref = fields["image"][0]
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?", ref):
+                continue
+            if len(fields["pull_policy"]) == 1 and fields["pull_policy"][0][1] == "never":
+                never_pull.add((number, ref))
+        return {(number, ref) for number, ref in never_pull if ref in produced}
+
     def compose_builds(self, path, text):
+        builds = {}
         lines = [(number, line.rstrip()) for number, line in enumerate(text.splitlines(), 1)
                  if line.strip() and not line.lstrip().startswith("#")]
         for index, (number, line) in enumerate(lines):
@@ -311,9 +384,12 @@ class Inventory:
                 if len(row) - len(row.lstrip()) <= indent:
                     break
                 children.append(row)
+            if not value and not children:
+                continue
             try:
                 context, dockerfile = ".", "Dockerfile"
                 overrides = {}
+                tags = []
                 if value and not value.startswith("{"):
                     context = value.strip("'\"")
                 else:
@@ -333,14 +409,19 @@ class Inventory:
                                 dockerfile = reference
                         if field == "args":
                             overrides = self.compose_args(raw, nested)
+                        if field == "tags" and not raw:
+                            tags = [yaml_value(row.lstrip()[2:])[0] for row in nested
+                                    if row.lstrip().startswith("- ")]
                 if not context or not dockerfile or any(char in context + dockerfile for char in "$~*&!{}[]:"):
                     raise Unverified("cannot resolve the Compose Dockerfile")
                 file = (self.root / path).parent / context / dockerfile
                 file = file.resolve()
                 relative = file.relative_to(self.root).as_posix()
                 self.dockerfile(relative, self.read_inside(file), overrides=overrides, compose_where=where)
+                builds[number] = tags
             except (OSError, ValueError) as error:
                 self.add(where, "Compose build", "Dockerfile", state="UNKNOWN", note=str(error))
+        return builds
 
     def compose_args(self, raw, rows):
         if raw.startswith("[") and raw.endswith("]"):
@@ -443,8 +524,9 @@ class Inventory:
             return default
         if ARG_REF.fullmatch(ref):
             ref = "${" + name + "}"
-        generated = (path == RELEASE_BASE and ref == "${MINER_IMAGE}" and build_args.get(name) == ""
-                     and self.release_build)
+        # The cloud job receives the exact digest from the Go miner job in the same workflow run.
+        generated = (path == RELEASE_BASE and ref == "${MINER_GO_IMAGE}" and build_args.get(name) == ""
+                     and (self.release_build or self.source_tree))
         self.image(where, ref, generated=generated)
         return ref
 
@@ -565,11 +647,18 @@ class Inventory:
         for word in words:
             if word.startswith("-") or word.isdecimal():
                 continue
-            name, _, version = word.partition("=")
+            name, equals, version = word.partition("=")
             if not docker and (path not in {HOST_TOOL, SITE_TOOL} or name != "caddy"):
                 continue
             kind = "Debian" if path == HOST_TOOL else "Cloudsmith" if path == SITE_TOOL else apt_kind
-            if not version or "$" in version:
+            if path in OPERATOR_DOCKERFILES:
+                if equals:
+                    self.add(where, kind, name, version, "REJECTED",
+                             "operator builds use a live apt archive that can remove pinned versions")
+                else:
+                    self.add(where, kind, name, state="FLOATING",
+                             note="apt selects the current package on operator builds")
+            elif not version or "$" in version:
                 self.add(where, kind, name, state="UNPINNED", note="apt selects the current package")
             else:
                 self.add(where, kind, name, version)
@@ -682,7 +771,7 @@ class Index:
     @lru_cache(maxsize=256)  # noqa: B019  # main() builds one Index per audit run, so the cache cannot outlive it
     def read(self, url):
         request = Request(url, headers={"User-Agent": "Dendra dependency audit"})
-        if re.fullmatch(r"https://api[.]github[.]com/(?:orgs|users)/[\w.-]+/packages/container/[\w.-]+/versions[?]per_page=100", url):
+        if url.startswith("https://api.github.com/"):
             token = os.environ.get("DENDRA_DEPS_GITHUB_TOKEN")
             if token:
                 request.add_unredirected_header("Authorization", f"Bearer {token}")
@@ -864,7 +953,8 @@ class Index:
                 raise Unverified("registry did not confirm the manifest digest")
 
     def debian(self, name, version):
-        if PRERELEASE.search(version) or "~" in version:
+        release = re.sub(r"~deb[0-9]+u[0-9]+$", "", version)
+        if PRERELEASE.search(release) or "~" in release:
             raise Rejected("pre-release Debian version")
         base = "https://snapshot.debian.org/mr"
         url = f"{base}/binary/{name}/{quote(version, safe='')}/binfiles"
@@ -873,6 +963,8 @@ class Index:
             raise Unverified("Debian archive returned a different binary version")
         dates = []
         for row in binary["result"]:
+            if row["architecture"] not in DEBIAN_ARCHITECTURES:
+                continue
             if not re.fullmatch(SHA, row["hash"]):
                 raise Unverified("invalid Debian binary hash")
             records = self.read(f"{base}/file/{row['hash']}/info")["result"]
@@ -942,7 +1034,7 @@ def main(argv=None, *, now=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--source-tree", action="store_true", help="defer required deployment inputs and the same-run cloud base")
-    parser.add_argument("--release-build", action="store_true", help="check shipped fallbacks in a full inventory and allow the same-run cloud base checked by the release workflow")
+    parser.add_argument("--release-build", action="store_true", help="check shipped fallbacks and account for images built or deferred by the release workflow")
     parser.add_argument("--inventory", action="store_true", help="list pins without querying publication indexes")
     parser.add_argument("--manifest", action="append", default=[], metavar="PATH", help="check only the selected deployment manifests, relative to --root")
     parser.add_argument("--image", action="append", default=[], metavar="NAME=REF", help="supply a deployment image to check")
@@ -960,7 +1052,7 @@ def main(argv=None, *, now=None):
         if not equal or not valid_image_input(name, value) or name in images:
             parser.error("--image requires a unique NAME=REF without shell interpolation")
         images[name] = value
-    scan = Inventory(args.root.resolve(), images, args.source_tree, args.release_build or args.source_tree,
+    scan = Inventory(args.root.resolve(), images, args.source_tree, args.release_build and not args.manifest,
                      check_fallbacks=args.release_build and not args.manifest)
     try:
         scan.scan(args.manifest)
@@ -983,7 +1075,8 @@ def main(argv=None, *, now=None):
             locations = ", ".join(sorted(set(scan.entries[entry])))
             print(f"{status:9} {identity} | {detail} | {locations}")
     print("OFFCHAIN_DEPS " + " ".join(f"{key.lower()}={counts[key]}" for key in
-                                    ("MATURE", "PINNED", "UNPINNED", "YOUNG", "REJECTED", "UNKNOWN", "INPUT", "DEFERRED", "GENERATED", "CONTEXT")))
+                                    ("MATURE", "PINNED", "UNPINNED", "FLOATING", "YOUNG", "REJECTED",
+                                     "UNKNOWN", "INPUT", "DEFERRED", "GENERATED", "LOCAL", "CONTEXT")))
     if counts["UNKNOWN"] or counts["INPUT"]:
         return 2
     return int(bool(counts["UNPINNED"] or counts["YOUNG"] or counts["REJECTED"]))

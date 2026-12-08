@@ -34,6 +34,12 @@ type privateJournalEntry struct {
 	Pending *pendingResult `json:"pending,omitempty"`
 }
 
+func (e privateJournalEntry) pendingWindowEnded(id string, head int64) bool {
+	p := e.Pending
+	return p != nil && e.Status == http.StatusAccepted && p.Job == id && p.OpenUntil > 1 &&
+		head > max(p.OpenUntil, p.Opening.DebitUntil)
+}
+
 func waitingReply() workloadReply {
 	return workloadReply{202, json.RawMessage(`{"status":"waiting for primary answer"}`)}
 }
@@ -144,7 +150,7 @@ func (n *networkJobs) finishPrivate(p *pendingResult, answer *string, client str
 		OutTok: min64(p.Limit, out), Truncated: out >= p.Limit, RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &p.Fee,
 	}
 	if m.reservation == nil {
-		result.Settle = &settleOut{Unknown: true, Reason: "private signer reservation unavailable"}
+		result.Settle = &settleOut{Reason: workloadbudget.DeferredSettlement + "a new signer reservation is needed"}
 		return result, nil
 	}
 	settled := &settleOut{Reason: workloadbudget.WaitingForPrimary}
@@ -178,16 +184,17 @@ func (n *networkJobs) finishPrivate(p *pendingResult, answer *string, client str
 
 // Replay can poll the relay and finish this opening. Replacing the pending entry
 // before settlement makes every later replay a read of the accepted answer.
-func (g *gateway) resumeWorkload(r *http.Request, dir, id string, p *pendingResult) (workloadReply, error) {
+func (g *gateway) resumeWorkload(r *http.Request, dir, id string, p *pendingResult, until int64) (workloadReply, error) {
 	n, ok := g.jobs.(*networkJobs)
-	if !ok || p.Job != id || p.Model == "" || len(p.Key) != 32 || len(p.Committee) == 0 || p.Primary == "" || p.Primary != p.Committee[0] || p.OpenUntil < 2 || p.Fee < 1 || p.Limit < 1 {
+	if !ok || p.Job != id || p.Model == "" || len(p.Key) != 32 || len(p.Committee) == 0 || p.Primary == "" || p.Primary != p.Committee[0] || p.OpenUntil < 2 || p.Fee < 1 || p.Fee > workloadbudget.LifetimeLimit || p.Limit < 1 {
 		return workloadReply{}, errors.New("invalid pending private job")
 	}
 	sub := p.submission()
 	m := &txMeter{workloadID: id, openUntil: p.OpenUntil, debitUntil: p.OpenUntil, primary: p.Primary, drawTime: p.DrawTime, screen: g.workloadScreen(r)}
 	a := n.jobResults(sub, m)[p.Primary]
 	receipt := p.Opening
-	receipt.JobID, receipt.Model, receipt.OpenUntil, receipt.DebitUntil = id, p.Model, p.OpenUntil, p.OpenUntil
+	receipt.JobID, receipt.Model, receipt.OpenUntil, receipt.DebitUntil = id, p.Model, p.OpenUntil, max(p.OpenUntil, receipt.DebitUntil)
+	m.debitUntil = receipt.DebitUntil
 	var reply workloadReply
 	failureStatus, failureCode := 502, "no_result"
 	if a == nil || *a == "" {
@@ -199,12 +206,14 @@ func (g *gateway) resumeWorkload(r *http.Request, dir, id string, p *pendingResu
 		receipt.Message = "job expired without a readable primary answer"
 	} else {
 
-		reservation, err := readJobReservation(filepath.Dir(dir), id)
-		if err != nil {
-			return workloadReply{}, err
-		}
-		if reservation.Job == id && reservation.Fee == p.Fee {
-			m.reservation = &reservation
+		if until == 0 {
+			book, err := readBook(filepath.Dir(dir))
+			if err != nil {
+				return workloadReply{}, err
+			}
+			if reservation, exists := book.Jobs[id]; exists && reservation.Fee == p.Fee {
+				m.reservation = &reservation
+			}
 		}
 		result, err := n.finishPrivate(p, a, g.cfg.paidClient, m)
 		if err == nil {
@@ -230,5 +239,11 @@ func (g *gateway) resumeWorkload(r *http.Request, dir, id string, p *pendingResu
 		}
 		reply = workloadReply{failureStatus, body}
 	}
-	return reply, storeReply(dir, reply)
+	if err := storeReply(dir, reply); err != nil {
+		return workloadReply{}, err
+	}
+	if until > 0 && reply.Status == http.StatusOK {
+		return g.retrySettlement(dir, id, reply, until)
+	}
+	return reply, nil
 }

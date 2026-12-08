@@ -133,9 +133,8 @@ func (s *section[T]) UnmarshalJSON(b []byte) error {
 type capacityFeed struct {
 	LiveNodes count `json:"live_nodes"`
 	Onchain   section[struct {
-		Measured   jbool `json:"measured"`
-		Registered count `json:"registered"`
-		Present    count `json:"present"`
+		Measured jbool  `json:"measured"`
+		Present  *count `json:"present"`
 	}] `json:"onchain"`
 	Verified section[struct {
 		LiveNodes  count `json:"live_nodes"`
@@ -162,6 +161,11 @@ type proofFeed struct {
 	Jobs    section[struct {
 		Total   count `json:"total"`
 		Settled count `json:"settled"`
+		// The audits by state. audit_outcomes is null as soon as one of its classes could not be read.
+		Quorum      *count `json:"resolved_by_quorum"`
+		Adjudicated *count `json:"resolved_by_adjudication"`
+		Pending     *count `json:"audit_pending"`
+		Deferred    *count `json:"deferred_no_jury"`
 	}] `json:"jobs"`
 	Audits section[struct {
 		Opened     count `json:"audits_opened"`
@@ -200,6 +204,18 @@ func (p proofFeed) check() error {
 	return nil
 }
 
+// added is the sum of counts the feed must have sent: one it left out or could not measure makes it unknown.
+func added(parts ...*count) fig {
+	sum := fig{ok: true}
+	for _, p := range parts {
+		if p == nil || p.null {
+			return fig{}
+		}
+		sum.n += p.n
+	}
+	return sum
+}
+
 // programmeFeed is what the board reads from the status of the season programme. The list of ungraded
 // days keeps the rule of the grading check: an absent list is not an empty one.
 type programmeFeed struct {
@@ -221,6 +237,82 @@ func readFeed[T any](ctx context.Context, a *app, url string) (T, error) {
 		return s.v, fmt.Errorf("GET %s: the answer is null", url)
 	}
 	return s.v, nil
+}
+
+type boardWorkloadFeed struct {
+	Network struct {
+		Fairness struct {
+			Mean, Gini *float64
+			Min, Max   *int
+			BelowHalf  *int `json:"below_half"`
+		} `json:"fairness"`
+		Fees struct{ Value *int64 } `json:"fees_settled_udndr"`
+		Gas  struct{ Value *int64 } `json:"gas_spent_udndr"`
+	}
+	Classes []struct {
+		Class         string
+		Serving       *int `json:"latest_serving_miners"`
+		Drawn         *int
+		AnsweredDrawn *int                        `json:"answered_drawn"`
+		Service       struct{ P50 *float64 }      `json:"service_seconds"`
+		Speed         struct{ P50, P90 *float64 } `json:"tokens_per_second"`
+		Fairness      struct{ Mean *float64 }     `json:"fairness"`
+	}
+}
+
+var workloadClassLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
+
+func (a *app) workloadBoard(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, min(15*time.Second, time.Duration(a.cfg.readS)*time.Second))
+	defer cancel()
+	raw, err := a.runCmd(ctx, "/opt/dendra-host/workload_measure.sh", "board")
+	var feed *boardWorkloadFeed
+	if err != nil || len(raw) > maxBoardReply || json.Unmarshal(raw, &feed) != nil || feed == nil || feed.Classes == nil {
+		return "?"
+	}
+	whole := func(v *int) string {
+		if v == nil || *v < 0 {
+			return "?"
+		}
+		return strconv.Itoa(*v)
+	}
+	number := func(v *float64, format string) string {
+		if v == nil || *v < 0 {
+			return "?"
+		}
+		return fmt.Sprintf(format, *v)
+	}
+	amount := func(v *int64) string {
+		if v == nil || *v < 0 {
+			return "?"
+		}
+		return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", float64(*v)/1e6), "0"), ".")
+	}
+	f := feed.Network.Fairness
+	fairness := fmt.Sprintf("Fairness  Gini %s, mean %s, %s to %s, %s under half",
+		number(f.Gini, "%.2f"), number(f.Mean, "%.3g"), whole(f.Min), whole(f.Max), whole(f.BelowHalf))
+	money := fmt.Sprintf("%s DNDR escrow, %s DNDR gas recorded", amount(feed.Network.Fees.Value), amount(feed.Network.Gas.Value))
+	lines := []string{"Serving count from each class's last sampled model"}
+	remaining := embedMaxValue - len(lines[0]) - len(fairness) - len(money) - 48
+	for i, c := range feed.Classes {
+		if !workloadClassLabel.MatchString(c.Class) {
+			continue
+		}
+		answered := "?"
+		if c.Drawn != nil && *c.Drawn > 0 && c.AnsweredDrawn != nil && *c.AnsweredDrawn >= 0 && *c.AnsweredDrawn <= *c.Drawn {
+			answered = fmt.Sprintf("%.0f%%", 100*float64(*c.AnsweredDrawn)/float64(*c.Drawn))
+		}
+		line := fmt.Sprintf("%s  %s serving  %s answered  %s s  %s / %s tok/s  %s settled/miner", c.Class,
+			whole(c.Serving), answered, number(c.Service.P50, "%.3g"), number(c.Speed.P50, "%.3g"),
+			number(c.Speed.P90, "%.3g"), number(c.Fairness.Mean, "%.3g"))
+		remaining -= len(line) + 1
+		if remaining < 0 {
+			lines = append(lines, fmt.Sprintf("%d more class rows", len(feed.Classes)-i))
+			break
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(append(lines, fairness, money), "\n")
 }
 
 type kitCount struct {
@@ -254,13 +346,13 @@ func (c capacityFeed) judgesActive() fig {
 	return within(v.null || v.v.JudgeRoles.null, v.v.JudgeRoles.v.Active.fig())
 }
 
-// onchainFigures are the registered and present counts, with whether the registry measured them.
-func (c capacityFeed) onchainFigures() (registered, present fig, measured bool) {
+// activeMiners reads the registry's presence count. The feed writes an explicit zero.
+func (c capacityFeed) activeMiners() fig {
 	oc := c.Onchain
-	if oc.null || oc.v.Measured.null || !oc.v.Measured.v {
-		return fig{}, fig{}, false
+	if oc.null || oc.v.Measured.null || !oc.v.Measured.v || oc.v.Present == nil {
+		return fig{}
 	}
-	return oc.v.Registered.fig(), oc.v.Present.fig(), true
+	return oc.v.Present.fig()
 }
 
 // kitsText writes the proven kit counts, highest kit first: "kit 4: 57, kit 3: 11".
@@ -407,9 +499,11 @@ type boardView struct {
 	stale      []string // sources that answered with figures they could not refresh, and why
 	errs       []sourceErr
 	fields     []embedField
+	workload   string
 
 	height, settled, opened, concluded fig
-	nodes, judges, seasonDay           string
+	nodes, miners, judges, seasonDay   string
+	mainnet                            bool
 }
 
 // firingKeys lists the alerts that fire after this pass, delivered or not: the findings of each check
@@ -470,9 +564,16 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 		defer wg.Done()
 		if !a.cfg.mainnet {
 			prog, progErr = readFeed[programmeFeed](ctx, a, a.cfg.programme+"/status")
+		} else {
+			b.workload = a.workloadBoard(ctx)
 		}
 	}()
 	wg.Wait()
+	if capErr == nil {
+		b.miners = capFeed.activeMiners().String()
+	} else {
+		b.miners = "?"
+	}
 	var kits []kitCount
 	if capErr == nil {
 		kits, capErr = capFeed.kits()
@@ -559,20 +660,22 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 		return capFeed.LiveNodes.fig().String() + " live, " + capFeed.provenNodes().String() + " proven"
 	})
 	b.judges = fromSource(capErr, func() string { return capFeed.judgesActive().String() })
-	add("Nodes", b.nodes)
-	add("GPUs proven", fromSource(capErr, func() string {
+	// On the mainnet the registry counts the machines that send their hardware, and the judges among the miners present.
+	b.mainnet = a.cfg.mainnet
+	gpus, judges := "GPUs proven", " active, declared"
+	if b.mainnet {
+		gpus, judges = "GPUs reported", " present"
+		add("Machines reporting", fromSource(capErr, func() string { return capFeed.LiveNodes.fig().String() }))
+	} else {
+		add("Nodes", b.nodes)
+	}
+	add(gpus, fromSource(capErr, func() string {
 		gib := within(v.null, v.v.VRAMMB.fig())
 		gib.n /= 1024
 		return within(v.null, v.v.GPUs.fig()).String() + ", " + gib.String() + " GiB VRAM"
 	}))
-	add("Judges", fromSource(capErr, func() string { return b.judges + " active, declared" }))
-	add("On chain", fromSource(capErr, func() string {
-		registered, present, measured := capFeed.onchainFigures()
-		if !measured {
-			return "? (not measured)"
-		}
-		return registered.String() + " registered, " + present.String() + " present"
-	}))
+	add("Judges", fromSource(capErr, func() string { return b.judges + judges }))
+	add("Active miners", b.miners)
 	add("Kits proven", fromSource(capErr, func() string {
 		if v.null || v.v.Kits.null {
 			return "?"
@@ -584,6 +687,13 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	settled := within(jobs.null, jobs.v.Settled.fig())
 	opened := within(audits.null, audits.v.Opened.fig())
 	concluded := within(audits.null, audits.v.Verified.fig())
+	if !concluded.ok && !jobs.null {
+		concluded = added(jobs.v.Quorum, jobs.v.Adjudicated)
+	}
+	inProgress := within(audits.null, audits.v.InProgress.fig())
+	if !inProgress.ok && !jobs.null {
+		inProgress = added(jobs.v.Pending, jobs.v.Deferred)
+	}
 	// The summary compares figures of now only: a kept snapshot would date its change to the wrong day.
 	if proofErr == nil && !stale {
 		b.settled, b.opened, b.concluded = settled, opened, concluded
@@ -597,7 +707,7 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	}))
 	add("Audits", fromSource(proofErr, func() string {
 		return opened.String() + " opened, " + concluded.String() + " by a jury, " +
-			within(audits.null, audits.v.InProgress.fig()).String() + " in progress" + mark
+			inProgress.String() + " in progress" + mark
 	}))
 	add("Held", fromSource(proofErr, func() string {
 		return within(held.null, held.v.Count.fig()).String() + " jobs, " + dndr(within(held.null, held.v.Total.fig())) + " DNDR" + mark
@@ -723,6 +833,10 @@ func liveEmbed(b boardView, now time.Time) embed {
 		Timestamp:   now.UTC().Format(time.RFC3339),
 	}
 	fitEmbed(&e)
+	if b.workload != "" && len(e.Fields) < embedMaxFields &&
+		embedSize(e)+len("Generator, 24 h")+utf8.RuneCountInString(b.workload) <= embedMaxTotal {
+		e.Fields = append(e.Fields, embedField{Name: "Generator, 24 h", Value: b.workload})
+	}
 	return e
 }
 
@@ -770,20 +884,20 @@ func summaryEmbed(b boardView, bs *boardState, now time.Time, everyH int) embed 
 		alerts = fmt.Sprintf("%d: %s", len(b.firing), strings.Join(b.firing, ", "))
 	}
 	field := func(name, value string) embedField { return embedField{Name: name, Value: value, Inline: true} }
+	network := []embedField{field("Nodes", b.nodes), field("Judges active now", b.judges), field("Season day", b.seasonDay)}
+	if b.mainnet {
+		network = []embedField{field("Active miners", b.miners), field("Judges present", b.judges)}
+	}
 	e := embed{
 		Title:       summaryTitle,
 		Description: strings.Join(lines, "\n"),
 		Color:       b.color(),
-		Fields: []embedField{
+		Fields: append(append([]embedField{
 			field("Blocks", delta(b.height, snap.Height)+" (height "+b.height.String()+")"),
 			field("Jobs settled", delta(b.settled, snap.JobsSettled)+" ("+b.settled.String()+")"),
 			field("Audits opened", delta(b.opened, snap.AuditsOpened)+" ("+b.opened.String()+")"),
 			field("Concluded by a jury", delta(b.concluded, snap.AuditsConcluded)+" ("+b.concluded.String()+")"),
-			field("Nodes", b.nodes),
-			field("Judges active now", b.judges),
-			field("Season day", b.seasonDay),
-			field("Alerts firing now", alerts),
-		},
+		}, network...), field("Alerts firing now", alerts)),
 		Footer:    embedFooter{Text: summaryFooter(everyH)},
 		Timestamp: now.UTC().Format(time.RFC3339),
 	}
@@ -1050,6 +1164,9 @@ func (a *app) printBoard(b boardView) {
 	}
 	for _, f := range b.fields {
 		fmt.Fprintf(a.out, "%-8s %s: %s\n", "board", f.Name, f.Value)
+	}
+	if b.workload != "" {
+		fmt.Fprintf(a.out, "%-8s Generator, 24 h: %s\n", "board", b.workload)
 	}
 	for _, e := range b.errs {
 		fmt.Fprintf(a.out, "%-8s %s unreadable  %v\n", "board", e.name, e.err)

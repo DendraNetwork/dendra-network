@@ -103,7 +103,7 @@ func TestReadSurveyAgreesWithTheSurvey(t *testing.T) {
 	for _, h := range hosts {
 		root := fakeHost(t, h.meminfo, h.version)
 		kv := surveyOf(t, bash, root)
-		got, why := ReadSurvey(root)
+		got, why := ReadSurvey(root, DefaultMinRAMMB)
 		probeUnseen := kv["judge_mode"] == "on-demand" && strings.Contains(kv["judge_mode_why"], "the judge engine's share could not be told apart")
 		switch {
 		case got != SurveyUnknown:
@@ -126,12 +126,36 @@ func TestReadSurveyAgreesWithTheSurvey(t *testing.T) {
 	}
 }
 
-// The survey of a container is unknown, never resident, on-demand nor impossible: it cannot see the judge engine's
-// share, so it never measures a room, and a first seat it would let through could be one join.sh keeps out.
+// Without a sufficient lower bound the survey needs the judge engine's share.
 func TestReadSurveyNeverSaysMoreThanItSees(t *testing.T) {
 	for _, meminfo := range []string{fullMeminfo, "", without(fullMeminfo, "SwapFree")} {
-		if got, why := ReadSurvey(fakeHost(t, meminfo, "")); got != SurveyUnknown || why == "" {
+		if got, why := ReadSurvey(fakeHost(t, meminfo, ""), DefaultMinRAMMB); got != SurveyUnknown || why == "" {
 			t.Fatalf("the survey read %s (%s)", got, why)
 		}
+	}
+}
+
+func TestReadSurveyCanProveRoomWithoutTheEngineShare(t *testing.T) {
+	enough := strings.NewReplacer("32768999", "67108864", "25000000", "50331648").Replace(fullMeminfo)
+	below := strings.NewReplacer("25000000", "26624000", "2000000", "1", "4194303", "4194304").Replace(fullMeminfo)
+	linux := "Linux version 6.8.0"
+	for _, tt := range []struct {
+		name, meminfo, version string
+		want                   Survey
+	}{
+		{"conservative room", enough, linux, SurveyOnDemand},
+		{"missing counter", without(enough, "SwapFree"), linux, SurveyUnknown},
+		{"contradictory counters", strings.Replace(enough, "4194303", "8388608", 1), linux, SurveyUnknown},
+		{"insufficient lower bound", fullMeminfo, linux, SurveyUnknown},
+		{"sub-MiB shortage", below, linux, SurveyUnknown},
+		{"Windows host unread", enough, "Linux version 6.6.1-microsoft-standard-WSL2", SurveyUnknown},
+		{"kernel unidentified", enough, "", SurveyUnknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, why := ReadSurvey(fakeHost(t, tt.meminfo, tt.version), DefaultMinRAMMB)
+			if got != tt.want {
+				t.Fatalf("survey = %s (%s), want %s", got, why, tt.want)
+			}
+		})
 	}
 }

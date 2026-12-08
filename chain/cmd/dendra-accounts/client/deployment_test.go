@@ -21,15 +21,18 @@ import (
 )
 
 type unservedWorkerFixture struct {
-	w                  *workload
-	g                  *gateway
-	path, id           string
-	height             int64
-	early              string
-	refunded, included bool
-	commit, unreadable bool
-	declarations       int
-	reply              func(int) int
+	w                   *workload
+	g                   *gateway
+	path, id            string
+	height              int64
+	early               string
+	refunded, included  bool
+	settlement          bool
+	otherOpening        string
+	jobState, committer string
+	commit, unreadable  bool
+	declarations        int
+	reply               func(int) int
 }
 
 func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
@@ -41,6 +44,7 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 	}
 	path := filepath.Join(dir, "state.json")
 	w.cfg.dayBudget, w.cfg.total, w.cfg.gas, w.cfg.jobMax = 210, 210, 1, 104
+	w.cfg.declareBlocks = 120
 	ctx := context.Background()
 	if _, err := w.step(ctx); err != nil {
 		t.Fatal(err)
@@ -75,7 +79,7 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 				t.Fatal("declaration lacks the bounded authorization", r.Header)
 			}
 			checkpoint, err := os.ReadFile(path)
-			if err != nil || !strings.Contains(string(checkpoint), `"declaration"`) {
+			if err != nil || !strings.Contains(string(checkpoint), `"declaration"`) && !strings.Contains(string(checkpoint), `"unserved_declarations"`) {
 				t.Fatal("declaration called before persisting its intent", err)
 			}
 			f.declarations++
@@ -88,15 +92,23 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 			fmt.Fprintf(out, `{"block":{"header":{"height":"%d","time":"2026-12-01T12:00:00Z"}}}`, f.height)
 		case strings.Contains(r.URL.Path, "/account_info/"):
 			sequence := 1
-			if f.included {
+			if f.included || f.settlement || f.otherOpening != "" {
 				sequence++
 			}
 			fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, sequence, keyJSON)
 		case strings.HasSuffix(r.URL.Path, "/txs") && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
-			opening := fmt.Sprintf(`{"txhash":"%064X","height":"40","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"101udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"0"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"100"}]}}}`, 1, testAddress, keyJSON, testAddress, id)
-			if f.included {
+			open := func(hash, height, sequence int, job string) string {
+				return fmt.Sprintf(`{"txhash":"%064X","height":"%d","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"101udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"100"}]}}}`, hash, height, testAddress, keyJSON, sequence, testAddress, job)
+			}
+			opening := open(1, 40, 0, id)
+			if f.settlement {
+				settle := fmt.Sprintf(`{"txhash":"%064X","height":"190","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
+				fmt.Fprintf(out, `{"total":"2","tx_responses":[%s,%s]}`, opening, settle)
+			} else if f.included {
 				declaration := fmt.Sprintf(`{"txhash":"%064X","height":"163","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgDeclareUnserved","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
 				fmt.Fprintf(out, `{"total":"2","tx_responses":[%s,%s]}`, opening, declaration)
+			} else if f.otherOpening != "" {
+				fmt.Fprintf(out, `{"total":"2","tx_responses":[%s,%s]}`, opening, open(2, 190, 1, f.otherOpening))
 			} else {
 				fmt.Fprintf(out, `{"total":"1","tx_responses":[%s]}`, opening)
 			}
@@ -113,7 +125,11 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 			if f.unreadable {
 				out.WriteHeader(503)
 			} else if f.commit {
-				fmt.Fprintf(out, `{"pagination":{},"commit":[{"job_id":%q}]}`, id+"__miner")
+				committer := f.committer
+				if committer == "" {
+					committer = "miner"
+				}
+				fmt.Fprintf(out, `{"pagination":{},"commit":[{"job_id":%q}]}`, id+"__"+committer)
 			} else {
 				fmt.Fprint(out, `{"pagination":{},"commit":[]}`)
 			}
@@ -123,6 +139,9 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 			state := "open"
 			if f.refunded {
 				state += "+expired+refunded"
+			}
+			if f.jobState != "" {
+				state = f.jobState
 			}
 			fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"fee":"100","state":%q}}`, id, testAddress, state)
 		case strings.HasSuffix(r.URL.Path, "/reconcile"):
@@ -235,6 +254,77 @@ func TestUnservedWorkerRefund(t *testing.T) {
 	}
 }
 
+// With the chain's early expiry off, a job without a primary commit must leave its worker.
+func TestUnservedJobLeavesWorkerWithoutEarlyExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*unservedWorkerFixture)
+		leave bool
+	}{
+		{"no_commit", func(*unservedWorkerFixture) {}, true},
+		{"answered_without_commit", func(f *unservedWorkerFixture) {
+			f.edit(t, func(j *workloadobs.Job) {
+				j.GatewayReceipt, j.HTTPStatus, j.Error = true, 200, workloadbudget.WaitingForPrimary
+				j.OpenUntil, j.DebitUntil = 41, 45
+			})
+		}, true},
+		{"answered_inside_debit_window", func(f *unservedWorkerFixture) {
+			f.edit(t, func(j *workloadobs.Job) {
+				j.GatewayReceipt, j.HTTPStatus, j.Error = true, 200, workloadbudget.WaitingForPrimary
+				j.OpenUntil, j.DebitUntil = 41, f.height
+			})
+		}, false},
+		{"inside_grace_period", func(f *unservedWorkerFixture) { f.height = 159 }, false},
+		{"committed", func(f *unservedWorkerFixture) { f.commit = true }, false},
+		{"store_unavailable", func(f *unservedWorkerFixture) { f.unreadable = true }, false},
+		{"unreadable_parameter", func(f *unservedWorkerFixture) { f.early = "unreadable" }, false},
+		{"early_expiry_on", func(f *unservedWorkerFixture) { f.early = "500" }, false},
+		{"early_expiry_above_height_range", func(f *unservedWorkerFixture) {
+			f.early, f.height, f.w.cfg.unservedBlocks = "18446744073709551615", 280, 1
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupUnservedWorker(t)
+			f.height = 160
+			tc.setup(f)
+			if !tc.leave {
+				f.turn(t, 0)
+				return
+			}
+			if _, err := restartDriver(f.w).step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s, err := loadState(f.path)
+			if err != nil || s.Pending == f.id || s.Detached[f.id] == nil || f.declarations != 0 {
+				t.Fatalf("the unserved job still holds its worker: %+v %v", s, err)
+			}
+			if s.Detached[f.id].Stages["unserved_observed"].Height != f.height || s.Spent != 101 {
+				t.Fatalf("the escrow left the account: %+v", s)
+			}
+			// The ordinary expiry refunds the escrow long after the job left.
+			f.refunded, f.height = true, 100100
+			if _, err := restartDriver(f.w).step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if s, err = loadState(f.path); err != nil || s.Detached[f.id] != nil || s.Spent != 1 {
+				t.Fatalf("the refund was not credited: %+v %v", s, err)
+			}
+		})
+	}
+}
+
+func (f *unservedWorkerFixture) edit(t *testing.T, change func(*workloadobs.Job)) {
+	t.Helper()
+	s, err := loadState(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(s.Active)
+	if err := saveState(f.path, s); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeclarationGasHeldAcrossWorkers(t *testing.T) {
 	var w workload
 	w.cfg.total, w.cfg.dayBudget = 1000, 1000
@@ -303,6 +393,118 @@ func TestClientDeclarationStopsAfterThreeRequests(t *testing.T) {
 	for turn := 1; turn <= 6; turn++ {
 		f.turn(t, min(turn, 3))
 		f.height++
+	}
+}
+
+func TestUnservedWorkerLeavesAfterEarlyExpiryGrace(t *testing.T) {
+	for _, inFlight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in flight %t", inFlight), func(t *testing.T) {
+			f := setupUnservedWorker(t)
+			f.early, f.height = "120", 80
+			for ; f.height <= 160; f.height += 40 {
+				f.turn(t, 0)
+			}
+			f.height = 161
+			f.reply = func(attempt int) int {
+				if inFlight && attempt == 3 {
+					return 0
+				}
+				return http.StatusConflict
+			}
+			for attempt := 1; attempt <= 2; attempt++ {
+				f.turn(t, attempt)
+				f.height++
+			}
+			if !inFlight {
+				f.turn(t, 3)
+			}
+			f.unreadable = true
+			for f.height = 200; f.height <= 240; f.height += 40 {
+				f.turn(t, f.declarations)
+			}
+			f.unreadable = false
+			f.height = 40 + 120 + f.w.cfg.unservedBlocks - 1
+			f.turn(t, 3)
+			f.height++
+			if inFlight {
+				f.turn(t, 3)
+				f.height += workloadbudget.DeclarationWindow
+			}
+			f.included = true
+			if sent, err := restartDriver(f.w).step(t.Context()); !sent || err != nil {
+				t.Fatalf("height %d: worker did not leave, sent=%v, error=%v", f.height, sent, err)
+			}
+			s, err := loadState(f.path)
+			if err != nil || s.Detached[f.id] == nil || s.Spent != 102 || s.Use["m"].Reserved != 206 || f.declarations != 3 {
+				t.Fatalf("expected detachment and both gas debits at height %d: %+v %v", f.height, s, err)
+			}
+			if s.Pending == "" || s.SeenBlocks != 0 || s.SeenHeight != 0 {
+				t.Fatalf("the next job %q starts with the age of the last one: %d blocks at %d", s.Pending, s.SeenBlocks, s.SeenHeight)
+			}
+			f.refunded, f.height = true, 100100
+			if _, err := restartDriver(f.w).step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s, err = loadState(f.path)
+			if err != nil || s.Detached[f.id] != nil || s.Spent != 2 || s.Use["m"].Reserved != 106 {
+				t.Fatalf("expected only the escrow to be refunded: %+v %v", s, err)
+			}
+		})
+	}
+}
+
+// A driver back from a long stop asks for the declarations it is allowed before the job leaves its
+// worker, and the worker is freed even when no declaration can succeed.
+func TestUnservedJobAfterLongStop(t *testing.T) {
+	unavailable := http.StatusServiceUnavailable
+	for _, tc := range []struct {
+		name             string
+		seen             []int64 // heights of the turns before the stop
+		height, step     int64
+		unserved, budget int64
+		reply, want      int
+		turns            int64 // turns the job keeps its worker after the stop
+	}{
+		{"one block before leaving", nil, 279, 1, 120, 210, unavailable, 3, 200},
+		{"stopped since the opening", nil, 900, 1, 120, 210, unavailable, 3, 200},
+		{"stopped halfway", []int64{80, 120, 160}, 900, 1, 120, 210, unavailable, 3, 80},
+		{"slow turns", nil, 900, 1000, 120, 210, unavailable, 3, 5},
+		{"one unserved block", nil, 900, 1, 1, 210, unavailable, 3, 120},
+		{"declaration refused", nil, 900, 1, 120, 210, http.StatusUnprocessableEntity, 1, 200},
+		{"accepted without effect", nil, 900, 10, 120, 210, http.StatusAccepted, 20, 20},
+		{"no budget for the gas", nil, 900, 1, 120, 101, http.StatusOK, 0, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupUnservedWorker(t)
+			f.w.cfg.concurrency = 0
+			f.w.cfg.dayBudget, f.w.cfg.unservedBlocks, f.w.cfg.declareBlocks = tc.budget, tc.unserved, tc.unserved
+			f.early = "120"
+			f.reply = func(int) int { return tc.reply }
+			for _, f.height = range tc.seen {
+				f.turn(t, 0)
+			}
+			f.height = tc.height
+			for range tc.turns {
+				if _, err := restartDriver(f.w).step(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				s, err := loadState(f.path)
+				if err != nil || s.Pending != f.id || s.Spent != 101 {
+					t.Fatalf("height %d: the job must keep its worker: %+v %v", f.height, s, err)
+				}
+				if held := s.DaySpent + s.DeclarationGas; held > f.w.cfg.dayBudget {
+					t.Fatalf("height %d: %d committed of a budget of %d", f.height, held, f.w.cfg.dayBudget)
+				}
+				f.height += tc.step
+			}
+			if _, err := restartDriver(f.w).step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s, err := loadState(f.path)
+			if err != nil || s.Pending == f.id || s.Detached[f.id] == nil || s.Spent != 101 || f.declarations != tc.want {
+				t.Fatalf("height %d: the job must leave its worker after %d declarations, got %d: %+v %v", f.height, tc.want, f.declarations, s, err)
+			}
+		})
 	}
 }
 
@@ -404,10 +606,13 @@ func TestRefusalAtUTCBoundaryReleasesOriginalReservation(t *testing.T) {
 func TestReceiptCleanupDoesNotOccupyWorker(t *testing.T) {
 	w, g, _ := stepSetup(t, "10000", `{"workload":{"opening_refused":true,"not_broadcast":true}}`, 409)
 	w.cfg.concurrency = 2 // The presence fixture admits only one concurrent job.
+	at := w.now()
+	w.now = func() time.Time { return at }
 	for slot := range 2 {
 		if _, err := w.stepLocked(context.Background(), slot); err != nil {
 			t.Fatal(err)
 		}
+		at = at.Add(refusalCooldown)
 	}
 	if g.calls.Load() != 2 {
 		t.Fatal("receipt cleanup occupied the freed worker", g.calls.Load())

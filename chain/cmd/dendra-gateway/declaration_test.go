@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
 
 type declarationTransport func(*http.Request) (*http.Response, error)
@@ -24,6 +28,7 @@ func declarationCLI(t *testing.T) {
   read -r draft || [ -n "$draft" ] || exit 1
   case "$draft" in *'"/dendra.jobs.v1.MsgDeclareUnserved"'*) ;; *) exit 1;; esac
   case "$GW_DECLARATION_SIM" in
+    sequence) echo 'account sequence mismatch, expected 2, got 1: incorrect account sequence' >&2; exit 1;;
     text) echo 'gas estimate: 800000';;
     *) echo '{"gas_info":{"gas_used":"'${GW_DECLARATION_GAS:-625}'"}}';;
   esac
@@ -319,6 +324,25 @@ func TestPrivateDeclarationSharesSignerBudget(t *testing.T) {
 	}
 }
 
+func TestPrivateDeclarationRespectsSettlementWindow(t *testing.T) {
+	g, index, root, call := setupPrivateDeclaration(t)
+	g.cfg.dayBudget = 111
+	intent := acknowledgedSettlement{Hash: strings.Repeat("A", 64), Fee: 100, Cutoff: 40, Attempts: 1, Until: index.height}
+	dir := filepath.Join(root, deliveryID)
+	if err := storeJournalJSON(dir, "acknowledged-settlement", intent); err != nil {
+		t.Fatal(err)
+	}
+	call(http.StatusAccepted)
+	if attempt, err := readDeclaration(dir); err != nil || attempt.Height != 0 {
+		t.Fatalf("declaration wrote an intent during the settlement window: %+v, %v", attempt, err)
+	}
+	index.height++
+	call(http.StatusOK)
+	if got := declarationBroadcasts(t); len(got) != 1 {
+		t.Fatalf("want one declaration after the deadline, got %q", got)
+	}
+}
+
 func TestPrivateDeclarationStopsAfterThreeSimulations(t *testing.T) {
 	g, index, _, call := setupPrivateDeclaration(t)
 	t.Setenv("GW_DECLARATION_SIM", "text")
@@ -359,5 +383,67 @@ func TestPrivateDeclarationKeepsAffirmativeChainRefusalFinal(t *testing.T) {
 				t.Fatalf("expected one broadcast after a definitive chain refusal, got %q", sent)
 			}
 		})
+	}
+}
+
+func TestPrivateDeclarationDefersSequenceMismatch(t *testing.T) {
+	g, index, _, call := setupPrivateDeclaration(t)
+	g.cfg.dayBudget = 111
+	t.Setenv("GW_DECLARATION_SIM", "sequence")
+	for range 4 {
+		call(http.StatusAccepted)
+		index.height++
+	}
+	t.Setenv("GW_DECLARATION_SIM", "")
+	call(http.StatusOK)
+	if got := declarationBroadcasts(t); len(got) != 1 {
+		t.Fatalf("sequence deferrals consumed the signing attempts: %q", got)
+	}
+}
+
+func TestPrivateDeclarationDefersExpiredSignerWindow(t *testing.T) {
+	g, index, _, _ := setupPrivateDeclaration(t)
+	t.Setenv("GW_DECLARATION_SIM", "text")
+	authorized := false
+	// A waiting request enters txFrom after its last valid height.
+	rec, err := g.payer.declareUnserved(deliveryID, g.cfg.paidClient, index.height, func(string, int64) error {
+		authorized = true
+		return nil
+	})
+	raw, readErr := os.ReadFile(os.Getenv("GW_LOG"))
+	if !errors.Is(err, errDeclarationDeferred) || rec.class != txNotSent || authorized ||
+		readErr != nil || strings.Contains(string(raw), "tx simulate -") {
+		t.Fatalf("expired request reached simulation or authorization: %+v %v, %q %v", rec, err, raw, readErr)
+	}
+}
+
+func TestPrivateDeclarationDefersWhenSignerStops(t *testing.T) {
+	g, _, _, call := setupPrivateDeclaration(t)
+	g.cfg.dayBudget = 111
+	ctx, cancel := context.WithCancel(t.Context())
+	g.payer.stopping = ctx
+	cancel()
+	call(http.StatusAccepted)
+	if got := declarationBroadcasts(t); len(got) != 0 {
+		t.Fatalf("signed a declaration after approval was withdrawn: %q", got)
+	}
+}
+
+func TestPrivateDeclarationRetriesAnExpiredIntent(t *testing.T) {
+	g, index, root, call := setupPrivateDeclaration(t)
+	g.cfg.dayBudget = 111
+	saved := (workloadbudget.DeclarationAttempt{}).Start(index.height)
+	if err := storeJournalJSON(filepath.Join(root, deliveryID), "declaration", saved); err != nil {
+		t.Fatal(err)
+	}
+	index.height += workloadbudget.DeclarationWindow
+	call(http.StatusOK)
+	if got := declarationBroadcasts(t); len(got) != 0 {
+		t.Fatalf("signed over an outstanding declaration intent: %q", got)
+	}
+	index.height++
+	call(http.StatusOK)
+	if got := declarationBroadcasts(t); len(got) != 1 {
+		t.Fatalf("expired intent did not allow the remaining declaration attempt: %q", got)
 	}
 }

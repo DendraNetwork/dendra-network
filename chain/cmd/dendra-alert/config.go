@@ -86,8 +86,9 @@ var settingDefs = []setting{
 	{setBotProject, "dendra-bot", "compose project name of the Discord bot, watched by the bot check"},
 	{setBotService, "bot", "compose service name of the Discord bot"},
 	{setBotExpected, "0", "1 once the Discord bot is reinstalled on this host: no container then fires bot-missing, and a running one with no health check fires bot-blind; 0 leaves both quiet"},
-	{setPlanHeight, "0", "height of the upgrade plan the owner wrote down (the node stops at the block before it); 0 means no plan. A stop planned this way is not an alert"},
-	{setPlanGraceH, "6", "hours after the chain stood still at the block before the plan height during which the stop still counts as planned; later it is read as a failure"},
+	{setPlanHeight, "0", "upgrade plan height as reported by /status at the halt; 0 means no plan"},
+	{setPlanName, "", "name the host recorded with the voted plan height"},
+	{setPlanGraceH, "6", "hours during which the halt at the plan height counts as planned"},
 	{setProofMaxAgeS, "300", "seconds the snapshot the proof feed serves may be old before the proof alert fires (the feed refreshes about every 15 s)"},
 	{setSlashEvents, "5", "slash events the proof feed may add within one window before the slash-burst alert fires"},
 	{setSlashWindowH, "1", "hours of the window over which slash events are counted for the slash-burst alert (1 to 48)"},
@@ -132,6 +133,7 @@ type config struct {
 	botService     string
 	botExpected    bool  // the bot must be on this host: its absence, or a health check it lacks, is a finding
 	planHeight     int64 // 0: no upgrade plan written down
+	planName       string
 	planGraceH     int
 	proofMaxS      int
 	slashN         int // slash events within slashWinH hours that fire the burst alert
@@ -279,6 +281,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 	}
 	c.upgradeInfo = get(setUpgradeInfo)
+	c.planName = get(setPlanName)
 	c.receiptFile, c.witnessFile = get(setReceiptFile), get(setWitnessFile)
 	if c.receiptFile != "" && c.witnessFile != "" {
 		return c, fmt.Errorf("set only one of %s and %s", setReceiptFile, setWitnessFile)

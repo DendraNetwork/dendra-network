@@ -45,6 +45,7 @@ NO_TLS_CLIENT = {
 # Miner-go services that only read what they are given, by the verb or binary the Compose service runs: the
 # command to start with `-h` and the name its usage text carries.
 READERS = {
+    "upnp": ([BIN + "dendra-miner", "upnp"], "dendra-miner upnp"),
     "p2p-witness": ([BIN + "dendra-miner", "p2p-witness"], "p2p-witness"),
     "observe-node": ([BIN + "dendra-miner", "observe-node"], "dendra-miner observe-node"),
     "inventory": ([BIN + "dendra-miner", "inventory"], "inventory"),
@@ -234,10 +235,17 @@ def grafana_ready(body):
     return isinstance(health, dict) and health.get("database") == "ok"
 
 
+def node_compose(root):
+    compose = root / "deploy/node-kit/docker-compose.yml"
+    with compose.open("rb") as stream:
+        if not stream.read(1):
+            raise ValueError(f"{compose} is empty")
+    return compose
+
+
 def check_node_startup(cid, entry, mounts):
     if "volume /root/.dendra ro" in mounts:
-        # The node kit's own file: the published tree no longer carries the retired testnet kit that linked to it.
-        compose = HERE.parent / "deploy/node-kit/docker-compose.yml"
+        compose = node_compose(HERE.parent)
         model = json.loads(output("compose", "--env-file", "/dev/null", "-f", compose,
                                   "config", "--format", "json", "preflight"))
         shell, options, script = model["services"]["preflight"]["entrypoint"]
@@ -454,6 +462,33 @@ def test_packaging(kind, bare, work, verify_profile):
             raise ValueError(f"{kind} passed with a damaged {path}")
 
 
+def check_profiles(kind, root):
+    profiles = PROFILES[kind]
+    if not profiles or kind not in INPUTS:
+        raise ValueError("the image has no runtime profiles or inputs")
+    with tempfile.TemporaryDirectory() as work:
+        for i, profile in enumerate(profiles):
+            directory = Path(work) / str(i)
+            directory.mkdir()
+            for field in ("tmpfs", "security", "drop"):
+                if not isinstance(profile[field], list):
+                    raise ValueError(f"profile {i + 1} has invalid {field}")
+            if profile["user"] and not re.fullmatch(r"\d+:\d+", profile["user"]):
+                raise ValueError(f"profile {i + 1} has invalid credentials")
+            if kind == "node" and "volume /root/.dendra ro" in profile["mounts"]:
+                node_compose(root)
+            targets = set()
+            for index, mount in enumerate(profile["mounts"]):
+                category, target, mode = mount.split()
+                if category not in ("bind", "secret", "volume") or not target.startswith("/") or mode not in ("ro", "rw"):
+                    raise ValueError(f"profile {i + 1} has invalid mount {mount}")
+                if target in targets:
+                    raise ValueError(f"profile {i + 1} repeats mount {target}")
+                targets.add(target)
+                if category != "volume":
+                    fixtures(directory / str(index), target, category)
+
+
 def check(kind, image, sabotage):
     config = ensure(image)
     ensure(HELPER)
@@ -529,16 +564,24 @@ def check(kind, image, sabotage):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", help="image profile or release repository basename")
-    parser.add_argument("digest")
+    parser.add_argument("digest", nargs="?")
+    parser.add_argument("--static", action="store_true", help="check the runtime profiles and fixtures without Docker")
     parser.add_argument("--sabotage", action="store_true")
     args = parser.parse_args()
+    root = HERE.parent
     if args.kind.startswith("dendra-"):
         role = args.kind.removeprefix("dendra-")
         args.kind = {"gateway": "gateway-go", "relay": "relay-go", "rpc-gate": "gate", "miner-cloud": "cloud"}.get(role, role)
     if args.kind not in PROFILES:
         parser.error("unknown image profile")
+    if args.static == bool(args.digest) or (args.static and args.sabotage):
+        parser.error("supply one image digest or --static")
     try:
+        if args.static:
+            check_profiles(args.kind, root)
+            print(f"IMAGE_PROFILES {args.kind} ok")
+            sys.exit(0)
         check(args.kind, args.digest, args.sabotage)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f"IMAGE_RUNTIME {args.kind} ko=1: {error}")
     print(f"IMAGE_RUNTIME {args.kind} ko=0")

@@ -485,7 +485,7 @@ func runCLI(args []string) int {
 		{Name: "hourly-health", Run: func(ctx context.Context, beat func()) error {
 			opts := selftest.Options{ID: m.id, Keydir: *keydir, StatusPath: *statusPath,
 				HeightWait: 30 * time.Second, Deadline: hourlyHealthPeriod / 2}
-			return runHourlyHealth(ctx, beat, s, n, nodes, roles, opts, log)
+			return runHourlyHealth(ctx, beat, s, n, nodes, roles, opts, board, local != "", log)
 		}},
 		{Name: "daemon", Core: true, Watchdog: daemonWatchdog, Run: func(ctx context.Context, beat func()) error {
 			for {
@@ -619,8 +619,12 @@ func runCLI(args []string) int {
 	}})
 	if _, _, on := telemetryTarget(n); on {
 		m.engine.Telemetry = new(telemetry.Samples)
+		endpoint := strings.TrimRight(m.engine.Endpoint, "/")
+		pairedEngine := endpoint == "http://ollama:11434" ||
+			(endpoint == "http://127.0.0.1:11434" && os.Getenv("DENDRA_INVENTORY_CLOUD_POD") == "yes")
 		probe := processProbe{endpoint: m.engine.Endpoint, model: m.engine.Model,
-			source: "miner_settings", version: m.kit, samples: m.engine.Telemetry, chainRPC: node, healthFile: hourlyHealthPath(*statusPath)}
+			cardEngine: m.engine.Name == "ollama" && pairedEngine,
+			source:     "miner_settings", version: m.kit, samples: m.engine.Telemetry, chainRPC: node, healthFile: hourlyHealthPath(*statusPath)}
 		tasks = append(tasks, telemetryTask(n, *keydir, telemetry.Miner, operatorProof(&m.chain.Chain, m.address, *keydir), probe.collect, log))
 		if hasLocalTelemetryNode(local, n.Node) && os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR") != "" {
 			tasks = append(tasks, supervise.Task{Name: "node-enrollment", Run: func(ctx context.Context, beat func()) error {
@@ -714,7 +718,11 @@ func runCLI(args []string) int {
 			state, _, _ := judgeseat.ReadDeclaration(runAnswer, &presence.KitCLI{Run: runAnswer}, m.chain.NodeFlags(), id)
 			return state == judgeseat.Declared || state == judgeseat.NotDeclared
 		}}
-		p := judgeParts{start: seat.Start, pass: func(now time.Time, registered bool) {
+		p := judgeParts{start: seat.Start, pass: func(now time.Time, registered, roleOn bool) {
+			if seat.Role != roleOn {
+				seat.Role = roleOn
+				seat.Seat.Wake()
+			}
 			if withdraw.turn(m.id, registered, &m.chain.Chain) {
 				return
 			}

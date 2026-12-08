@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -407,7 +408,49 @@ func TestDashboardLinesAreTheLinesOfTheNetworkCommand(t *testing.T) {
 	}
 }
 
-// A figure the feeds leave out is a known 0; a figure a source could not give is unknown, with a null value.
+func TestDashboardActiveMiners(t *testing.T) {
+	for name, data := range map[string]struct {
+		onchain, value string
+		unknown        bool
+	}{
+		"read":       {`{"measured":true,"registered":77,"present":25}`, "25", false},
+		"unreadable": {`{"measured":true,"registered":77}`, "?", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const base = "https://fixture.invalid"
+			nc := netConfig{capacity: base + "/capacity"}
+			a := newApp(nc.appConfig(), io.Discard)
+			a.client.Transport = boardWorkloadTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/capacity" {
+					return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader(""))}, nil
+				}
+				body := `{"onchain":` + data.onchain + `,"verified":{"judge_roles":{},"kit_versions":{}}}`
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			ap, err := parseListen(dashListenAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := dashFixture{t: t, d: newDashboard(a, nc, ap)}
+			m := x.apiJSON()
+			if _, found := at(t, m, "capacity").(map[string]any)["registered"]; found {
+				t.Error("dashboard publishes the registered total")
+			}
+			for _, line := range at(t, m, "lines").([]any) {
+				l := line.(map[string]any)
+				if l["name"] == "active miners" {
+					if l["value"] != data.value || l["unknown"] != data.unknown {
+						t.Errorf("active miners: %v", l)
+					}
+					return
+				}
+			}
+			t.Error("dashboard is missing the active miners line")
+		})
+	}
+}
+
+// Omitted zero fields and an unread source keep distinct values in the dashboard.
 func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 	known0 := map[string]any{"known": true, "value": float64(0)}
 	unknown := map[string]any{"known": false, "value": nil}
@@ -420,7 +463,7 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 
 	t.Run("omitted fields are zeros", func(t *testing.T) {
 		x := newDashFixture(t, dashListenAddr)
-		x.fake.body("/capacity", `{"onchain":{"measured":true},"verified":{"judge_roles":{}}}`)
+		x.fake.body("/capacity", `{"onchain":{"measured":true,"present":0},"verified":{"judge_roles":{}}}`)
 		x.fake.body("/final-season/v1/status", `{"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`)
 		x.fake.body("/rest/cosmos/gov/v1/proposals", `{}`)
 		x.fake.body("/rest/dendra/jobs/v1/params", `{"params":{"min_stake":"1000000"}}`)
@@ -429,7 +472,7 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 		if at(t, m, "complete") != true {
 			t.Errorf("omitted fields must read in full: %v", at(t, m, "unreadable"))
 		}
-		for _, p := range [][]string{{"capacity", "live_nodes"}, {"capacity", "proven_nodes"}, {"capacity", "registered"},
+		for _, p := range [][]string{{"capacity", "live_nodes"}, {"capacity", "proven_nodes"},
 			{"capacity", "present"}, {"capacity", "judges_active"}, {"min_kit_version"}, {"season", "day"},
 			{"info", "kit_version"}, {"info", "kit_min"}} {
 			same(t, strings.Join(p, "."), at(t, m, p...), known0)
@@ -451,7 +494,7 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 		if at(t, m, "complete") != false {
 			t.Error("complete must be false")
 		}
-		for _, p := range [][]string{{"capacity", "live_nodes"}, {"capacity", "proven_nodes"}, {"capacity", "registered"},
+		for _, p := range [][]string{{"capacity", "live_nodes"}, {"capacity", "proven_nodes"},
 			{"capacity", "present"}, {"capacity", "judges_active"}} {
 			same(t, strings.Join(p, "."), at(t, m, p...), unknown)
 		}
@@ -514,10 +557,10 @@ func TestDashboardUnknownMarksFollowTheQuestionMarks(t *testing.T) {
 	}{
 		{"healthy", "", ""},
 		{"registry did not measure the chain", "/capacity", `{"live_nodes":3,"onchain":{"measured":false},"verified":{"live_nodes":3,"judge_roles":{"active":1},"kit_versions":{"4":3}}}`},
-		{"null judge section", "/capacity", `{"live_nodes":3,"onchain":{"measured":true},"verified":{"live_nodes":3,"judge_roles":null,"kit_versions":{"4":3}}}`},
-		{"null live nodes", "/capacity", `{"live_nodes":null,"onchain":{"measured":true},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"4":3}}}`},
-		{"null kit count", "/capacity", `{"live_nodes":3,"onchain":{"measured":true},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"4":null}}}`},
-		{"kit key not a number", "/capacity", `{"live_nodes":3,"onchain":{"measured":true},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"x":3}}}`},
+		{"null judge section", "/capacity", `{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":null,"kit_versions":{"4":3}}}`},
+		{"null live nodes", "/capacity", `{"live_nodes":null,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"4":3}}}`},
+		{"null kit count", "/capacity", `{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"4":null}}}`},
+		{"kit key not a number", "/capacity", `{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"x":3}}}`},
 		{"null ended", "/final-season/v1/status", `{"day":3,"ended":null,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`},
 		{"null day", "/final-season/v1/status", `{"day":null,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`},
 		{"no end time", "/final-season/v1/status", `{"day":3,"ended":false,"ungraded_ranked_days":[]}`},

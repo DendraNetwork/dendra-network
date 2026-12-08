@@ -13,6 +13,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -24,47 +25,77 @@ func hourlyHealthPath(statusPath string) string {
 
 type hourlyHealthReport struct {
 	*selftest.Report
-	RC     int   `json:"rc"`
-	Period int64 `json:"schedule_period_s"`
-	Alert  bool  `json:"ALERT"`
+	RC       int               `json:"rc"`
+	Period   int64             `json:"schedule_period_s"`
+	Alert    bool              `json:"ALERT"`
+	Notified map[string]string `json:"notified_failures,omitempty"`
 }
 
 // recordHourlyHealth keeps the last verdict and preserves a standing alert when a check is unmeasured.
 // It sends an alert only after the full report is available locally.
 func recordHourlyHealth(path, alertURL string, report *selftest.Report, send func(string, []byte) error) error {
 	doc := hourlyHealthReport{Report: report, RC: report.RC, Period: int64(hourlyHealthPeriod / time.Second)}
+	var old struct {
+		Alert    *bool             `json:"ALERT"`
+		Notified map[string]string `json:"notified_failures"`
+	}
+	raw, readErr := os.ReadFile(path)
+	var parseErr error
+	if readErr == nil {
+		parseErr = json.Unmarshal(raw, &old)
+	}
 	switch report.RC {
 	case selftest.ExitKO:
 		doc.Alert = true
 	case selftest.ExitOK:
 	default:
 		doc.RC = 2 // The hourly health format uses 2 for an unmeasured run.
-		raw, err := os.ReadFile(path)
 		switch {
-		case os.IsNotExist(err):
+		case os.IsNotExist(readErr):
 			if _, statErr := os.Lstat(path); !os.IsNotExist(statErr) {
-				return fmt.Errorf("previous hourly alert could not be opened: %w", err)
+				return fmt.Errorf("previous hourly alert could not be opened: %w", readErr)
 			}
-		case err != nil:
-			return fmt.Errorf("previous hourly alert could not be read: %w", err)
+		case readErr != nil:
+			return fmt.Errorf("previous hourly alert could not be read: %w", readErr)
+		case parseErr != nil || old.Alert == nil:
+			return errors.New("previous hourly alert is unreadable")
 		default:
-			var old struct {
-				Alert *bool `json:"ALERT"`
-			}
-			if err := json.Unmarshal(raw, &old); err != nil || old.Alert == nil {
-				return errors.New("previous hourly alert is unreadable")
-			}
 			doc.Alert = *old.Alert
 		}
 	}
-	raw, err := json.Marshal(doc)
-	if err != nil {
+	doc.Notified = make(map[string]string)
+	pending := make(map[string]string)
+	for _, check := range report.Checks {
+		key := check.ID
+		if key == "" {
+			key = check.Name
+		}
+		reason, notified := old.Notified[key]
+		if parseErr != nil {
+			notified = false
+		}
+		switch {
+		case check.State == selftest.OK:
+		case notified && (check.State != selftest.KO || reason == check.Reason):
+			doc.Notified[key] = reason
+		case check.State == selftest.KO:
+			pending[key] = check.Reason
+		}
+	}
+	save := func() error {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			return err
+		}
+		if err := wire.PrivateWrite(path, raw); err != nil {
+			return fmt.Errorf("hourly health report could not be written: %w", err)
+		}
+		return nil
+	}
+	if err := save(); err != nil {
 		return err
 	}
-	if err := wire.PrivateWrite(path, raw); err != nil {
-		return fmt.Errorf("hourly health report could not be written: %w", err)
-	}
-	if report.RC != selftest.ExitKO || alertURL == "" {
+	if report.RC != selftest.ExitKO || alertURL == "" || len(pending) == 0 {
 		return nil
 	}
 	alert, err := json.Marshal(struct {
@@ -76,7 +107,13 @@ func recordHourlyHealth(path, alertURL string, report *selftest.Report, send fun
 	if err != nil {
 		return err
 	}
-	return send(alertURL, alert)
+	if err := send(alertURL, alert); err != nil {
+		return err
+	}
+	for key, reason := range pending {
+		doc.Notified[key] = reason
+	}
+	return save()
 }
 
 func postHealthAlert(url string, body []byte) error {
@@ -92,7 +129,7 @@ func postHealthAlert(url string, body []byte) error {
 }
 
 func runHourlyHealth(ctx context.Context, beat func(), s *config.Settings, network *config.Network, nodes *chaincli.NodeChoice, roles *roleGate,
-	opts selftest.Options, log func(string)) error {
+	opts selftest.Options, board *status.Board, localNode bool, log func(string)) error {
 	// Let the first capacity round and heartbeat finish before the first check.
 	start := time.NewTimer(2 * time.Minute)
 	defer start.Stop()
@@ -109,12 +146,20 @@ func runHourlyHealth(ctx context.Context, beat func(), s *config.Settings, netwo
 		e[config.CapacityURLEnv], _ = capacity.RegistryURL(e)
 		checkOpts := hourlyOptions(opts, e, network, nodes)
 		setSelftestRole(e, roles.current())
+		var disk []selftest.Result
+		if s.Network == "mainnet" {
+			disk = publishDiskHealth(board, opts.StatusPath, filepath.Join(hardwareDetailDir, windowsDiskSample), e,
+				localNode, time.Now(), readDiskSpace, log)
+		}
 		lock, release := selftest.OneAtATime(e, opts.Keydir)
 		if lock != selftest.Busy {
 			report := selftest.Run(ctx, checkOpts, e)
 			release()
 			if ctx.Err() != nil {
 				return nil
+			}
+			if len(disk) != 0 {
+				addDiskHealth(report, disk)
 			}
 			if err := recordHourlyHealth(hourlyHealthPath(opts.StatusPath), s.AlertURL, report, postHealthAlert); err != nil {
 				log(err.Error())

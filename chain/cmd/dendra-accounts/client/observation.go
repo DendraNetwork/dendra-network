@@ -186,6 +186,10 @@ func (w *workload) decodeReply(j *workloadobs.Job, resp *http.Response) *int64 {
 	return doc.Dendra.Cost
 }
 
+func hasAnswer(j *workloadobs.Job) bool {
+	return j.Answer != nil && *j.Answer != ""
+}
+
 func (w *workload) measureRPC(ctx context.Context, j *workloadobs.Job) {
 	ctx, done := context.WithTimeout(ctx, 3*time.Second)
 	defer done()
@@ -297,6 +301,7 @@ func (s *state) finishSlot(cost int64, refused bool) {
 	s.Reservation = 0
 	s.Declaration = nil
 	s.DeclarationGas = 0
+	s.SeenBlocks, s.SeenHeight = 0, 0
 	s.SettlementGas = 0
 	s.SettlementHold = ""
 }
@@ -366,7 +371,9 @@ func (w *workload) confirmedUnpaidOpening(ctx context.Context, address string, j
 
 func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 	j := s.Active
+	hadAnswer := hasAnswer(j) || j.Stages["settle"].Height > 0
 	var reportedCost *int64
+	waiting := false
 	expiredSettlement := j.HTTPStatus == http.StatusOK && h.head > j.DebitUntil && (j.Interrupted || workloadbudget.SettlementRefusedAtCheckTx(j.Error) || workloadbudget.SettlementBroadcast(j.Error) || j.Error == workloadbudget.LegacySettlementLimit)
 	if !j.GatewayReceipt || expiredSettlement {
 		resp, err := w.receiptRequest(ctx, "reconcile", j.JobID, s.Journal)
@@ -375,6 +382,10 @@ func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 			j.RecoveryReads++
 			if resp.StatusCode == 412 {
 				s.SettlementHold = "private journal generation differs from checkpoint"
+			}
+			if resp.StatusCode == 202 {
+				var doc struct{ Status string }
+				waiting = json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&doc) == nil && doc.Status == "waiting for primary answer"
 			}
 			if resp.StatusCode != 202 && resp.StatusCode != 404 && resp.StatusCode != 412 && resp.StatusCode != 503 {
 				if j.TransportError == "" {
@@ -520,13 +531,87 @@ func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 			j.ScanError = ""
 		}
 	}
+	w.seeAge(&s.jobSlot, opening.Height, h.head)
+	detached := !terminal && !refusedHash && opening.State == "open" && opening.Height > 0 &&
+		opening.Height == j.Stages["open"].Height && w.cfg.unservedBlocks > 0 &&
+		!s.jobSlot.declarationInFlight(h.head) && w.unservedAt(ctx, j, h.head, s.SeenBlocks, waiting)
+	if detached {
+		j.Stages["unserved_observed"] = workloadobs.Stage{Height: h.head, Time: &h.indexed.Time}
+		if s.Detached == nil {
+			s.Detached = map[string]*workloadobs.Job{}
+		}
+		if j.Journal == "" {
+			j.Journal = s.Journal
+		}
+		s.Detached[j.JobID] = j
+		if s.Declaration != nil {
+			if s.DetachedDeclarations == nil {
+				s.DetachedDeclarations = map[string]workloadbudget.DeclarationAttempt{}
+			}
+			s.DetachedDeclarations[j.JobID] = *s.Declaration
+		}
+		w.logf("job %s left its worker at height %d: no primary commit after %d blocks", j.JobID, h.head, h.head-opening.Height)
+	}
 	if err := w.put(ctx, j); err != nil {
 		return err
 	}
-	if terminal {
-		s.finishSlot(h.cost, j.OpeningRefused != nil && *j.OpeningRefused)
+	answered := hasAnswer(j) || h.settled || paidElsewhere
+	refused := j.OpeningRefused != nil && *j.OpeningRefused
+	if !hadAnswer {
+		if answered {
+			s.clearSilentQuestion(j)
+		} else if !refused && (detached || terminal && refunded) {
+			s.recordSilentQuestion(j)
+		}
+	}
+	if terminal || detached {
+		s.finishSlot(h.cost, refused)
+		if detached {
+			s.Ack = ""
+		}
 	}
 	return nil
+}
+
+// seeAge adds the blocks since the last turn to the age of the open job. One turn adds at most its
+// share of unservedBlocks, so that after a long stop the turns go to declareUnserved before the job leaves.
+func (w *workload) seeAge(slot *jobSlot, opened, head int64) {
+	last := max(opened, slot.SeenHeight)
+	if opened <= 0 || head <= last {
+		return
+	}
+	slot.SeenBlocks += min(head-last, max(1, w.cfg.unservedBlocks/workloadbudget.MaxDeclarationAttempts))
+	slot.SeenHeight = head
+}
+
+// A job may leave its worker once the signer can spend nothing more on it and its primary has no
+// commit. An equal declaration and detachment age preserves the active declaration turns.
+// After detachment, spare turns can pay or declare the job, and reconcileRefunds tracks its escrow.
+func (w *workload) unservedAt(ctx context.Context, j *workloadobs.Job, head, seen int64, waiting bool) bool {
+	if head-j.Stages["open"].Height < w.cfg.unservedBlocks {
+		return false
+	}
+	closed := j.GatewayReceipt && !j.UnknownBroadcast && j.OpenUntil > 1 && j.DebitUntil >= j.OpenUntil && head > j.DebitUntil
+	if !closed && !waiting {
+		return false
+	}
+	early, known := workloadbudget.EarlyExpiry(ctx, w.getAt, head)
+	if !known || early > math.MaxInt64 || w.cfg.declareBlocks == w.cfg.unservedBlocks && early != 0 && (seen < w.cfg.unservedBlocks || early > uint64(seen-w.cfg.unservedBlocks)) {
+		return false
+	}
+	primary, err := w.assignedPrimaryAt(ctx, j.JobID, head)
+	if err != nil {
+		return false
+	}
+	key := j.JobID + "__" + primary
+	first, ok := w.firstCommitAtOrAfter(ctx, key, head)
+	if !ok || first == key {
+		return false
+	}
+	if j.MinerID == "" && !hasAnswer(j) {
+		j.MinerID = primary
+	}
+	return true
 }
 
 // AssignedCommittee exposes the keeper's ordered work draw. Settlement uses its first seat.
@@ -768,7 +853,7 @@ func (w *workload) journalID(ctx context.Context) (string, error) {
 // Other workers must see that reservation even if the request loses its reply.
 func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal int64, path string) (bool, error) {
 	j := s.Active
-	if j == nil || !j.GatewayReceipt || j.HTTPStatus != 200 || j.Answer == nil || *j.Answer == "" || j.UnknownBroadcast || j.Interrupted || j.OpeningUnknown {
+	if j == nil || s.jobSlot.declarationInFlight(h.head) || h.indexed.Declared() || !j.GatewayReceipt || j.HTTPStatus != 200 || j.Answer == nil || *j.Answer == "" || j.UnknownBroadcast || j.Interrupted || j.OpeningUnknown {
 		return false, nil
 	}
 	_, eligible := workloadbudget.SettlementAttempts(j.Error, j.Retries)
@@ -844,21 +929,39 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 		return false, err
 	}
 	req.Header.Set("X-Dendra-Gas", strconv.FormatInt(w.cfg.gas, 10))
-	req.Header.Set("X-Dendra-Settlement-Until", strconv.FormatInt(j.DebitUntil, 10))
-	res, err := w.http.Do(req)
+	until := j.DebitUntil
+	req.Header.Set("X-Dendra-Settlement-Until", strconv.FormatInt(until, 10))
+	w.mu.Unlock()
+	status := 0
+	res, sendErr := w.http.Do(req)
+	if sendErr == nil {
+		status = res.StatusCode
+		if status == http.StatusOK {
+			w.decodeReply(j, res)
+		}
+		res.Body.Close()
+	}
+	w.mu.Lock()
+	current, err := loadWorker(path, s.worker)
 	if err != nil {
 		return false, err
 	}
-	defer res.Body.Close()
-	switch res.StatusCode {
+	if current.Active == nil || current.Pending != j.JobID || current.Journal != s.Journal ||
+		current.Active.DebitUntil != until || current.SettlementGas != w.cfg.gas {
+		return false, errors.New("worker reservation changed during settlement")
+	}
+	*s = current
+	if sendErr != nil {
+		return true, sendErr
+	}
+	switch status {
 	case http.StatusPreconditionFailed:
 		s.SettlementHold = "private journal generation differs from checkpoint"
 	case http.StatusUnprocessableEntity:
 		s.SettlementHold = "journal miner differs from the first committee seat"
 	case http.StatusOK:
 		s.SettlementHold = ""
-		w.decodeReply(j, res)
-		return true, nil
+		s.Active = j
 	}
-	return false, nil
+	return true, nil
 }

@@ -6742,11 +6742,11 @@ EOF
   # The running container is pinned to an image ID, so it is untouched until something recreates it;
   # this is that something. Refuse rather than warn: at this point the operator is joining, not
   # upgrading, and the two are not the same gesture.
-  local _run_img="" _tag_img="" _img_ref
+  local _run_img="" _tag_img="" _img_ref _local_image_advice
   # The image a recreate would start is the one compose resolves (shell, then this kit's .env, then the
   # file's default), so compose is asked. Read from the shell alone, it would miss the pin every remedy
   # below tells the operator to write in the .env: that pin would be invisible to this guard, which would
-  # then compare the running node with dendra/node:latest and refuse, or let through, the wrong thing.
+  # then compare the running node with dendra.invalid/node:latest and judge the wrong image.
   _img_ref="$( cd "$NODE_KIT" 2>/dev/null && docker compose config --images node 2>/dev/null | head -1 | tr -d '\r' )"
   _run_img="$(docker inspect "$( ( cd "$NODE_KIT" && docker compose ps -q node ) 2>/dev/null | head -1)" --format '{{.Image}}' 2>/dev/null || true)"
   # An image compose cannot name is not an image anyone checked: with a node running, that is a refusal.
@@ -6754,6 +6754,15 @@ EOF
     die "a node is already running here, and the image a recreate would start could not be resolved ('docker compose config --images node' in $NODE_KIT answered nothing). Joining must never recreate a running node on an image nobody has checked: make that command answer, then re-run."
   fi
   _tag_img="$(docker image inspect "$_img_ref" --format '{{.Id}}' 2>/dev/null || true)"
+  if [ "$_img_ref" = dendra.invalid/node:latest ] && [ -z "$_tag_img" ]; then
+    local legacy_img
+    legacy_img="$(docker image inspect dendra/node:latest --format '{{.Id}}' 2>/dev/null || true)"
+    if [ -n "$legacy_img" ] && { [ -z "$_run_img" ] || [ "$legacy_img" = "$_run_img" ]; } &&
+       docker tag "$legacy_img" "$_img_ref"; then
+      _tag_img="$legacy_img"
+      say "  [i] Existing local node image is also tagged $_img_ref"
+    fi
+  fi
   # Three answers, not two. An empty `_tag_img` does not mean "nothing to refuse", it means
   # "nobody can say what compose would resolve this image to": the image is not present locally, so an
   # `up`/`recreate` will pull it, and that is precisely the case where the consensus binary can change
@@ -6762,6 +6771,16 @@ EOF
   # a refusal. (The sibling script takes the same line: `bond_validator.sh` refuses an image it cannot
   # resolve.)
   if [ -n "$_run_img" ] && [ -z "$_tag_img" ]; then
+    case "${_img_ref%%/*}" in
+      *.invalid|*.invalid:*)
+        printf -v _local_image_advice 'export DENDRA_NODE_IMAGE=%q' "$_run_img"
+        if [[ "$_img_ref" != *@* ]]; then
+          printf -v _local_image_advice 'docker tag %q %q' "$_run_img" "$_img_ref"
+        fi
+        die "a node is already running here, and the local image $_img_ref is absent.
+   To keep its binary, run this command, then re-run the join from the same shell:
+     $_local_image_advice" ;;
+    esac
     die "a node is already running here, and the image $_img_ref is not present locally, so nothing can
    say what a recreate would resolve it to. Pull or build it first (docker pull $_img_ref), or pin the
    running image with the line DENDRA_NODE_IMAGE=$_run_img in $NODE_KIT/.env (an image ID: started as it
@@ -6905,13 +6924,11 @@ run_validator(){
            exec -T -e HOME_DIR=/root/.dendra -e CHAIN_ID="$(sed -n 's/^CHAIN_ID=//p' deploy/testnet-node/.env)" -e NODE=tcp://localhost:26657 -e VAL_KEY=validator node bash -s
     5. Tell the node where the key lives, then restart it. The variable is read from the node kit's
        env file, so the line goes there — exporting it in your shell does not reach the container.
-       And the restart must force a recreate: docker compose up -d recreates a container only when the
-       configuration changed, while join.sh preserves this very line across its rewrites, so an
-       identical line reads as "no change", the node keeps running, and it never loads the key. The
-       result is the failure step 4 warns about (anchored on-chain, zero signed vote extensions),
-       while every command on screen prints success:
+       Force a recreate so the node loads the key even when join.sh preserved the same setting.
          echo 'DENDRA_VRF_KEY_FILE=/root/.dendra/config/vrf_key' >> deploy/testnet-node/.env
-         docker compose -f deploy/testnet-node/docker-compose.yml up -d --force-recreate
+       For a node installed by v1.0.3 or earlier that uses the default image, tag the running image first.
+         (cd deploy/testnet-node && docker tag "$(docker inspect -f '{{.Image}}' "$(docker compose ps -q node)")" dendra.invalid/node:latest)
+         (cd deploy/testnet-node && docker compose up -d --no-build --force-recreate)
     6. Verify (contributors should rise). dendrad lives inside the container, like in steps 1 and 4:
          docker compose -f deploy/testnet-node/docker-compose.yml exec -T node \
            dendrad query jobs committee-seed-health

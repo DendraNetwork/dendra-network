@@ -4,7 +4,7 @@ The whole network in containers. Services are grouped by **Compose profile** so 
 developer and a monitoring stack don't have to run the same things.
 
 > This stack ran the public testnet, `dendra-testnet`, which ended on 7 November 2026 at 23:59 UTC. No testnet is
-> open. Its hostnames and its Final Testnet Season, named below, belong to that network.
+> open. The hostnames and public deployment examples below describe the retired testnet. For the live chain, use the [mainnet miner and node guides](https://miner.dendranetwork.com/). You can still use this stack to run a separate local chain.
 
 | Profile | Services | When |
 |---|---|---|
@@ -74,13 +74,17 @@ from `DENDRA_CHAIN_ID` in the network file: the entrypoint never defaults it, an
 ## Run
 
 ```bash
-docker compose build chain                       # dendra/chain:latest (provides dendrad)
-docker compose build                             # dendra/services:latest
+docker compose build chain                       # dendra/chain:latest and dendra.invalid/chain:build
+docker compose build relay                       # dendra/services:latest
 docker compose up -d                             # core only
 docker compose --profile public up -d            # + proof / points / capacity / final-season / final-season-generator
 docker compose --profile monitoring up -d        # + exporter / prometheus / grafana
 docker compose --profile local up -d             # + a local ollama & miner (dev box)
 ```
+
+To rebuild only the services against a chain image already on the host, run
+`docker tag dendra/chain:latest dendra.invalid/chain:build` before `docker compose build relay`.
+Compose uses the local copies of the running chain and services tags.
 
 ### Stamp a version into the images
 
@@ -234,7 +238,7 @@ and the role refuses to sign.
 | `caddy` | `caddy:2` | TLS reverse proxy (auto-HTTPS) |
 | `prometheus`/`grafana` | official images | monitoring |
 
-## Known limitations (to harden before prod)
+## Limits of this reference stack
 
 - **Faucet**: the anti-Sybil proof of work is **off by default** (`DENDRA_FAUCET_POW_BITS=0`), which is
   fine on a closed, resettable testnet. On a public deployment it is mandatory and enforced by the code,

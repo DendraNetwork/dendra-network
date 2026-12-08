@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 from collections import Counter
+import http.client
 import json
 import os
 import sys
@@ -75,6 +76,7 @@ from c3_gate import (DISPUTED_CLASSES, ORIGIN_CACHE_MAX_IDS, _unquotable, audit_
                      audit_partition, chain_moved, new_origin_cache, read_unwind_origin, rpc_reader,
                      state_markers)
 from modea import cosmos_addr  # noqa: E402
+from proof_audits import judge_snapshot, read_window, socket_rpc_reader  # noqa: E402
 
 
 def origin_partition(jobs, generator, gateway, height, workload=None):
@@ -126,7 +128,7 @@ def _project_payers(raw, gateway, workload, height):
     if not isinstance(roster, dict) or set(roster) != {"chat", "workload", "through_height"}:
         return None
     through = roster["through_height"]
-    if type(through) is not int or through < height:
+    if through != "until_rotation" and (type(through) is not int or through < height):
         return None
     chat, work = roster["chat"], roster["workload"]
     if not isinstance(chat, list) or not chat or not isinstance(work, list) or not work:
@@ -143,7 +145,7 @@ def _project_payers(raw, gateway, workload, height):
 # Mainnet jobs start at "open" and the keeper appends these markers as they progress.
 DEMAND_JOB_MARKERS = frozenset({
     "open", "paid", "settled", "optimistic", "disputed", "resolved", "adjudicated",
-    "clawed", "quorum", "vindicated", "finalized", "judgerevoked", "unwound", "expired", "refunded",
+    "clawed", "quorum", "noquorum", "vindicated", "finalized", "judgerevoked", "unwound", "expired", "refunded",
 })
 
 
@@ -366,7 +368,8 @@ def audit_outcomes(part, height):
 def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
                 prune_window_blocks=None, max_recent=10, block_epoch=None, now=None, unwind_origin=None,
                 chain_moved=False, season_generator=None, gateway_address=None, miners=None, commits=None,
-                audit_timing=None, read_at=None, demand=None, workload_address=None, jobs_height=None):
+                audit_timing=None, read_at=None, demand=None, workload_address=None, jobs_height=None,
+                audit_health=None):
     """The Proof payload (pure). `jobs` = list_jobs_full() (id/state/miner_id/fee/audit_*/slashes).
     `block_epoch` and `read_at` come from the same status read: the block's time and the epoch second
     the read was made. None for `read_at` means the status was read at `now`.
@@ -516,7 +519,8 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
                  "distinct_voters_min": distinct_min,
                  "max_operator_share_bps": max_op_share_bps},
         # The opened audits by how they ended, checked against `audits_opened` (see `audit_outcomes`).
-        "audit_outcomes": audit_outcomes(part, height),
+        "audit_outcomes": audit_outcomes(part, height if jobs_height is None else jobs_height),
+        "audit_health": audit_health,
         # "Retained is not lost", made checkable for both pockets: the retained fee and the escrowed bond
         # (an invisible bond would be an orphaned fund). `age_warning` is a signal, never a block and never
         # a release, raised when the oldest retention outlives the window it takes to evict a dead miner
@@ -539,8 +543,7 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
         # Public feed: these strings are served as they are on the /proof endpoint, so they describe the
         # provenance in neutral terms.
         "_provenance": {
-            "claim": "On-chain state, read-only, through the public RPC. No value is computed or "
-                     "completed off-chain.",
+            "claim": "Read-only on-chain data from REST and RPC.",
             "note": "audited = audit opened with an anchored jury, or disputed; clawed = payment "
                     "reclaimed by an audit jury's conviction; vindicated = resolved with no clawed "
                     "marker, which includes jobs unwound to the client and jobs adjudicated by a "
@@ -554,6 +557,12 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
                     "refunded_no_verdict, no_quorum, in_progress, unknown) and publishes the counts only "
                     "when they add up to audits_opened. A verified audit is one a jury concluded: it says "
                     "nothing about how strong that jury was. "
+                    "audit_health reports declared judges and on-chain presence at the listed height. "
+                    "Its 24-hour window ends at that block's time. Seat assignments include replacements "
+                    "and repeat juries. Commits and reveals count sealed vote events in the window, including "
+                    "those from juries seated earlier. Model eligibility is the latest observed below-floor "
+                    "draw grouped by the job's listed judge and embedder. A missing observation is null. "
+                    "The vote bar is at least two thirds of the seated jury and at least the quorum floor. "
                     "silence_slash_bps has no effect: the only code that reads it, antievasion.go::clawbackPayment, "
                     "has no production caller, so a silent miner is not charged by that parameter. "
                     "A null field means not measurable, never zero. Public research testnet.",
@@ -661,6 +670,9 @@ def _swap_lock(cache):
 # The feed shares its host with the validator: a slow build is a loaded host, and waiting a multiple of
 # the build gives the time back, so the build never takes more than 1/(1 + GAP_FACTOR) of the clock.
 GAP_FACTOR = 4
+# The wait after a build that failed, when the interval is longer: one unreadable listing must not leave the feed on an
+# old snapshot for a whole interval.
+RETRY_S = 30.0
 
 
 def refresh_gap(refresh_s, build_s):
@@ -712,17 +724,18 @@ def publish(cache, now, read, clock=None, refresh_s=None):
     needs it to know how far apart two readings of the feed can be.
 
     With `refresh_s` (the interval the operator asked for), `refresh.gap_s` is the wait in force after
-    this attempt (`refresh_gap`, counted from its end; also left in `cache["gap_s"]` for `build_loop`) and
+    this attempt (from `RETRY_S` when it failed and the interval is longer; `refresh_gap`, counted from its end; also left in `cache["gap_s"]` for `build_loop`) and
     `refresh.slow_build` is true when the attempt took longer than `refresh_s`, the alert that the feed
     cannot keep the pace it was asked for. Without it both are null: not known, never a made-up pace."""
     clock = time.monotonic if clock is None else clock
     started = clock()
 
-    def pace(elapsed):
+    def pace(elapsed, failed=False):
         if refresh_s is None:
             return {"gap_s": None, "slow_build": None}
-        # Rounded to a tenth for display, but never below the interval that was asked for.
-        gap = max(round(refresh_gap(refresh_s, elapsed), 1), refresh_s)
+        floor = min(refresh_s, RETRY_S) if failed else refresh_s
+        # Rounded to a tenth for display, but never below the floor: the interval asked for, or the retry.
+        gap = max(round(refresh_gap(floor, elapsed), 1), floor)
         cache["gap_s"] = gap
         return {"gap_s": gap, "slow_build": elapsed > refresh_s}
     try:
@@ -758,7 +771,7 @@ def publish(cache, now, read, clock=None, refresh_s=None):
         payload["refresh"] = {"current": False, "attempted_at": int(now),
                               "failing_since": cache["failing_since"], "reason": reason,
                               "snapshot_generated_at": None if kept is None else kept.get("generated_at"),
-                              "build_s": round(elapsed, 1), **pace(elapsed)}
+                              "build_s": round(elapsed, 1), **pace(elapsed, failed=True)}
         cache["payload"] = json.dumps(payload, ensure_ascii=False).encode()
     return False
 
@@ -1755,7 +1768,39 @@ _CHAIN_FAILING = [False]  # whether the last light reading failed, so that a lon
 _NOW = time.time  # the clock a served payload is aged against; a bench replaces it
 # What the event reader learned, kept across refreshes (see new_origin_cache).
 _ORIGIN_CACHE = new_origin_cache()
+_AUDIT_WINDOW = {}
 _rpc_get = rpc_reader(RPC_URL)
+
+
+def _event_rpc():
+    path = os.environ.get("DENDRA_PROOF_EVENT_SOCKET")
+    return socket_rpc_reader(path) if path else _rpc_get
+
+
+def _read_proof_unwind_origin(jobs, listed, tip):
+    return read_unwind_origin(jobs, _event_rpc(), heights=(listed, tip), cache=_ORIGIN_CACHE)
+
+
+def _read_audit_health(jobs, height, origin, part):
+    miners = dc.list_all("list-miner", "miner", height=height, **LIST_BOUNDS)
+    health = judge_snapshot(height, miners, dc.rest_json, _rpc_get)
+    present, quorum = health["judges_present"], health["quorum_required"]
+    health["below_quorum"] = None if present is None or quorum is None else present < quorum
+    health.update(last_24h=None, unmeasured_reason=None)
+    models = {j["id"]: (j.get("judge_model_id"), j.get("embed_model_id")) for j in jobs}
+    without_jury = None
+    if origin is not None and not origin["unknown"] and part["partition_ok"] is True:
+        never_drawn = set(origin["noseed_unwound"]) - set(origin["drawn"])
+        without_jury = {j["id"] for j in jobs if audit_class(state_markers(j["state"])) == "undisputed_unwound"
+                        and j["id"] not in never_drawn}
+    try:
+        health["last_24h"] = read_window(_event_rpc(), height, models, without_jury, _AUDIT_WINDOW, time.monotonic)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+        health["unmeasured_reason"] = "the audit event index could not be read"
+    else:
+        if health["last_24h"] is None:
+            health["unmeasured_reason"] = "the audit event index does not yet cover the requested window"
+    return health
 
 # Who asked for the jobs (`origin_partition`). An active season provides its generator in status.
 # With the season closed the host supplies the address from the sealed rankings. The gateway and workload
@@ -1796,9 +1841,10 @@ def _read_miners():
     return [{"id": dc._g(m, "minerId", "miner_id"), "operator": dc._g(m, "operator")} for m in rows]
 
 
-LIST_BOUNDS = {"max_pages": 24, "page_limit": 100, "t": 5} if MAINNET else {}
-COMMIT_PAGE = 100 if MAINNET else 500          # rows per page of a long read
-COMMIT_MAX_PAGES = 24 if MAINNET else 400     # as client.list_all: a longer listing is refused, not cut
+# The chain keeps every job while its retention parameter is zero, so these bounds leave room for 200000 rows.
+LIST_BOUNDS = {"max_pages": 400, "page_limit": 500, "t": 5} if MAINNET else {}
+COMMIT_PAGE = 500          # rows per page of a long read
+COMMIT_MAX_PAGES = 400     # as client.list_all: a longer listing is refused, not cut
 _COMMITS = new_commit_cache()
 
 
@@ -1977,14 +2023,16 @@ def _read_inputs():
     """The chain reads `build_proof` needs. Raises `Unmeasured` when the job listing is unreadable:
     `dc.list_jobs_full()` answers None then, and None is not an empty network.
 
-    The listing, the opening counter and the block events are separate reads, and an audit that opens or
+    The private event reader checks the job listing and opening counter at one height. Otherwise the
+    listing, the opening counter and the block events are separate reads, and an audit that opens or
     unwinds between them makes them disagree for one refresh with no state hiding. The counter is read
     before the listing and after the event search, and the event search stops at the height read after
     the listing. When something moved, the reads are made once more; a second move publishes the
     partition as null with its reason, never as false."""
     mainnet = MAINNET or os.environ.get("DENDRA_CHAIN_ID") == "dendra"
+    private_events = mainnet and bool(os.environ.get("DENDRA_PROOF_EVENT_SOCKET"))
     for _attempt in range(2):
-        before = dc.audit_deferred()
+        before = None if private_events else dc.audit_deferred()
         if mainnet:
             h_listed = _mainnet_jobs_head()
             jobs = dc.list_jobs_full(height=h_listed, **LIST_BOUNDS)
@@ -2004,24 +2052,31 @@ def _read_inputs():
         # Taken once the status has answered, so the age it dates can only be overstated by the read itself.
         read_at = int(time.time())
         # None when the block events cannot be read -> the unwound classes and partition_ok are null
-        origin = read_unwind_origin(jobs, _rpc_get, heights=(h_listed, height), cache=_ORIGIN_CACHE)
+        origin = _read_proof_unwind_origin(jobs, h_listed, h_listed if private_events else height)
+        if private_events:
+            deferred = dc.audit_deferred(height=h_listed)
+            moved = False if deferred is not None else None  # The job listing and counter share this height.
+            break
         # None when the query does not exist (older binary) -> null fields, never 0
         deferred = dc.audit_deferred()
         moved = chain_moved(before, deferred)
         # Read again only after a move; an unread counter is reported as such, not retried here.
         if moved is not True:
             break
-    demand = None
+    demand = audit_health = None
     if mainnet:
         demand = external_demand(jobs, GATEWAY_ADDRESS, WORKLOAD_ADDRESS, h_listed,
                                  os.environ.get("DENDRA_PROOF_PROJECT_PAYERS"))
+        if private_events:
+            part = audit_partition(jobs, deferred, origin, moved)
+            audit_health = _read_audit_health(jobs, h_listed, origin, part)
     try:
         pools = dc.pools()
     except ValueError:
         pools = None
     return {"jobs": jobs, "pools": pools, "seed_health": dc.committee_seed_health(),
             "height": height, "block_epoch": block_epoch, "read_at": read_at, "deferred": deferred,
-            "unwind_origin": origin, "chain_moved": moved, "demand": demand,
+            "unwind_origin": origin, "chain_moved": moved, "demand": demand, "audit_health": audit_health,
             # same: "retained is not lost" is only measurable on a recent binary
             "held": dc.held_summary(),
             # age-warning threshold; None when the params are unreadable

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,12 +19,14 @@ const signerAddress = "dendra1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
 
 type signerIndex struct {
 	laterSettlementHeights     []int64
+	declaration                bool
 	settlementJob              string
 	settlementCode             uint32
 	lagging                    bool
 	balance                    string
 	height                     int64
 	refund                     bool
+	auditRefund                int64
 	debit                      int64
 	previousDay, unavailable   bool
 	missingPrimary, settlement bool
@@ -32,16 +35,16 @@ type signerIndex struct {
 func installSignerIndex(t *testing.T, c *chainClient) *signerIndex {
 	t.Helper()
 	idx, handler := signerIndexFixture(t, c)
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	previous := c.cfg.env
-	c.cfg.env = func(name string) string {
-		if name == restURLEnv {
-			return srv.URL
-		}
-		return previous(name)
-	}
+	c.http.Transport = fixtureTransport(handler)
 	return idx
+}
+
+func fixtureTransport(handler http.Handler) http.RoundTripper {
+	return signerTransport(func(r *http.Request) (*http.Response, error) {
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, r)
+		return out.Result(), nil
+	})
 }
 
 func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handler) {
@@ -76,7 +79,14 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 		if idx.settlement {
 			sequence = fmt.Sprint(2 + len(idx.laterSettlementHeights))
 		}
+		if idx.declaration {
+			sequence = fmt.Sprint(3 + len(idx.laterSettlementHeights))
+		}
 		switch {
+		case idx.auditRefund > 0 && r.URL.Path == "/block_search" && strings.Contains(r.URL.Query().Get("query"), "audit_retention_unwound"):
+			fmt.Fprint(w, `{"result":{"total_count":"1","blocks":[{"block":{"header":{"height":"44","chain_id":"workload-test"}}}]}}`)
+		case idx.auditRefund > 0 && r.URL.Path == "/block_results" && r.URL.Query().Get("height") == "44":
+			fmt.Fprintf(w, `{"result":{"height":"44","finalize_block_events":[{"type":"audit_retention_unwound","attributes":[{"key":"job_id","value":%q},{"key":"refunded","value":"%d"}]}]}}`, deliveryID, idx.auditRefund)
 		case r.URL.Path == "/dendra/jobs/v1/assigned_committee/"+deliveryID:
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
 			fmt.Fprint(w, `{"members":["dm1","dm2"]}`)
@@ -152,7 +162,32 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 					})
 				}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"total": sequence, "tx_responses": rows})
+			if idx.declaration {
+				raw, _ := json.Marshal(rows[len(rows)-1])
+				row := strings.NewReplacer(
+					"MsgSettleSemantic", "MsgDeclareUnserved",
+					strings.Repeat("C", 64), strings.Repeat("D", 64),
+					`"sequence":"2"`, `"sequence":"3"`,
+				).Replace(string(raw))
+				rows = append(rows, json.RawMessage(row))
+			}
+			var first, last int64
+			if _, err := fmt.Sscanf(r.URL.Query().Get("query"), "coin_spent.spender='"+signerAddress+"' AND tx.height >= %d AND tx.height <= %d", &first, &last); err != nil {
+				t.Error("unbound history query", err)
+			}
+			total, _ := strconv.Atoi(sequence)
+			found := []any{}
+			for _, row := range rows {
+				raw, _ := json.Marshal(row)
+				var receipt struct{ Height json.Number }
+				_ = json.Unmarshal(raw, &receipt)
+				if at, _ := receipt.Height.Int64(); at < first || at > last {
+					total--
+				} else {
+					found = append(found, row)
+				}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"total": strconv.Itoa(total), "tx_responses": found})
 		default:
 			http.NotFound(w, r)
 		}
@@ -512,5 +547,64 @@ func TestSignerCreditsOnlyObservedRefund(t *testing.T) {
 	c.cfg.dayBudget = cost + 1
 	if err := reserve(); err != nil {
 		t.Fatal("lost the observed refund", err)
+	}
+}
+
+func TestIndexedSettlementReleasesPendingReserve(t *testing.T) {
+	b := newLateBench(t)
+	id := "w1123456789abcdef0123456789abcdef"
+	b.idx.height = 45
+	b.g.cfg.dayBudget = 108 + 100 + 4*b.g.cfg.gasReserve
+	book := reservationBook{Version: 5, Jobs: map[string]signerReservation{
+		deliveryID: {Address: signerAddress, Job: deliveryID, Day: time.Now().UTC().Format(time.DateOnly), Fee: 100, Gas: b.g.cfg.gasReserve, Head: 42, Until: 44, Calls: 2},
+	}}
+	if err := storeJournalJSON(b.root, "budget", book); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(b.root, deliveryID)
+	if err := storeJournalJSON(dir, "reply", privateJournalEntry{waitingReply(), &pendingResult{Job: deliveryID}}); err != nil {
+		t.Fatal(err)
+	}
+	reserve := func() error {
+		return b.g.payer.reserveWorkload(&txMeter{workloadID: id, openUntil: 46}, 100)
+	}
+	if err := reserve(); err == nil {
+		t.Fatal("released an unpaid job's reserve")
+	}
+	b.idx.settlement = true
+	if err := reserve(); err != nil {
+		t.Fatal("indexed payment left unused gas reserved", err)
+	}
+}
+
+func TestSignerAuditRefundRespectsBothCaps(t *testing.T) {
+	b := newLateBench(t)
+	c := b.g.payer
+	b.idx.height, b.idx.settlement = 45, true
+	maximum := 108 + 100 + 4*c.cfg.gasReserve - 80
+	reserve := func() error {
+		return c.reserveWorkload(&txMeter{workloadID: "w1123456789abcdef0123456789abcdef", openUntil: b.idx.height + 1}, 100)
+	}
+	c.cfg.dayBudget, c.cfg.totalBudget = maximum, maximum
+	if err := reserve(); err == nil {
+		t.Fatal("credited an escrow without an audit refund")
+	}
+	b.idx.height, b.idx.auditRefund = 46, 80
+	c.cfg.dayBudget--
+	if err := reserve(); err == nil {
+		t.Fatal("audit refund exceeded daily cap")
+	}
+	c.cfg.dayBudget++
+	c.cfg.totalBudget--
+	if err := reserve(); err == nil {
+		t.Fatal("audit refund exceeded lifetime cap")
+	}
+	c.cfg.totalBudget++
+	b.idx.auditRefund = 0
+	restarted := newChainClient(c.cfg, t.Logf)
+	restarted.chainIDv, restarted.http.Transport = c.chainIDv, c.http.Transport
+	c = restarted
+	if err := reserve(); err != nil {
+		t.Fatal("lost the exact audited refund after restart", err)
 	}
 }

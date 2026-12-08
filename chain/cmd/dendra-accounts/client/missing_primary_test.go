@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
@@ -28,12 +29,13 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 		name    string
 		release bool
 	}{
-		{"late_primary_hashless", false}, {"late_primary_legacy_limit", false}, {"late_primary_lost", false}, {"late_primary_out_of_gas", false}, {"late_primary_fee_disappears", false}, {"late_primary_recovered_intent", false}, {"late_primary_slow_reads", false}, {"late_primary_checkpoint_miner", false}, {"late_primary_opening_refused", false}, {"late_primary_opening_unspecified", false}, {"late_primary_generation", false}, {"late_primary_journal_miner", false}, {"interrupted", false}, {"opening_unknown", false}, {"draw_before_open", false}, {"waiting_without_closure", false},
+		{"late_primary_hashless", false}, {"late_primary_legacy_limit", false}, {"late_primary_lost", false}, {"late_primary_out_of_gas", false}, {"late_primary_fee_disappears", false}, {"late_primary_recovered_intent", false}, {"late_primary_fast", false}, {"late_primary_gap", false}, {"late_primary_slow_reads", false}, {"late_primary_checkpoint_miner", false}, {"late_primary_opening_refused", false}, {"late_primary_opening_unspecified", false}, {"late_primary_generation", false}, {"late_primary_journal_miner", false}, {"interrupted", false}, {"opening_unknown", false}, {"draw_before_open", false}, {"waiting_without_closure", false},
 		{"paid_by_other_signer", true}, {"detached_then_paid", true}, {"detached_then_indexed", true}, {"detached_then_refunded", true}, {"late_primary", false}, {"late_primary_unreadable", false}, {"late_primary_above_cap", false}, {"second_seat_only", false}, {"end_of_store", false}, {"primary_present", false},
 		{"store_unavailable", false}, {"wrong_store_height", false}, {"malformed_page", false},
 		{"draw_unavailable", false}, {"empty_primary", false}, {"wrong_draw_height", false},
 		{"unconfirmed_opening", false}, {"late_draw", false}, {"different_refusal", false}, {"different_transaction", false},
 		{"head_behind_commit", false}, {"at_debit_deadline", false}, {"inside_grace_period", false}, {"unidentified_broadcast", false},
+		{"late_primary_during_declaration", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -60,7 +62,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				j.Stages["draw"] = workloadobs.Stage{Height: 18349}
 			case "waiting_without_closure":
 				j.GatewayReceipt = false
-			case "late_primary", "late_primary_hashless", "late_primary_legacy_limit", "late_primary_lost", "late_primary_out_of_gas", "late_primary_fee_disappears", "late_primary_unreadable", "late_primary_above_cap", "late_primary_recovered_intent", "late_primary_slow_reads", "late_primary_checkpoint_miner", "late_primary_opening_refused", "late_primary_opening_unspecified", "late_primary_generation", "late_primary_journal_miner":
+			case "late_primary", "late_primary_fast", "late_primary_gap", "late_primary_hashless", "late_primary_legacy_limit", "late_primary_lost", "late_primary_out_of_gas", "late_primary_fee_disappears", "late_primary_unreadable", "late_primary_above_cap", "late_primary_recovered_intent", "late_primary_slow_reads", "late_primary_checkpoint_miner", "late_primary_opening_refused", "late_primary_opening_unspecified", "late_primary_generation", "late_primary_journal_miner", "late_primary_during_declaration":
 				j.Retries = new(0)
 				j.Expect = *j.Answer
 				j.Fee = 2000
@@ -97,7 +99,10 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 			}
 			finalCost := openingCost + 7
 			var reopenings []workloadobs.SettlementReopening
-			shouldSettle := tc.name == "late_primary" || recoverIntent || tc.name == "late_primary_slow_reads"
+			gap := tc.name == "late_primary_gap"
+			fast := tc.name == "late_primary_fast" || gap
+			shouldSettle := tc.name == "late_primary" || fast || recoverIntent || tc.name == "late_primary_slow_reads"
+			nextQuestion := make(chan time.Time, 1)
 			until := int64(19002)
 			if tc.name == "late_primary_slow_reads" {
 				until += 6
@@ -174,6 +179,11 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 					slot.SettlementHold = j.Error
 				}
 				slot.Reservation = 2024 // The old signer reserved six per transaction.
+				if tc.name == "late_primary_during_declaration" {
+					slot.Declaration = new((workloadbudget.DeclarationAttempt{}).Start(head - workloadbudget.DeclarationWindow))
+					slot.DeclarationGas = w.cfg.gas
+					w.cfg.dayBudget += slot.DeclarationGas
+				}
 				if recoverIntent {
 					slot.SettlementGas = 7
 					slot.Reservation = 2014
@@ -190,6 +200,11 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				chainState = "open+paid+optimistic"
 			}
 			retries := 0
+			gapCommitRead := false
+			driver := restartDriver(w)
+			if gap {
+				driver.commitHead = head - 5
+			}
 			base := w.http.Transport
 			w.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
 				out := httptest.NewRecorder()
@@ -208,7 +223,24 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 					fmt.Fprint(out, `{"error":"journal miner differs from the first committee seat"}`)
 				case strings.HasSuffix(r.URL.Path, "/settle"):
 					if !shouldSettle {
-						t.Fatal("attempted settlement without budget or primary proof")
+						t.Error("attempted settlement before its prerequisites were met")
+						out.WriteHeader(http.StatusServiceUnavailable)
+						break
+					}
+					if !driver.mu.TryLock() {
+						t.Error("settlement transport holds the shared worker checkpoint lock")
+					} else {
+						if tc.name == "late_primary" {
+							other, err := loadWorker(path, 4)
+							if err != nil {
+								t.Fatal(err)
+							}
+							other.Use["other-worker"] = usage{Turns: 1, Reserved: 1}
+							if err := saveState(path, other); err != nil {
+								t.Fatal(err)
+							}
+						}
+						driver.mu.Unlock()
 					}
 					if r.Header.Get("X-Dendra-Gas") != "7" || r.Header.Get("X-Dendra-Settlement-Until") != fmt.Sprint(until) {
 						t.Fatal("missing bounded gas authorization")
@@ -221,6 +253,9 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 						t.Fatal("lost the authorized height before dispatch")
 					}
 					retries++
+					if fast {
+						nextQuestion <- w.now()
+					}
 					fmt.Fprintf(out, `{"model":%q,"choices":[{"message":{"content":"[3,1,2]"}}],"dendra":{"job_id":%q},"workload":{"settlement_reopenings":%s,"job_id":%q,"open_until_height":18350,"debit_until_height":%d,"debit_hashes":["%064X","%064X"],"settlement_retries":1}}`, model, id, proof, id, until, 1, 2)
 					head = until - 1
 				case strings.HasSuffix(r.URL.Path, "/blocks/latest"):
@@ -228,6 +263,9 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				case strings.Contains(r.URL.Path, "/account_info/"):
 					fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, indexedBefore+retries, key)
 				case strings.HasSuffix(r.URL.Path, "/txs") && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
+					if gap && !gapCommitRead {
+						t.Fatal("gap started reconciliation before checking the job's pinned commit")
+					}
 					row := fmt.Sprintf(`{"txhash":"%064X","height":"18350","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"%dudndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"0"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"%d"}]}}}`, 1, testAddress, j.Fee+7, key, testAddress, id, j.Fee)
 					settlementRow := func(hash, code, sequence int, height int64) string {
 						return fmt.Sprintf(`,{"txhash":"%064X","height":"%d","timestamp":"2026-12-01T11:59:00Z","code":%d,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"7udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":%q}]}}}`, hash, height, code, testAddress, key, sequence, testAddress, id)
@@ -243,6 +281,15 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 						row += settlementRow(2, 0, indexedBefore, until-1)
 					}
 					fmt.Fprintf(out, `{"total":"%d","tx_responses":[%s]}`, indexedBefore+retries, row)
+				case fast && strings.HasSuffix(r.URL.Path, "/txs") && strings.Contains(r.URL.Query().Get("query"), "message.action='/dendra.jobs.v1.MsgCreateCommit'"):
+					if gap {
+						t.Fatal("commit poll searched across a gap")
+					}
+					if !strings.HasSuffix(r.URL.Query().Get("query"), "tx.height = 19000") {
+						fmt.Fprint(out, `{"total":"0","tx_responses":[]}`)
+						break
+					}
+					fmt.Fprintf(out, `{"total":"1","tx_responses":[{"code":0,"height":"19000","tx":{"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgCreateCommit","job_id":%q}]}}}]}`, id+"__"+served)
 				case strings.HasSuffix(r.URL.Path, "/job/"+id):
 					if tc.name == "unconfirmed_opening" {
 						out.WriteHeader(503)
@@ -270,6 +317,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "/commit"):
 					pageKey, err := base64.StdEncoding.DecodeString(r.URL.Query().Get("pagination.key"))
 					if latePrimary && at == fmt.Sprint(head) && string(pageKey) == id+"__"+served {
+						gapCommitRead = true
 						if tc.name == "late_primary_slow_reads" {
 							head = until - 2
 						}
@@ -302,7 +350,18 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				}
 				return out.Result(), nil
 			})
-			if sent, err := restartDriver(w).stepLocked(ctx, 3); sent || err != nil {
+			if fast {
+				ticks := make(chan time.Time, 1)
+				ticks <- w.now()
+				waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				if err := driver.waitWorker(waitCtx, 3, nextQuestion, ticks); err != nil {
+					t.Fatalf("commit did not wake the worker before its next question: %v", err)
+				}
+				if len(nextQuestion) != 0 {
+					t.Fatal("recovery skipped the wait for the next question")
+				}
+			} else if sent, err := driver.stepLocked(ctx, 3); sent || err != nil {
 				t.Fatalf("retired worker sent=%v: %v", sent, err)
 			}
 			s, err = loadWorker(path, 3)
@@ -353,6 +412,9 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				return
 			}
 			if shouldSettle {
+				if tc.name == "late_primary" && s.Use["other-worker"] != (usage{Turns: 1, Reserved: 1}) {
+					t.Fatal("settlement overwrote the other worker's checkpoint")
+				}
 				if s.Pending != "" {
 					t.Fatal("worker still held after indexed first-turn settlement")
 				}

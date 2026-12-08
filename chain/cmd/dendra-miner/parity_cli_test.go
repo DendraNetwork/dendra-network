@@ -84,6 +84,7 @@ func TestHourlyHealthWritesAndSendsStandingAlert(t *testing.T) {
 		alert             bool
 	}{{selftest.ExitKO, 1, 1, true}, {selftest.ExitUnmeasured, 2, 1, true}, {selftest.ExitOK, 0, 1, false}} {
 		r.RC = tc.rc
+		r.Checks = []selftest.Result{{Name: "miner disk", State: selftest.KO}}
 		err := recordHourlyHealth(path, s.AlertURL, r, send)
 		if (err != nil) != (tc.rc == selftest.ExitKO) {
 			t.Fatalf("record with rc %d returned %v", tc.rc, err)
@@ -99,6 +100,38 @@ func TestHourlyHealthWritesAndSendsStandingAlert(t *testing.T) {
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil || doc.RC != tc.wantRC || doc.Period != 3600 || doc.Alert != tc.alert || count != tc.posts {
 			t.Fatalf("report rc %d = %s (%v), posts = %d", tc.rc, raw, err, count)
+		}
+	}
+}
+
+func TestHourlyHealthNotifiesOncePerCause(t *testing.T) {
+	path := hourlyHealthPath(filepath.Join(t.TempDir(), "status.json"))
+	posts := 0
+	send := func(string, []byte) error {
+		posts++
+		return nil
+	}
+	disk := diskVerdict("miner state disk", 10<<30, 12, "free space")
+	less := diskVerdict(disk.Name, 9<<30, 12, "free space")
+	unknown := selftest.Result{Name: disk.Name, State: selftest.Unmeasured}
+	recovered := diskVerdict(disk.Name, 12<<30, 12, "free space")
+	node := diskVerdict("local node disk", 10<<30, 20, "free space")
+	for _, step := range []struct {
+		checks []selftest.Result
+		posts  int
+	}{
+		{[]selftest.Result{disk}, 1},
+		{[]selftest.Result{less}, 1},
+		{[]selftest.Result{unknown}, 1},
+		{[]selftest.Result{less}, 1},
+		{[]selftest.Result{less, node}, 2},
+		{[]selftest.Result{less}, 2},
+		{[]selftest.Result{recovered}, 2},
+		{[]selftest.Result{less}, 3},
+	} {
+		report := &selftest.Report{Checks: step.checks, RC: selftest.Aggregate(step.checks)}
+		if err := recordHourlyHealth(path, "webhook", report, send); err != nil || posts != step.posts {
+			t.Fatalf("checks %+v: %d posts, want %d (%v)", step.checks, posts, step.posts, err)
 		}
 	}
 }

@@ -2,9 +2,9 @@
 
 > **Who this is for.** An agent, an oracle, or a backend that needs inference whose **response is verifiable on-chain** (a miner drawn at random, a real cost, and a dishonest miner gets *slashed*). Dendra serves the **chat-completions API** (`/v1/chat/completions`): you change `base_url` and additionally receive a **proof block** named `dendra`.
 >
-> **Status: mainnet, chain id `dendra`.** The mainnet starts on 1 December 2026 at 12:00 UTC. The project's gateway is
-> `https://api.dendranetwork.com`. Its free tier opens once a community vote has funded it; until then the routes of
-> section 1 answer `401`.
+> **Status: mainnet, chain id `dendra`.** The mainnet opened on 1 December 2026 at 12:00 UTC. The project's gateway is
+> `https://api.dendranetwork.com`. Its free tier has a daily budget; `GET /v1/free/status` says whether it is open.
+> To get a free API key without writing code, use https://app.dendranetwork.com/key/.
 >
 > **What follows describes the protocol. Whether a given stage has run is something you read from the
 > chain, not from this page**, so this page states none and gives you the query instead. Counts and

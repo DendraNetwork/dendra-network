@@ -2,7 +2,7 @@
 //
 // A new key has no account: the chain refuses every transaction of a signer it does not know, even one exempt from
 // fees (the audit of the genesis, finding B1). The service sends 1 udndr to an address
-// the chain does not know yet, at most 50 a day (UTC) for the whole network and 2 per client, and the account then
+// the chain does not know yet, at most 50 a day (UTC) for the whole network and 8 per client, and the account then
 // exists. The kit asks for the machine's own key only: the key that signs the registration and the work. The wallet
 // that is paid becomes an account with its first pay.
 //

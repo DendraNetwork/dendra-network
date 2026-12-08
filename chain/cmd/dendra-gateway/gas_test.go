@@ -66,7 +66,7 @@ func TestGasPriceMatchesTheKitSource(t *testing.T) {
 		t.Errorf("the kit's decimal bound is %v, the gateway's %d", bound, gasMaxDecimals)
 	}
 	if !strings.Contains(src, `"--gas", "auto", "--gas-adjustment", "1.6"`) || !strings.Contains(src, `"--gas-prices", price`) {
-		t.Error("the kit no longer pays with --gas auto --gas-adjustment 1.6 --gas-prices: compare gas.go::gasFlags with it again")
+		t.Error("the kit no longer pays with --gas auto --gas-adjustment 1.6 --gas-prices")
 	}
 	if !strings.Contains(src, `const GasPriceEnv = "`+gasPriceEnv+`"`) {
 		t.Errorf("the kit's variable is no longer %s", gasPriceEnv)

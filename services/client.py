@@ -509,7 +509,7 @@ def _jobs_doc(rest_path, sub, t=60):
     return d if isinstance(d, dict) else None
 
 
-def list_all(subcmd, field, t=60, max_pages=400, page_limit=500, *, height=None):
+def list_all(subcmd, field, t=60, max_pages=400, page_limit=500, *, height=None, compact=None):
     """Full list of a paginated `query jobs <subcmd>`, page after page.
 
     Why this exists. `dendrad query jobs list-job` without pagination stops at 100 entries:
@@ -532,6 +532,7 @@ def list_all(subcmd, field, t=60, max_pages=400, page_limit=500, *, height=None)
     (DENDRA_CHAIN_READ=cli) or REST has no route for `subcmd`. Both are judged by the same rules above: the
     gateway emits zero fields and a null `next_key` on the last page, and neither changes a verdict.
     When pinned to a height, every page must come from REST and confirm that height.
+    `compact` reduces each row as its page arrives; a row it answers None for makes the list unreadable.
     """
     out, key, pages = [], None, 0
     rest_path = _rest_list_path(subcmd) if _use_rest() else None
@@ -559,6 +560,10 @@ def list_all(subcmd, field, t=60, max_pages=400, page_limit=500, *, height=None)
             sys.stderr.write(f"[client] {subcmd}: `{field}` is a {type(rows).__name__}, "
                              f"not a list -> unreadable\n")
             return None
+        if compact is not None:
+            rows = [compact(r) for r in rows]
+            if any(r is None for r in rows):
+                return None
         out.extend(rows)
         pg = d.get("pagination")
         if pg is None:
@@ -730,6 +735,34 @@ def anchored_enc_pubkey(mid):
     return pub
 
 
+def _shared(value):
+    """One copy of a string that thousands of rows repeat."""
+    return sys.intern(value) if type(value) is str else value
+
+
+def _job_row(j):
+    """The fields kept of one listed job, or None for a row that is not an object: dropping it would publish a
+    smaller network than the one listed, so the whole listing is unreadable instead."""
+    if not isinstance(j, dict):
+        sys.stderr.write(f"[client] list-job: a row is a {type(j).__name__}, not an object\n")
+        return None
+    slashes = [{"miner_id": _g(s, "minerId", "miner_id"), "amount": int(_g(s, "amount", default="0") or 0)}
+               for s in (_g(j, "slashRecords", "slash_records", default=[]) or []) if isinstance(s, dict)]
+    return {"id": _g(j, "jobId", "job_id"), "state": _shared(_g(j, "state")),
+            "miner_id": _shared(_g(j, "minerId", "miner_id")), "client": _shared(_g(j, "client")),
+            "judge_model_id": _shared(_g(j, "judgeModelId", "judge_model_id")),
+            "embed_model_id": _shared(_g(j, "embedModelId", "embed_model_id")),
+            "fee": int(_g(j, "fee", default="0") or 0),
+            # The plurality of operators behind the decision (0 outside a
+            # resolved audit). A monitoring gate reads the min of distinct_voters and the
+            # largest single-operator share (max_operator_votes/voters < 50%) over the audits
+            # closed by quorum.
+            "audit_distinct_voters": int(_g(j, "auditDistinctVoters", "audit_distinct_voters", default="0") or 0),
+            "audit_voters": int(_g(j, "auditVoters", "audit_voters", default="0") or 0),
+            "audit_max_operator_votes": int(_g(j, "auditMaxOperatorVotes", "audit_max_operator_votes", default="0") or 0),
+            "slashes": slashes}  # The Proof: SlashRecords from the proto Job (clawback-able)
+
+
 def list_jobs_full(t=180, **listing_bounds):
     """All jobs [{id, state, miner_id, client, fee}] via `list-job` (query_job.go::ListJob), or None.
     Fields = proto Job (job.proto:10-14); tolerates snake_case and camelCase (gogoproto/JSON conventions).
@@ -741,32 +774,12 @@ def list_jobs_full(t=180, **listing_bounds):
     Handing it out for "the node did not answer" turns an outage into a clean network, on the reassuring
     side, in a form nothing downstream can tell apart. Each caller decides what not knowing means for
     it (keep its last snapshot, keep its gauges, refuse to answer); none may read it as zero."""
-    rows = list_all("list-job", "job", t=t, **listing_bounds)
+    # Each page is reduced as it arrives: the network keeps every job, and the raw rows of a long listing
+    # would not fit in the memory of the proof container.
+    rows = list_all("list-job", "job", t=t, compact=_job_row, **listing_bounds)
     if rows is None:
         sys.stderr.write("[client] list-job unreadable or incomplete -> None returned (not measured)\n")
-        return None
-    out = []
-    for j in rows:
-        if not isinstance(j, dict):
-            # A row that is not an object is not a job one can count: dropping it would publish a
-            # smaller network than the one listed. The whole listing is unreadable instead.
-            sys.stderr.write(f"[client] list-job: a row is a {type(j).__name__}, not an object "
-                             f"-> None returned (not measured)\n")
-            return None
-        slashes = [{"miner_id": _g(s, "minerId", "miner_id"), "amount": int(_g(s, "amount", default="0") or 0)}
-                   for s in (_g(j, "slashRecords", "slash_records", default=[]) or []) if isinstance(s, dict)]
-        out.append({"id": _g(j, "jobId", "job_id"), "state": _g(j, "state"),
-                    "miner_id": _g(j, "minerId", "miner_id"), "client": _g(j, "client"),
-                    "fee": int(_g(j, "fee", default="0") or 0),
-                    # The plurality of operators behind the decision (0 outside a
-                    # resolved audit). A monitoring gate reads the min of distinct_voters and the
-                    # largest single-operator share (max_operator_votes/voters < 50%) over the audits
-                    # closed by quorum.
-                    "audit_distinct_voters": int(_g(j, "auditDistinctVoters", "audit_distinct_voters", default="0") or 0),
-                    "audit_voters": int(_g(j, "auditVoters", "audit_voters", default="0") or 0),
-                    "audit_max_operator_votes": int(_g(j, "auditMaxOperatorVotes", "audit_max_operator_votes", default="0") or 0),
-                    "slashes": slashes})  # The Proof: SlashRecords from the proto Job (clawback-able)
-    return out
+    return rows
 
 
 def pools():
@@ -972,7 +985,7 @@ def assigned_committee(jid, k=None, timeout=45, poll=2.0):
         time.sleep(poll)
 
 
-def audit_deferred():
+def audit_deferred(*, height=None):
     """Audits selected but deferred, plus the opening counter.
 
     -> {"job_ids": [...], "audits_opened": int}, or None when not measurable (query absent on an old
@@ -980,7 +993,8 @@ def audit_deferred():
     the CLI output is snake_case and omits empty fields, so "zero deferred" arrives as {} - which
     would be indistinguishable from an error if it went through out_json.
     None is not []: "not measured" must never propagate as "zero", because a false zero propagates."""
-    d = _jobs_doc("audit_deferred", "audit-deferred")
+    d = (_jobs_doc("audit_deferred", "audit-deferred") if height is None
+         else rest_json(_JOBS + "audit_deferred", 5, height=height))
     if d is None:
         return None
     return {"job_ids": list(d.get("job_ids") or []),

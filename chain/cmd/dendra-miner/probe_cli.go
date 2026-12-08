@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
@@ -41,6 +42,11 @@ func probeCLI(args []string) int {
 	env := environment()
 	env["DENDRA_HW_DIR"] = *out
 	for {
+		if env["DENDRA_WSL_HOST_MOUNT"] != "" {
+			if err := writeDiskSample(filepath.Join(*out, windowsDiskSample), windowsDiskProbe, readDiskSpace); err != nil {
+				fmt.Fprintln(os.Stderr, "Windows disk reading could not be written:", err)
+			}
+		}
 		d := hw.Read(env, hw.Exec, *root, time.Now(), 250*time.Millisecond)
 		if len(d.Cards) > 0 {
 			d.CUDA = hw.DriverCUDA(hw.Exec)

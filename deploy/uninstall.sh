@@ -418,8 +418,18 @@ EOF
      grep -Fxq "ExecStart=$GCHAIN/app/dendra-miner app --installation $GCHAIN" /etc/systemd/system/dendra-miner-app.service; then
     elevate=(); [ "$(id -u)" = 0 ] || elevate=(sudo)
     "${elevate[@]}" systemctl disable --now dendra-miner-app.service || fail "cannot stop the miner app"
+    if [ -f /etc/systemd/system/dendra-miner-judge.service ] &&
+       grep -Fxq "ExecStart=$GCHAIN/app/dendra-miner app --installation $GCHAIN --judge-worker" /etc/systemd/system/dendra-miner-judge.service; then
+      "${elevate[@]}" systemctl disable --now dendra-miner-judge.path || fail "cannot stop the judge request watcher"
+      "${elevate[@]}" systemctl stop dendra-miner-judge.service || fail "cannot stop the judge switch worker"
+      "${elevate[@]}" rm -f /etc/systemd/system/dendra-miner-judge.{path,service} || fail "cannot remove the judge worker units"
+    fi
     "${elevate[@]}" rm -f /etc/systemd/system/dendra-miner-app.service || fail "cannot remove the miner app unit"
     "${elevate[@]}" systemctl daemon-reload || fail "cannot reload systemd"
+    if [ -f "$GCHAIN/app/judge-cron-managed" ]; then
+      source "$REPO/deploy/mainnet-miner/app-cron.sh" || fail "cannot read the app schedule helper"
+      app_cron_entry "$GCHAIN" remove || fail "cannot remove the judge worker schedule"
+    fi
     remove_app=1
   elif [ -n "$GCHAIN" ] && [ -f "$GCHAIN/app/cron-managed" ]; then
     source "$REPO/deploy/mainnet-miner/app-cron.sh" || fail "cannot read the app schedule helper"
@@ -427,7 +437,8 @@ EOF
     remove_app=1
   fi
   if [ "$remove_app" = 1 ]; then
-    rm -f -- "$GCHAIN/app/cron-managed" "$GCHAIN/app/run.lock" "$GCHAIN/app-public/url" "$GCHAIN/app-public/local-url" "$GCHAIN/app/access-token" "$GCHAIN/app/https.pem" "$GCHAIN/app/fingerprint" "$GCHAIN/app/started" "$GCHAIN/app/install_app.sh" "$GCHAIN/app/dendra.svg" "$GCHAIN/app/dendra-miner" || fail "cannot remove the miner app files"
+    rm -f -- "$GCHAIN/app/judge-cron-managed" "$GCHAIN/app/judge-request.json" "$GCHAIN/app/judge-result" || fail "cannot remove judge switch files"
+    rm -f -- "$GCHAIN/app/cron-managed" "$GCHAIN/app/run.lock" "$GCHAIN/app-public/url" "$GCHAIN/app-public/local-url" "$GCHAIN/app/access-token" "$GCHAIN/app/https.pem" "$GCHAIN/app/fingerprint" "$GCHAIN/app/started" "$GCHAIN/app/kit-clone" "$GCHAIN/app/alerts.env" "$GCHAIN/app/alert-state.json" "$GCHAIN/app/install_app.sh" "$GCHAIN/app/dendra.svg" "$GCHAIN/app/dendra-miner" || fail "cannot remove the miner app files"
   fi
   if [ "$managed_cron" = 1 ]; then
     source "$GKIT/update-cron.sh" || fail "cannot read the kit's schedule helper"
@@ -883,6 +894,7 @@ done
 [ "$NET_RIG" = present ] && add "docker network rm dendra-rig   (the shared judge's network, once every miner project is down)"
 if [ "$KEEP_NODE" = 0 ]; then
   for p in $NODE_PROJ; do add "docker compose -p $p down --rmi all"; done
+  [ -z "$NODE_PROJ" ] || add "Remove unused local node image tags, including the legacy default"
 fi
 [ -n "$MODEL_VOLS" ] && add "docker volume rm $MODEL_VOLS   (model weights: downloaded again on a next install)"
 if [ "$KEEP_NODE" = 0 ]; then
@@ -983,7 +995,7 @@ if [ "$BACKUP_NEEDED" = 1 ]; then
   TARIMG="$(_tar_image)"
   if [ -z "$TARIMG" ]; then
     # Then the images the kit's compose files name -- still the kit's, never a stranger's.
-    for i in dendra/miner:latest dendra/node:latest ollama/ollama:latest; do
+    for i in dendra/miner:latest dendra.invalid/node:latest dendra/node:latest ollama/ollama:latest; do
       docker image inspect "$i" >/dev/null 2>&1 && { TARIMG="$i"; break; }
     done
   fi
@@ -1050,10 +1062,17 @@ if [ "$NET_RIG" = present ]; then
   if docker network rm dendra-rig >/dev/null 2>&1; then say "  [OK] network dendra-rig removed"
   else warn "the dendra-rig network is still there: a container outside this clone's kits is attached to it."; fi
 fi
-if [ "$KEEP_NODE" = 0 ]; then
+if [ "$KEEP_NODE" = 0 ] && [ -n "$NODE_PROJ" ]; then
   for p in $NODE_PROJ; do
     step "removing the node project $p"
     ( cd / && docker compose -p "$p" down --rmi all ) || fail "docker compose -p $p down --rmi all failed (see above)."
+  done
+  # Compose removes the image named by the current file. Older installs may still have the former tag.
+  for i in dendra.invalid/node:latest dendra/node:latest; do
+    docker image inspect "$i" >/dev/null 2>&1 || continue
+    if users="$(docker ps -a -q --filter "ancestor=$i")" && [ -z "$users" ]; then
+      docker image rm "$i" >/dev/null || warn "the local node image tag $i is still present"
+    fi
   done
 fi
 

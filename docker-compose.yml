@@ -1,4 +1,4 @@
-# Dendra ($DNDR) persistent testnet. One command: docker compose up -d
+# Dendra ($DNDR) persistent testnet. For a fresh install, build chain and then relay before docker compose up -d.
 #  - chain: native `dendrad start`, frozen genesis and stable keys in the persistent `dendra-home` volume.
 #  - faucet/gateway: each signs by key name (bob / gw) from its own keyring volume (faucet-keys / gateway-keys),
 #    which no other service mounts; the validator's keys stay in `dendra-home`, which neither of them mounts.
@@ -38,10 +38,13 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.chain
+      tags:
+        - dendra.invalid/chain:build
       args:
         VERSION: "${DENDRA_BUILD_VERSION:-dev}"
         COMMIT: "${DENDRA_BUILD_COMMIT:-unknown}"
     image: dendra/chain:latest
+    pull_policy: never
     restart: always
     # Consensus-breaking surface. Everything below is read by docker/entrypoint-chain.sh on the first
     # boot only, to build the genesis. Compose passes only the variables it names: a variable set in the
@@ -189,6 +192,7 @@ services:
 
   faucet:
     image: dendra/services:latest
+    pull_policy: never
     depends_on: { chain: { condition: service_healthy } }
     restart: always
     command: ["faucet"]
@@ -228,6 +232,7 @@ services:
   relay:
     build: { context: ., dockerfile: docker/Dockerfile.services }
     image: dendra/services:latest
+    pull_policy: never
     depends_on: [chain]
     restart: always
     command: ["relay"]
@@ -282,6 +287,7 @@ services:
 
   gateway:
     image: dendra/services:latest
+    pull_policy: never
     depends_on:
       chain: { condition: service_healthy }
       relay: { condition: service_started }
@@ -356,6 +362,7 @@ services:
   # points (:8091) = read-only index, stateless, recomputed from on-chain jobs and verdicts.
   proof:
     image: dendra/services:latest
+    pull_policy: never
     profiles: ["public"]
     depends_on: { chain: { condition: service_healthy } }
     restart: always
@@ -388,6 +395,7 @@ services:
     logging: *logging
   points:
     image: dendra/services:latest
+    pull_policy: never
     profiles: ["public"]
     depends_on: { chain: { condition: service_healthy } }
     restart: always
@@ -402,6 +410,7 @@ services:
   # proof: a node can claim any GPU). Persisted on a volume so a restart does not empty it.
   capacity:
     image: dendra/services:latest
+    pull_policy: never
     profiles: ["public"]
     depends_on: { chain: { condition: service_healthy } }
     restart: always
@@ -425,6 +434,7 @@ services:
   # DENDRA_TRUST_PROXY=1 is safe only because no port is published: Caddy is the only way in.
   final-season:
     image: dendra/services:latest
+    pull_policy: never
     profiles: ["public"]
     depends_on: { chain: { condition: service_healthy } }
     restart: always
@@ -450,6 +460,7 @@ services:
   # `docker compose --profile public run -T --no-deps --rm final-season-generator final-season-payout --due --doubled-from-day 4 --yes`.
   final-season-generator:
     image: dendra/services:latest
+    pull_policy: never
     profiles: ["public"]
     depends_on: { chain: { condition: service_healthy }, relay: { condition: service_started }, final-season: { condition: service_started } }
     restart: always
@@ -496,6 +507,7 @@ services:
   # ----- monitoring (optional: docker compose --profile monitoring up -d) -----
   exporter:
     image: dendra/services:latest
+    pull_policy: never
     profiles: ["monitoring"]
     depends_on: { chain: { condition: service_healthy } }
     command: ["exporter"]
@@ -564,6 +576,7 @@ services:
     restart: "no"
   miner1:
     image: dendra/services:latest
+    pull_policy: never
     logging: *logging
     profiles: ["local"]
     depends_on: { chain: { condition: service_healthy }, relay: { condition: service_started }, ollama: { condition: service_started }, model-init: { condition: service_completed_successfully } }

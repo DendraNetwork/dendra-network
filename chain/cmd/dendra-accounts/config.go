@@ -18,8 +18,9 @@ const (
 	// dailyCap is the number of openings of one UTC day (R273 e: at most 50 a day).
 	dailyCap = 50
 	// perSourceCap is the number of openings one client bucket may take in one UTC day (an IPv4 address, or the /64
-	// of an IPv6 one): without it, one caller with throwaway addresses takes the day's 50 places from everyone.
-	perSourceCap = 2
+	// of an IPv6 one): without it, one caller with throwaway addresses takes the day's 50 places from everyone. A
+	// machine registers one miner per card, so 8 lets a server of eight cards in on its first day.
+	perSourceCap = 8
 	// maxBroadcastsPerDay bounds the transactions of one day, refused and released ones included: a send that keeps
 	// failing at a fee cannot drain the key, even while the cap's places are given back.
 	maxBroadcastsPerDay = 2 * dailyCap

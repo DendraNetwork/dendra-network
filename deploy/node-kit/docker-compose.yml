@@ -53,7 +53,7 @@ services:
     build:
       context: ../..
       dockerfile: docker/Dockerfile.node
-    image: ${DENDRA_NODE_IMAGE:-dendra/node:latest}
+    image: ${DENDRA_NODE_IMAGE:-dendra.invalid/node:latest}
     restart: "no"
     environment:
       # Compose forwards only what it names: an unlisted variable never reaches the container, and the
@@ -117,7 +117,7 @@ services:
         exit 78
 
   router:
-    image: ${DENDRA_NODE_IMAGE:-dendra/node:latest}
+    image: ${DENDRA_NODE_IMAGE:-dendra.invalid/node:latest}
     network_mode: host
     entrypoint: ["/usr/local/bin/dendra-miner"]
     command: ["upnp", "--watch", "--port", "${DENDRA_WAN_PORT:-${DENDRA_P2P_PORT:-26656}}", "--out", "/data/hw/upnp.json", "--trace", "/data/hw/forward.json"]
@@ -141,7 +141,7 @@ services:
     # Rebuilding this tag from another tree replaces the image the running container was created from,
     # and the original is gone: `restart:` then brings the live node back on a binary nobody chose.
     # Give an experimental node its own DENDRA_NODE_IMAGE.
-    image: ${DENDRA_NODE_IMAGE:-dendra/node:latest}
+    image: ${DENDRA_NODE_IMAGE:-dendra.invalid/node:latest}
     depends_on:
       preflight:
         condition: service_completed_successfully
@@ -261,7 +261,7 @@ services:
 
   hw-reader:
     profiles: ["observer"]
-    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra.invalid/observer:unset}
     entrypoint: ["/usr/local/bin/dendra-miner"]
     command: ["probe", "--hw", "--out", "/data/hw"]
     user: "65532:65532"
@@ -283,7 +283,7 @@ services:
 
   observer:
     profiles: ["observer"]
-    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra.invalid/observer:unset}
     entrypoint: ["/usr/local/bin/dendra-observer"]
     command: []
     user: "65532:65532"

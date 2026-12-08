@@ -4,9 +4,9 @@
 # Nothing happens without consent. The flight sheet's Extra config must carry YES=1 (h-config.sh). Without it
 # this script runs the installer's plan only (lib/install.sh --check, which changes nothing), prints it, and
 # waits. With it, it runs lib/install.sh --yes for the mainnet (--network mainnet), with the role from h-config.sh
-# (--miner or --judge) and the tag this package was built for (DENDRA_REF in h-manifest.conf),
+# (--miner or --judge when requested) and the tag this package was built for (DENDRA_REF in h-manifest.conf),
 # with the flight sheet's wallet (--owner), optional offline owner registration (OWNER_SIGNS=1: --owner-signs),
-# the model selected for the cards, and --no-node when the rig reads the chain from the
+# optional card slots (--gpus all), and --no-node when the rig reads the chain from the
 # network's public RPC (LIGHT=1). The Go miner's installer takes no other option from this package: it refuses
 # --payout-address, --payout-lock, --light, --after-upgrade and --miner-image-file (deploy/install.sh).
 # Then it follows the miner's logs in the foreground, which is what HiveOS shows.
@@ -18,8 +18,7 @@
 #      group is signalled (install.sh, the installer it runs, and the docker commands that one runs), then
 #      waited on until none of its processes is left. Signalling install.sh alone would leave the rest running,
 #      and it would start the containers after they were stopped;
-#   2. the miner's compose project, `docker compose -p dendra-miner-mainnet stop`, by project name, which reaches
-#      every service of it: the node of the kit is a service of that project, so this one stop covers it.
+#   2. the mainnet miner's Compose projects, including any card slots. The primary project also holds the node.
 # Starting again resumes them without re-installing, while the settings and the release tag are those of
 # the last install.
 #
@@ -27,8 +26,7 @@
 # minute would retry the same failure in a loop. The reason is printed; fix it, then restart the miner.
 # A restart after an installation that did not end applied installs again, and never resumes: the mark of the last
 # applied installation is removed before an installation starts, since install.sh moves the clone to the package's
-# tag before join.sh decides anything. Going back to the previous package therefore re-installs that release, and
-# the containers are never resumed under a clone that names another tree.
+# tag before the mainnet installer decides anything. Returning to the previous package installs its release again.
 #
 # No governed upgrade here. The manifest may still name the upgrade plan of the release's tree
 # (DENDRA_UPGRADE_PLAN, written by build.sh), but --after-upgrade is a testnet gesture that the Go miner's installer
@@ -45,10 +43,9 @@
 #
 # State and keys. What this file remembers between starts (the settings last applied, the installer's last
 # word) lives in STATE, outside the package directory, which a package update replaces. The miner's key lives
-# in the Docker volume dendra-mainnet-miner-keys and its keyring passphrase in the kit's secrets directory
-# (DENDRA_SECRETS_DIR, written by deploy/mainnet-miner/install.sh): both on the system drive, which a reflash rewrites. backup-keys.sh writes them into one encrypted archive to
-# copy off the rig, and restores it (--network mainnet: that volume, and the passphrase file the installer wrote); the package carries it (lib/backup-keys.sh), since after a reflash there
-# is no clone to take it from. While a restore is pending (backup-keys.sh restore found no Docker), this file
+# in a Docker volume for each slot, with the passphrase in that slot's secrets directory. A reflash erases
+# both, so backup-keys.sh writes one encrypted archive per volume to keep off the rig. The package carries
+# the tool for restoring before the clone is installed. While a restore is pending, this file
 # installs nothing: a miner started on an empty volume would create a new key, and so a new identity.
 # The configuration home is resolved as backup-keys.sh resolves it (XDG_CONFIG_HOME, else root's home from the
 # password database, else HOME), and a pending restore is looked for there and under HOME: a restore run with a
@@ -65,8 +62,8 @@ PENDINGS=("$CONF_HOME/restore-pending")
 # The key tool: the package's own copy (build.sh packs it).
 KEYTOOL="$HERE/lib/backup-keys.sh"
 LOGS_PID=""; NAP_PID=""; INSTALL_PID=""; LIGHT=""
-# What "update" means for a rig: the package of a newer release, never git in the clone. install.sh hands it
-# to join.sh, which prints it on every "Update:" line.
+RUN_ACTIVE=0
+# Print the package update instructions when the hook starts.
 HR_UPDATE_HINT="install the HiveOS package of a newer release: change the flight sheet Installation URL"
 
 hr_say(){ printf '[dendra] %s\n' "$*"; }
@@ -82,14 +79,42 @@ hr_group_alive(){ # hr_group_alive <pgid> -> 0 while a process of that group liv
   return 1
 }
 
+hr_compose_cards(){
+  local action="$1" rows project status=0
+  local -a projects=("$PROJECT")
+  if rows="$(docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}}')"; then
+    while IFS= read -r project; do
+      [[ $project =~ ^$PROJECT-g([1-9]|[1-5][0-9]|6[0-3])$ ]] && projects+=("$project")
+    done < <(printf '%s\n' "$rows" | sort -u)
+  elif [ "$action" = start ]; then
+    return 1
+  else
+    status=1
+  fi
+  for project in "${projects[@]}"; do
+    if ! docker compose -p "$project" "$action"; then
+      if [ "$action" = start ] && [ "$project" != "$PROJECT" ]; then
+        hr_say "could not start $project."
+        [ "$status" = 1 ] || status=2
+      else
+        status=1
+      fi
+    fi
+  done
+  return "$status"
+}
+
 hr_stop(){
-  local i
+  local i status=0
   hr_say "stop requested."
   [ -n "$NAP_PID" ] && kill "$NAP_PID" 2>/dev/null
   [ -n "$LOGS_PID" ] && kill "$LOGS_PID" 2>/dev/null
   if [ -n "$INSTALL_PID" ]; then
-    hr_say "stopping the installation still running (install.sh, join.sh and what they started)."
-    kill -TERM -- "-$INSTALL_PID" 2>/dev/null
+    hr_say "stopping the installer and its subprocesses."
+    kill -TERM -- "-$INSTALL_PID" 2>/dev/null || {
+      kill -TERM "$INSTALL_PID" 2>/dev/null
+      kill -TERM -- "-$INSTALL_PID" 2>/dev/null
+    }
     for i in $(seq 1 30); do hr_group_alive "$INSTALL_PID" || break; sleep 1; done
     if hr_group_alive "$INSTALL_PID"; then
       hr_say "the installation did not stop within 30 s: killed."
@@ -97,21 +122,27 @@ hr_stop(){
     fi
   fi
   if [ "${YES:-0}" = 1 ] && command -v docker >/dev/null 2>&1; then
-    hr_say "stopping the containers of the compose project $PROJECT (otherwise they keep running)."
-    docker compose -p "$PROJECT" stop
+    if [ "$RUN_ACTIVE" = 1 ] && { ! flock -n 9 || [ "$(cat "$RUN_LOCK")" != "$$" ]; }; then
+      hr_say "leaving the Compose projects to another HiveOS run."
+      exit 0
+    fi
+    hr_say "stopping the mainnet miner's Compose projects."
+    hr_compose_cards stop || status=1
     if [ -n "$INSTALL_PID" ]; then
       # A container start the installation asked for before it was stopped may still be completing in the
       # Docker daemon: stopped again once that has had time to land.
       sleep 2
-      docker compose -p "$PROJECT" stop
+      hr_compose_cards stop || status=1
     fi
   fi
-  exit 0
+  [ "$status" = 0 ] || hr_say "Docker could not confirm that all miner projects stopped."
+  exit "$status"
 }
 trap hr_stop TERM HUP INT
 
 hr_wait(){ # hr_wait <message> -- stays alive, doing nothing, until HiveOS stops the miner
   hr_say "$*"
+  [ "$RUN_ACTIVE" = 0 ] || flock -u 9
   while :; do
     sleep 3600 &
     NAP_PID=$!
@@ -130,7 +161,7 @@ hr_leads_group(){ # hr_leads_group <pid> -> 0 when <pid> leads its own process g
 
 hr_install(){ # hr_install <install.sh arguments...> -- in a process group of its own; the exit code in _rc
   local i
-  setsid env "${ENVV[@]}" bash "$INSTALL" "$@" &
+  setsid env "${ENVV[@]}" bash "$INSTALL" "$@" 9>&- &
   INSTALL_PID=$!
   for i in $(seq 1 50); do
     hr_leads_group "$INSTALL_PID" && break
@@ -166,7 +197,7 @@ CONF_DATA="$(awk '
     seen[key] = 1
   }
 ' "$CONF")" || hr_wait "refused: could not read the configuration at $CONF. Nothing was started."
-WALLET=""; URL=""; YES=""; ROLE=""; LIGHT=""; OWNER_SIGNS=0; MODEL=""; IGNORED=""
+WALLET=""; URL=""; YES=""; ROLE=""; LIGHT=""; OWNER_SIGNS=0; MODEL=""; GPUS=""; IGNORED=""
 DENDRA_WAN_PORT=""; DENDRA_EXTERNAL_ADDRESS=""
 REFUSALS=()
 while IFS= read -r line; do
@@ -181,6 +212,7 @@ while IFS= read -r line; do
     EXTERNAL_ADDRESS) DENDRA_EXTERNAL_ADDRESS="$value" ;;
     OWNER_SIGNS) OWNER_SIGNS="$value" ;;
     MODEL) MODEL="$value" ;;
+    GPUS) GPUS="$value" ;;
     IGNORED) IGNORED="$value" ;;
     REFUSED) REFUSALS+=("$value") ;;
   esac
@@ -192,22 +224,28 @@ fi
 export DENDRA_WAN_PORT DENDRA_EXTERNAL_ADDRESS
 # h-config.sh wrote these; they are checked again here, because this file is what acts on them.
 case "$YES" in 0|1) : ;; *) hr_wait "refused: the configuration's YES is neither 0 nor 1. Nothing was started." ;; esac
-case "$ROLE" in miner|judge) : ;; *) hr_wait "refused: the configuration's ROLE is neither miner nor judge. Nothing was started." ;; esac
+case "$ROLE" in auto|miner|judge) : ;; *) hr_wait "refused: the configuration's ROLE is not auto, miner or judge. Nothing was started." ;; esac
 case "$LIGHT" in 0|1) : ;; *) hr_wait "refused: the configuration's LIGHT is neither 0 nor 1. Nothing was started." ;; esac
 case "$OWNER_SIGNS" in 0|1) : ;; *) hr_wait "refused: the configuration's OWNER_SIGNS is neither 0 nor 1. Nothing was started." ;; esac
 case "$WALLET" in dendra1*) : ;; *) hr_wait "refused: the configuration names no owner address. Nothing was started." ;; esac
-# The served model id, as deploy/install.sh reads it (--model): one id, never auto.
+# The hardware reading from h-config.sh also tells the runner when to reapply a shared installation.
 if [ "$MODEL" = auto ] || ! [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]]; then
   hr_wait "refused: the configuration names no usable model (MODEL: one id of letters, digits and . _ : / -, not auto): h-config.sh writes it from the flight sheet. Nothing was started."
 fi
+case "$GPUS" in ""|all) : ;; *) hr_wait "refused: GPUS takes all or is left unset. Nothing was started." ;; esac
+if [ "$GPUS" = all ] && [ "$OWNER_SIGNS" = 1 ]; then
+  hr_wait "refused: GPUS=all requires machine registration. Set OWNER_SIGNS=0 to use all cards. Nothing was started."
+fi
 case "$WALLET$URL" in *[!A-Za-z0-9._:/@,=?%+~-]*) hr_wait "refused: the configuration carries a character this package does not pass on. Nothing was started." ;; esac
-[ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, WAN_PORT, EXTERNAL_ADDRESS): $IGNORED"
+[ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS): $IGNORED"
 
 INSTALL="$HERE/lib/install.sh"
 [ -r "$INSTALL" ] || hr_wait "refused: $INSTALL is not in this package. Nothing was started."
 # With owner signing the wallet owns the miner and receives its pay. The rig holds the operator key.
-ARGS=(--network mainnet "--$ROLE" --ref "$DENDRA_REF" --owner "$WALLET")
-ARGS+=(--model "$MODEL")
+ARGS=(--network mainnet)
+[ "$ROLE" = auto ] || ARGS+=("--$ROLE")
+ARGS+=(--ref "$DENDRA_REF" --owner "$WALLET")
+[ -z "$GPUS" ] || ARGS+=(--gpus "$GPUS")
 [ "$LIGHT" = 1 ] && ARGS+=(--no-node)
 # DENDRA_AUTO_UPDATE=0: a rig stays on the tree its package was built from, and updates by the package of a newer
 # release (HR_UPDATE_HINT), never by moving the clone under the package. deploy/install.sh passes the opt-out
@@ -227,7 +265,7 @@ hr_result(){ # the word install.sh wrote for its last action, or nothing: one li
   case "$w" in ""|*[!a-z_]*) printf '' ;; *) printf '%s' "$w" ;; esac
 }
 hr_say "automatic update: not scheduled; $HR_UPDATE_HINT."
-hr_say "role $ROLE, light $LIGHT, owner address $WALLET, model $MODEL, network mainnet (network-info: ${URL:-the public one})"
+hr_say "role $ROLE, light $LIGHT, owner address $WALLET, shared-engine model reading $MODEL, network mainnet (network-info: ${URL:-the public one})"
 if [ "$OWNER_SIGNS" = 1 ]; then
   hr_say "owner registration: sign offline on your own computer. After installation, follow the commands in the miner's log."
 fi
@@ -239,33 +277,87 @@ if [ "$YES" != 1 ]; then
 fi
 
 [ -n "$CONF_HOME" ] || hr_wait "refused: the home directory of root cannot be read (getent passwd 0), and the package keeps its state and looks for a pending restore of the keys there: set XDG_CONFIG_HOME in the miner's environment. Nothing was started."
-if ! { ( umask 077; mkdir -p "$STATE" ) 2>/dev/null && [ -w "$STATE" ]; }; then
-  hr_wait "refused: the package's state directory $STATE cannot be created or written. Nothing was started."
+if ! { [ ! -L "$STATE" ] && ( umask 077; mkdir -p "$STATE" ) && [ -O "$STATE" ] && chmod 0700 "$STATE" && [ -w "$STATE" ]; } 2>/dev/null; then
+  hr_wait "refused: the package's state directory $STATE could not be made private and writable. Nothing was started."
 fi
 RESULT="$STATE/install-result"
 # The flag also stays on the rig as /etc/dendra/rented-host, read by the installer and the kit alike, so that a run by
 # hand from the rig's shell or web terminal, without this environment, still makes and reads no words.
-( umask 022; mkdir -p /etc/dendra && : > /etc/dendra/rented-host && chmod 0444 /etc/dendra/rented-host ) 2>/dev/null \
-  || hr_say "note: /etc/dendra/rented-host could not be written; the flag is passed in the miner's environment only"
+hr_rented_host(){
+  local marker=/etc/dendra/rented-host
+  [ ! -L "${marker%/*}" ] && [ ! -L "$marker" ] || return 1
+  if [ -e "$marker" ]; then
+    [ -f "$marker" ] && [ -O "$marker" ]
+    return
+  fi
+( umask 022; mkdir -p /etc/dendra && : > /etc/dendra/rented-host && chmod 0444 /etc/dendra/rented-host )
+}
+hr_rented_host 2>/dev/null || hr_wait "refused: /etc/dendra/rented-host could not be written safely. Nothing was started."
 ENVV+=(DENDRA_INSTALL_RESULT_FILE="$RESULT")
 
 for PENDING in "${PENDINGS[@]}"; do
   [ -e "$PENDING" ] || continue
-  hr_wait "refused: a restore of the miner's keys is pending ($PENDING, written by backup-keys.sh restore when Docker was missing). Installing now would start the miner on an empty volume, and it would create a new key: a new identity. Install Docker Engine and Compose v2 by hand (https://docs.docker.com/engine/install/), then finish the restore as root: bash $KEYTOOL restore <archive> --network mainnet. To give up the old identity and start a new one instead, remove $PENDING. Then restart the miner. Nothing was started."
+  hr_wait "refused: a restore of the miner's keys is pending ($PENDING, written by backup-keys.sh restore when Docker was missing). Installing now would start the miner on an empty volume, and it would create a new key: a new identity. Install Docker Engine and Compose v2 by hand (https://docs.docker.com/engine/install/), then finish the restore as root: bash $KEYTOOL restore <archive> --network mainnet --volume <original volume>. To give up the old identity and start a new one instead, remove $PENDING. Then restart the miner. Nothing was started."
 done
+
+command -v flock >/dev/null 2>&1 || hr_wait "refused: flock (util-linux) is needed to coordinate HiveOS restarts. Nothing was started."
+RUN_LOCK="$STATE/runner.lock"
+if [ -L "$RUN_LOCK" ] || { [ -e "$RUN_LOCK" ] && [ ! -f "$RUN_LOCK" ]; } || ! exec 9<> "$RUN_LOCK"; then
+  hr_wait "refused: could not open the HiveOS restart lock at $RUN_LOCK. Nothing was started."
+fi
+if ! flock -w 45 9; then
+  hr_say "could not acquire the HiveOS restart lock within 45 s. HiveOS will retry."
+  exit 1
+fi
+# A superseded runner can receive its stop signal after the new start has released the lock.
+if ! printf '%s\n' "$$" > "$RUN_LOCK"; then
+  exec 9>&-
+  hr_wait "refused: could not record the owner of the HiveOS restart lock. Nothing was started."
+fi
+RUN_ACTIVE=1
 
 # Keep the existing mark for machine registration. Owner signing changes the settings the installer must apply.
 KEY="$DENDRA_REF|$ROLE|$LIGHT|$WALLET|$URL|$MODEL"
+KEY+="${GPUS:+|gpus=$GPUS}"
 KEY+="${DENDRA_WAN_PORT:+|wan=$DENDRA_WAN_PORT}${DENDRA_EXTERNAL_ADDRESS:+|address=$DENDRA_EXTERNAL_ADDRESS}"
 [ "$OWNER_SIGNS" = 0 ] || KEY+="|owner-signs"
 MARK="$STATE/applied"
 # A package from before the state moved out of its directory kept the mark there: it is moved once.
 if [ -e "$HERE/.applied" ] && [ ! -e "$MARK" ]; then mv -f "$HERE/.applied" "$MARK" 2>/dev/null; fi
+. "$HERE/lib/hive-slots.sh" || hr_wait "refused: the package's slot reader is missing. Nothing was started."
 hr_resume(){
-  docker compose -p "$PROJECT" start
+  local status=0 root expected project running
+  hr_compose_cards start || status=$?
+  [ "$status" != 1 ] || return 1
+  if ! root="$(hive_mainnet_dir)" || { [ "$GPUS" = all ] && [ -z "$root" ]; } ||
+      ! expected="$(hive_slot_projects "$root")"; then
+    hr_say "degraded: the installed card slots could not be read."
+    return 2
+  fi
+  if [ -n "$root" ]; then
+    if ! running="$(hive_running_miners)"; then
+      hr_say "degraded: Docker could not confirm which miner projects started."
+      return 2
+    fi
+    running="$(awk '{print $2}' <<< "$running")"
+    while IFS= read -r project; do
+      if ! grep -Fxq "$project" <<< "$running"; then
+        hr_say "degraded: $project did not start."
+        status=2
+      fi
+    done <<< "$expected"
+  fi
+  return "$status"
 }
-if [ -r "$MARK" ] && [ "$(cat "$MARK" 2>/dev/null)" = "$KEY" ] && hr_resume; then
+resume_status=1
+if [ -r "$MARK" ] && [ "$(cat "$MARK" 2>/dev/null)" = "$KEY" ]; then
+  resume_status=0
+  hr_resume || resume_status=$?
+fi
+if [ "$resume_status" = 0 ]; then
   hr_say "resumed the miner installed earlier with these same settings and release tag."
+elif [ "$resume_status" = 2 ]; then
+  hr_say "the restart is degraded. Check the miner projects above."
 else
   hr_say "installing (YES=1): $INSTALL --yes ${ARGS[*]}"
   # From here the clone and the kit change, whatever the outcome: the mark of the previous installation no longer
@@ -283,14 +375,15 @@ else
   esac
   printf '%s\n' "$KEY" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
 fi
+flock -u 9
 if [ "$OWNER_SIGNS" = 1 ]; then
-  hr_say "keys: the rig's operator key is in the Docker volume dendra-mainnet-miner-keys. Run the backup command and copy the archive off the rig."
-  hr_say "  bash $KEYTOOL backup --network mainnet"
+  hr_say "keys: back up the rig's operator key to keep operating the same miner after a reflash."
 else
-  hr_say "keys: this rig's identity is its key (same key, same address, same identity), in the Docker volume dendra-mainnet-miner-keys on the system drive, which a reflash erases. Back it up in one encrypted archive and copy that off the rig: bash $KEYTOOL backup --network mainnet"
+  hr_say "keys: back up each miner's key to keep control of its identity and stake after a reflash."
 fi
+hive_backup_hint "$KEYTOOL" "${DENDRA_BACKUP_DIR:-$CONF_HOME/backups}" "$GPUS"
 
-docker compose -p "$PROJECT" logs -f --tail 100 &
+docker compose -p "$PROJECT" logs -f --tail 100 9>&- &
 LOGS_PID=$!
 wait "$LOGS_PID"
 _rc=$?

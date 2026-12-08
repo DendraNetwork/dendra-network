@@ -207,7 +207,7 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 		case "blocks":
 			r = a.checkBlocks(ctx, st)
 			blocks = r
-			view = a.haltView(st, r.Err != nil)
+			view = a.haltView(st)
 		case "memory":
 			r = a.checkMemory(ctx)
 		case "kit":

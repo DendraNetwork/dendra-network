@@ -5,7 +5,7 @@ who reads a prompt. The repository's README is the short version. The [litepaper
 choices, [governance](governance.md) says who can change what, and [verification](verification.md) covers how to
 check the repository and the chain.
 
-> **Status: the mainnet starts on 1 December 2026, 12:00 UTC.** `$DNDR` pays for inference and rewards miners
+> **Status: the mainnet started on 1 December 2026, 12:00 UTC.** `$DNDR` pays for inference and rewards miners
 > and judges inside the protocol. The chain is permanent. The [Final Testnet Season](#final-testnet-season) ended
 > on 7 November 2026, and its rewards are converted into mainnet DNDR in the genesis. Beyond what the chain does,
 > this repository makes no promise.
@@ -18,12 +18,10 @@ check the repository and the chain.
   A miner with the judge enabled can be drawn onto a jury. The network's judge model, a mixture-of-experts, runs on the CPU and needs at least `MOE_CPU_MIN_RAM_MB` of
   system RAM (the floor [`deploy/hw_probe.sh`](../deploy/hw_probe.sh) applies;
   `bash deploy/hw_probe.sh --judge-floor-mb` prints it; under Windows, the RAM of WSL 2).
-- **No NVIDIA card:** the mainnet kit installs no miner and no judge on a machine without a usable NVIDIA card. No
-  mining model runs on the CPU.
-- **Full node:** no GPU; the mainnet kit runs one by default beside a miner, if the machine has the memory for both.
-  Outside validators are closed at launch.
-
-More roles and technologies for CPU-only machines are planned.
+- **No NVIDIA card:** a machine that meets the judge's requirements can run the CPU judge on its own.
+  No mining model runs on the CPU.
+- **Full node:** no GPU is needed. Use the [standalone mainnet node kit](../deploy/mainnet-node/install.sh),
+  or run the node that comes with the miner kit. Outside validators are closed at launch.
 
 ## Final Testnet Season
 
@@ -75,8 +73,7 @@ which exercises the anchored-committee rule, the two-thirds bar and the zero-sea
 
 ## The live network
 
-**The mainnet starts on 1 December 2026, 12:00 UTC**, from a fresh genesis, on a permanent chain. Once it
-produces blocks, its activity lives on the chain, one query away:
+**The mainnet started on 1 December 2026, 12:00 UTC**, from a fresh genesis, on a permanent chain. Read its activity directly from the chain:
 
 ```
 curl -s https://api.dendranetwork.com/rest/dendra/jobs/v1/job
@@ -187,12 +184,12 @@ The project's gateway is `https://api.dendranetwork.com`. It serves the chat-com
 (an active model of the chain's registry). The gateway opens the job on chain, pays its fee, seals the prompt to the
 serving miner and returns the answer ([who reads what](#confidentiality-who-reads-a-prompt)).
 
-Its free tier opens about a day after launch, once a community vote has funded it. A client earns a trial token with
-a short proof of work and sends it where an API key goes; the token lasts 24 hours. The tier has a daily budget and a
-daily allowance per network address, and reopens at 00:00 UTC. A gateway you run yourself takes your own key.
+A community vote funded the free tier. A short proof of work earns a
+free API key (90 days) or a trial token (24 hours). Send either as a bearer credential. The tier has a daily budget
+and a daily allowance per network address. Both reset at 00:00 UTC. A gateway you run yourself takes your own key.
 
 ```bash
-# Once the free tier is funded: is it open, and which models does it serve.
+# Check free-tier status and list the models.
 curl -s https://api.dendranetwork.com/v1/free/status
 curl -s https://api.dendranetwork.com/v1/models
 ```
@@ -225,7 +222,7 @@ by the lottery or by a dispute. `+resolved+vindicated+quorum`: the jury upheld t
 client. `+resolved+unwound`: the audit closed without a verdict, the retained fee is returned, and the miner keeps its stake.
 `+expired+refunded`: no miner served the job. A settled job without `+disputed` was either passed over
 by the audit lottery or is still waiting for its draw: `/audit_deferred` lists the drawn jobs waiting for
-a jury. A field missing from any of these answers holds zero.
+a jury. An omitted numeric field in a valid protobuf JSON response encodes zero. An unavailable response leaves the state unknown.
 
 **What verification covers.** A share `audit_sample_bps` of settled jobs is drawn for audit, and the
 drawn job's jury, judges running the judge model, reads the prompt and the answer and votes
@@ -242,8 +239,8 @@ a time.
 
 ### Join the public network
 
-**The mainnet kit ships with release `v1.0.0`, which follows the genesis.** The `v0.x` releases are the testnet's and
-do not join the mainnet. For v1.0.1, follow the [mainnet install guide](https://miner.dendranetwork.com/#install).
+Follow the [mainnet install guide](https://miner.dendranetwork.com/#install). The bootstrap selects the newest
+signed release for the network's rules by default. The `v0.x` releases are the testnet's and do not join the mainnet.
 The bootstrap supplies the model and judge settings required by the signed release it installs. It prints its plan
 and changes nothing without `--yes` (`-Yes` on Windows).
 
@@ -270,8 +267,8 @@ Mining and judging need **no inbound port**: the miner dials out to the relay an
 carrier-grade NAT qualifies.
 
 - **Guides:** [miner.dendranetwork.com](https://miner.dendranetwork.com) for the mainnet;
-  [`deploy/README.md`](../deploy/README.md) for the kits in this repository, the testnet's included.
-- **Wallet:** [dendranetwork.com/wallet](https://dendranetwork.com/wallet/): create or import a wallet, check a
+  [`deploy/README.md`](../deploy/README.md) for the mainnet kits in this repository.
+- **Wallet:** [Dendra Wallet](https://app.dendranetwork.com/wallet/): create or import a wallet, check a
   balance, send DNDR. Keys stay in the browser. The same page is in this repository
   ([`wallet/web/index.html`](../wallet/web/index.html)) if you prefer to serve it yourself.
 
@@ -287,7 +284,7 @@ validator, no peers. It is for reading the code with something running in front 
 joining.
 
 ```bash
-# `docker/Dockerfile.services` does `COPY --from=dendra/chain:latest`, so the chain image must exist
+# `docker/Dockerfile.services` does `COPY --from=dendra.invalid/chain:build`, so the chain image must exist
 # before the services image is built. Compose does not order builds (`depends_on` orders start-up),
 # and a bare `up -d` on a clean machine fails with "pull access denied for dendra/chain", which points
 # at a registry when the missing piece is a local build step.
@@ -379,7 +376,7 @@ is what keeps it from being free money.
 **Judge.** A juror is a registered miner that declared a judge. It is paid for each verdict it reveals in time,
 out of the judges' share of job fees (`judge_share_bps`) and a complement from the Reserve, under a ceiling per epoch
 (`judge_pay_cap_per_epoch`, [`judge_pay.go`](../chain/x/emission/keeper/judge_pay.go)). It is also
-paid for the jobs it serves.
+paid for the jobs it serves if it also mines.
 
 ### Escrow
 

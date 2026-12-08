@@ -1,0 +1,57 @@
+x-runtime: &runtime
+  user: "65532:65532"
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+services:
+  node:
+    <<: *runtime
+    image: "${DENDRA_NODE_GO_IMAGE:-${DENDRA_MINER_GO_IMAGE:?set the verified node image digest}}"
+    command: ["node-init", "--home", "/data/state", "--upnp", "/data/hw/upnp.json", "--then-start"]
+    environment:
+      GOMAXPROCS: "4"
+      GOMEMLIMIT: "2700MiB"
+    ports: ["26656:26656/tcp"]
+    volumes:
+      - "node-data:/data/state"
+      - "router:/data/hw:ro"
+      - "${DENDRA_MINER_CONF:?set the node settings file}:/data/config/dendra-miner.conf:ro"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/dendra-miner", "node-health"]
+      interval: 1m
+      timeout: 50s
+      start_period: 2m
+    tmpfs: ["/tmp:size=64m"]
+    pids_limit: 128
+    mem_limit: 3g
+    stop_grace_period: 60s
+
+  upnp:
+    <<: *runtime
+    image: "${DENDRA_MINER_GO_IMAGE:?set the verified node image digest}"
+    network_mode: host
+    command: ["upnp", "--watch", "--port", "26656", "--out", "/data/hw/upnp.json", "--trace", "/data/hw/forward.json"]
+    environment:
+      GOMAXPROCS: "4"
+      DENDRA_P2P_PORT: "26656"
+      DENDRA_UPNP: "${DENDRA_UPNP:?set the router mapping mode}"
+      DENDRA_DISCOVER_ADDRESS: "on"
+    volumes:
+      - "router:/data/hw"
+    healthcheck:
+      disable: true
+    pids_limit: 32
+    mem_limit: 64m
+
+volumes:
+  node-data:
+    name: dendra-mainnet-node-only-data
+  router:
+    name: dendra-mainnet-node-only-router

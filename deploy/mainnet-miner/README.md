@@ -28,7 +28,7 @@ directory for failures or unread measurements. The log is in `dendra-miner.conf.
 - The bootstrap places the repository clone on a signed release tag.
 - The address of a wallet you made on your own computer (`dendra1...`).
 - Disk room for the model weights. With the judge on, a second model of about 19 GB is downloaded once.
-- With the judge on, enough system memory: `bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB.
+- To judge, plan for the system RAM that `bash deploy/hw_probe.sh --judge-floor-mb` prints, in MB. The kit also checks available memory, physical CPU cores and disk space.
 
 Pass `--no-auto-update` (`-NoAutoUpdate` on Windows) at installation to remove the daily entry from your crontab and
 update by hand.
@@ -42,8 +42,8 @@ Without `--yes`, the bootstrap prints the plan and changes nothing.
 | Option | Effect |
 |---|---|
 | `--network mainnet` | Required. The network is read from `deploy/networks/mainnet.conf` of the clone. |
-| Model | The kit picks the model that fits the smallest card. |
-| `--judge on` or `--judge off` | The kit enables the seat when there is room in RAM for the judge and node unless you set it explicitly. |
+| `--gpus all` | One identity per NVIDIA card (`-Gpus all` on Windows). Each slot has its own model, key and stake. Without this option, a new installation uses one identity and the smallest card sets the model class. |
+| `--judge on` or `--judge off` | Set the judge role when calling this script directly. The bootstrap uses `--judge` or `--no-judge`. |
 | `--wallet <address>` | The wallet that is paid. `--wallet new` makes one on your terminal: 24 words, shown once. |
 | `--owner <address>` | The same as `--wallet` when it is given alone. |
 | `--owner-signs` | The owner's wallet signs the registration, bonds the stake, and alone updates or deletes the miner. |
@@ -65,20 +65,22 @@ them with the ones the project publishes.
 
 ## What the kit starts
 
-One Docker Compose project, `dendra-miner-mainnet`, whose containers run as an unprivileged user.
+With `--gpus`, each card slot gets a Compose project, starting with `dendra-miner-mainnet`.
+The containers run as an unprivileged user.
 
 | Service | What it does | When |
 |---|---|---|
 | `engine-volumes` | Prepares the model volumes, then exits. | Always |
-| `ollama` | The inference engine of the served model. | Always |
-| `model-init` | Downloads the model and the embedder and checks their weights against fixed digests; the miner stays stopped if they differ. | Always, then exits |
-| `miner` | The miner: registration, requests, reveals, reports and the judge seat. | Always |
-| `ollama-cpu`, `judge-model-init` | The judge's engine, on the CPU, and the download of its model. | `--judge on` |
-| `node-net`, `upnp`, `node` | A full node that starts from a state sync, keeps about two weeks of blocks and is limited to 3 GB of memory. | Unless the node is off |
+| `ollama` | Serves the mining model. | Mining |
+| `model-init` | Downloads the embedder and any mining model, checking pinned weights before the miner starts. | Always, then exits |
+| `miner` | Registers, reports and runs the mining or judge duties of this identity. | Always |
+| `ollama-cpu`, `judge-model-init` | Run the CPU engine and download the judge model. | Judge on, first slot |
+| `node-net`, `upnp`, `node` | A full node with about two weeks of blocks and a 3 GB memory limit. | Node on, first slot |
 
-The node is on by default. It stays off with `--no-node`, when the network declaration names no state sync server, or
-when the judge is on and the machine has less than 29 GB of system memory. The installer checks free space on the
-Docker data filesystem and, on WSL, on the backing Windows drive. The disk budget includes the selected roles, each
+For a CPU-only judge, `ollama-cpu` serves the embedder as well. The node is on by default if the declaration
+supplies a genesis and peers. `--no-node` turns it off. State sync needs two RPC hosts to agree. With one host the node
+replays from genesis unless the release needs a post-upgrade snapshot. The installer checks free space on the Docker
+data filesystem and, on WSL, on the backing Windows drive. The disk budget includes the selected roles, each
 card slot's model and a single 20 GiB reserve for the local node. If the models fit and the node would exceed that
 budget, the installer keeps the miner and judge roles and uses the project's public RPC. Before starting the kit, it
 checks over HTTPS that the RPC is synced on the declared chain. An existing node container is removed when Compose
@@ -107,7 +109,7 @@ Restart the miner after changing the file. The miner reads it from the read-only
 
 ## Open the miner app
 
-The installer starts the miner app as a systemd service. A host without systemd, or an unattended migration that cannot install a system unit, uses the installing user’s crontab to keep the app running. On a Linux desktop, open **Dendra** from the applications menu. On Windows, open **Dendra Miner** for the installed WSL distribution from Start. On a headless rig, open the HTTPS address printed at installation in a browser on the same private network. HiveOS also shows it in the miner's version and health line. The address uses TCP port 47860. The app binds to a private interface, or to loopback when the host has none.
+The installer starts the miner app as a systemd service. A host without systemd, or an unattended migration that cannot install a system unit, uses the installing user’s crontab. On a Linux desktop, open **Dendra** from the applications menu. On Windows, open **Dendra Miner** for the installed WSL distribution from Start. On a headless rig, open the printed HTTPS address from a device on the same private network. HiveOS also shows it in the miner's version and health line. The app listens on a private interface, or on loopback when the host has none, on TCP port 47860.
 
 ```bash
 ~/.local/bin/dendra --url
@@ -117,11 +119,15 @@ docker compose -p dendra-miner-mainnet exec miner dendra-miner status
 
 On first connection the browser asks about the rig's own certificate. Compare its SHA-256 fingerprint with the one printed on the rig before trusting it. Anyone who can reach the page can read the status, addresses, balances and service activity. Run `~/.local/bin/dendra --token` on the rig to unlock controls in one browser tab. Each successful unlock consumes the token. A restart of the app ends its sessions. These controls assume you trust the programs in your account and the extensions in that browser.
 
-Select an installed identity. **Status** shows its configuration, daemon readings and the time of its hourly health check. **Earnings** reads the latest confirmed mainnet block by default. Enter a block height for a historical reading and a job ID to read its fee held until finality. Transfers to a shared address cover everyone paid there. Held payments released to a recipient and audit events are filtered by miner. The address next to each balance or adjustment identifies its scope. A question mark means the source could not establish the value. **Logs** shows the time and category of the last 40 lines of the selected service. **Updates** shows the installed release, the last verified candidate, the last scheduled visit and the recorded result.
+Select an installed identity. **Status** shows what may be blocking earnings and suggests the next step. Unlock the controls to run the health check, try a sample answer on the machine, or check a local node's peer connections. Slot 0 has the judge switch. On a slot with a graphics card and no judge, the GPU mining controls start or stop that slot's miner. Health alerts use an optional HTTPS webhook that you enter after unlocking. The rig keeps the address in its private `app/alerts.env` and sends a notice when a measured failure starts or clears. **Earnings** reads the latest confirmed mainnet block by default. Enter a block height for a historical reading and a job ID to read its fee held until finality. Transfers to a shared address cover everyone paid there. Held payments released to a recipient and audit events are filtered by miner. The address next to each balance or adjustment identifies its scope. A question mark means the source could not establish the value. **Logs** shows the time and category of the last 40 lines of the selected service. **Updates** shows the installed release, the last verified candidate, the last scheduled visit and the recorded result.
 
-**Start**, **Stop** and **Restart** identify the slot and the effect before confirmation. Stop interrupts a pending action on that slot. The browser remains available while the computing container is stopped. For service startup errors, read `journalctl -u dendra-miner-app.service` on the rig. On a cron-managed installation, check the app line in `crontab -l`. Wallet signing and recovery use the wallet's own tools.
+**Start**, **Stop** and **Restart** identify the slot and the effect before confirmation. Stop and Stop GPU mining interrupt a pending start, restart or test on that slot. A judge switch keeps running through an app restart. Reload Status to see the result and any failure reason. The browser remains available while the computing container is stopped. For service startup errors, read `journalctl -u dendra-miner-app.service` on the rig. On a cron-managed installation, check the app line in `crontab -l`. Wallet signing and recovery use the wallet's own tools.
+
+To stop every card in the installation from a terminal, run `bash deploy/mainnet-miner/control.sh stop` from the clone. Pass the same `--dir` as at installation if you chose a custom directory. Start the miner again from the app. On WSL, the daily updater skips a stopped miner.
 
 ## Status and logs
+
+The miner checks free space hourly and writes a warning with the reading, the floor and what to free. Read the `disk` block in `status --json` or the checks in `status --hourly`. The floor reserves space for the kit and the local node. The installer checks space for model downloads. On WSL, the offline hardware reader measures the Windows backing drive through a read-only mount. A missing or stale disk reading is shown as unknown. The readings cover each miner's own state and its local node. They leave out other card slots and separate Docker image stores.
 
 ```bash
 docker compose -p dendra-miner-mainnet exec miner dendra-miner status --json   # progress, and why it waits
@@ -138,10 +144,10 @@ bash deploy/mainnet-miner/kit_update.sh --plan    # the plan only
 bash deploy/mainnet-miner/kit_update.sh           # plan, then apply
 ```
 
-The update moves the clone to a newer signed release of the same consensus epoch, runs the install again with the
-options you recorded, and goes back to the previous release if that run fails. A release of a higher epoch belongs to
-a governed upgrade and is not taken by this script. A change of signing keys is not followed either: it is accepted by
-hand with `--accept-new-signers`. The run is logged in `kit-update.log`, in the kit's directory.
+The updater installs a newer signed release of the same consensus epoch and replays your saved options. If that
+fails, it restores the prior release. For a voted upgrade, the watcher switches the local node at the confirmed
+halt and the updater replays the install after the node applies it. Accept a change of signing keys by hand with
+`--accept-new-signers`. The run is logged in `kit-update.log`, in the kit's directory.
 
 A kit installed before the daily update existed does not update itself: run the updater by hand once, and the daily
 update takes over. The [update guide](https://miner.dendranetwork.com/update/#update) shows how to run it by hand. The
@@ -194,6 +200,4 @@ weights and the kit's daily update entry. A registered miner or an unreadable re
 the backup command for each key and the commands for removing retained data volumes. Use `crontab -e` to remove
 any hand-written update entry the plan identifies. Mainnet uninstall refuses `--delete-keys`.
 
-Removing the kit does not take the miner off the chain, and the miner program has no command yet that deregisters it:
-`dendra-miner exit` answers that it is not ported. With `--owner-signs`, the owner's wallet is the one that updates or
-deletes the miner.
+Uninstall leaves the registration in place. To leave the chain, use the `dendra-miner exit` flow. It drains new work, then submits the deletion after the service stops and the chain permits exit. With `--owner-signs`, the owner signs the deletion.

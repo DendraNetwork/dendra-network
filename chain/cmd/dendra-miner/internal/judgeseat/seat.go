@@ -32,6 +32,9 @@ type Seat struct {
 	returnSaid string
 	returned   *record
 	pending    *record
+
+	waitingForJudge  bool
+	triedDeclaration bool
 	// A repeated exclusion backs off while the probes look healthy.
 	outage       bool
 	heldInterval time.Duration
@@ -99,9 +102,18 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		s.note(clock(), with(map[string]any{"state": "not_sent", "why": "the chain does not record this miner with this key as operator"}))
 		return ""
 	}
-	if s.stopped != "" || now.Before(s.nextAt) {
+	if s.stopped != "" {
 		return ""
 	}
+	if now.Before(s.nextAt) {
+		if !s.waitingForJudge || !roleOn || draining {
+			return ""
+		}
+		if ready, _ := s.judgeReady(); ready != ReadyYes {
+			return ""
+		}
+	}
+	s.waitingForJudge = false
 	s.nextAt = now.Add(TurnEvery)
 	if s.CLI.Has([]string{"tx", "jobs"}, "declare-judge", "") == 0 {
 		s.stopped = "kit_cli_predates_plan"
@@ -139,7 +151,13 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 	}
 	act := Action(acting, roleOn, draining, registered, state)
 	if act == "true" {
-		if ready, why := s.relayReady(); ready != ReadyYes {
+		ready, why := s.relayReady()
+		if ready == ReadyYes {
+			ready, why = s.judgeReady()
+			// Only bring forward the first attempt when the judge finishes starting.
+			s.waitingForJudge = ready != ReadyYes && !s.triedDeclaration
+		}
+		if ready != ReadyYes {
 			s.note(clock(), with(map[string]any{"state": state, "read": fields.doc(), "sent": nil, "why": why}))
 			return ""
 		}
@@ -160,6 +178,7 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 	if act == "" {
 		return ""
 	}
+	s.triedDeclaration = true
 	out, _ := s.Chain.Tx("declare-judge", []string{s.ID, act}, nil)
 	h, ok := s.Chain.Fate(out)
 	if ok && h > 0 {
@@ -222,6 +241,20 @@ func (s *Seat) relayReady() (Ready, string) {
 	return s.Relay()
 }
 
+func (s *Seat) answerReady() (Ready, string) {
+	if ready, why := s.relayReady(); ready != ReadyYes {
+		return ready, why
+	}
+	return s.judgeReady()
+}
+
+func (s *Seat) judgeReady() (Ready, string) {
+	if s.Ready == nil {
+		return ReadyUnknown, "no readiness reading is wired"
+	}
+	return s.Ready()
+}
+
 // delayHeldProbe bounds the time to observe recovery even during an extended outage.
 func (s *Seat) delayHeldProbe(now time.Time) {
 	s.heldInterval = max(TurnEvery, min(6*TurnEvery, 2*s.heldInterval))
@@ -273,13 +306,7 @@ func (s *Seat) ret(now time.Time, acting string, roleOn, draining, registered bo
 	r := s.returned
 	missed := f.MissedDraws
 	held := r != nil && f.DeclaredHeight == r.height && f.LastVerdictHeight == r.lastVerdict && missed > 0
-	ready, rwhy := s.relayReady()
-	if ready == ReadyYes {
-		ready, rwhy = ReadyUnknown, "no readiness reading is wired"
-		if s.Ready != nil {
-			ready, rwhy = s.Ready()
-		}
-	}
+	ready, rwhy := s.answerReady()
 	if held && (ready != ReadyYes || (!s.outage && s.heldInterval < 6*TurnEvery)) {
 		if ready != ReadyYes {
 			s.outage = true

@@ -19,6 +19,7 @@ package main
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -80,10 +81,14 @@ type digestedEntry struct {
 // Antireplay holds the seen digests and the per-key high-water. The clock is injected, so the
 // guard is exercised without waiting for time to pass. The retention must equal the store's own:
 // a digest forgotten before its entry is evicted reopens the very window this guard closes.
+//
+// Every request calls the guard from its own goroutine, so mu covers every field below it. It is a
+// leaf: nothing under it takes another lock, reads the disk or the network.
 type Antireplay struct {
 	clock            func() float64
 	retention        float64
 	window           uint64
+	mu               sync.Mutex
 	high             map[string]uint64
 	seen             map[string]float64
 	order            []digestedEntry
@@ -116,7 +121,7 @@ func newAntireplay(clock func() float64, retention float64, window int) (*Antire
 
 // purge forgets digests older than the retention. The high-water is never forgotten: it costs one
 // integer per key, and forgetting it would authorise going backwards. The scan stops at the first
-// still-young entry, so the cost follows what expires, never the occupancy.
+// still-young entry, so the cost follows what expires, never the occupancy. The caller holds mu.
 func (a *Antireplay) purge() {
 	cutoff := a.clock() - a.retention
 	dropped := 0
@@ -132,7 +137,7 @@ func (a *Antireplay) purge() {
 	}
 }
 
-// refuse counts the refusal under its reason and returns the verdict.
+// refuse counts the refusal under its reason and returns the verdict. The caller holds mu.
 func (a *Antireplay) refuse(regime, reason, detail string) replayVerdict {
 	a.refusals[reason]++
 	return replayVerdict{false, regime, reason, detail}
@@ -142,6 +147,8 @@ func (a *Antireplay) refuse(regime, reason, detail string) replayVerdict {
 // accepted: a refusal must not consume the high-water, or one out-of-window message would block
 // every message after it.
 func (a *Antireplay) verify(writingKey []byte, height SealedHeight, digest []byte, head *uint64) replayVerdict {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	regime := regimeDegraded
 	if head != nil {
 		regime = regimeNominal
@@ -186,8 +193,26 @@ func (a *Antireplay) verify(writingKey []byte, height SealedHeight, digest []byt
 	return replayVerdict{accepted: true, regime: regime}
 }
 
+// forget drops the digest of a write this guard accepted and the store could not take, so the same
+// message can be sent again. Only the request that recorded the digest may call it. The high-water
+// stays. The entry leaves the order too: kept there, it would age out a later acceptance early.
+func (a *Antireplay) forget(digest []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	dig := string(digest)
+	delete(a.seen, dig)
+	for i := len(a.order) - 1; i >= 0; i-- {
+		if a.order[i].digest == dig {
+			a.order = append(a.order[:i], a.order[i+1:]...)
+			return
+		}
+	}
+}
+
 // summary is one line a post-mortem can read back: the counts per regime and per reason.
 func (a *Antireplay) summary() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	r := ""
 	for _, k := range sortedKeys(a.refusals) {
 		if r != "" {

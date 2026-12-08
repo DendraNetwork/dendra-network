@@ -6,26 +6,18 @@ import (
 	"os"
 )
 
-const setUpgradeInfo = "DENDRA_ALERT_UPGRADE_INFO"
-
-// A stop the owner planned is not a failure. The upgrade plan the owner wrote down (DENDRA_ALERT_PLAN_HEIGHT)
-// makes the node stop at the block before the plan height: the last block committed is plan-1, and the
-// chain stands there until the new binary starts. The checks that depend on the chain moving stay quiet
-// for that stop, and for that stop alone: the last height seen must be exactly plan-1, so that the setting never
-// outlives the upgrade (once the chain has passed it, the stop is over), and the stop counts as planned
-// for DENDRA_ALERT_PLAN_GRACE_H hours only from the moment that height was first seen, so that a node that never
-// restarts is read as a failure.
-//
-// The height is the last one the blocks check saw, kept in state.json, not one read in this pass: at the stop the
-// node process has usually exited, its RPC no longer answers, and a rule that wanted a fresh read would excuse
-// nothing at the very moment it is needed. The grace delay bounds that reliance on an old reading.
+const (
+	setUpgradeInfo = "DENDRA_ALERT_UPGRADE_INFO"
+	setPlanName    = "DENDRA_ALERT_PLAN_NAME"
+)
 
 // chainView is the last height the blocks check saw. read is false when it never saw one: with no height at all,
 // nothing is known about a stop, and nothing is excused.
 type chainView struct {
-	read    bool
-	height  int64
-	movedAt int64 // unix seconds at which the height was first seen at this value
+	read          bool
+	confirmedHalt bool
+	height        int64
+	movedAt       int64 // unix seconds at which the height was first seen at this value
 }
 
 // viewOf takes the last height seen and the time it was first seen from the state. It is called after the blocks
@@ -34,26 +26,30 @@ func viewOf(st *alertState) chainView {
 	return chainView{read: st.Blocks.Seen, height: st.Blocks.Height, movedAt: st.Blocks.MovedAt}
 }
 
-// stopPlanned tells whether the chain stands still at the block before the plan height, within the grace
-// delay, and says so in words that go to a note. It never excuses a chain whose height was never seen.
+// CometBFT reports the plan height in /status while the application still has the preceding block.
+// The watch uses its last observed height so it can also recognize the halt when RPC goes away.
 func (a *app) stopPlanned(v chainView) (bool, string) {
 	plan := a.cfg.planHeight
-	if plan == 0 || !v.read || v.height != plan-1 {
+	if plan == 0 || !v.read || v.height != plan || (a.cfg.upgradeInfo != "" && !v.confirmedHalt) {
 		return false, ""
 	}
 	if age := a.now().Unix() - v.movedAt; age < 0 || age >= int64(a.cfg.planGraceH)*3600 {
 		return false, ""
 	}
-	return true, fmt.Sprintf("planned stop: the chain stands at height %d, the block before the plan height %d (counted as planned for %d h)",
-		v.height, plan, a.cfg.planGraceH)
+	return true, fmt.Sprintf("planned stop: the node reports plan height %d (counted as planned for %d h)",
+		plan, a.cfg.planGraceH)
 }
 
-// Between two five-minute polls the node can reach the upgrade and exit.
-// Its upgrade module writes the exact halt height to disk before exiting.
-// This evidence applies only while RPC is down, for the same bounded grace.
-func (a *app) haltView(st *alertState, rpcDown bool) chainView {
+// The validator can halt between polls while the access node is still catching up.
+// Anchor grace to the earliest observed halt, even if a restart rewrites the marker.
+func (a *app) haltView(st *alertState) chainView {
 	v := viewOf(st)
-	if !rpcDown || !a.cfg.mainnet || a.cfg.upgradeInfo == "" || a.cfg.planHeight == 0 || !v.read || v.height >= a.cfg.planHeight {
+	plan := a.cfg.planHeight
+	if !a.cfg.mainnet || plan == 0 || !v.read || v.height > plan {
+		st.Halt = nil
+		return v
+	}
+	if a.cfg.upgradeInfo == "" {
 		return v
 	}
 	f, err := os.Open(a.cfg.upgradeInfo)
@@ -69,8 +65,21 @@ func (a *app) haltView(st *alertState, rpcDown bool) chainView {
 		Name   string
 		Height int64
 	}
-	if err := json.NewDecoder(f).Decode(&marker); err != nil || marker.Name == "" || marker.Height != a.cfg.planHeight {
+	if err := json.NewDecoder(f).Decode(&marker); err != nil || marker.Name == "" || marker.Height != plan ||
+		(a.cfg.planName != "" && marker.Name != a.cfg.planName) {
 		return v
 	}
-	return chainView{read: true, height: marker.Height - 1, movedAt: info.ModTime().Unix()}
+	at := info.ModTime().Unix()
+	if at <= 0 || at > a.now().Unix() {
+		return v
+	}
+	if v.height == plan {
+		at = min(at, v.movedAt)
+	}
+	if st.Halt != nil && st.Halt.Height == plan-1 && st.Halt.MovedAt > 0 {
+		at = min(at, st.Halt.MovedAt)
+	}
+	// The saved halt height is the application's committed boundary.
+	st.Halt = &blockState{Seen: true, Height: plan - 1, MovedAt: at}
+	return chainView{read: true, confirmedHalt: true, height: plan, movedAt: at}
 }

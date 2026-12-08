@@ -10,7 +10,7 @@
 #   docker buildx imagetools inspect <image>:<tag>
 # and replace the tag and the digest together.
 
-FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS build
 
 # The compiler pinned by the `toolchain` directive of chain/go.mod, already in the base above: nothing is
 # downloaded (the reason is written out in docker/Dockerfile.miner).
@@ -53,14 +53,14 @@ RUN mkdir -p /out/app/networks /out/app/built-for \
     && chmod 0555 /out/app /out/app/networks /out/app/built-for
 
 # The toolkit injects the vendor utility and its driver libraries at runtime.
-# Its executable also needs the platform loader and the glibc runtime.
+# Its executable also needs the platform loader and the glibc runtime, staged under /usr: the base links /lib there.
 RUN set -eu; arch="$(gcc -print-multiarch)"; \
     loader="$(readelf -l /bin/sh | sed -n 's/.*interpreter: \(.*\)]/\1/p')"; \
-    test -n "$loader"; install -D "$(readlink -f "$loader")" "/out/runtime$loader"; \
+    test -n "$loader"; install -D "$(readlink -f "$loader")" "/out/runtime/usr$loader"; \
     for lib in libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libgcc_s.so.1; do \
-      install -D "/lib/$arch/$lib" "/out/runtime/lib/$arch/$lib"; done
+      install -D "/lib/$arch/$lib" "/out/runtime/usr/lib/$arch/$lib"; done
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/runtime/ /
 COPY --from=build --chown=65532:65532 /out/observations/ /run/dendra-observations/
 COPY --from=build /out/bin/dendrad /usr/local/bin/dendrad

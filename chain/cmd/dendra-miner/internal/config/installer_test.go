@@ -545,12 +545,15 @@ func TestInstallerAndMinerAgreeOnTheSettings(t *testing.T) {
 	if rc, _ := tr.run(t, "--network", "mainnet", "--model", "auto", "--judge", "off", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x")); rc != 2 {
 		t.Fatalf("installer accepted --model auto (exit %d)", rc)
 	}
-	// judge=auto parses, and run refuses it without a seat or a judge; the installer refuses it up front.
+	// judge=auto parses; the installer decides on or off from the machine (dendra_mainnet_installer_test.sh).
 	if _, err := Parse("probe.conf", []byte("judge=auto\n")); err != nil {
 		t.Fatalf("judge=auto no longer parses: %v", err)
 	}
-	if rc, _ := tr.run(t, "--network", "mainnet", "--model", "testmodel:1b", "--judge", "auto", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x")); rc != 2 {
-		t.Fatalf("installer accepted --judge auto (exit %d)", rc)
+	if rc, stderr := tr.run(t, "--network", "mainnet", "--model", "testmodel:1b", "--judge", "auto", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x")); rc != 0 {
+		t.Fatalf("installer refused --judge auto (exit %d): %s", rc, stderr)
+	}
+	if rc, _ := tr.run(t, "--network", "mainnet", "--model", "testmodel:1b", "--judge", "maybe", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x")); rc != 2 {
+		t.Fatalf("installer accepted --judge maybe (exit %d)", rc)
 	}
 }
 

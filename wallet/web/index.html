@@ -392,6 +392,12 @@
       <li class="card"><h3>What it holds</h3><p>DNDR, the coin that pays for AI answers on Dendra. This wallet receives and sends it, and nothing else.</p></li>
       <li class="card"><h3>No sign-up</h3><p>There is no password and no recovery service. The 24 words, your recovery phrase, are the wallet: once this tab is closed or reloaded, they are the only way back into it.</p></li>
     </ul>
+    <section class="card mt12" aria-labelledby="another-wallet">
+      <h3 id="another-wallet">Use another wallet</h3>
+      <button class="btn btn--secondary btn--small mt12" type="button" id="suggestChain">Add Dendra</button>
+      <p id="suggestStatus" role="status"></p>
+      <p><a href="./chain-registry/chain.json">Network details</a> · <a href="./chain-registry/assetlist.json">Asset details</a></p>
+    </section>
   </div>
 </section>
 
@@ -476,7 +482,7 @@
       <div class="card wcard span-2 hidden" id="openCard">
         <h3 class="wcard__title">Your account</h3>
         <p id="openText" aria-live="polite"></p>
-        <p class="hint hidden" id="openLimits">The service opens at most 50 new addresses a day in all, and 2 a day
+        <p class="hint hidden" id="openLimits">The service opens at most 50 new addresses a day in all, and 8 a day
           for each internet connection; a day starts at 00:00 UTC. The 0.000001 DNDR it sends does not pay the fee
           of a transfer: receive DNDR at this address before you send any.</p>
         <div class="row mt16">
@@ -539,7 +545,7 @@
           </div>
           <div class="stats">
             <div class="stat"><p class="stat__value" id="supply">...</p><p class="stat__label">Total supply</p></div>
-            <div class="stat"><p class="stat__value" id="miners">...</p><p class="stat__label">Registered miners</p></div>
+            <div class="stat"><p class="stat__value" id="miners">...</p><p class="stat__label">Active miners</p></div>
             <div class="stat"><p class="stat__value" id="vmode">...</p><p class="stat__label">Checking mode · jury quorum</p></div>
           </div>
           <p class="hint">Checking mode
@@ -710,6 +716,75 @@
   });
 })();
 
+(function () {
+  const button = document.getElementById("suggestChain");
+  const status = document.getElementById("suggestStatus");
+  button.onclick = async () => {
+    // Look for injected provider objects without invoking getters on the window.
+    const wallets = new Set();
+    for (const {value} of Object.values(Object.getOwnPropertyDescriptors(window))) {
+      try {
+        if (typeof value?.experimentalSuggestChain === "function") wallets.add(value);
+      } catch {
+        // Some window properties refer to objects the page cannot read.
+      }
+    }
+    if (wallets.size !== 1) {
+      status.textContent = wallets.size === 0 ? "No compatible browser wallet found."
+        : "More than one compatible browser wallet found. Enable only the one you want to use.";
+      return;
+    }
+    button.disabled = true;
+    status.textContent = "Adding Dendra…";
+    try {
+      const readRegistry = async name => {
+        const response = await fetch("./chain-registry/" + name + ".json", {redirect: "error", credentials: "omit"});
+        if (!response.ok) throw new Error("Chain registry unavailable");
+        return response.json();
+      };
+      const [chain, assetlist] = await Promise.all([readRegistry("chain"), readRegistry("assetlist")]);
+      const [asset] = assetlist.assets;
+      const [fee] = chain.fees.fee_tokens;
+      const gas = fee.fixed_min_gas_price;
+      if (chain.chain_name !== assetlist.chain_name || fee.denom !== asset.base
+          || chain.staking.staking_tokens[0].denom !== asset.base
+          || !Number.isFinite(gas) || gas <= 0 || gas > Number.MAX_SAFE_INTEGER) {
+        throw new Error("Chain registry details do not agree");
+      }
+      const currency = {
+        coinDenom: asset.symbol,
+        coinMinimalDenom: asset.base,
+        coinDecimals: asset.denom_units.find(unit => unit.denom === asset.display).exponent,
+      };
+      const prefix = chain.bech32_prefix;
+      const [wallet] = wallets;
+      await wallet.experimentalSuggestChain({
+        chainId: chain.chain_id,
+        chainName: chain.pretty_name,
+        rpc: chain.apis.rpc[0].address,
+        rest: chain.apis.rest[0].address,
+        bip44: {coinType: chain.slip44},
+        bech32Config: {
+          bech32PrefixAccAddr: prefix,
+          bech32PrefixAccPub: prefix + "pub",
+          bech32PrefixValAddr: prefix + "valoper",
+          bech32PrefixValPub: prefix + "valoperpub",
+          bech32PrefixConsAddr: prefix + "valcons",
+          bech32PrefixConsPub: prefix + "valconspub",
+        },
+        currencies: [currency],
+        stakeCurrency: currency,
+        feeCurrencies: [{...currency, gasPriceStep: {low: gas, average: gas, high: gas}}],
+      });
+      status.textContent = "Dendra was added to your browser wallet.";
+    } catch {
+      status.textContent = "Dendra was not added. Try again from your browser wallet.";
+    } finally {
+      button.disabled = false;
+    }
+  };
+})();
+
 // CosmJS is served from this site, never from a third-party CDN: a recovery phrase is typed here, and
 // a dynamic `import()` accepts no `integrity` attribute, so a CDN could run unchecked code next to the
 // seed. The bundle in `vendor/` is self-contained (no remote import inside it) and is produced by
@@ -761,7 +836,7 @@ const DEFAULT_NETWORK = "mainnet";
 // The refusals the account service documents, in the words the page shows.
 const OPEN_ERRORS = {
   already_exists: "This address already has an account on the chain.",
-  daily_cap: "The service has reached its limit: 50 new addresses a day in all, and 2 for each internet connection. Try again after 00:00 UTC.",
+  daily_cap: "The service has reached its limit: 50 new addresses a day in all, and 8 for each internet connection. Try again after 00:00 UTC.",
   bad_address: "The service refused this address as not valid.",
   unavailable: "The account service cannot send at the moment. Try again later.",
 };
@@ -822,8 +897,8 @@ const UNKNOWN = "?";
 const zero = (v, d) => (v === undefined || v === null ? d : v);
 // A non-2xx answer is a failure, not an empty result. Otherwise the REST gateway's JSON error body
 // parses cleanly and every field reads as absent, that is, as zero.
-async function getJSON(url){
-  const r = await fetch(url, {cache:"no-store"});
+async function getJSON(url, signal){
+  const r = await fetch(url, {cache:"no-store", signal});
   if(!r.ok) throw new Error("HTTP "+r.status);
   return r.json();
 }
@@ -1183,6 +1258,7 @@ let networkRead = 0;    // an overtaken read writes nothing
 async function refreshNetwork(){
   const turn = ++networkRead;
   const rest = $("rest").value.trim().replace(/\/$/,"");
+  const rpc = rpcURL();
   // Each figure is written as read, or as unavailable: never a zero for a query that failed, and never
   // the number of an earlier read. The badge turns cyan only when all three were read.
   const ids = ["supply", "miners", "vmode"];
@@ -1192,22 +1268,24 @@ async function refreshNetwork(){
   const missing = id=>{ if(turn !== networkRead) return; const el = $(id); el.textContent = "unavailable"; el.classList.add("is-unavailable"); failed++; };
   ids.forEach(id=>{ const el = $(id); el.textContent = "..."; el.classList.remove("stat__value--live", "is-unavailable"); });
   badge.className = "live is-reading"; badge.textContent = "reading the query endpoint";
-  try{
-    const s = await getJSON(rest+"/cosmos/bank/v1beta1/supply/by_denom?denom="+CFG.denom);
+  const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(60000) : undefined;
+  const read = url => getJSON(url, signal);
+  const supply = read(rest+"/cosmos/bank/v1beta1/supply/by_denom?denom="+CFG.denom).then(s=>{
     shown("supply", toDisplay(zero(s.amount && s.amount.amount, "0"))+" DNDR");
-  }catch{ missing("supply"); }
-  try{
-    const m = await getJSON(rest+"/dendra/jobs/v1/miner");
-    // An empty `repeated` is omitted: no registered miner is a count of 0, not an absence of answer.
-    shown("miners", String(zero(m.miner, []).length));
-  }catch{ missing("miners"); }
-  try{
-    const p = await getJSON(rest+"/dendra/jobs/v1/params");
+  }).catch(()=>missing("supply"));
+  const params = read(rest+"/dendra/jobs/v1/params");
+  const mode = params.then(p=>{
     const par = zero(p.params, {});
-    // Mode 0 and quorum 0 are legal values; rendering them as unavailable would report an
-    // unreachable chain while the chain answered.
+    // The chain can omit a zero mode or quorum.
     shown("vmode", "mode "+zero(par.verification_mode, 0)+" · quorum "+zero(par.audit_min_quorum, 0));
-  }catch{ missing("vmode"); }
+  }).catch(()=>missing("vmode"));
+  try{
+    const {activeMinerIds, readMinerIds} = await import("../assets/miner-presence.mjs");
+    const [status, p, ids] = await Promise.all([read(rpc+"/status"), params, readMinerIds(read, rest)]);
+    const present = await activeMinerIds(read, rpc, status.result?.sync_info, p.params, ids);
+    shown("miners", String(present.ids.size));
+  }catch{ missing("miners"); }
+  await Promise.all([supply, mode]);
   if(turn !== networkRead) return;
   badge.className = failed ? "live is-unavailable" : "live";
   badge.textContent = !failed ? "read from the query endpoint"

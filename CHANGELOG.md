@@ -19,6 +19,52 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.4
+
+`kit_version` moves from 7 to 8; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A
+`v1.0.2` or `v1.0.3` kit with a scheduled daily update takes it automatically. For `v1.0.0` or `v1.0.1`, run
+`bash deploy/mainnet-miner/kit_update.sh` once. On HiveOS, install the release package.
+
+### The miner kit
+
+- **A `v1.0.0` or `v1.0.1` miner whose judge is on can update.** The installers of `v1.0.2` and `v1.0.3` waited for a
+  confirmation that such a judge never gives, so the update stopped after three minutes and returned to the old release.
+  The installer now asks the judge to step down, and goes on once the chain confirms it and no jury seat is open.
+  Otherwise the miner keeps its release and its judge: wait ten minutes and run the command again.
+- **The installer no longer refuses Docker Desktop on Windows.** Docker Desktop keeps its data in its own virtual machine, so the
+  installers of `v1.0.2` and `v1.0.3` could not measure the free disk and refused. The installer now reads the Windows
+  drive that holds Docker Desktop's disk: C:, or the one that `DENDRA_DOCKER_DESKTOP_MOUNT` names, such as `/mnt/d`. It
+  also refuses when Docker Desktop's own disk is full.
+- **An update cut short can be resumed.** A `v1.0.0` or `v1.0.1` kit stopped before the new installer had saved its
+  options refused every later update. Running `kit_update.sh` again now finishes it.
+- **The installer no longer overwrites a miner that is already there.** Run a second time, it prints the update command
+  instead. The app shows the new release once every card's miner has reported.
+- **A judge left on automatic turns on when the machine can run it**, at an update or at a later daily check. A judge
+  turned off stays off. The app's judge button measures the CPU and memory it may use, and a judge that becomes ready
+  joins the draws sooner. An interrupted change lets the judge finish its juries first.
+- **The app explains why a miner earns nothing and what to do**, and tests the machine, an answer and the node's port on
+  request. It can also stop the GPU.
+- **Windows**: the miner starts again by itself after WSL stops, once its owner has signed in. The log warns when the
+  disk runs low. A scheduled update waits if one of the cards' miners is stopped.
+- **HiveOS**: `GPUS=all` runs one miner per card. The log gives a backup command for each card's key, the stats show the
+  kit each card really runs, and a card that fails to start is reported without a new install.
+
+### Nodes
+
+- **The standalone full-node installer** runs a mainnet node without a miner or a judge. It verifies the release
+  and follows signed updates from the running node. See the [node guide](https://miner.dendranetwork.com/node/).
+- **The default image for nodes set up by `join.sh` has a new name, `dendra.invalid/node:latest`.** Docker could look up the former one,
+  `dendra/node:latest`, on Docker Hub; no registry can serve the new one. `join.sh` retags the matching legacy image.
+  Other images may need a pin or retag. Before you restart with `docker compose`, read "Restart an existing node" in
+  `deploy/README.md`.
+
+### The relay
+
+- **A miner that sends the same deposit again is no longer refused.** After a restart or a lost answer, a miner sends the
+  same signed message. The relay refused it as a replay for seven days, and the log said `pub: refused`. It now answers
+  that it already holds the message.
+- **Two deposits at the same instant can no longer stop the relay.**
+
 ## v1.0.3
 
 `kit_version` moves from 6 to 7; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A
@@ -124,6 +170,9 @@ one as at install. The miner keeps its identity (read back from its `.env`) and 
 - Thanks to darkmatter for privately reporting three issues fixed in this release.
 
 ## v0.3.0
+
+The testnet ended on 7 November 2026 at 23:59 UTC. The v0.x sections record testnet releases and their procedures.
+For mainnet, use the [current miner guide](https://miner.dendranetwork.com/).
 
 Kit version 4, consensus epoch 15: the state machine changed. A network on epoch 14 moves to it through the
 governed upgrade `epoch-15-jurors-are-judges` (`chain/app/upgrades.go::UpgradeEpoch15`), at the height its

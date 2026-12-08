@@ -44,6 +44,7 @@ type quotaState struct {
 	budgetDay    int64
 	resumeAt     time.Time // First UTC midnight clear of the unverified checkpoint's civil day.
 	classicUsage bool      // Active classic counters cannot be assigned to the budget's network prefixes.
+	keyUsage     int       // Number of free API key counters in ip for this day.
 
 	// The questions in flight, per bucket and in all (memory only: they are HTTP requests).
 	busy    map[string]int
@@ -81,6 +82,7 @@ func (q *quotaState) roll() {
 	if d := now.UTC().Format(time.DateOnly); q.day < d && !now.Before(q.resumeAt) {
 		q.day, q.glob, q.ip, q.open = d, 0, map[string]int64{}, map[string]int64{}
 		q.spent, q.issued = 0, map[string]int64{}
+		q.keyUsage = 0
 		if !q.resumeAt.IsZero() {
 			q.chargeInterrupted()
 			q.resumeAt = time.Time{}
@@ -147,11 +149,13 @@ func (q *quotaState) migrateCounters(old map[string]int64, issued bool) map[stri
 	for key, count := range old {
 		prefix := legacyAccountPrefix.FindString(key)
 		if issued {
-			if strings.HasPrefix(key, "b:") || strings.HasPrefix(key, "n:") {
-				prefix = key[:2]
+			if scope, _, hasScope := strings.Cut(key, ":"); hasScope && (scope == "b" || scope == "n" || scope == "kb" || scope == "kn") {
+				prefix = scope + ":"
 			}
 		} else if strings.HasPrefix(key, "ip:") {
 			prefix = "ip:"
+		} else if strings.HasPrefix(key, freeKeyUsagePrefix) {
+			prefix = freeKeyUsagePrefix
 		} else if id, ok := strings.CutPrefix(key, "tok:"); ok && reHex32.MatchString(id) {
 			keyed[key] = count
 			continue
@@ -274,10 +278,12 @@ func (q *quotaState) load() error {
 	q.day, q.glob, q.ip, q.open = *doc.Day, *doc.Glob, doc.IP, doc.Open
 	q.loadLedger(doc)
 	q.classicUsage = q.glob > 0
+	q.keyUsage = 0
 	for key, count := range q.ip {
-		if count > 0 && !strings.HasPrefix(key, "ip:") && !strings.HasPrefix(key, "tok:") {
+		if strings.HasPrefix(key, freeKeyUsagePrefix) {
+			q.keyUsage++
+		} else if count > 0 && !strings.HasPrefix(key, "ip:") && !strings.HasPrefix(key, "tok:") {
 			q.classicUsage = true
-			break
 		}
 	}
 	if q.day >= q.today() {

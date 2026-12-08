@@ -59,7 +59,7 @@ func judgeCheckCLI(args []string) int {
 		return exitRefused
 	}
 	probe := switchModelReady(func() (string, string, error) { return c.judgeModel("") }, judgeseat.EngineReady)
-	err := checkJudgeSwitch(judgerole.MemTotalMB("/"), os.Getenv, node, endpoint, probe)
+	err := checkJudgeSwitch(judgerole.MemTotalMB("/"), os.Getenv, node, verbSettings.Network, endpoint, probe)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitRefused
@@ -67,12 +67,12 @@ func judgeCheckCLI(args []string) int {
 	return 0
 }
 
-func checkJudgeSwitch(ram *int64, get func(string) string, node bool, endpoint string, ready func(string, string) (bool, string)) error {
+func checkJudgeSwitch(ram *int64, get func(string) string, node bool, network, endpoint string, ready func(string, string) (bool, string)) error {
 	if gate, why := judgerole.ReadGate(ram, get); gate != judgerole.GateTrue {
 		return fmt.Errorf("%s", why)
 	}
-	// install.sh reserves another 3 GiB when the local node shares this host.
-	if node && *ram < 29*1024 {
+	// The installer applies the combined node and judge floor outside mainnet.
+	if network != "mainnet" && node && *ram < 29*1024 {
 		return fmt.Errorf("the local node and the judge together need 29 GiB of system memory")
 	}
 	if endpoint != "" {

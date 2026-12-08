@@ -15,6 +15,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/capacity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
 	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
@@ -188,5 +189,115 @@ func TestWorkInventoryFromResidentEngine(t *testing.T) {
 		if view[k] != "?" {
 			t.Fatalf("unread %s: %v", k, view[k])
 		}
+	}
+}
+
+func TestOtherVRAMReading(t *testing.T) {
+	tests := []struct {
+		name, listing, want                                   string
+		noUsage, multiple, partial, extraPCI, unpaired, stale bool
+		checkSpeed                                            bool
+	}{
+		{name: "sum in bytes", listing: `{"models":[{"name":"work:1","size_vram":1572864},{"name":"embed:1","size_vram":524288}],"processes":["private process"]}`, want: "6", checkSpeed: true},
+		{name: "round the remainder", listing: `{"models":[{"name":"work:1","size_vram":1572864}]}`, want: "6"},
+		{name: "clamp inconsistent readings", listing: `{"models":[{"name":"work:1","size_vram":9437184}]}`, want: "0"},
+		{name: "idle engine", listing: `{"models":[]}`, want: "8"},
+		{name: "cpu resident model", listing: `{"models":[{"name":"work:1","size_vram":0}]}`, want: "8"},
+		{name: "missing model size", listing: `{"models":[{"name":"work:1","size_vram":524288},{"name":"embed:1"}]}`, want: "?"},
+		{name: "unread model size", listing: `{"models":[{"name":"work:1","size_vram":"0"}]}`, want: "?"},
+		{name: "negative model size", listing: `{"models":[{"name":"work:1","size_vram":-1}]}`, want: "?"},
+		{name: "oversized sum", listing: `{"models":[{"name":"work:1","size_vram":1152921504606846976},{"name":"embed:1","size_vram":1}]}`, want: "?"},
+		{name: "unread model list", listing: `{"models":null}`, want: "?"},
+		{name: "unreachable engine", want: "?"},
+		{name: "unread card usage", listing: `{"models":[]}`, noUsage: true, want: "?"},
+		{name: "multiple cards", listing: `{"models":[]}`, multiple: true, want: "?"},
+		{name: "partial inventory", listing: `{"models":[]}`, partial: true, want: "?"},
+		{name: "unpaired PCI controller", listing: `{"models":[]}`, extraPCI: true, want: "8"},
+		{name: "unpaired engine", listing: `{"models":[]}`, unpaired: true, want: "?"},
+		{name: "stale card usage", listing: `{"models":[]}`, stale: true, want: "?"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(hwsend.DetailDirEnv, dir)
+			model, used := "Bench GPU", int64(8)
+			card := hw.Card{Fingerprint: strings.Repeat("a", 64), Text: map[string]*string{"name": &model}, Numbers: map[string]*int64{}}
+			if !tt.noUsage {
+				card.Numbers["memory_used_mb"] = &used
+			}
+			detail := hw.Detail{CardsState: "read", Cards: []hw.Card{card}}
+			if tt.multiple {
+				card.Fingerprint = strings.Repeat("b", 64)
+				detail.Cards = append(detail.Cards, card)
+			}
+			if tt.partial {
+				detail.Cards = make([]hw.Card, 65)
+			}
+			if tt.extraPCI {
+				pci := filepath.Join(dir, "sys/bus/pci/devices/0000:01:00.0")
+				if err := os.MkdirAll(pci, 0700); err != nil {
+					t.Fatal(err)
+				}
+				for name, value := range map[string]string{"class": "0x030000", "vendor": "0x8086", "device": "0x1234"} {
+					if err := os.WriteFile(filepath.Join(pci, name), []byte(value), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := writeTelemetryProbe(dir, dir, detail, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tt.stale {
+				old := time.Now().Add(-20 * time.Minute)
+				if err := os.Chtimes(filepath.Join(dir, telemetry.SnapshotFile), old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			transport := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = transport })
+			http.DefaultTransport = healthTransport(func(r *http.Request) (*http.Response, error) {
+				w := httptest.NewRecorder()
+				if r.URL.Path != "/api/ps" || tt.listing == "" {
+					http.NotFound(w, r)
+				} else {
+					fmt.Fprint(w, tt.listing)
+				}
+				return w.Result(), nil
+			})
+			var samples telemetry.Samples
+			samples.NoteRate("work:1", 16, time.Second, time.Now())
+			q := processProbe{endpoint: "http://ollama:11434", cardEngine: !tt.unpaired, samples: &samples}
+			p := q.collect(context.Background(), telemetry.Inventory)
+			raw, err := json.Marshal(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := telemetry.DecodePayload(raw); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "private process") {
+				t.Fatal("the report included unrelated engine data")
+			}
+			if tt.checkSpeed && p.Inventory.Rates["work:1"] != 16 {
+				t.Fatalf("the inventory lost the measured model speed: %v", p.Inventory.Rates)
+			}
+			view, err := telemetry.InventoryView(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cards, _ := view["cards"].([]any)
+			if len(cards) == 0 && !tt.stale {
+				t.Fatal("card inventory was lost")
+			}
+			for i, card := range cards {
+				want := tt.want
+				if tt.extraPCI && i > 0 {
+					want = "?"
+				}
+				if got := fmt.Sprint(card.(map[string]any)["other_vram_mib"]); got != want {
+					t.Fatalf("other VRAM = %s, want %s", got, want)
+				}
+			}
+		})
 	}
 }

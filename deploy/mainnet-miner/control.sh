@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the controls of an installed mainnet miner from its release clone.
 set -eu
-usage(){ echo "usage: control.sh [--dir installation-root] watch | judge on | judge off" >&2; exit 2; }
+usage(){ echo "usage: control.sh [--dir installation-root] stop | watch | judge on | judge off" >&2; exit 2; }
 root="${HOME:?}/dendra-miner"
 if [[ ${1:-} == --dir ]]; then
   [[ $# -ge 3 && -n $2 ]] || usage
@@ -9,7 +9,7 @@ if [[ ${1:-} == --dir ]]; then
   shift 2
 fi
 case "${1:-}" in
-  watch|replay-pin) [[ $# == 1 ]] || usage; action="$1" ;;
+  stop|watch|replay-pin) [[ $# == 1 ]] || usage; action="$1" ;;
   judge) [[ $# == 2 && ( $2 == on || $2 == off ) ]] || usage; action="judge-$2" ;;
   *) usage ;;
 esac
@@ -17,6 +17,32 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 chain="$(sed -n 's/^chain_id=//p' "$repo/deploy/networks/mainnet.conf")"
 [[ $chain =~ ^[a-z0-9][a-z0-9-]{2,49}$ ]] || { echo "Unreadable mainnet chain ID." >&2; exit 2; }
 dir="$(cd "$root/$chain" && pwd -P)"
+if [ "$action" = stop ]; then
+  exec 9>>"$dir/.kit-update.lock"
+  exec 7<"$dir"
+  if ! flock -n 9 || ! flock -n 7 || [ -e "$dir/.kit-update.pending" ] || [ -e "$dir/memtest.window" ]; then
+    echo "An installation, update or memory check needs to finish before the miner can stop." >&2
+    exit 2
+  fi
+  grep -Fxq 'DENDRA_NETWORK=mainnet' "$dir/.env" || { echo "The installation does not select mainnet." >&2; exit 2; }
+  source "$repo/deploy/mainnet-miner/card-slots.sh"
+  miners="$(running_kit_miners "$repo/deploy/mainnet-miner")"
+  if [ -n "$miners" ]; then
+    ids=()
+    while read -r id slot; do
+      conf="$dir/dendra-miner.conf"
+      [ "$slot" = 0 ] || conf="$dir/gpu/$slot/dendra-miner.conf"
+      mounted="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data/config/dendra-miner.conf"}}{{.Source}}{{end}}{{end}}' "$id")"
+      if [ "$mounted" != "$conf" ]; then
+        echo "Container $id uses different miner settings." >&2
+        exit 2
+      fi
+      ids+=("$id")
+    done <<< "$miners"
+    docker stop "${ids[@]}"
+  fi
+  exit 0
+fi
 [[ -x $dir/dendra-updater ]] || { echo "The installation is missing its release verifier at $dir/dendra-updater." >&2; exit 2; }
 expected="$(sed -n 's/^DENDRA_UPDATER_SHA256=//p' "$dir/.env")"
 exec 5<"$dir/dendra-updater"

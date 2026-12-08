@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # deploy/mainnet-miner/kit_update.sh -- the signed update of an installed mainnet kit, within bounds.
 #
-# What it does, and nothing else: it moves this clone to the newest release tag origin publishes and replays the
+# It moves this clone to the newest release tag origin publishes and replays the
 # installation this kit recorded, from the tree of that tag:
 #   bash deploy/mainnet-miner/install.sh $DENDRA_INSTALL_ARGS --yes
 # where DENDRA_INSTALL_ARGS is read from the kit's .env (<dir>/<chain id>/.env, the options of the run that
@@ -66,6 +66,7 @@ finish_update(){
   local rc="$1"
   [ -z "$SIGNERS" ] || rm -f -- "$SIGNERS"
   if [ "$MODE" != plan ]; then
+    release_jury || say "[kit-update] the miner is still draining; the next run tries again."
     app_update_result "$rc" || echo "Could not record update result." >&2
   fi
   exit "$rc"
@@ -86,9 +87,47 @@ gate(){
 }
 kitval(){ tr -d '\r' < "$ENVF" | sed -n "s/^$1=//p" | head -1; }
 
+skip_stopped_windows_kit(){
+  [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ "$RESUMING" = 0 ] &&
+    { [ -n "$(kitval DENDRA_WSL_HOST_MOUNT)" ] || [ -n "$(kitval DENDRA_DOCKER_DESKTOP_MOUNT)" ]; } || return 0
+  local running saved slot
+  local -a cards=("") present=()
+  source "$KITDIR/card-slots.sh"
+  running="$(running_kit_miners "$KITDIR")" || unmeasured "Docker could not read the running miners."
+  if [ -z "$running" ]; then
+    say "[kit-update] the Windows miner is stopped; skipping the scheduled update."
+    exit 0
+  fi
+  saved="$(kitval DENDRA_SLOT_CARDS)"
+  [ -n "$saved" ] || return 0
+  [[ $saved =~ ^GPU-[a-f0-9-]+(,GPU-[a-f0-9-]+)*$ ]] || refuse "the recorded card list is unreadable."
+  IFS=, read -ra cards <<< "$saved"
+  [ "${#cards[@]}" -le 64 ] || refuse "the recorded card list has more than 64 slots."
+  while read -r _ slot; do
+    [ "$slot" -lt "${#cards[@]}" ] && [ -z "${present[$slot]:-}" ] || unmeasured "Docker reported an unexpected card slot."
+    present[slot]=1
+  done <<< "$running"
+  for slot in "${!cards[@]}"; do
+    if [ -z "${present[$slot]:-}" ]; then
+      say "[kit-update] Windows miner slot $slot is stopped; skipping the scheduled update."
+      exit 0
+    fi
+  done
+}
+
 # Read the running kit with its own CLI, including versions that predate this updater.
 wait_for_jury(){
-  case ",$(kitval COMPOSE_PROFILES)," in *,judge,*) ;; *) return 0 ;; esac
+  case "${2:-}:,$(kitval COMPOSE_PROFILES)," in
+    recheck:*|*,judge,*) ;;
+    *)
+      # An explicit opt-out supersedes a seat change interrupted by an older kit.
+      case " $(kitval DENDRA_INSTALL_ARGS) " in *" --judge off "*|*" --judge no "*) return 0 ;; esac
+      local prior recovery="$CHAINDIR/.judge-recheck.pending"
+      [ -e "$recovery" ] || [ -L "$recovery" ] || return 0
+      [[ ! -L "$recovery" && -f "$recovery" ]] && prior="$(cat "$recovery")" ||
+        unmeasured "cannot read the pending judge change"
+      case "$prior" in on) ;; off) return 0 ;; *) unmeasured "invalid pending judge change" ;; esac ;;
+  esac
   local node rc ticket lock="$CHAINDIR/dendra-miner.conf.jury-lock"
   [[ ! -L "$lock" && ( ! -e "$lock" || -f "$lock" ) ]] || unmeasured "invalid judge update lock file"
   if ! [[ /proc/self/fd/8 -ef "$lock" ]]; then
@@ -105,50 +144,101 @@ wait_for_jury(){
   fi
   node="$(sed -n 's/^node=//p' "$CHAINDIR/dendra-miner.conf" | head -1)"
   [ -n "$node" ] || node="$(sed -n 's/^node=//p' "$REPO/deploy/networks/$NET.conf" | head -1)"
-  python3 - "$NET" "$CHAIN" "$node" "${1:-180}" "$ticket" <<'PY'
+  python3 - "$NET" "$CHAIN" "$node" "${1:-180}" "$ticket" "${JURY_IMAGE:-}" "$CHAINDIR/.jury-drain" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import io
 import json
+import os
 import re
+import secrets
 import subprocess
 import tarfile
 import sys
 import time
 
-network, chain, node, seconds, ticket = sys.argv[1:]
+network, chain, node, seconds, ticket, image, marker = sys.argv[1:]
 deadline = time.monotonic() + int(seconds)
 
-def docker(*args, missing=False, binary=False):
+def docker(*args, missing=False, send=None, binary=False):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError()
-    r = subprocess.run(["docker", *args], capture_output=True, text=not binary, timeout=min(remaining, 15))
+    r = subprocess.run(["docker", *args], input=send, capture_output=True, timeout=min(remaining, 15))
     if r.returncode:
-        if missing and "rpc error: code = NotFound desc = no jury anchored for this job" in r.stderr:
+        if missing and missing in r.stderr.decode(errors="replace"):
             return None
         raise ValueError("the container or node did not answer")
-    return r.stdout if binary else r.stdout.strip()
+    return r.stdout if binary else r.stdout.decode().strip()
 
-def withdrawal_height(judge, container):
+# The drain request of the running miner, or None when there is none.
+def drain_request(container):
+    raw = docker("cp", container + ":/data/keys/drain", "-", binary=True, missing="Could not find the file")
+    if raw is None:
+        return None
+    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+        entry = archive.getmember("drain")
+        if (not entry.isfile() or entry.size != 64
+                or not re.fullmatch(b"[a-f0-9]{64}", archive.extractfile(entry).read())):
+            raise ValueError("unreadable drain request")
+        return entry
+
+# v1.0.0 and v1.0.1 cannot read the update lock and have no drain command. They do watch the drain file:
+# they withdraw from new juries and finish the seats they hold. release_jury removes the request.
+def ask_older_judge(container):
+    global deadline
+    mounts = json.loads(docker("inspect", "--format", "{{json .Mounts}}", container))
+    if any(m["Destination"] == "/data/config/jury-lock" for m in mounts):
+        raise ValueError("the judge has not confirmed this update")
+    if not image:
+        sys.exit(4)
+    volume, = [m["Name"] for m in mounts if m["Destination"] == "/data/keys" and m["Type"] == "volume"]
+    # Removing the request takes the candidate's image, so fetch it before asking.
+    started = time.monotonic()
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True, timeout=15).returncode:
+        subprocess.run(["docker", "pull", "-q", image], stdout=subprocess.DEVNULL, check=True, timeout=1800)
+        deadline += time.monotonic() - started
+        if drain_request(container):
+            return
+    request = secrets.token_hex(32)
+    with open(marker + ".new", "w", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+        out.write(volume + " " + request + " " + image + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(marker + ".new", marker)
+    body = io.BytesIO()
+    with tarfile.open(fileobj=body, mode="w") as archive:
+        entry = tarfile.TarInfo("drain")
+        # The miner dates its answer in whole seconds, possibly within this one.
+        entry.size, entry.mode, entry.uid, entry.gid, entry.mtime = 64, 0o644, 65532, 65532, int(time.time()) - 1
+        archive.addfile(entry, io.BytesIO(request.encode()))
+    docker("cp", "-", container + ":/data/keys", send=body.getvalue())
+    print("[kit-update] the installed judge was asked to leave the jury draw before the update.", flush=True)
+
+# The height of the confirmed withdrawal, and the time the chain must have passed for it to count.
+def withdrawal(judge, container):
     if "update_hold" in judge:
         hold = judge["update_hold"]
         if hold["ticket"] != ticket:
             raise ValueError("the judge has not confirmed this update")
-        return hold["height"]
+        return hold["height"], 0
 
-    # Older judges acknowledge the operator's exit --drain in their status.
+    # Older judges acknowledge a drain in their status.
     # Check that the request still exists and predates the confirmed withdrawal.
+    entry = drain_request(container)
+    if entry is None:
+        ask_older_judge(container)
+        raise ValueError("the older judge has not read the request yet")
     note = judge["judge_declaration"]
-    if note["draining"] is not True or note["state"] != "not_declared" or note["sent"] != "false":
+    if note["draining"] is not True or note["state"] != "not_declared" or entry.mtime >= note["at"]:
         raise ValueError("the older judge must finish its drain before updating")
-    raw = docker("cp", container + ":/data/keys/drain", "-", binary=True)
-    with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
-        entry = archive.getmember("drain")
-        if (not entry.isfile() or entry.size != 64 or entry.mtime >= note["at"]
-                or not re.fullmatch(b"[a-f0-9]{64}", archive.extractfile(entry).read())):
-            raise ValueError("the current drain has no confirmed withdrawal")
-    return note["height"]
+    if note["sent"] == "false":
+        return note["height"], 0
+    if note["sent"] is not None:
+        raise ValueError("the older judge is still declaring itself")
+    # It read no declaration on the chain, so it sent nothing and names no height. A declaration it sent
+    # before the drain may still be on its way: leave it a minute of blocks.
+    return 1, note["at"] + 60
 
 def has_seat():
     container = docker("ps", "-q", "--filter", "label=com.docker.compose.project=dendra-miner-"+network,
@@ -163,7 +253,7 @@ def has_seat():
         return None if raw is None else json.loads(raw)
     blocks = read("dendra-miner", "status", "--json")["blocks"]
     mid = blocks["identity"]["id"]
-    withdrawn = withdrawal_height(blocks["judge"], container)
+    withdrawn, settled = withdrawal(blocks["judge"], container)
     if type(withdrawn) is not int or withdrawn <= 0:
         raise ValueError("unreadable withdrawal height")
     status = read("dendrad", "status", "--node", node)
@@ -177,6 +267,8 @@ def has_seat():
     block_time = datetime.fromisoformat(stamp)
     if abs((datetime.now(timezone.utc) - block_time).total_seconds()) > 120:
         raise ValueError("the node is behind the chain tip")
+    if min(block_time.timestamp(), time.time()) < settled:
+        raise ValueError("an earlier declaration may still land")
     flags = ["--output", "json", "--node", node, "--height", str(sync["latest_block_height"])]
     declaration = read("dendrad", "query", "jobs", "miner-judge", *flags, "--", mid)
     if not isinstance(declaration, dict) or set(declaration) - {"declared", "declared_height", "last_verdict_height", "missed_draws"}:
@@ -190,7 +282,8 @@ def has_seat():
         if "disputed" not in state or "resolved" in state:
             return False
         for kind in ([], ["--redo"]):
-            jury = read("dendrad", "query", "jobs", "audit-committee", *kind, *flags, "--", job["job_id"], missing=True)
+            jury = read("dendrad", "query", "jobs", "audit-committee", *kind, *flags, "--", job["job_id"],
+                        missing="rpc error: code = NotFound desc = no jury anchored for this job")
             if jury is None:
                 continue
             if not isinstance(jury, dict) or not jury or set(jury) - {"members", "anchored_height"}:
@@ -231,7 +324,7 @@ while time.monotonic() < deadline:
         if not has_seat():
             sys.exit(0)
         result = 2
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired, tarfile.TarError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, tarfile.TarError):
         result = 3
     time.sleep(min(5, max(0, deadline - time.monotonic())))
 sys.exit(result)
@@ -239,14 +332,41 @@ PY
   rc=$?
   case "$rc" in
     0) export JURY_UPDATE_TICKET="$ticket"; return 0 ;;
+    4) # Only an installer holds the verified image this takes, and it waits for the judge itself.
+       if [ "${RESUMING:-0}" = 1 ] && [ "${phase:-}" != rollback ]; then return 0; fi
+       unmeasured "the running judge predates this updater and has not left the jury draw" ;;
     2) refuse "an audit or appeal seat is still open; the running judge will finish it before a later update" ;;
-    *) unmeasured "the judge's withdrawal and seats could not be confirmed before the deadline (on an older kit, keep exit --drain active through the update)" ;;
+    *) unmeasured "the judge's withdrawal and seats could not be confirmed before the deadline" ;;
   esac
+}
+
+# release_jury -- let the judge declare itself again: remove the drain request wait_for_jury left in the keys
+# volume, and no other. The miner's image has no shell, so the candidate's own exit --undrain removes it.
+release_jury(){
+  local marker="$CHAINDIR/.jury-drain" volume request image id found rc=1
+  [ -e "$marker" ] || [ -L "$marker" ] || return 0
+  if [ -L "$marker" ] || ! read -r volume request image < "$marker" ||
+     ! [[ $volume =~ ^[A-Za-z0-9][A-Za-z0-9_.-]+$ && $request =~ ^[a-f0-9]{64}$ && $image =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]+$ ]]; then
+    say "[kit-update] the record of the judge's withdrawal is unreadable: $marker"
+    return 1
+  fi
+  id="$(docker create --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true -u 65532:65532 \
+    --mount "type=volume,src=$volume,dst=/data/keys" --entrypoint /usr/local/bin/dendra-miner "$image" exit --undrain)" || return 1
+  if found="$(set -o pipefail; docker cp "$id:/data/keys/drain" - 2>/dev/null | tar -xO 2>/dev/null)"; then
+    # Another request is the operator's own.
+    if [ "$found" != "$request" ] || docker start -a "$id" >/dev/null; then rc=0; fi
+  else
+    case "$(docker cp "$id:/data/keys/drain" - 2>&1 >/dev/null)" in *"Could not find the file"*) rc=0 ;; esac
+  fi
+  docker rm -f "$id" >/dev/null 2>&1
+  [ "$rc" = 0 ] && rm -f -- "$marker"
 }
 
 # run_install -> the exit code of the recorded installation, from the tree the clone sits on now (output to the log).
 run_install(){
   local rc
+  # Bash waits for the installer before it stops: finish_update takes back the withdrawal the installer relies on.
+  trap 'exit 143' TERM HUP
   # A cron run and an interrupted update recover the network settings from the installed kit.
   export DENDRA_P2P_PORT="${DENDRA_P2P_PORT:-$(kitval DENDRA_P2P_PORT)}"
   export DENDRA_LAN_PEERS="${DENDRA_LAN_PEERS:-$(kitval DENDRA_LAN_PEERS)}"
@@ -260,6 +380,55 @@ run_install(){
     ( cd "$REPO" && bash deploy/mainnet-miner/install.sh "$@" --yes ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
   fi
   return "$rc"
+}
+
+recheck_judge(){
+  local retry="$CHAINDIR/.judge-recheck.retry" now attempts=0 due=0 extra="" delay tmp
+  if [ "${1:-}" = retry-model ]; then retry="$CHAINDIR/.judge-model.retry"; fi
+  now="$(date -u +%s)" && [[ $now =~ ^[1-9][0-9]{0,11}$ ]] || return 0
+  if [ -e "$retry" ] || [ -L "$retry" ]; then
+    if [[ -L "$retry" || ! -f "$retry" ]] || ! read -r attempts due extra < "$retry" ||
+       ! [[ $attempts =~ ^[1-3]$ && $due =~ ^[1-9][0-9]{0,11}$ && -z $extra ]]; then
+      say "[kit-update] cannot read the automatic judge retry schedule."
+      return 0
+    fi
+  fi
+  (( now >= due )) || return 0
+  case "$attempts" in 0) attempts=1; delay=1 ;; 1) attempts=2; delay=2 ;; *) attempts=3; delay=7 ;; esac
+  tmp="$(mktemp "$retry.XXXXXX")" || return 0
+  if ! printf '%s %s\n' "$attempts" "$((now + delay * 86400))" > "$tmp" || ! mv -fT -- "$tmp" "$retry"; then
+    rm -f -- "$tmp"
+    say "[kit-update] cannot record the automatic judge retry schedule."
+    return 0
+  fi
+  if [ "${1:-}" = retry-model ]; then
+    say "[kit-update] checking the disk before retrying the installed judge model initializer."
+    DENDRA_KIT_RECHECK_JUDGE=retry-model run_install "${IWORDS[@]}" ||
+      say "[kit-update] the judge model retry failed. The next attempt is in $delay day(s)."
+  elif DENDRA_KIT_RECHECK_JUDGE=1 run_install "${IWORDS[@]}"; then
+    rm -f -- "$retry"
+  else
+    say "[kit-update] automatic judge attempt failed. The next attempt is in $delay day(s)."
+  fi
+  return 0
+}
+
+# A failed one-shot download leaves the GPU miner running. Start the same initializer
+# with its installed pins and mounts, so that no miner or engine is replaced.
+retry_judge_model(){
+  local miner init state
+  local -a scope=(--filter "label=com.docker.compose.project=dendra-miner-$installed_net"
+                  --filter "label=com.docker.compose.project.working_dir=$KITDIR"
+                  --filter "label=com.docker.compose.oneoff=False")
+  miner="$(docker ps -q --no-trunc "${scope[@]}" --filter "label=com.docker.compose.service=miner")" || return 0
+  [[ $miner =~ ^[a-f0-9]{64}$ ]] || return 0
+  init="$(docker ps -aq --no-trunc "${scope[@]}" --filter "label=com.docker.compose.service=judge-model-init")" || return 0
+  [[ $init =~ ^[a-f0-9]{64}$ ]] || return 0
+  state="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$init")" || return 0
+  case "$state" in
+    'exited 0') rm -f -- "$CHAINDIR/.judge-model.retry" ;;
+    'exited '*) if [[ ${state#* } =~ ^[1-9][0-9]{0,2}$ ]]; then recheck_judge retry-model; fi ;;
+  esac
 }
 
 rollback(){ # Record recovery and return failure after an unsuccessful installer replay.
@@ -404,17 +573,23 @@ retry_model_cleanup(){
 
 main(){
   local t n e tags installed auto_update tmp from bb pending phase resume_commit RESUMING=0
+  if [ "${1:-}" = --release-jury ]; then
+    [ "$#" = 2 ] || refuse "the installer did not identify its judge"
+    CHAINDIR="$2"
+    release_jury
+    return
+  fi
   if [ "${1:-}" = --installed-jury ]; then
-    [ "$#" = 4 ] || refuse "the installer did not identify its judge"
-    NET="$2"; CHAIN="$3"; CHAINDIR="$4"; ENVF="$CHAINDIR/.env"
+    { [ "$#" = 5 ] || { [ "$#" = 6 ] && [ "$6" = recheck ]; }; } || refuse "the installer did not identify its judge"
+    NET="$2"; CHAIN="$3"; CHAINDIR="$4"; ENVF="$CHAINDIR/.env"; JURY_IMAGE="$5"
     [[ /proc/self/fd/8 -ef "$CHAINDIR/dendra-miner.conf.jury-lock" ]] ||
       refuse "the installer must keep the judge lock through restart"
     KITDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 3
     REPO="${KITDIR%/deploy/mainnet-miner}"
-    wait_for_jury
+    wait_for_jury "" "${6:-}"
     return 0
   fi
-  unset JURY_UPDATE_TICKET
+  unset JURY_UPDATE_TICKET JURY_IMAGE DENDRA_KIT_RECHECK_JUDGE
   while [ $# -gt 0 ]; do case "$1" in
     --plan) MODE=plan; shift ;;
     --cron) MODE=cron; shift ;;
@@ -516,6 +691,9 @@ main(){
       [ "$tmp" = "$SIG_SHA" ] || refuse "the saved rollback tree does not carry the recorded signers."
       BRANCH_NOW="$bb"; RESUMING=1
       RERUN="$(pending_value original_args)"
+      # v1.0.0 and v1.0.1 save neither options nor phase. The candidate's installer saves the options before it replaces
+      # .env, so a run cut earlier left them there.
+      [ -n "$RERUN$phase" ] || RERUN="$(kitval DENDRA_INSTALL_ARGS)"
       [ -n "$RERUN" ] || refuse "the pending update has no original installation options. Recover the previous installation by hand."
     else
       refuse "the current checkout does not match either tree of the pending update."
@@ -540,11 +718,13 @@ main(){
   [[ $RERUN =~ $ARGS_RE ]] || refuse "the recorded installation holds a character this file does not hand to a shell (allowed: letters, digits, space and : / . _ ~ % ? = + @ , -). Run install.sh by hand."
   read -r -a RWORDS <<< "$RERUN"
   IWORDS=(); ORIGINAL_WORDS=()
+  local automatic_judge=1
   for ((n = 0; n < ${#RWORDS[@]}; n++)); do
     case "${RWORDS[$n]}" in
       --accept-new-signers) refuse "the recorded installation carries --accept-new-signers, a gesture of one run that is never replayed: replayed it would accept any docker/RELEASE_SIGNERS without an operator reading the fingerprints. Run install.sh by hand without it; it records the installation again." ;;
       --image) refuse "the recorded installation carries --image, which a mainnet kit refuses: run install.sh by hand." ;;
       --yes) continue ;;
+      --judge) [ "${RWORDS[n + 1]:-}" = auto ] || automatic_judge=0 ;;
       --model)
         [ -n "${RWORDS[n + 1]:-}" ] && [[ ${RWORDS[n + 1]} != --* ]] || refuse "the recorded --model has no value"
         if [ "$NET" = mainnet ]; then
@@ -559,6 +739,15 @@ main(){
     esac
     IWORDS+=("${RWORDS[$n]}"); ORIGINAL_WORDS+=("${RWORDS[$n]}")
   done
+  skip_stopped_windows_kit
+
+  if [ "$MODE" != plan ] && [ -d "$CHAINDIR/.judge-recheck" ]; then
+    # Until the change is marked active the miner still runs with its installed settings.
+    if ! DENDRA_KIT_RECHECK_JUDGE=restore run_install "${IWORDS[@]}"; then
+      [ ! -e "$CHAINDIR/.judge-recheck/activating" ] || failed "cannot restore the interrupted automatic judge change."
+      say "[kit-update] the interrupted automatic judge change could not be cleaned up."
+    fi
+  fi
 
   # Uninstall can keep the settings for a later reinstall. A managed cron entry must not revive it.
   if [ "$MODE" = cron ]; then
@@ -586,6 +775,10 @@ main(){
     refuse "the current checkout does not match the verified release."
   fi
   [ "$MODE" = plan ] || retry_model_cleanup
+  if [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ -n "$TAG_NOW" ] &&
+     [[ ",$(kitval COMPOSE_PROFILES)," = *,judge,* ]] && [ "$(kitval DENDRA_GPU)" = on ]; then
+    retry_judge_model
+  fi
   say "[kit-update] this clone: ${TAG_NOW:-not at a release tag}${BRANCH_NOW:+ (branch $BRANCH_NOW)} $HEAD_NOW"
 
   # The candidate: the newest release tag origin publishes at this clone's epoch.
@@ -609,6 +802,15 @@ main(){
   if [ -z "$CAND" ]; then
     [ -z "$HIGHER" ] || refuse "$HIGHER changes the network rules this clone runs: the governed upgrade has not been confirmed on this local node."
     APP_RESULT=current; [ "$TAG_NOW" != "$(kitval DENDRA_APP_RELEASE)" ] || APP_CANDIDATE="$TAG_NOW"
+    if [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ "$automatic_judge" = 1 ] && [ -n "$TAG_NOW" ] &&
+       [[ ",$(kitval COMPOSE_PROFILES)," != *,judge,* ]] &&
+       [ -n "$(docker ps -q \
+         --filter "label=com.docker.compose.project=dendra-miner-$installed_net" \
+         --filter "label=com.docker.compose.project.working_dir=$KITDIR" \
+         --filter "label=com.docker.compose.service=miner")" ]; then
+      recheck_judge
+      exit 0
+    fi
     say "[kit-update] this clone sits on ${TAG_NOW:-its tree}, the newest release of its network rules origin publishes: nothing to do."; exit 0
   fi
   [ -z "$HIGHER" ] || say "[kit-update] note: skipped, they change the network rules (a governed upgrade the local node has not confirmed): $HIGHER"

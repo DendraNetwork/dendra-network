@@ -232,20 +232,23 @@ func TestInterruptedRetryAfterIndexedFailure(t *testing.T) {
 	// The index now attributes the same fee to another job. Gross spend and
 	// sequence stay unchanged at admission and under the signing lock.
 	b.idx.settlementJob = "different-job"
-	if _, err := b.g.payer.reserveSettlement(b.root, r, 46); err == nil {
+	if _, err := b.g.payer.reserveSettlement(b.root, r, 46, nil); err == nil {
 		t.Fatal("reserved against a missing indexed failure")
 	}
 	b.idx.settlementJob = ""
-	reservation, err := b.g.payer.reserveSettlement(b.root, r, 46)
+	reservation, err := b.g.payer.reserveSettlement(b.root, r, 46, nil)
 	if err != nil || reservation.Calls != 2 {
 		t.Fatal("lost the included gas slot", reservation, err)
 	}
 	m := &txMeter{workloadID: deliveryID, openUntil: r.OpenUntil, debitUntil: r.DebitUntil, primary: r.Miner,
 		retryUntil: 46, reservation: &reservation, delivery: &privateDelivery{Model: r.Model, Answer: "42", Opening: r}}
 	b.cliAt(t, "44", nil)
-	until, err := b.g.payer.privateSigningDeadline("settle-semantic", m)
+	_, until, err := b.g.payer.privateSigningDeadline("settle-semantic", m)
 	if err != nil || until != 46 {
 		t.Fatal("missing retry intent", until, err)
+	}
+	if err := m.persistSigningDeadline("settle-semantic", b.g.cfg.homeDir, until); err != nil {
+		t.Fatal(err)
 	}
 	b.idx.settlementJob = "different-job"
 	if err := b.g.payer.consumeWorkload(m, signerAddress, "settle-semantic", "100", until); err == nil {
@@ -263,13 +266,17 @@ func TestInterruptedRetryAfterIndexedFailure(t *testing.T) {
 	}
 	// Crash again before the CLI is invoked in two more windows.
 	for _, head := range []int64{47, 50} {
-		reservation, err := b.g.payer.reserveSettlement(b.root, r, head+2)
+		reservation, err := b.g.payer.reserveSettlement(b.root, r, head+2, nil)
 		if err != nil || reservation.Calls != 2 {
 			t.Fatal("unsigned intent consumed a priced slot", reservation, err)
 		}
 		m.retryUntil, m.reservation, m.delivery.Opening = head+2, &reservation, r
 		b.cliAt(t, fmt.Sprint(head), nil)
-		if _, err := b.g.payer.privateSigningDeadline("settle-semantic", m); err != nil {
+		_, until, err := b.g.payer.privateSigningDeadline("settle-semantic", m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.persistSigningDeadline("settle-semantic", b.g.cfg.homeDir, until); err != nil {
 			t.Fatal(err)
 		}
 		b.idx.height = head + 3

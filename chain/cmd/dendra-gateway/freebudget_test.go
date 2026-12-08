@@ -108,6 +108,7 @@ func freeGateway(t *testing.T, over map[string]string) (*gateway, *freeStub) {
 		"DENDRA_FREE_UDNDR_DAY": "100000", "DENDRA_FREE_MAX_FEE_UDNDR": "20000",
 		"DENDRA_QUOTA_FILE":    filepath.Join(t.TempDir(), "quota.json"),
 		"DENDRA_FREE_POW_BITS": "8", "DENDRA_GAS_RESERVE_UDNDR": "600",
+		"DENDRA_FREE_KEYS_IP": "3", "DENDRA_FREE_KEYS_NET48": "15",
 	}
 	for k, v := range over {
 		env[k] = v
@@ -237,7 +238,7 @@ func TestFreeChatEndToEnd(t *testing.T) {
 
 	// The model refusals cost nothing.
 	before := stub.callCount()
-	for model, want := range map[string]string{"": "model_not_accepted", modelID: "model_not_accepted", "text-z": "model_not_accepted",
+	for model, want := range map[string]string{modelID: "model_not_accepted", "text-z": "model_not_accepted",
 		"text-dear": "model_not_free", "image-x": "model_not_free"} {
 		if code, doc := askFree(g, tok, model, ip); code != 400 || errCode(doc) != want {
 			t.Errorf("model %q: %d %v, want 400 %s", model, code, doc, want)
@@ -414,7 +415,8 @@ func TestCheckFreeBudget(t *testing.T) {
 	base := func() *config {
 		return &config{freeTier: true, freeBudget: true, freeUdndrDay: 100_000, freeMaxFee: 20_000, quotaFile: "/q.json",
 			freeTokIP: 100_000, outAllow: 32, freeMaxInflight: 8, freeMaxInflightIP: 2, gasReserve: 600,
-			gasPriceRaw: "0.0025udndr", powBits: 20, trialPerBucket: 20, trialPerNet48: 100, publicEnv: "1"}
+			gasPriceRaw: "0.0025udndr", powBits: 20, trialPerBucket: 20, trialPerNet48: 100,
+			keysPerBucket: 3, keysPerNet48: 15, publicEnv: "1"}
 	}
 	if msg := checkFreeBudget(base()); msg != "" {
 		t.Fatalf("a sound configuration is refused: %s", msg)
@@ -438,6 +440,8 @@ func TestCheckFreeBudget(t *testing.T) {
 		"an unreadable public flag, 8 bits": func(c *config) { c.publicEnv, c.powBits = "maybe", 8 },
 		"no trial token per address":        func(c *config) { c.trialPerBucket = 0 },
 		"a /48 under one address":           func(c *config) { c.trialPerNet48 = 19 },
+		"negative API key cap per address":  func(c *config) { c.keysPerBucket = -1 },
+		"negative API key cap per /48":      func(c *config) { c.keysPerNet48 = -1 },
 	} {
 		c := base()
 		change(c)

@@ -105,7 +105,7 @@ func accessRelay(t *testing.T, mode string, reg MinerRegistry, token string,
 
 func TestAccessGreenPathAndAttacks(t *testing.T) {
 	// test_relay_access.py part 2: the joiner's path and the legitimate deposit keep working; a
-	// stranger signing over someone else's reveal is refused; a replay is refused; a second,
+	// stranger signing over someone else's reveal is refused; a replay changes nothing; a second,
 	// different content on a sealed artifact is refused whoever writes; an identical retry passes.
 	keys := newAccessKeys(t)
 	seaLED := []byte(`{"nonce":"aa","ct":"the sealed reveal of the honest miner"}`)
@@ -149,8 +149,8 @@ func TestAccessGreenPathAndAttacks(t *testing.T) {
 	if code, _, _ := postBody(t, srv.URL, "reveal/"+k3, body3, h3); code != http.StatusOK {
 		t.Fatalf("the honest second deposit: %d", code)
 	}
-	if code, _, _ := postBody(t, srv.URL, "reveal/"+k3, body3, h3); code != http.StatusUnauthorized {
-		t.Fatalf("the exact replay: %d", code)
+	if code, _, _ := postBody(t, srv.URL, "reveal/"+k3, body3, h3); code != http.StatusOK {
+		t.Fatalf("the exact replay of a held reveal: %d", code)
 	}
 	// (c) A second, different content on an existing sealed artifact: every authorisation question
 	// answers yes, and it is still refused. Write-once is not an authorisation question.

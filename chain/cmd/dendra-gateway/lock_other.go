@@ -12,6 +12,10 @@ func holdQuotaFile(string) error {
 	return errors.New("the free budget needs a system with flock to hold its ledger")
 }
 
+func openFreeKeySeal(string) (*os.File, error) {
+	return nil, errors.New("reading the free API key seal requires a system with no-follow file opens")
+}
+
 func lockWorkloadJournal(string) (*os.File, bool, error) {
 	return nil, false, errors.New("the private workload journal requires file locking")
 }

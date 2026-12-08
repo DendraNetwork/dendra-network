@@ -51,10 +51,10 @@ func TestPrivateWorkloadEscrow(t *testing.T) {
 		status, calls int
 	}{
 		{"/v1/chat/completions", 1000, 404, 0},
-		{"/internal/workload/chat/completions", 1001, 409, 0},
+		{"/internal/workload/chat/completions", 2001, 409, 0},
 		{"/internal/workload/chat/completions", 999, 409, 0},
-		{"/internal/workload/chat/completions", 1000, 200, 1},
-		{"/internal/workload/chat/completions", 1000, 200, 1},
+		{"/internal/workload/chat/completions", 1500, 200, 1},
+		{"/internal/workload/chat/completions", 1500, 200, 1},
 		{"/internal/workload/reconcile", 1000, 409, 1},
 		{"/internal/workload/chat/completions", 1000, 409, 1},
 	} {
@@ -83,10 +83,16 @@ func TestPrivateWorkloadEscrow(t *testing.T) {
 
 func privateOpeningFixture(t *testing.T, mode string) *chainClient {
 	t.Helper()
+	c := privateOpeningCLI(t, mode)
+	installSignerIndex(t, c)
+	return c
+}
+
+func privateOpeningCLI(t *testing.T, mode string) *chainClient {
+	t.Helper()
 	c := verdictFixture(t, mode)
 	c.cfg.workloadGate = true
 	c.cfg.homeDir = t.TempDir()
-	installSignerIndex(t, c)
 	path := filepath.Join(filepath.Dir(os.Getenv("GW_LOG")), "dendrad")
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -6,7 +6,7 @@ A lightweight wallet for Dendra's mainnet.
 
 `wallet/web/` holds the whole wallet: `index.html` plus the `vendor/` bundle it loads. There is nothing to
 install, but the page must be **served over HTTP** rather than opened as a `file://`, because a browser
-refuses the module import otherwise. The site publishes it at `/wallet/`, and the page takes its stylesheet
+refuses the module import otherwise. The site publishes it at `https://app.dendranetwork.com/wallet/`, and the page takes its stylesheet
 and fonts from the site (`../assets/dendra.css`, `../fonts/`). Served from `wallet/web/` alone, the wallet
 works the same, without its styles. It signs and broadcasts locally: **your keys never leave the browser tab**, and
 the page makes no third-party request at all.
@@ -20,7 +20,14 @@ Features:
 
 Configuration (under *Advanced*): the **RPC** and **REST** endpoints. The mainnet defaults point at the
 project's gateway (`https://api.dendranetwork.com/rpc` and `/rest`). The chain-id is read from the chain
-endpoint, never written in the page.
+endpoint before signing.
+
+## Use another wallet
+
+The wallet page can ask a compatible browser wallet to add Dendra. For manual setup or an explorer,
+use [chain.json](web/chain-registry/chain.json) and [assetlist.json](web/chain-registry/assetlist.json).
+Run `python3 deploy/networks/chain_registry.py --check` from the repository root to verify the files
+against the source. Run the same command without `--check` to regenerate them.
 
 [CosmJS](https://github.com/cosmos/cosmjs) is **served from this repository**, not from a CDN:
 `wallet/web/vendor/cosmjs-0.39.0.js`. This is deliberate: a recovery phrase is typed on this page, and a
@@ -78,15 +85,9 @@ would pass both checks; only review catches that.
 > (`cors_allowed_origins = ["*"]` on the RPC + `--api.enabled-unsafe-cors` on the REST). If you run a custom
 > node, enable both or the wallet's requests will be blocked by the browser.
 
-## Desktop app (Windows / Linux)
-
-The web wallet already runs on every desktop through the browser. A native packaged app (single-click,
-auto-update) is planned: it would wrap the same `web/` front end into a small signed binary. Build notes
-will live in `wallet/desktop/` when that lands.
-
 ## Security notes
 
 - Keys are held **in memory in the browser tab**; closing the tab forgets them (import your
-  mnemonic to restore). A future version will offer optional encrypted local storage.
+  mnemonic to restore).
 - The recovery phrase is the wallet: whoever holds it controls its funds, and nobody can recover it for you.
 - Always verify the recipient address and the amount before sending.

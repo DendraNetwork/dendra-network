@@ -363,10 +363,10 @@ command -v docker >/dev/null || die "docker is required on this machine: the ima
 _BV="$(git -C "$REPO" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo dev)"
 _BC="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 echo "  build identity: version=$_BV commit=$_BC"
-# The chain image first: the services image copies `dendrad` out of it (Dockerfile.services).
+# The chain build supplies dendra.invalid/chain:build for Dockerfile.services.
 ( cd "$REPO" && export DENDRA_BUILD_VERSION="$_BV" DENDRA_BUILD_COMMIT="$_BC" \
     && docker compose build chain && docker compose build relay ) </dev/null || die "local image build failed"
-_IMGS="dendra/chain:latest dendra/services:latest"
+_IMGS="dendra/chain:latest dendra.invalid/chain:build dendra/services:latest"
 docker save $_IMGS | gzip -1 | $RSH_IN 'gunzip | docker load' || die "image transfer to the host failed"
 _FP='{{json .RootFS.Layers}} {{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Env}} {{json .Config.WorkingDir}} {{json .Config.User}}'
 for _i in $_IMGS; do

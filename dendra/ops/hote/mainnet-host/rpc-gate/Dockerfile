@@ -1,6 +1,6 @@
 # Built off the host and pinned by digest (dendra_host.sh image gate). The final image holds one static binary: no
 # shell, no package manager, no dependency outside the Go standard library.
-FROM golang:1.26.10-bookworm@sha256:632dff7351799a5a9954a48dc06670ade72ee44e8c351cdc0e5a57af2fea21af AS build
+FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS build
 WORKDIR /src
 COPY go.mod ./
 COPY *.go ./

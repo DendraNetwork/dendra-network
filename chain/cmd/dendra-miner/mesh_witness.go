@@ -50,6 +50,11 @@ func init() {
 		if len(args) != 0 {
 			return exitRefused
 		}
+		if sample := os.Getenv(nodeDiskSampleEnv); sample != "" {
+			if err := writeDiskSample(sample, "/data/state", readDiskSpace); err != nil {
+				fmt.Fprintln(os.Stderr, "node disk reading could not be written:", err)
+			}
+		}
 		doc, err := chaincli.LocalStatus("tcp://127.0.0.1:26657")
 		var response struct {
 			Result struct {

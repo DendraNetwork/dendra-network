@@ -88,6 +88,20 @@ func (g *gate) byPath(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusForbidden, nil, "method not allowed: "+name)
 		return
 	}
+	g.readPath(w, r, name)
+}
+
+// proofRPC is served on the Unix socket only. The public allowlist remains separate.
+func (g *gate) proofRPC(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/status", "/header", "/block_search", "/block_results", "/tx_search":
+		g.readPath(w, r, strings.TrimPrefix(r.URL.Path, "/"))
+	default:
+		refuse(w, http.StatusForbidden, nil, "method not allowed on the proof socket")
+	}
+}
+
+func (g *gate) readPath(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet {
 		refuse(w, http.StatusMethodNotAllowed, nil, "only GET on a method path")
 		return

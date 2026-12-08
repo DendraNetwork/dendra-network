@@ -146,46 +146,101 @@ func (k *installedMiner) confirmApplied(rec watchedUpgrade) error {
 
 // An applying transaction belongs to the watcher until local application is confirmed.
 func (k *installedMiner) replayPin() error {
-	rec, err := readUpgrade(filepath.Join(k.dir, "node-upgrade.json"))
+	rec, err := k.confirmedPin()
 	if err != nil {
 		return err
 	}
+	if rec.Phase != "applied" {
+		fmt.Println("staged")
+		return nil
+	}
+	fmt.Println(governedName.FindStringSubmatch(rec.Plan.Name)[1], rec.Image)
+	return nil
+}
+
+func (k *installedMiner) confirmedPin() (watchedUpgrade, error) {
+	rec, err := k.appliedPin()
+	if err != nil || rec.Phase != "applied" {
+		return rec, err
+	}
+	pin, err := k.resolve(k.repo, k.env.values["DENDRA_RELEASE_SIGNERS_SHA256"], rec.Plan.Name, rec.Tag)
+	if err != nil {
+		return rec, err
+	}
+	if pin == nil || pin.Reference != rec.Image || pin.Tag != rec.Tag {
+		return rec, errors.New("the recorded node release is no longer verified")
+	}
+	return rec, nil
+}
+
+func (k *installedMiner) appliedPin() (watchedUpgrade, error) {
+	rec, err := readUpgrade(filepath.Join(k.dir, "node-upgrade.json"))
+	if err != nil {
+		return rec, err
+	}
 	if rec.Phase == "applying" {
-		return errors.New("the node is applying its voted upgrade")
+		return rec, errors.New("the node is applying its voted upgrade")
 	}
 	if rec.Phase != "applied" {
 		prior, err := readUpgrade(filepath.Join(k.dir, "node-pin.json"))
 		if err != nil {
-			return err
+			return rec, err
 		}
 		if prior.Phase == "" && (rec.Phase == "staged" || rec.Phase == "voted") && k.env.values["DENDRA_NODE_GO_IMAGE"] == "" {
-			fmt.Println("staged")
-			return nil
+			return rec, nil
 		}
 		rec = prior
 	}
 	if rec.Phase != "applied" || rec.Image != k.env.values["DENDRA_NODE_GO_IMAGE"] {
-		return errors.New("the installed pin has no matching applied record")
+		return rec, errors.New("the installed pin has no matching applied record")
 	}
 	id, c, err := k.service("node", true)
 	if err != nil {
-		return err
+		return rec, err
 	}
 	if id == "" || c.Config.Image != rec.Image {
-		return errors.New("the running node differs from the confirmed upgrade")
+		return rec, errors.New("the running node differs from the confirmed upgrade")
 	}
 	k.nodeID = id
-	if err = k.confirmApplied(rec); err != nil {
-		return err
+	return rec, k.confirmApplied(rec)
+}
+
+func (k *installedMiner) releaseEpoch() error {
+	epoch, err := strconv.ParseUint(k.env.values["NODE_EPOCH"], 10, 32)
+	if err != nil || epoch == 0 {
+		return errors.New("unreadable installed node epoch")
 	}
-	pin, err := k.resolve(k.repo, k.env.values["DENDRA_RELEASE_SIGNERS_SHA256"], rec.Plan.Name, rec.Tag)
+	if k.env.values["DENDRA_NODE_GO_IMAGE"] == "" {
+		rec, err := readUpgrade(filepath.Join(k.dir, "node-upgrade.json"))
+		if err != nil {
+			return err
+		}
+		if rec.Phase == "applying" {
+			return errors.New("the node is applying its voted upgrade")
+		}
+		if rec.Phase == "applied" {
+			applied, err := strconv.ParseUint(governedName.FindStringSubmatch(rec.Plan.Name)[1], 10, 32)
+			if err != nil || applied != epoch {
+				return errors.New("the installed epoch does not match the recorded upgrade")
+			}
+		}
+		fmt.Println(epoch)
+		return nil
+	}
+	rec, err := k.appliedPin()
 	if err != nil {
 		return err
 	}
-	if pin == nil || pin.Reference != rec.Image || pin.Tag != rec.Tag {
-		return errors.New("the recorded node release is no longer verified")
+	next, err := strconv.ParseUint(governedName.FindStringSubmatch(rec.Plan.Name)[1], 10, 32)
+	if err != nil || next <= epoch {
+		return errors.New("the applied epoch does not advance the installed release")
 	}
-	fmt.Println(governedName.FindStringSubmatch(rec.Plan.Name)[1], rec.Image)
+	builtFor, err := k.nodeFile(k.nodeID, "/app/built-for/CONSENSUS_EPOCH")
+	line, _, _ := strings.Cut(string(builtFor), "\n")
+	if err != nil || line != strconv.FormatUint(next, 10) {
+		return errors.New("the running image does not declare the applied epoch")
+	}
+	fmt.Println(next, rec.Tag, rec.Image)
 	return nil
 }
 
@@ -367,10 +422,11 @@ func (k *installedMiner) verifyHalt(rec watchedUpgrade) error {
 }
 
 func (k *installedMiner) confirmHalt(rec watchedUpgrade) error {
-	if err := checked(k.docker("volume", "inspect", "dendra-mainnet-node-data")); err != nil {
+	volume := k.nodeVolume()
+	if err := checked(k.docker("volume", "inspect", volume)); err != nil {
 		return err
 	}
-	r := k.docker("run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--mount", "type=volume,source=dendra-mainnet-node-data,target=/data/state,readonly", rec.Image, "node-halt-record")
+	r := k.docker("run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--mount", "type=volume,source="+volume+",target=/data/state,readonly", rec.Image, "node-halt-record")
 	if err := checked(r); err != nil {
 		return err
 	}

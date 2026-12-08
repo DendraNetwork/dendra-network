@@ -151,7 +151,7 @@ kit         version 4, floor 3 from 2026-10-24 12:00 UTC
 min kit     4 (on-chain params.min_kit_version of x/jobs)
 seed        decentralized, latest seed at height 480,000, 5 contributors (floor 3), 100.00 % of the power (bar 66.67 %)
 vrf key     not configured (set DENDRA_ALERT_NET_VRF_OPERATOR and DENDRA_ALERT_NET_VRF_PUBKEY)
-on chain    127 registered, 68 present
+active miners 68
 nodes       72 live, 68 proven
 kits        kit 4: 57, kit 3: 11 (proven nodes)
 judges      53 active, declared
@@ -206,11 +206,10 @@ func TestNetworkWindowSettingAndYoungChain(t *testing.T) {
 	contains(t, "young chain", out, "10.00 s per block over the last 10 blocks (1 to 11)")
 }
 
-// The feeds leave a zero out: the registry sends no count of 0, the programme no day 0 and no false, the
-// file no kit lines while none is announced. Each reads as that zero, and the command exits 0.
+// The registry sends an explicit zero for presence. Other zero counters can be omitted.
 func TestNetworkReplyWithZeroFieldsOmitted(t *testing.T) {
 	f := newNetFake(t)
-	f.body("/capacity", `{"onchain":{"measured":true},"verified":{"judge_roles":{}}}`)
+	f.body("/capacity", `{"onchain":{"measured":true,"present":0},"verified":{"judge_roles":{}}}`)
 	f.body("/final-season/v1/status", `{"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`)
 	f.body("/rest/cosmos/gov/v1/proposals", `{}`)
 	f.body("/rest/dendra/jobs/v1/params", `{"params":{"min_stake":"1000000"}}`)
@@ -225,7 +224,7 @@ func TestNetworkReplyWithZeroFieldsOmitted(t *testing.T) {
 	for _, want := range []string{
 		"kit         version none announced, floor none announced\n",
 		"min kit     0 (no floor enforced on chain; params.min_kit_version of x/jobs)\n",
-		"on chain    0 registered, 0 present\n",
+		"active miners 0\n",
 		"nodes       0 live, 0 proven\n",
 		"kits        none (proven nodes)\n",
 		"judges      0 active, declared\n",
@@ -245,12 +244,12 @@ func TestNetworkNullAndMalformedFiguresAreUnknown(t *testing.T) {
 	}{
 		{"registry did not measure the chain", "/capacity",
 			`{"live_nodes":3,"onchain":{"measured":false},"verified":{"live_nodes":3,"judge_roles":{"active":1},"kit_versions":{"4":3}}}`,
-			"on chain    ?\n", "did not measure the on-chain figures"},
+			"active miners ?\n", "could not read miner presence"},
 		{"null judge section", "/capacity",
-			`{"live_nodes":3,"onchain":{"measured":true},"verified":{"live_nodes":3,"judge_roles":null,"kit_versions":{"4":3}}}`,
+			`{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":null,"kit_versions":{"4":3}}}`,
 			"judges      ? active, declared\n", "verified.judge_roles.active"},
 		{"kit key not a number", "/capacity",
-			`{"live_nodes":3,"onchain":{"measured":true},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"x":3}}}`,
+			`{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"x":3}}}`,
 			"kits        ?\n", "not a kit number"},
 		{"null ended", "/final-season/v1/status",
 			`{"day":3,"ended":null,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`,
@@ -314,11 +313,11 @@ func TestNetworkFailedEndpoint(t *testing.T) {
 		keeps  string   // a line of another source that must still read
 	}{
 		{"/rpc/status", "chain", []string{"height      ?\n", "interval    ? (asked over"}, "judges      53 active"},
-		{"/capacity", "capacity", []string{"on chain    ?\n", "nodes       ? live, ? proven\n", "kits        ?\n", "judges      ? active, declared\n"}, "height      480,000"},
+		{"/capacity", "capacity", []string{"active miners ?\n", "nodes       ? live, ? proven\n", "kits        ?\n", "judges      ? active, declared\n"}, "height      480,000"},
 		{"/rest/cosmos/gov/v1/proposals", "proposals", []string{"proposals   ?\n"}, "season      day 27"},
 		{"/final-season/v1/status", "season", []string{"season      ?\n", "ungraded    ?\n"}, "proposals   1 in their voting period"},
 		{"/rest/dendra/jobs/v1/params", "jobs-params", []string{"min kit     ?\n"}, "season      day 27"},
-		{"/network-info.txt", "network-info", []string{"epoch       ?\n", "kit         version ?, floor ?"}, "on chain    127 registered"},
+		{"/network-info.txt", "network-info", []string{"epoch       ?\n", "kit         version ?, floor ?"}, "active miners 68"},
 	}
 	for _, c := range cases {
 		t.Run(c.source, func(t *testing.T) {
@@ -399,7 +398,7 @@ func TestReadNetworkStructure(t *testing.T) {
 	if n.Info.Epoch.n != 15 || n.Info.KitMin.n != 3 || n.Info.KitVersion.n != 4 {
 		t.Errorf("info: %+v", n.Info)
 	}
-	if n.Capacity.Registered.n != 127 || n.Capacity.Present.n != 68 || n.Capacity.JudgesActive.n != 53 || len(n.Capacity.Kits) != 2 || n.Capacity.Kits[0].kit != 4 {
+	if n.Capacity.Present.n != 68 || n.Capacity.JudgesActive.n != 53 || len(n.Capacity.Kits) != 2 || n.Capacity.Kits[0].kit != 4 {
 		t.Errorf("capacity: %+v", n.Capacity)
 	}
 	if len(n.Proposals.Voting) != 1 || n.Proposals.Voting[0].ID != "3" || !n.Proposals.Voting[0].EndsAt.Equal(time.Date(2026, 11, 5, 16, 8, 58, 609757314, time.UTC)) {
@@ -411,7 +410,7 @@ func TestReadNetworkStructure(t *testing.T) {
 	// Every unknown figure has a reason: the output has a "?" exactly when it has an unreadable line.
 	f.fail("/capacity", 500)
 	n = a.readNetwork(t.Context(), nc)
-	if len(n.failures()) == 0 || n.Capacity.Registered.ok {
+	if len(n.failures()) == 0 || n.Capacity.Present.ok {
 		t.Errorf("a failed capacity read left no reason or a known figure: %+v", n.Capacity)
 	}
 }

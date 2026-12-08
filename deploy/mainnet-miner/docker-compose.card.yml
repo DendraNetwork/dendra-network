@@ -5,3 +5,10 @@ services:
       resources:
         reservations:
           devices: [{ driver: nvidia, device_ids: ["${DENDRA_GPU_UUID:?the card UUID is required}"], capabilities: ["gpu"] }]
+  hw-reader:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "utility"
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, device_ids: ["${DENDRA_GPU_UUID:?the card UUID is required}"], capabilities: ["gpu"] }]

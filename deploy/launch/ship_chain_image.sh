@@ -113,11 +113,17 @@ echo "   authenticating by $SSH_MODE"
 
 echo "== 4) build here =="
 command -v docker >/dev/null 2>&1 || refuse 2 "docker is required on this machine: the image is built here, not on the host"
-docker build -f "$TREE/docker/Dockerfile.chain" --build-arg VERSION="$DENDRA_BUILD_VERSION" --build-arg COMMIT="$DENDRA_BUILD_COMMIT" -t "$TAG" "$TREE" < /dev/null || refuse 2 "the local image build failed"
+tags=("$TAG")
+build_tags=(-t "$TAG")
+if [ "$AS_LATEST" = 1 ]; then
+  tags+=(dendra.invalid/chain:build)
+  build_tags+=(-t dendra.invalid/chain:build)
+fi
+docker build -f "$TREE/docker/Dockerfile.chain" --build-arg VERSION="$DENDRA_BUILD_VERSION" --build-arg COMMIT="$DENDRA_BUILD_COMMIT" "${build_tags[@]}" "$TREE" < /dev/null || refuse 2 "the local image build failed"
 
 echo "== 5) ship with save and load =="
 # RSH_IN reads the pipe; every other ssh call carries -n.
-docker save "$TAG" | gzip -1 | $RSH_IN 'gunzip | docker load' || refuse 3 "the image transfer to $HOST failed"
+docker save "${tags[@]}" | gzip -1 | $RSH_IN 'gunzip | docker load' || refuse 3 "the image transfer to $HOST failed"
 
 echo "== 6) compare the image configuration on both sides =="
 # Layers and runtime settings, read from the image configuration that save and load carry byte for byte; the

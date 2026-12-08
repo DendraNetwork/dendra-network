@@ -237,6 +237,12 @@
           "minimum": 0,
           "maximum": 1099511627776
         },
+        "other_vram_mib": {
+          "description": "Measured card memory used beyond the local engine's loaded models, in whole MiB.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
         "details": {
           "$ref": "#/$defs/cardDetails"
         }

@@ -39,7 +39,7 @@ func (r *Reader) Read() Result {
 	gate, gateWhy := ReadGate(MemTotalMB(root), getenv)
 	rec, recWhy := ReadRecord(r.RecordPath)
 	disk, diskWhy := DiskGB(root, getenv(ModelsDirEnv))
-	survey, surveyWhy := ReadSurvey(root)
+	survey, surveyWhy := ReadSurvey(root, minRAMMB(getenv))
 	role, why := Decide(Input{Gate: gate, Record: rec, DiskGB: disk, FloorGB: FloorGB(getenv), Survey: survey,
 		GateWhy: gateWhy, DiskWhy: diskWhy, SurveyWhy: surveyWhy})
 	if rec == RecordUnreadable && role == Unread {

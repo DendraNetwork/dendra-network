@@ -221,8 +221,9 @@ def test_the_proof_never_built_serves_no_counts(proof):
     assert served["refresh"]["current"] is False and served["refresh"]["snapshot_generated_at"] is None
 
 
-def test_the_proof_retries_a_failing_read_at_the_refresh_pace(proof, monkeypatch):
-    # The pace lives in the builder loop, not in the request: a failing read is attempted once per gap.
+def test_the_proof_retries_a_failing_read_at_its_retry_pace(proof, monkeypatch):
+    # The pace lives in the builder loop, not in the request: a failing read is attempted once per gap,
+    # and the gap after a failure is RETRY_S when the interval is longer.
     tp, listing = proof
     monkeypatch.setattr(tp, "REFRESH_S", 3600.0)
     waits = []
@@ -231,7 +232,7 @@ def test_the_proof_retries_a_failing_read_at_the_refresh_pace(proof, monkeypatch
     def sleep(s):
         waits.append(s)
     tp.build_loop(tp._CACHE, tp._refresh, tp.REFRESH_S, sleep, lambda: next(builds, None) is None)
-    assert listing["calls"] == 3 and waits == [3600.0] * 3, "a failed attempt was retried before the gap"
+    assert listing["calls"] == 3 and waits == [tp.RETRY_S] * 3, "a failed attempt was retried before the gap"
 
 
 def test_the_proof_reads_again_when_the_chain_moves_and_never_publishes_false(proof, monkeypatch):

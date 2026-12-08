@@ -194,11 +194,12 @@ type Hardware struct {
 }
 
 type Card struct {
-	Details Readings `json:"details,omitempty"`
-	Model   string   `json:"model"`
-	Driver  string   `json:"driver,omitempty"`
-	VBIOS   string   `json:"vbios,omitempty"`
-	Memory  *int64   `json:"memory_mib,omitempty"`
+	Details   Readings `json:"details,omitempty"`
+	Model     string   `json:"model"`
+	Driver    string   `json:"driver,omitempty"`
+	VBIOS     string   `json:"vbios,omitempty"`
+	Memory    *int64   `json:"memory_mib,omitempty"`
+	OtherVRAM *int64   `json:"other_vram_mib,omitempty"`
 }
 
 func SafeDigest(s string) string {
@@ -296,7 +297,7 @@ func (h Hardware) valid() bool {
 	}
 	for _, c := range h.Cards {
 		if !c.Details.valid("card") || (SafeLabel(c.Model) == "" && c.Model != "?") || (c.Driver != "" && SafeLabel(c.Driver) == "") ||
-			(c.VBIOS != "" && SafeLabel(c.VBIOS) == "") || !countOK(c.Memory) {
+			(c.VBIOS != "" && SafeLabel(c.VBIOS) == "") || !countOK(c.Memory) || !countOK(c.OtherVRAM) {
 			return false
 		}
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"math/big"
+	"strings"
 	"time"
 )
 
@@ -95,10 +96,18 @@ func satAdd(a, b int64) int64 {
 
 // questionAsk is what a free question asks of the ledger.
 type questionAsk struct {
-	id      string   // the question's own id, the key of its reservation
-	buckets []string // the token quotas it is debited from (its address bucket, its trial token)
-	tokens  int64    // the paid tokens: the input estimate plus the whole output allowance
-	udndr   int64    // the reservation: the escrow plus the gas of every transaction it may send
+	id            string   // the question's own id, the key of its reservation
+	buckets       []string // the address and credential to which the limits apply
+	tokens        int64    // the input estimate plus the whole output allowance
+	udndr         int64    // the escrow plus the gas of every transaction the attempt may send
+	tokensCharged bool     // an earlier attempt already used the question's token allowance
+}
+
+func (a questionAsk) tokenBuckets() []string {
+	if a.tokensCharged {
+		return nil
+	}
+	return a.buckets
 }
 
 // freeLimits are the caps of the free budget, from the configuration.
@@ -134,13 +143,16 @@ func (q *quotaState) admitExpense(a questionAsk, lim freeLimits, balance func() 
 	if fail, msg := q.checkLocked(a, lim, &bal); fail != nil {
 		return fail, msg
 	}
-	for _, b := range a.buckets {
+	for _, b := range a.tokenBuckets() {
+		if _, exists := q.ip[b]; !exists && strings.HasPrefix(b, freeKeyUsagePrefix) {
+			q.keyUsage++
+		}
 		q.ip[b] = satAdd(q.ip[b], a.tokens)
 	}
 	q.inflight[a.id] = inflightRec{Day: q.day, Udndr: a.udndr}
 	if !q.save() {
-		for _, b := range a.buckets {
-			q.ip[b] = maxInt64(0, q.ip[b]-a.tokens)
+		for _, b := range a.tokenBuckets() {
+			q.refundFreeTokens(b, a.tokens)
 		}
 		delete(q.inflight, a.id)
 		return &failureMark{http: 503, code: "quota_unavailable"},
@@ -167,8 +179,18 @@ func (q *quotaState) checkLocked(a questionAsk, lim freeLimits, bal *int64) (*fa
 		return &failureMark{http: 429, code: "quota_exhausted"},
 			"[Free tier] the saved quota cannot be verified for this budget. The free tier reopens at " + until.Format(time.RFC3339) + "."
 	}
-	for _, b := range a.buckets {
-		if quotaSumExceeds(q.ip[b], a.tokens, q.freeIP) {
+	for _, b := range a.tokenBuckets() {
+		used, exists := q.ip[b]
+		isKey := strings.HasPrefix(b, freeKeyUsagePrefix)
+		if isKey && !exists && q.keyUsage >= maxFreeKeyUsage {
+			return &failureMark{http: 429, code: "quota_exhausted"},
+				"[Free tier] today's API key allowance table is full. It resets at 00:00 UTC."
+		}
+		if quotaSumExceeds(used, a.tokens, q.freeIP) {
+			if isKey {
+				return &failureMark{http: 429, code: "quota_exhausted"},
+					"[Free tier] this API key has reached its daily token allowance. It resets at 00:00 UTC."
+			}
 			return &failureMark{http: 429, code: "quota_exhausted"},
 				"[Free tier] the free-tier token quota of this address is reached for today; it reopens at 00:00 UTC."
 		}
@@ -204,9 +226,22 @@ func (q *quotaState) checkLocked(a questionAsk, lim freeLimits, bal *int64) (*fa
 	return nil, ""
 }
 
-// release replaces a reservation with what the question cost. The cost counts in the day the
-// reservation was made, and only while that day is the ledger's. refund hands the bucket's tokens
-// back: only a question whose broadcasts paid nothing at all gets them back.
+// refundFreeTokens releases unused counters so they do not fill the API key table.
+// The caller holds q.mu and has already checked the reservation's day.
+func (q *quotaState) refundFreeTokens(bucket string, tokens int64) {
+	if used := q.ip[bucket]; used > tokens {
+		q.ip[bucket] = used - tokens
+	} else if _, exists := q.ip[bucket]; exists {
+		delete(q.ip, bucket)
+		if strings.HasPrefix(bucket, freeKeyUsagePrefix) {
+			q.keyUsage--
+		}
+	}
+}
+
+// release replaces a reservation with what the attempt cost. The cost counts in the day the
+// reservation was made, and only while that day is the ledger's. refund returns the tokens
+// reserved by this attempt when its broadcasts paid nothing.
 func (q *quotaState) release(a questionAsk, spent int64, refund bool) {
 	q.admitMu.Lock()
 	defer q.admitMu.Unlock()
@@ -223,11 +258,8 @@ func (q *quotaState) release(a questionAsk, spent int64, refund bool) {
 		q.spent = satAdd(q.spent, spent-rec.Udndr)
 	}
 	if refund && held && rec.Day == q.day {
-		for _, b := range a.buckets {
-			q.ip[b] = maxInt64(0, q.ip[b]-a.tokens)
-			if q.ip[b] == 0 {
-				delete(q.ip, b)
-			}
+		for _, b := range a.tokenBuckets() {
+			q.refundFreeTokens(b, a.tokens)
 		}
 	}
 	for _, b := range a.buckets {

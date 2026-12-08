@@ -50,6 +50,6 @@ echo
 # 200 carries choices[0].message.content and the "dendra" object (job_id, miner_id, verify, ...).
 # A failed job (429, 502, 503, 504) carries an "error" object whose "code" names the cause: quota_exhausted,
 # upstream_error or no_result, quota_unavailable, no_committee_response. The free tier adds
-# trial_token_required (401), free_budget_empty and free_busy (503). A 403 from the content filter carries
-# "code": "illegal_content" beside a plain "error" string.
+# trial_token_required (401), free_budget_empty and free_busy (503). For a content-filter 403,
+# read "illegal_content" in error.code on the free tier or in top-level code when self-hosted.
 [ "$CODE" = "200" ]

@@ -37,9 +37,9 @@ What it does, in this order, and nothing else:
      that this file carries the node's port from Windows;
   6b. outside the testnet and without -NoNode, unless install.sh refused: lets other nodes reach the node on TCP
      26656 (see "The node's port" below);
-  7. registers a logon task that keeps the WSL virtual machine alive, unless install.sh refused this PC (exit 2):
-     a PC with no role gets no hidden task keeping a VM up for nothing. WSL stops its VM when the last session
-     closes; a miner inside it stops with it, and nothing on screen says so. -NoKeepAlive skips it;
+  7. registers a logon task that keeps the WSL virtual machine alive, unless install.sh refused this PC (exit 2).
+     The task starts WSL again after a shutdown. After a Windows reboot it waits for your next sign-in.
+     See "Windows startup" in deploy/README.md for the optional Task Scheduler setup. -NoKeepAlive skips this step;
   8. prints the command that reads this PC's health from Windows, and where its alert file lives: the hourly
      check runs inside the distribution, where nothing on the Windows desktop shows it. Outside the testnet, the
      commands that read the miner's containers and log instead. With a miner, also the command that opens the desktop
@@ -74,10 +74,10 @@ opened from your own account (WSL, the clone and the logon task belong to the ac
   ... -Yes -PayoutAddress dendra1...   (testnet) where the Final Testnet Season pays this miner (install.sh
                          --payout-address, then join.sh, which verifies its checksum before anything changes; a key
                          not on this PC)
-  ... -Yes -Gpus all     (testnet) one miner identity per NVIDIA card (install.sh --gpus, then join.sh --gpus; also a
-                         list of card indices, 0,2, or of card UUIDs). Not measured on real multi-card
-                         hardware under WSL 2: there each card is held to its identity by CUDA_VISIBLE_DEVICES,
-                         and the hourly self-test's pinning check (H6) says whether it held.
+  ... -Yes -Gpus all     one miner per NVIDIA card (also accepts indices such as "0,2" or GPU UUIDs).
+                         On mainnet each miner signs with its own machine key. -Owner is the payout wallet.
+                         WSL 2 Docker must expose exactly the requested UUID to each container.
+                         Cannot be combined with -NoGpu or -Validator.
 
 The disk floor checked here is the miner's. Whether this PC can judge is decided by the RAM of the WSL
 VM, which cannot be read before WSL exists; deploy/install.sh asks deploy/hw_probe.sh inside the
@@ -146,7 +146,7 @@ param(
   [switch]$Uninstall,
   [switch]$DeleteKeys,
   [switch]$KeepRegistration,
-  [string]$Distro = "Ubuntu",
+  [ValidatePattern('^[A-Za-z0-9._-]{1,128}\z')][string]$Distro = "Ubuntu",
   [string]$ConfigUrl = "",
   [string]$RepoUrl = "https://github.com/DendraNetwork/dendra-network.git",
   [string]$Gpus = "",
@@ -216,10 +216,20 @@ function Test-NetworkOptions([bool]$judge, [bool]$noJudge, [string]$model, [stri
   return ""
 }
 
+function Test-GpuOptions([bool]$given, [string]$gpus, [bool]$noGpu, [bool]$validator) {
+  if (-not $given) { return "" }
+  # The same alphabet as deploy/install.sh. The value stays one token through wsl.exe and bash.
+  if ($gpus -cnotmatch '^(all|[0-9]+(,[0-9]+)*|GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*)\z') {
+    return "-Gpus takes all, a list of card indices (0,2) or a list of card UUIDs (GPU-...)."
+  }
+  if ($noGpu) { return "Choose either -Gpus or -NoGpu." }
+  if ($validator) { return "-Gpus runs one miner per card. A validator is one node." }
+  return ""
+}
+
 function Test-MinerOptions([string]$network, $bound) {
   # "" when the miner's options fit this network, else why not: what deploy/install.sh would refuse, said before
-  # anything on Windows changes. $bound is $PSBoundParameters. The Go miner (a miner of another network than the
-  # The mainnet miner needs the owner's address and takes no option of the testnet kit.
+  # anything on Windows changes. The mainnet miner needs the owner's address.
   # The testnet kit takes neither -Model nor -StakeMax.
   if ($bound["Uninstall"]) { return "" }
   if ($network -ceq "testnet" -or $bound["Validator"]) {
@@ -228,7 +238,7 @@ function Test-MinerOptions([string]$network, $bound) {
     }
     return ""
   }
-  foreach ($name in @("Gpus", "PayoutAddress", "PayoutLock")) {
+  foreach ($name in @("PayoutAddress", "PayoutLock")) {
     if ($bound[$name]) { return "-$name is an option of the testnet kit: the miner of network $network does not take it." }
   }
   $missing = @()
@@ -267,15 +277,9 @@ if ($PayoutAddress -and $Validator) {
   exit 2
 }
 
-# One identity per card: -Gpus is relayed to install.sh --gpus, which relays it to join.sh. It travels inside a
-# command line built as a string, so it is checked here first, case-sensitively, by the expression both of
-# those files apply (GPUS_SPEC_RE); a validator is one node, never one per card.
-if ($Gpus -and ($Gpus -cnotmatch '^(all|[0-9]+(,[0-9]+)*|GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*)$')) {
-  Write-Host "  [refused] -Gpus takes all, a list of card indices (0,2) or a list of card UUIDs (GPU-...). Nothing was changed."
-  exit 2
-}
-if ($Gpus -and $Validator) {
-  Write-Host "  [refused] -Gpus runs one miner identity per card; a validator is one node. Nothing was changed."
+$GpuRefused = Test-GpuOptions ($PSBoundParameters.ContainsKey("Gpus")) $Gpus ([bool]$NoGpu) ([bool]$Validator)
+if ($GpuRefused) {
+  Write-Host "  [refused] $GpuRefused Nothing was changed."
   exit 2
 }
 $MinerRefused = Test-MinerOptions $Network $PSBoundParameters
@@ -1071,11 +1075,57 @@ function Get-PresenceProbe {
   return 'echo kits=$(test -d $HOME/dendra-network && echo 1 || echo 0),$(test -d $HOME/dendra-network-mainnet && echo 1 || echo 0)'
 }
 
+function Get-CardNotice {
+  if ($Network -cne "mainnet" -or $DistroState -ne "ready" -or $Gpus -or $NoGpu -or $Validator) { return }
+  $probe = @'
+root="$HOME/dendra-miner/$1"
+[ ! -e "$root" ] && [ ! -L "$root" ] || exit 0
+export PATH="${PATH}:/usr/lib/wsl/lib:/usr/local/nvidia/bin:/opt/nvidia/bin"
+list="$(timeout 10 nvidia-smi -L 2>/dev/null)" || exit 0
+printf 'cards=%s\n' "$(printf '%s\n' "$list" | grep -cE '^GPU [0-9]+:')"
+'@
+  # As in WslSh, use base64 so Windows PowerShell cannot strip the shell's quotes.
+  $encoded = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($probe.Replace([string][char]13, "")))
+  $reading = WslRun @("-d", $Distro, "--exec", "sh", "-c", "echo $encoded | base64 -d | bash -s -- $ChainId")
+  if ($script:WslRc -eq 0 -and $reading -cmatch '^cards=([2-9]|[1-9][0-9]+)\z') {
+    "$($Matches[1]) NVIDIA cards detected in $Distro. This installation uses one miner for the whole machine."
+    "Use -Gpus all to give each card its own miner."
+  }
+}
+
 function Get-UninstallProbe([string]$cloneDir, [string]$network) {
   # "present": the clone's uninstall.sh parses --network (an arm of its option switch; a docker --network elsewhere
   # in that file is not one).
   $u = '$HOME/' + $cloneDir + '/deploy/uninstall.sh'
-  return ('if [ -r ' + $u + ' ] && grep -q -e ''^[[:space:]]*--network)'' ' + $u + '; then echo un=present; elif ! command -v docker >/dev/null 2>&1; then echo un=containers_0; elif ids=$(docker ps -aq --filter label=com.docker.compose.project=dendra-miner-' + $network + '); then echo un=containers_$(echo $ids | wc -w); else echo un=unreadable; fi')
+  return ('if [ -r ' + $u + ' ] && grep -q -e ''^[[:space:]]*--network)'' ' + $u + '; then echo un=present; ' +
+    'elif ! command -v docker >/dev/null 2>&1; then echo un=containers_0; ' +
+    'elif ! slots=$(docker ps -aq --filter name=dendra-miner-mainnet-g); then echo un=unreadable; ' +
+    'elif [ $(echo $slots | wc -w) -gt 0 ]; then echo un=slots; ' +
+    'elif ids=$(docker ps -aq --filter label=com.docker.compose.project=dendra-miner-' + $network +
+    '); then echo un=containers_$(echo $ids | wc -w); else echo un=unreadable; fi')
+}
+
+function Get-KeepAliveArguments([string]$distroName) {
+  # WSL system services alone do not hold the VM open. Retry after wsl --shutdown.
+  $inner = "while(1){{& '{0}' -d {1} --exec sleep infinity; Start-Sleep 30}}" -f $Wsl.Replace("'", "''"), $distroName
+  return ('-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + $inner + '"')
+}
+
+function Test-KeepAliveDistro($task) {
+  return ($task -and @($task).Count -eq 1 -and @($task.Actions).Count -eq 1 -and
+    $task.Actions[0].Arguments -eq (Get-KeepAliveArguments $Distro))
+}
+
+function Remove-LegacyDiskProbe([string]$driveRoot) {
+  $probe = [IO.Path]::Combine($driveRoot, ".dendra-wsl-disk-probe")
+  try {
+    $dir = [IO.DirectoryInfo]::new($probe)
+    if ($dir.Exists -and -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      [IO.Directory]::Delete($probe, $false)
+    }
+  } catch [IO.IOException], [UnauthorizedAccessException] {
+    # Keep a nonempty directory or one still in use.
+  }
 }
 
 function Get-RunningProbe {
@@ -1200,7 +1250,11 @@ if ($DistroState -eq "ready") {
   else { $SystemdState = "off" }
 }
 if (Test-Path (Join-Path $env:SystemRoot "System32\nvidia-smi.exe")) { $Driver = "present" }
-try { if (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop) { $KeepAliveState = "registered" } } catch { }
+$KeepAliveTask = $null
+try {
+  $KeepAliveTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+  if ($KeepAliveTask) { $KeepAliveState = "registered" }
+} catch { }
 $ResumeState = "absent"
 try { if (Get-ScheduledTask -TaskName $ResumeTaskName -ErrorAction Stop) { $ResumeState = "registered" } } catch { }
 
@@ -1225,6 +1279,20 @@ if ($ConsoleSid -and ($ConsoleSid -ne $MySid)) {
   Summary "refused"; exit 2
 }
 
+if ($Yes -and -not $Uninstall -and -not $Validator -and $Network -ceq "mainnet" -and $DistroState -eq "ready") {
+  $minerProbe = 'd="$HOME/dendra-miner/CHAIN_ID"; if [ -e "$d/.env" ] || [ -L "$d/.env" ] || [ -e "$d/.kit-update.pending" ]; then echo miner=present; else echo miner=absent; fi'
+  $miner = WslRun @("-d", $Distro, "--exec", "sh", "-c", $minerProbe.Replace("CHAIN_ID", $ChainId))
+  if ($script:WslRc -ne 0 -or $miner -notmatch '(?m)^miner=absent\s*$') {
+    if ($script:WslRc -eq 0 -and $miner -match '(?m)^miner=present\s*$') {
+      Refuse "This mainnet miner is already installed. Run the kit updater:"
+      Say "  wsl.exe -d $Distro --cd '~' -- bash $CloneDir/deploy/mainnet-miner/kit_update.sh --network mainnet"
+    } else {
+      Refuse "The installer could not check for an existing mainnet miner in $Distro."
+    }
+    Summary "refused"; exit 2
+  }
+}
+
 # A run with -Yes ends what an earlier run left for the restart: the task and the copy of this file. A run the task
 # started disables the task instead and keeps the copy it is running from (see Remove-ResumeTask).
 if ($Yes) {
@@ -1238,6 +1306,7 @@ if ($Yes) {
 # task; what was set up inside the distribution is undone by deploy/uninstall.sh, which measures what is
 # there, prints its plan, and refuses what it cannot read (a validator, keys without a verified backup).
 if ($Uninstall) {
+  $OwnKeepAlive = Test-KeepAliveDistro $KeepAliveTask
   $UnArgs = ""
   if ($Yes) { $UnArgs = " --yes" }
   if ($DeleteKeys) { $UnArgs = $UnArgs + " --delete-keys" }
@@ -1265,6 +1334,7 @@ if ($Uninstall) {
     # The clone's uninstall.sh when it knows --network; else the containers of the miner's compose project.
     $p = WslRun @("-d", $Distro, "--exec", "sh", "-c", (Get-UninstallProbe $CloneDir $Network))
     if ($p -match '(?m)^un=present\s*$') { $LinuxSide = "present" }
+    elseif ($p -match '(?m)^un=slots\s*$') { $LinuxSide = "no deploy/uninstall.sh that can remove all card slots. Restore the release clone and run -Uninstall again" }
     elseif ($p -match '(?m)^un=containers_0\s*$') { $LinuxSide = "empty" }
     elseif ($p -match '(?m)^un=containers_[1-9][0-9]*\s*$') { $LinuxSide = "present"; $ucmd = "docker compose -p dendra-miner-$Network down" }
     else { $LinuxSide = "unreadable (wsl.exe answered: $p)" }
@@ -1280,7 +1350,7 @@ if ($Uninstall) {
   elseif ($LinuxSide -eq "empty") { Say "  - inside ${Distro}: no container of the $Network miner; its keys and state, if any, are kept" }
   else { Say "  - inside ${Distro}: nothing run -- $LinuxSide" }
   if ($LinuxSide -eq "present" -and $ucmd -like "docker compose *") { Say "    (it removes the miner's containers; its keys, its state and its passphrase file are kept)" }
-  if ($KeepAliveState -eq "registered") { Say "  - remove the logon task '$TaskName', unless a Dendra kit still runs inside $Distro" }
+  if ($OwnKeepAlive) { Say "  - stop and remove the keep-alive task '$TaskName', unless a Dendra kit still runs inside $Distro" }
   if ($PortThere) { Say "  - remove the forwarding of the node's port (task, firewall rule, port proxy and router mapping)" }
   Say "  - Not done by this file: wsl --unregister $Distro. It deletes the whole distribution, its Docker"
   Say "    volumes included -- the miner's keys among them. Run it yourself, and only once the key backup that"
@@ -1319,7 +1389,7 @@ if ($Uninstall) {
     # uninstall.sh's own answer travels as it is when it is not "planned": 1 (it failed) and 3 (it could
     # not measure) are not a plan waiting for -Yes.
     if ($rc -eq 1 -or $rc -eq 3) { exit $rc }
-    if ($rc -eq 0 -and $KeepAliveState -ne "registered") { exit 0 }
+    if ($rc -eq 0 -and -not $OwnKeepAlive) { exit 0 }
     exit 2
   }
   # The logon task keeps the VM -- and anything still running in it -- alive. It is removed only when
@@ -1343,16 +1413,25 @@ if ($Uninstall) {
   if ($left -ne 0) {
     $still = "whether a Dendra container still runs inside $Distro could not be read"; if ($left -gt 0) { $still = "$left Dendra container(s) still run inside $Distro" }
     Say "  [i] ${still}: the logon task is kept."
-  } elseif ($KeepAliveState -eq "registered") {
+  } elseif ($OwnKeepAlive) {
     try {
-      Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
-      $KeepAliveState = "removed"
-      Say "  [OK] logon task '$TaskName' removed"
+      $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+      if (Test-KeepAliveDistro $task) {
+        if ($task.State -eq "Running") {
+          Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        }
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+        $KeepAliveState = "removed"
+        Say "  [OK] keep-alive task '$TaskName' removed"
+      }
     } catch {
       # Fail is defined with the install steps, further down: this branch says it in its own words.
       Say ("  [FAILED] removing the logon task: " + $_.Exception.Message)
       Summary "failed"; exit 1
     }
+  }
+  if ($Network -ceq "mainnet" -and $DistroState -eq "ready" -and $left -eq 0 -and $KeepAliveState -ne "registered") {
+    Remove-LegacyDiskProbe "C:\"
   }
   Summary "uninstalled"; exit 0
 }
@@ -1365,7 +1444,8 @@ if ($DistroState -eq "registered" -and $DistroVersion -ne "2") {
   Refuse "$Distro runs as WSL $DistroVersion. systemd and Docker need WSL 2. Run: wsl --set-version $Distro 2 (this converts the distribution; it can take a while), then run this file again."
   Summary "refused"; exit 2
 }
-if ($FreeGB -lt $MinDiskGB) {
+# The mainnet kit measures Docker's storage, which may be on a different drive.
+if ($FreeGB -lt $MinDiskGB -and ($Network -cne "mainnet" -or $Validator)) {
   Refuse "free disk $FreeGB GB on ${DriveLetter}: is below the miner floor of $MinDiskGB GB (DENDRA_MIN_DISK_GB). The models, the images and the first build live on this drive inside the WSL disk."
   Summary "refused"; exit 2
 }
@@ -1437,15 +1517,26 @@ if ($NoAutoStake) { $flags += " --no-auto-stake" }
 if ($NoGpu) { $flags += " --no-gpu" }
 if ($Gpus) {
   $flags += " --gpus " + $Gpus
-  Warn "-Gpus: one miner identity per card, each with its own stake, faucet drip and 24-word phrase. Under WSL 2 this is not measured on real multi-card hardware: the hourly pinning check (H6 of miner_health.sh) says whether each card held."
+  if ($Network -ceq "testnet") {
+    Warn "-Gpus: one miner identity per card, each with its own stake, faucet drip and 24-word phrase. Under WSL 2 this is not measured on real multi-card hardware: the hourly pinning check (H6 of miner_health.sh) says whether each card held."
+  }
 }
 # end install flags
+$CardNotice = @(Get-CardNotice)
+$Plan += $CardNotice
+if ($Gpus -and $Network -ceq "mainnet") {
+  $Plan += "-Gpus $Gpus gives each selected card its own engine, model and signing key. Any stake cap applies to each miner."
+  $Plan += "The kit checks each requested GPU UUID in the engine image before starting any miners."
+}
 if ($DistroState -eq "ready") { $Plan += ("run inside {0}: CONFIG_URL={1} bash {4}/.git/dendra-installer/install.sh {2}  (disk read on {3}:)" -f $Distro, $ConfigUrl, $flags, $DriveLetter, $CloneDir) }
 if ($Network -cne "testnet" -and -not $NoNode -and -not $Validator) {
   $router = "; the router is asked over UPnP to forward it to this PC (-NoUpnp skips that)"; if ($NoUpnp) { $router = "" }
   $Plan += "after install.sh, unless it refuses this PC: let other nodes reach the node on TCP $P2PPort (a Windows firewall rule, and unless WSL uses mirrored networking a logon task with administrator rights that forwards the port into WSL$router)"
 }
 if (-not $NoKeepAlive -and $KeepAliveState -ne "registered") { $Plan += "after install.sh, unless it refuses this PC: register the logon task '$TaskName' (keeps the WSL VM alive while you are logged on)" }
+if (-not $NoKeepAlive) {
+  Say "  Default startup: After a Windows reboot, the miner waits for your next sign-in. See Windows startup in deploy/README.md for the optional boot task."
+}
 if ($Driver -eq "missing") {
   if ($Network -ceq "testnet") { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, and no mining model runs on the CPU: this PC then joins as a judge on the CPU if the WSL VM has the RAM deploy/hw_probe.sh asks for (MOE_CPU_MIN_RAM_MB), and is refused otherwise. Install the driver from nvidia.com first if this PC has an NVIDIA card." }
   else { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, so GPU mining is unavailable. Kit v1.0.1 also requires a usable card for the judge. Kit v1.0.2 can run the judge on the CPU with enough WSL memory. Install the driver from nvidia.com if this PC has an NVIDIA card." }
@@ -1668,6 +1759,7 @@ $env:DENDRA_WSL_HOST_MOUNT = "/mnt/" + $DriveLetter.ToLower()
 # The token of the clone's marker crosses the same way; install.sh reads it only against a marker that carries it.
 $env:DENDRA_FRESH_CLONE = $FreshToken
 $share = "CONFIG_URL/u:DENDRA_WSL_HOST_MOUNT/u:DENDRA_FRESH_CLONE/u"
+if ($env:DENDRA_DOCKER_DESKTOP_MOUNT) { $share += ":DENDRA_DOCKER_DESKTOP_MOUNT/u" }
 # Read again on every run, the one after a restart included: the networking mode can change between two runs.
 $PortForward = Get-PortForwardMode
 if ($Network -ceq "mainnet" -and -not $Validator) {
@@ -1706,24 +1798,25 @@ if ($applied -and $Network -cne "testnet" -and -not $NoNode -and -not $Validator
 # hidden task holding its VM up at every logon for nothing. A refusal (exit 2)
 # registers nothing; any other outcome may have left something running in the VM, and the task keeps it alive.
 $TaskFailed = ""
-if ($rc -ne 2 -and -not $NoKeepAlive -and $KeepAliveState -ne "registered") {
-  Step "registering the logon task '$TaskName'"
-  # A process that never exits keeps the WSL VM from being shut down as idle. The task starts it at
-  # logon, hidden, as the current user, with no time limit, and starts it again whenever it ends (a
-  # `wsl --shutdown` from elsewhere ends it). Remove it with:
-  #   Unregister-ScheduledTask -TaskName "Dendra WSL keep-alive" -Confirm:$false
-  $inner = "while(1){{& '{0}' -d {1} --exec sleep infinity; Start-Sleep 30}}" -f $Wsl, $Distro
-  $action  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoProfile -WindowStyle Hidden -Command "' + $inner + '"')
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-  $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+if ($rc -ne 2 -and -not $NoKeepAlive) {
   try {
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -RunLevel Limited -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-    $KeepAliveState = "registered"
-  } catch { $TaskFailed = $_.Exception.Message; Say ("  [FAILED] registering the logon task: " + $TaskFailed) }
+    if ($KeepAliveState -ne "registered") {
+      Step "registering the logon task '$TaskName'"
+      $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot "System32/WindowsPowerShell/v1.0/powershell.exe") -Argument (Get-KeepAliveArguments $Distro)
+      $trigger = New-ScheduledTaskTrigger -AtLogOn -User (Get-ScheduledTaskUser)
+      $principal = New-ScheduledTaskPrincipal -UserId (Get-ScheduledTaskUser) -LogonType Interactive -RunLevel Limited
+      $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+      $KeepAliveTask = Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -ErrorAction Stop
+      $KeepAliveState = "registered"
+    }
+    if ($KeepAliveTask.State -eq "Ready") {
+      Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    } elseif ($KeepAliveTask.State -ne "Running") {
+      Warn "The keep-alive task is $($KeepAliveTask.State). Check '$TaskName' in Task Scheduler."
+    }
+  } catch { $TaskFailed = $_.Exception.Message; Say ("  [FAILED] setting up the keep-alive task: " + $TaskFailed) }
 }
-# A task that could not be registered after a successful install is a failed step (exit 1); after another outcome,
-# that outcome's own code is kept, and the line above says the task is missing too.
+# A task setup failure after a successful install exits 1. Otherwise keep the Linux installer's exit code.
 if ($rc -eq 0 -and $TaskFailed) { Summary "failed"; exit 1 }
 
 # Health, from Windows. The hourly check runs inside the distribution and writes its alert file there: nothing on
@@ -1748,13 +1841,15 @@ $HealthLines = @(
   ("    its alert file exists only while something is wrong: ~/{0} inside {1}" -f $HealthAlert, $Distro),
   ("    (in File Explorer: \\wsl.localhost\{0}, then your Linux home folder)" -f $Distro)
 )
-# Outside the testnet the miner has no health script or alert file: its containers and its log are what there is.
 if ($Network -cne "testnet" -and -not $Validator) {
   $HealthLines = @(
     "",
     "  The miner, from Windows (it runs inside $Distro, open its browser app from the Start menu):",
     ("    wsl -d {0} --cd ~ -- bash -lc 'docker compose -p dendra-miner-{1} ps'" -f $Distro, $Network),
-    ("    wsl -d {0} --cd ~ -- bash -lc 'docker compose -p dendra-miner-{1} logs --tail 100 miner'" -f $Distro, $Network)
+    "    Use the app's slot selector to check, start or stop individual miners.",
+    ("    Stop all miners: wsl -d {0} --cd ~ -- bash {1}/deploy/mainnet-miner/control.sh stop" -f $Distro, $CloneDir),
+    ("    wsl -d {0} --cd ~ -- bash -lc 'docker compose -p dendra-miner-{1} logs --tail 100 miner'" -f $Distro, $Network),
+    ("    wsl -d {0} --exec docker exec dendra-miner-{1}-miner-1 dendra-miner status --hourly" -f $Distro, $Network)
   )
 }
 # Each shortcut reads the current address from the selected distribution when opened.
@@ -1776,12 +1871,13 @@ if ($rc -ne 0) {
   }
   if ($rc -eq 2 -and $Network -cne "testnet") {
     Say "  From Windows, install.sh's options are given to this file: -Model, -Owner, -Judge or -NoJudge, -StakeMax,"
-    Say "  -NoNode, -NoUpnp, -NoAutoStake and -NoGpu."
+    Say "  -NoNode, -NoUpnp, -NoAutoStake, -NoGpu and -Gpus."
   }
   if ($rc -ne 2) { $HealthLines | ForEach-Object { Say $_ } }
   Summary ("linux_side_exit_" + $rc); exit $rc
 }
 $HealthLines | ForEach-Object { Say $_ }
+$CardNotice | ForEach-Object { Say $_ }
 Summary "joined"
 exit 0
 } finally { Exit-SingleRun }

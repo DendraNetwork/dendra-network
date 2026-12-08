@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -38,7 +39,9 @@ func goodEnv(t *testing.T) map[string]string {
 	return map[string]string{
 		"DENDRA_WORKLOAD_RPC":      "http://rpc",
 		"DENDRA_WORKLOAD_APPROVAL": "1:2:3",
-		"DENDRA_FEE":               "100000", "DENDRA_GAS_RESERVE_UDNDR": "500",
+		"DENDRA_FEE":               "100000", "DENDRA_GAS_RESERVE_UDNDR": "1000",
+		"DENDRA_WORKLOAD_TARGET_PERCENT":     "50",
+		"DENDRA_WORKLOAD_JOBS_PER_MINER":     "168",
 		"DENDRA_WORKLOAD_GATEWAY":            "http://workload-gateway:8651",
 		"DENDRA_WORKLOAD_REST":               "http://node:1317",
 		"DENDRA_WORKLOAD_API_KEY_FILE":       keyFile,
@@ -318,7 +321,7 @@ func stepSetup(t *testing.T, balance string, answer string, status int) (*worklo
 	dir := t.TempDir()
 	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	w := newWorkload(t, config{concurrency: 1, unservedBlocks: 120, questionLimit: maxQuestionsPerDay, minTokens: 256, maxTokens: 256, gateway: g.srv.URL, rest: rest.URL, apiKey: "k3y", address: testAddress,
-		dayBudget: 1000, total: 30000000, floor: 500, dataDir: dir}, &at)
+		dayBudget: 1000, total: 30000000, floor: 500, dataDir: dir, targetPercent: 50, jobsPerMiner: 168}, &at)
 	installTestApproval(t, w)
 	w.cfg.jobMax = 100
 	w.cfg.fee = 100
@@ -365,7 +368,8 @@ func TestStepSendsOneQuestionAndWritesTheAnswer(t *testing.T) {
 	if err := json.Unmarshal(raw, &line); err != nil {
 		t.Fatal(err)
 	}
-	if line.ID != drawPrompt(w.prompts, line.Seed).ID || line.Match == nil || *line.Match || line.JobID == "" || line.Cost != nil {
+	if !slices.ContainsFunc(w.prompts, func(p prompt) bool { return line.ID == p.ID && line.Family == p.Family }) ||
+		line.Prompt != sentQuestion(g) || line.Match == nil || *line.Match || line.JobID == "" || line.Cost != nil {
 		t.Fatalf("answer line %+v", line)
 	}
 	if line.Stages["send"].Time == nil || line.FirstTokenAt == nil || line.FinishedAt == nil || line.FirstTokenAt.Before(line.Time) || line.FinishedAt.Before(*line.FirstTokenAt) || line.InputTokens == nil || *line.InputTokens != 17 || line.OutputTokens == nil || *line.OutputTokens != 2 || line.TokensPerSecond == nil || *line.TokensPerSecond != 7.5 || line.MinerID != "dendra1miner" {

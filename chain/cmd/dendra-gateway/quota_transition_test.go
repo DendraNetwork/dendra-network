@@ -37,7 +37,7 @@ func TestAuditClassicBudgetTransition(t *testing.T) {
 			stub.balance = 0
 			check := func(want string) {
 				t.Helper()
-				_, out := g.runFree(nil, "text-8gb", g.quota.privateKey(bucket), "fixture", 1)
+				_, out := g.runFree(nil, "text-8gb", g.quota.privateKey(bucket), "tok:fixture", 1)
 				if out.fail == nil || out.fail.code != want || stub.calls != 0 {
 					t.Fatalf("first refusal = %+v, want %s before any job (jobs=%d)", out.fail, want, stub.calls)
 				}
@@ -167,7 +167,7 @@ func TestAuditLegacyCivilDay(t *testing.T) {
 				}
 				for _, now := range []time.Time{start, safe.Add(-time.Nanosecond)} {
 					at = now
-					_, out := g.runFree(nil, "text-8gb", "fixture", "fixture", 1)
+					_, out := g.runFree(nil, "text-8gb", "fixture", "tok:fixture", 1)
 					if out.fail == nil || out.fail.code != "quota_exhausted" || stub.calls != 0 {
 						t.Fatalf("civil day reopened early: refusal=%v jobs=%d", out.fail, stub.calls)
 					}

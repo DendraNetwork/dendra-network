@@ -33,7 +33,7 @@
 # Usage: bash deploy/mainnet-miner/install.sh --network mainnet|testnet [options] [--yes]
 #   --network    the network to join; its declaration is deploy/networks/<network>.conf of this clone
 #   --model      served model id on testnet. On mainnet each slot follows its card. A shared engine follows the smallest card.
-#   --judge      on or off. By default the kit enables the seat when there is enough RAM for the judge and node
+#   --judge      auto, on or off. Omit it to keep a recorded choice or use auto on a new kit.
 #   --no-auto-update  turn off daily kit updates and remove this kit's crontab entry
 #   --owner      the owner's wallet (dendra1...): the address the chain pays this miner's income to, the
 #                payout_address its registration writes. This machine's own key registers the miner (it needs no
@@ -53,8 +53,8 @@
 #   --no-auto-stake  the kit does not complete the stake out of this machine's balance: the income goes to the
 #                wallet from the registration on, and a stake under the one the chain requires receives no work
 #   --no-node    no node on this machine: the miner reads the network's node. By default a node runs beside the
-#                miner (about two weeks of blocks, at most 3 GB of memory), and with --judge on only from 29 GB of
-#                system memory. On mainnet, if only the models fit on disk, the kit checks and uses the project's public RPC.
+#                miner (about two weeks of blocks, at most 3 GB of memory). On mainnet, if only the models fit on
+#                disk, the kit checks and uses the project's public RPC.
 #   --no-upnp    the node asks the router for no port (TCP 26656): it reaches its peers but receives none
 #   --gpus       use one miner per selected mainnet card: all, indices (0,2), or NVIDIA UUIDs.
 #                The first slot keeps the existing miner. Each additional slot registers and stakes separately.
@@ -161,8 +161,9 @@ if [ -n "$MODEL" ]; then
   [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "--model is not a model id (one id, letters, digits and ._:/-)"
 fi
 case "$JUDGE" in
-  on|off|'') ;;
-  *) refuse "--judge $JUDGE is not on or off; omit it to decide from system memory" ;;
+  auto|on|off|'') ;;
+  no) JUDGE=off ;;
+  *) refuse "--judge $JUDGE is not auto, on or off" ;;
 esac
 JUDGE_REQUEST="$JUDGE"
 # shellcheck source=deploy/mainnet-miner/hardware-policy.sh
@@ -473,11 +474,6 @@ fi
 [ "$NO_GPU" != 1 ] || [ "$GPU_STATE" != seen ] || GPU_STATE=off
 
 # --- the memory, the node and its port ---------------------------------------------------------------------------------
-# The memory is the system total (MemTotal), as deploy/hw_probe.sh reads it for the judge's gate; DENDRA_MEMINFO names
-# another file for a bench. The judge on the CPU needs MOE_CPU_MIN_RAM_MB
-# (chain/cmd/dendra-miner/internal/judgerole/gate.go::DefaultMinRAMMB, never under HardMinRAMMB), and the judge and
-# the node together NODE_JUDGE_MIN_MB, 29 GB: the node is capped at 3 GB (docker-compose.node.yml), and a machine under
-# that keeps the judge and runs no node.
 # Read a single setting with the whitespace rules of the miner's configuration reader.
 installed_setting(){
   awk -F= -v key="$2" '
@@ -488,6 +484,176 @@ installed_setting(){
       if (value == "") exit 1
       print value
     }' "$1"
+}
+
+check_cron_replay_slots(){
+  local saved running id slot
+  local -a cards=("") present=()
+  saved="$(installed_setting "$ROOT_ENV" DENDRA_SLOT_CARDS)" || return 1
+  if [ -n "$saved" ]; then
+    [[ $saved =~ ^GPU-[a-f0-9-]+(,GPU-[a-f0-9-]+)*$ ]] || return 1
+    IFS=, read -ra cards <<< "$saved"
+    [ "${#cards[@]}" -le 64 ] || return 1
+  fi
+  source "$KITDIR/card-slots.sh" || return 1
+  running="$(running_kit_miners "$KITDIR")" || return 1
+  while read -r id slot && [ -n "$id" ]; do
+    [ "$slot" -lt "${#cards[@]}" ] && [ -z "${present[$slot]:-}" ] || return 1
+    present[slot]=1
+  done <<< "$running"
+  for slot in "${!cards[@]}"; do
+    if [ -z "${present[$slot]:-}" ]; then
+      say "Windows miner slot $slot is stopped. The scheduled update is deferred."
+      exit 75
+    fi
+  done
+}
+
+# Earlier cron drivers also replay stopped containers. Check before changing their settings.
+if [ "$NETWORK:$UPDATE_REPLAY:${DENDRA_KIT_UPDATE_CRON:-}" = mainnet:1:1 ] &&
+   [ -f "$ROOT_DIR/.kit-update.pending" ] &&
+   ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending" &&
+   { grep -Eiq 'microsoft|wsl' "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null ||
+     grep -Eq '^DENDRA_(WSL_HOST_MOUNT|DOCKER_DESKTOP_MOUNT)=.+' "$ROOT_ENV"; }; then
+  if ! check_cron_replay_slots; then
+    say "The running Windows miner slots could not be confirmed. The scheduled update is deferred."
+    exit 75
+  fi
+fi
+
+# put_file <path> <mode>: the content is read from the standard input; written aside and moved into place.
+put_file(){
+  local t
+  t="$(umask 077; mktemp "$1.XXXXXX")" || return 1
+  if ! cat > "$t" || ! chmod "$2" "$t"; then rm -f "$t"; return 1; fi
+  # Preserve an unchanged configuration's bind mount across a replay.
+  if [ "${3:-}" = mounted ] && [ -f "$1" ] && [ ! -L "$1" ] &&
+     [ "$(stat -c '%a:%h' "$1")" = "${2#0}:1" ] && cmp -s "$t" "$1"; then
+    rm -f "$t"
+  else
+    mv -f "$t" "$1" || { rm -f "$t"; return 1; }
+  fi
+}
+
+# Compose reads the shell's environment before the --env-file: an exported DENDRA_NETWORK, DENDRA_SECRETS_DIR,
+# DENDRA_MINER_GO_IMAGE, COMPOSE_PROJECT_NAME or COMPOSE_PROFILES would win over the .env written above. Every
+# DENDRA_ and COMPOSE_ variable is removed for these calls (as the testnet kit does, slots.sh::slot_compose), and
+# the project is named here as well.
+compose(){
+  local drop=() v files=(-f "$KITDIR/docker-compose.yml")
+  [ "$NETWORK" != mainnet ] || files+=(-f "$KITDIR/docker-compose.app.yml")
+  for v in $(compgen -e); do
+    case "$v" in DENDRA_*|COMPOSE_*) drop+=(-u "$v") ;; esac
+  done
+  # The node of this machine (service node of this project, volumes dendra-<network>-*: deploy/uninstall.sh).
+  [ "$NODE_MODE" != on ] || files+=(-f "$NODE_COMPOSE")
+  # The card for the engine (docker-compose.gpu.yml), when this run saw it handed to a container (check_gpu above).
+  [ "$GPU_ON" != 1 ] || files+=(-f "$GPU_COMPOSE")
+  [ -z "$MEMORY_COMPOSE" ] || files+=(-f "$MEMORY_COMPOSE")
+  [ "$CPU_JUDGE" = 0 ] || files+=(-f "$KITDIR/docker-compose.cpu.yml")
+  if [ "$IMAGE_FROM" = release ]; then
+    files+=(-f "$UPD/verified-images.yml")
+  fi
+  local deadline=()
+  [ -z "${COMPOSE_DEADLINE:-}" ] || deadline=(timeout -k 5 "$COMPOSE_DEADLINE")
+  env "${drop[@]}" "${deadline[@]}" docker compose -p "$PROJECT" --project-directory "$KITDIR" "${files[@]}" --env-file "$ENVF" "$@"
+}
+
+# Use the installed project and image for a seat change. Only the miner is
+# recreated, since the node and the work engine keep their installed settings.
+judge_recheck_project(){
+  PROJECT="dendra-miner-$NETWORK"
+  ENVF="$ROOT_ENV"; CONF="$ROOT_DIR/dendra-miner.conf"
+  NODE_MODE="$(installed_setting "$ENVF" DENDRA_NODE_MODE)" || return 1
+  case "$NODE_MODE" in on|off) ;; *) return 1 ;; esac
+  NODE_COMPOSE="$KITDIR/docker-compose.node.yml"
+  [ "$(installed_setting "$ENVF" DENDRA_GPU)" = on ] || return 1
+  GPU_ON=1; CPU_JUDGE=0; IMAGE_FROM=installed
+  GPU_COMPOSE="$KITDIR/docker-compose.gpu.yml"
+  if [ -n "$(installed_setting "$ENVF" DENDRA_GPU_UUID)" ]; then GPU_COMPOSE="$KITDIR/docker-compose.card.yml"; fi
+  MEMORY_COMPOSE=""
+  if [ -d "$CONF.hardware/report" ] && [ -f "$KITDIR/docker-compose.memory.yml" ]; then
+    MEMORY_COMPOSE="$KITDIR/docker-compose.memory.yml"
+  fi
+}
+
+remove_judge_services(){
+  compose --profile judge stop judge-model-init ollama-cpu &&
+    compose --profile judge rm -f judge-model-init ollama-cpu
+}
+
+restore_judge_recheck(){
+  local args lock
+  [ -d "$JUDGE_RECOVERY" ] && [ ! -L "$JUDGE_RECOVERY" ] || return 1
+  judge_recheck_project || return 1
+  # The operator may have completed an explicit switch after an interruption.
+  args="$(installed_setting "$ENVF" DENDRA_INSTALL_ARGS)" && [ -n "$args" ] || return 1
+  case " $args " in
+    *" --judge on "*|*" --judge off "*) rm -rf -- "$JUDGE_RECOVERY"; return ;;
+  esac
+  if [ -e "$JUDGE_RECOVERY/activating" ]; then
+    # A previous process may have released the lock while the live miner could still judge.
+    if [ "${1:-}" != startup ]; then
+      lock="$CONF.jury-lock"
+      [[ -f "$lock" && ! -L "$lock" ]] && exec 8<>"$lock" || return 1
+      bash "$KITDIR/kit_update.sh" --installed-jury "$NETWORK" "$CHAIN" "$ROOT_DIR" "" recheck || return 1
+    fi
+    put_file "$CONF" 0644 < "$JUDGE_RECOVERY/conf" &&
+      put_file "$ENVF" 0600 < "$JUDGE_RECOVERY/env" &&
+      compose up -d --no-deps --no-build --force-recreate miner || return 1
+  fi
+  remove_judge_services && rm -rf -- "$JUDGE_RECOVERY"
+}
+
+JUDGE_RECOVERY="$ROOT_DIR/.judge-recheck"
+if [ "$UPDATE_REPLAY" = 1 ] && [ "${DENDRA_KIT_RECHECK_JUDGE:-}" = restore ]; then
+  restore_judge_recheck
+  exit "$?"
+fi
+
+recheck_judge(){
+  local staged image
+  judge_recheck_project || fail "cannot read the installed project for the judge change"
+  image="$(installed_setting "$ENVF" DENDRA_MINER_GO_IMAGE)" &&
+    [ -n "$image" ] && [ "$image" = "$(cat "$ROOT_DIR/miner-image")" ] || fail "the miner image differs from the signed installation receipt"
+  staged="$(umask 077; mktemp -d "$ROOT_DIR/.judge-recheck.XXXXXX")" || fail "cannot save the installed judge settings"
+  if ! cp -- "$ENVF" "$staged/env" || ! cp -- "$CONF" "$staged/conf" ||
+     ! mv -T -- "$staged" "$JUDGE_RECOVERY"; then
+    rm -rf -- "$staged"
+    fail "cannot save the installed judge settings"
+  fi
+  trap 'rc=$?; if [ "$rc" != 0 ]; then
+    restore_judge_recheck startup || say "The automatic judge change still needs recovery."
+  fi; exit "$rc"' EXIT
+  trap 'exit 143' TERM HUP
+
+  # Verify the model before replacing the running miner or its settings.
+  {
+    sed -E '/^(COMPOSE_PROFILES|DENDRA_JUDGE_(CPUS|MEMORY|CPU_PCT))=/d' "$ENVF"
+    printf 'COMPOSE_PROFILES=judge\nDENDRA_JUDGE_CPUS=%s\nDENDRA_JUDGE_MEMORY=%sm\nDENDRA_JUDGE_CPU_PCT=%s\n' \
+      "$JUDGE_CPUS" "$JUDGE_AVAILABLE" "$JUDGE_PCT"
+  } | put_file "$JUDGE_RECOVERY/candidate" 0600 || fail "cannot prepare the judge profile"
+  (
+    # shellcheck disable=SC2030 # only this preparation reads the candidate settings
+    ENVF="$JUDGE_RECOVERY/candidate"
+    COMPOSE_DEADLINE=3600
+    compose --profile judge pull ollama-cpu judge-model-init &&
+      compose --profile judge up -d --no-build ollama-cpu &&
+      compose --profile judge up --no-deps --exit-code-from judge-model-init judge-model-init &&
+      COMPOSE_DEADLINE=120 compose run --rm --no-deps -T miner judge-check model
+  ) || fail "cannot prepare the automatic judge model"
+
+  local lock="$CONF.jury-lock"
+  [[ -f "$lock" && ! -L "$lock" ]] && exec 8<"$lock" && flock -xn 8 || fail "cannot hold the judge seat during startup"
+  : > "$JUDGE_RECOVERY/activating" || fail "cannot record the judge change"
+  # shellcheck disable=SC2031 # the settings in use, not the candidate of the subshell above
+  sed 's/^judge[[:space:]]*=.*/judge=on/' "$JUDGE_RECOVERY/conf" | put_file "$CONF" 0644 mounted &&
+    put_file "$ENVF" 0600 < "$JUDGE_RECOVERY/candidate" &&
+    compose up -d --no-deps --no-build --force-recreate miner &&
+    timeout -k 2 120 bash "$KITDIR/miner-ready.sh" "$KITDIR" "$NETWORK" "$image" ||
+    fail "the miner did not start with the automatic judge seat"
+  rm -rf -- "$JUDGE_RECOVERY" || fail "cannot finish the judge change"
+  say "The automatic judge seat is on."
 }
 
 # An installer replay inherits limits previously selected for this machine.
@@ -502,35 +668,111 @@ NODE_JUDGE_MIN_MB=$((29 * 1024))
 JUDGE_MIN_MB="${DENDRA_MOE_CPU_MIN_RAM_MB:-${judge_ram:-26000}}"
 [[ $JUDGE_MIN_MB =~ ^[1-9][0-9]{0,8}$ ]] && [ "$JUDGE_MIN_MB" -ge 24000 ] || JUDGE_MIN_MB=24000
 RAM_MB="$(kit_ram_mb)" || RAM_MB=""
-if [ -z "$JUDGE" ]; then
-  [ -n "$RAM_MB" ] || refuse "the system memory could not be read; state --judge on or --judge off"
-  if [ "$NETWORK" = mainnet ] && [ "$GPU_STATE" != seen ] && [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ]; then
-    JUDGE=on
-  else
-    JUDGE="$(kit_judge_seat "$RAM_MB" "$JUDGE_MIN_MB")"
+INSTALLED_JUDGE=""
+if [ -f "$ROOT_ENV" ]; then
+  profiles="$(installed_setting "$ROOT_ENV" COMPOSE_PROFILES)" || refuse "cannot read the installed judge profile"
+  case ",$profiles," in *,judge,*) INSTALLED_JUDGE=on ;; *) INSTALLED_JUDGE=off ;; esac
+  if [ -z "$JUDGE_REQUEST" ]; then
+    installed_args="$(installed_setting "$ROOT_ENV" DENDRA_INSTALL_ARGS)" || refuse "cannot read the installed judge choice"
+    case " $installed_args " in
+      *" --judge off "*|*" --judge no "*) JUDGE=off ;;
+      *" --judge on "*) JUDGE=on ;;
+    esac
+    JUDGE_REQUEST="$JUDGE"
   fi
 fi
+reset_judge=0
+if [ "$JUDGE_REQUEST" = auto ]; then JUDGE=""; JUDGE_REQUEST=""; reset_judge=1; fi
+JUDGE_RECHECK=0; keep_judge=0
+if [ "$NETWORK" = mainnet ] && [ -n "$INSTALLED_JUDGE" ]; then
+  if [ "$UPDATE_REPLAY" = 1 ] && [ "${DENDRA_KIT_RECHECK_JUDGE:-}" = 1 ]; then
+    [ -z "$JUDGE_REQUEST" ] && [ "$INSTALLED_JUDGE" = off ] && [ "$GPU_STATE" = seen ] || exit 0
+    JUDGE_RECHECK=1
+  elif [ "$UPDATE_REPLAY" = 1 ] ||
+       { [ -z "$JUDGE_REQUEST" ] && { [ "$reset_judge" = 0 ] || [ "$INSTALLED_JUDGE" = off ]; }; }; then
+    JUDGE="$INSTALLED_JUDGE"
+    [ "$JUDGE" != on ] || keep_judge=1
+  fi
+fi
+judge_model_retry=0
+if [ "${DENDRA_KIT_RECHECK_JUDGE:-}" = retry-model ]; then
+  [ "$UPDATE_REPLAY:$NETWORK:$INSTALLED_JUDGE:$GPU_STATE:$YES" = 1:mainnet:on:seen:1 ] ||
+    refuse "the model retry needs an installed mainnet GPU judge and the updater lock"
+  JUDGE_RECHECK=1; judge_model_retry=1
+fi
+if [ -z "$JUDGE" ]; then
+  [ -n "$RAM_MB" ] || refuse "the system memory could not be read; state --judge on or --judge off"
+  if [ "$NETWORK" = mainnet ]; then
+    JUDGE="$(kit_judge_seat "$RAM_MB" "$JUDGE_MIN_MB")"
+  else
+    JUDGE="$(kit_judge_seat "$RAM_MB" "$(( NODE_JUDGE_MIN_MB > JUDGE_MIN_MB ? NODE_JUDGE_MIN_MB : JUDGE_MIN_MB ))")"
+  fi
+fi
+defer_judge(){
+  if [ -n "$JUDGE_REQUEST" ] || [ "$GPU_STATE" != seen ] || [ "$INSTALLED_JUDGE" = on ]; then refuse "$1"; fi
+  say "  judge            waiting for a hardware reading. $1"
+  JUDGE=off
+}
 if [ "$JUDGE" = on ]; then
-  [ -n "$RAM_MB" ] || refuse "--judge on: the system memory could not be read (MemTotal of ${DENDRA_MEMINFO:-/proc/meminfo}), and an unread gate is not a pass: the judge needs $JUDGE_MIN_MB MB. Pass --judge off, or run this where the memory can be read"
-  [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ] || refuse "--judge on: this machine has $RAM_MB MB of system memory, and the judge on the CPU needs $JUDGE_MIN_MB MB (its model is loaded in memory): pass --judge off"
+  if [ "$keep_judge" = 0 ]; then
+    [ -n "$RAM_MB" ] || refuse "--judge on: the system memory could not be read (MemTotal of ${DENDRA_MEMINFO:-/proc/meminfo}), and an unread gate is not a pass: the judge needs $JUDGE_MIN_MB MB. Pass --judge off, or run this where the memory can be read"
+    [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ] || refuse "--judge on: this machine has $RAM_MB MB of system memory, and the judge on the CPU needs $JUDGE_MIN_MB MB (its model is loaded in memory): pass --judge off"
+  fi
   JUDGE_PCT="${DENDRA_JUDGE_CPU_PCT:-}"
   if [ -z "$JUDGE_PCT" ] && [ -r "$DIR/$CHAIN/.env" ]; then
     JUDGE_PCT="$(sed -n 's/^DENDRA_JUDGE_CPU_PCT=//p' "$DIR/$CHAIN/.env")"
   fi
   JUDGE_PCT="${JUDGE_PCT:-75}"
-  JUDGE_CPUS="$(kit_judge_cpus "$JUDGE_PCT")" ||
-    refuse "the judge needs a physical core count and a CPU share of 75 to 85 percent"
-  JUDGE_AVAILABLE="$(kit_ram_mb MemAvailable)" && [ "$JUDGE_AVAILABLE" -ge 6 ] && [ "$JUDGE_AVAILABLE" -le "$RAM_MB" ] ||
-    refuse "the judge's available memory could not be measured; check MemAvailable or pass --judge off"
+  if ! JUDGE_CPUS="$(kit_judge_cpus "$JUDGE_PCT")"; then
+    if [ "$keep_judge" = 1 ]; then
+      JUDGE_CPUS="$(installed_setting "$ROOT_ENV" DENDRA_JUDGE_CPUS)" &&
+        [[ $JUDGE_CPUS =~ ^[1-9][0-9]{0,8}$ ]] || refuse "cannot read the installed judge CPU limit"
+    else
+      defer_judge "The judge needs a physical core count and a CPU share of 75 to 85 percent."
+    fi
+  fi
+  if [ "$JUDGE" = on ]; then
+    JUDGE_AVAILABLE=""
+    if [ "$keep_judge" = 1 ]; then
+      JUDGE_AVAILABLE="$(installed_setting "$ROOT_ENV" DENDRA_JUDGE_MEMORY)" || refuse "cannot read the installed judge memory limit"
+      if [ -n "$JUDGE_AVAILABLE" ]; then
+        [[ $JUDGE_AVAILABLE =~ ^[1-9][0-9]{0,8}m$ ]] || refuse "invalid installed judge memory limit"
+        JUDGE_AVAILABLE="${JUDGE_AVAILABLE%m}"
+      fi
+    fi
+    if [ -z "$JUDGE_AVAILABLE" ]; then
+      JUDGE_AVAILABLE="$(kit_ram_mb MemAvailable)" && [ "$JUDGE_AVAILABLE" -ge 6 ] && [ "$JUDGE_AVAILABLE" -le "$RAM_MB" ] ||
+        defer_judge "The judge's available memory could not be measured; check MemAvailable."
+      # The memory watcher applies the model's measured footprint before loading it.
+      if [ "$NETWORK" = mainnet ] && [ "$JUDGE" = on ] && [ -z "$JUDGE_REQUEST" ] && [ "$GPU_STATE" = seen ]; then
+        warm_cache="$(kit_ram_mb 'Active(file)')" &&
+          (( JUDGE_AVAILABLE - warm_cache >= 19 * 1024 )) ||
+          defer_judge "The judge needs 19 GiB available outside the active file cache."
+      fi
+    fi
+    if [ "$JUDGE" = on ] && [ -n "$RAM_MB" ] && (( RAM_MB > 2048 && JUDGE_AVAILABLE > RAM_MB - 2048 )); then
+      JUDGE_AVAILABLE=$((RAM_MB - 2048))
+    fi
+  fi
 fi
+[ "$JUDGE_RECHECK:$JUDGE" != 1:off ] || exit 0
 # The node of this machine: on by default, with the trust point of its state sync read from statesync_rpc.
 NODE_MODE=on; NODE_WHY=""
 if [ "$NO_NODE" = 1 ]; then
   NODE_MODE=off; NODE_WHY="--no-node"
 elif [ -z "$D_genesis_url" ] || [ -z "$D_seeds$D_persistent_peers" ]; then
   NODE_MODE=off; NODE_WHY="the declaration provides no genesis or bootstrap peers for this node"
-elif [ "$JUDGE" = on ] && [ "$RAM_MB" -lt "$NODE_JUDGE_MIN_MB" ]; then
+elif [ "$NETWORK" != mainnet ] && [ "$JUDGE" = on ] && [ "$RAM_MB" -lt "$NODE_JUDGE_MIN_MB" ]; then
   NODE_MODE=off; NODE_WHY="this machine has $RAM_MB MB of system memory, under the $NODE_JUDGE_MIN_MB MB the judge and a node need together: the judge comes first"
+fi
+NODE_PIN_RECORDED=0
+if [ -e "$ROOT_DIR/node-upgrade.json" ] || [ -e "$ROOT_DIR/node-pin.json" ] ||
+   { [ -f "$ROOT_ENV" ] && grep -q '^DENDRA_NODE_GO_IMAGE=' "$ROOT_ENV"; }; then
+  NODE_PIN_RECORDED=1
+fi
+if [ "$JUDGE_RECHECK" = 1 ] || [ "$UPDATE_REPLAY:$keep_judge" = 1:1 ]; then
+  NODE_MODE="$(installed_setting "$ROOT_ENV" DENDRA_NODE_MODE)" || refuse "cannot read the installed node mode"
+  case "$NODE_MODE" in on|off) ;; *) refuse "invalid installed node mode" ;; esac
 fi
 NODE_COMPOSE="$KITDIR/docker-compose.node.yml"
 # Under WSL, install.ps1 forwards the node's port from Windows (DENDRA_WINDOWS_PORT_FORWARD, nat or mirrored) and asks
@@ -594,6 +836,10 @@ SLOT_UUIDS=(""); SLOT_CARDS=""
 if [ -n "$GPUS$saved_cards" ]; then
   source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
   select_card_slots "$saved_cards" "$GPUS" "$gl"
+  if [ "${#SLOT_UUIDS[@]}" -gt 1 ] && [ -f "$ROOT_ENV" ]; then
+    installed_owner="$(installed_setting "$ROOT_DIR/dendra-miner.conf" owner)" || refuse "cannot read the installed miner's signing mode"
+    [ -z "$installed_owner" ] || refuse "the installed miner uses a signing owner. Multiple card slots require machine signing"
+  fi
   readings="$(kit_card_memory "$gl")" || refuse "cannot read the card memory for the capacity inventory"
   while read -r _ uuid mb; do SLOT_VRAM[$uuid]="$mb"; done <<< "$readings"
 fi
@@ -644,6 +890,13 @@ disk_available_bytes(){
   bytes="$(awk 'NR == 2 && NF == 1 { print $1 } END { if (NR != 2) exit 1 }' <<< "$reading")" || return 1
   [[ $bytes =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
   printf '%s\n' "$bytes"
+}
+
+# The hardware reader measures the Windows drive through one directory of it, never the whole drive.
+wsl_disk_probe(){
+  local probe="$1/Windows/Fonts"
+  [ -d "$probe" ] || { probe="$1/.dendra-wsl-disk-probe"; mkdir -p "$probe" 2>/dev/null || return 0; }
+  printf 'DENDRA_WSL_DISK_PROBE=%s\n' "$probe"
 }
 
 # WSL exposes a Windows drive as drvfs or as 9p with the drvfs attach name.
@@ -754,8 +1007,31 @@ print(snapshot)
 ' "$driver" "$root" "$CONTAINERD_ROOT" <<< "$dump"
 }
 
+read_windows_drive(){ # <the setting that names the drive>
+  WSL_DISK_PATH="$(disk_setting "$1" "${!1:-}")" || return 1
+  WSL_DISK_PATH="${WSL_DISK_PATH:-/mnt/c}"
+  DISK_PATH="$root and its Windows drive $WSL_DISK_PATH (set $1 to name another)"
+  [[ $WSL_DISK_PATH =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+  windows_drive_mount "$WSL_DISK_PATH" || return 1
+  WSL_DISK_BYTES="$(disk_available_bytes "$WSL_DISK_PATH")" || return 1
+}
+
+desktop_virtual_disk_bytes(){
+  local wsl reading kib
+  wsl="$(command -v wsl.exe)" || wsl=/mnt/c/Windows/System32/wsl.exe
+  # Read the data root in the daemon's mount namespace without pulling an image.
+  reading="$(timeout 15 "$wsl" --distribution docker-desktop --user root --exec sh -c '
+    set -- "$(pidof dockerd)" "$1"
+    case "$1" in ""|*[!0-9]*) exit 1 ;; esac
+    LC_ALL=C df -Pk -- "/proc/$1/root$2"
+  ' sh "$1" 2>/dev/null)" || return 1
+  kib="$(awk 'NR == 2 && NF >= 6 { print $4 } END { if (NR != 2) exit 1 }' <<< "$reading")" || return 1
+  [[ $kib =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 1
+  printf '%s\n' "$((kib * 1024))"
+}
+
 read_mainnet_disk(){
-  local kernel endpoint backend status driver roots image_root snapshot path store parent
+  local system kernel endpoint backend status driver roots image_root snapshot path store parent inside
   DISK_PATH="Docker's data root (host type unknown)"
   kernel="$(cat "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null)" && [ -n "$kernel" ] || return 1
   DISK_PATH="Docker's data root"
@@ -767,9 +1043,31 @@ read_mainnet_disk(){
   root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)" || return 1
   [[ $root == /* && $root != *$'\n'* ]] || return 1
   DISK_PATH="$root"
+  docker_endpoint="$endpoint"
+  # Docker Desktop keeps its data root, images and volumes in a virtual disk on a Windows drive (C:, or the one
+  # DENDRA_DOCKER_DESKTOP_MOUNT names).
+  # The distribution can be on another drive. The settings an earlier release reads are kept for a return to it.
+  system="$(docker info --format '{{.OperatingSystem}}' 2>/dev/null)" && [ -n "$system" ] || return 1
+  if [[ $system == "Docker Desktop"* ]] && [[ ${kernel,,} =~ microsoft|wsl ]]; then
+    CONTAINERD_ROOT="$(disk_setting DENDRA_CONTAINERD_ROOT "${DENDRA_CONTAINERD_ROOT:-}")" || return 1
+    SNAPSHOTTER_ROOT="$(disk_setting DENDRA_CONTAINERD_SNAPSHOTTER_ROOT "${DENDRA_CONTAINERD_SNAPSHOTTER_ROOT:-}")" || return 1
+    WSL_HOST_MOUNT="$(disk_setting DENDRA_WSL_HOST_MOUNT "${DENDRA_WSL_HOST_MOUNT:-}")" || return 1
+    for path in "$CONTAINERD_ROOT" "$SNAPSHOTTER_ROOT" "$WSL_HOST_MOUNT"; do
+      [[ -z $path || $path =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    done
+    read_windows_drive DENDRA_DOCKER_DESKTOP_MOUNT || return 1
+    DOCKER_DESKTOP_MOUNT="$WSL_DISK_PATH"
+    measure_disk "$WSL_DISK_PATH" "the Windows drive $WSL_DISK_PATH (Docker Desktop)" || return 1
+    # The virtual disk can be full while its drive has space. An unread one leaves the drive's reading alone.
+    if inside="$(desktop_virtual_disk_bytes "$root")" && [ "$inside" -lt "${available[$device]}" ]; then
+      available[$device]="$inside"
+      labels[$device]="Docker Desktop's virtual disk"
+    fi
+    root_device="$device"; docker_desktop=1
+    return 0
+  fi
   measure_disk "$root" "$root" || return 1
   root_device="$device"
-  docker_endpoint="$endpoint"
 
   DISK_PATH="Docker's image store (backend unknown)"
   status="$(docker info --format '{{json .DriverStatus}}' 2>/dev/null)" || return 1
@@ -819,12 +1117,8 @@ print("containerd" if types else "classic")
   fi
   DISK_PATH="$root"
   if [[ ${kernel,,} =~ microsoft|wsl ]]; then
-    WSL_DISK_PATH="$(disk_setting DENDRA_WSL_HOST_MOUNT "${DENDRA_WSL_HOST_MOUNT:-}")" || return 1
-    WSL_DISK_PATH="${WSL_DISK_PATH:-/mnt/c}"
-    DISK_PATH="$root and its Windows drive $WSL_DISK_PATH"
-    [[ $WSL_DISK_PATH =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
-    windows_drive_mount "$WSL_DISK_PATH" || return 1
-    WSL_DISK_BYTES="$(disk_available_bytes "$WSL_DISK_PATH")" || return 1
+    read_windows_drive DENDRA_WSL_HOST_MOUNT || return 1
+    WSL_HOST_MOUNT="$WSL_DISK_PATH"
   fi
 }
 
@@ -996,6 +1290,18 @@ PY
 volume_disk(){
   local name="$1" path metadata
   DISK_PATH="Docker volume $name"
+  if [ "$docker_desktop" = 1 ]; then
+    # A plain volume is inside Docker Desktop's disk. One with options can be anywhere: it has no reading here.
+    if grep -Fxq "$name" <<< "$volumes"; then
+      docker volume inspect "$name" 2>/dev/null | python3 -c '
+import json, sys
+volume, = json.load(sys.stdin)
+sys.exit(volume["Name"] != sys.argv[1] or volume["Driver"] != "local" or bool(volume.get("Options")))
+' "$name" 2>/dev/null || return 1
+    fi
+    device="$root_device"
+    return 0
+  fi
   if grep -Fxq "$name" <<< "$volumes"; then
     metadata="$(docker volume inspect "$name" 2>/dev/null)" || return 1
     path="$(python3 -c '
@@ -1066,7 +1372,7 @@ check_mainnet_disk(){
   elif [ "$GPU_STATE" = seen ] && [ -n "$MODEL" ]; then
     models=("$MODEL")
   fi
-  local root device root_device node_device docker_endpoint volumes default_floor=12
+  local root device root_device node_device docker_endpoint volumes default_floor=12 docker_desktop=0
   local -A available=() labels=() required=() image_disks=()
   local -a stores=() costs=() services=() scopes=() tags=() model_devices=()
   if ! read_mainnet_disk; then
@@ -1156,6 +1462,11 @@ check_mainnet_disk(){
     bytes="$WSL_DISK_BYTES"; where="the Windows drive $WSL_DISK_PATH"; node_floor=$((total + 20))
   fi
   if (( bytes < node_floor * gib )); then
+    if [ "$JUDGE_RECHECK" = 1 ]; then
+      refuse "$node_floor GiB are needed under $where to keep the local node"
+    fi
+    # A governed pin needs its running node even when the remaining disk falls below the initial node budget.
+    if [ "$NODE_PIN_RECORDED" = 1 ] && [ "$UPDATE_REPLAY" = 1 ]; then return 0; fi
     NODE_MODE=off; DISK_REMOTE=1; UPNP=off; UPNP_WHY="no node on this machine"
     NODE_WHY="$((bytes / gib)) GiB free under $where, below the $node_floor GiB needed with a local node"
     [ "$JUDGE" != on ] || NODE_WHY="$NODE_WHY, so the judge comes first"
@@ -1402,8 +1713,11 @@ show_plan(){
   fi
   if [ -n "$D_hw_report_url" ]; then
     say "Private telemetry goes to $D_hw_report_url when the network registry is available."
-    say "  Reports include GPU, CPU, RAM, system and process versions, model and weights, performance,"
-    say "  health and node progress. Enrollment links reports to the registered miner operator."
+    say "  Reports include GPU details and a hashed card identifier, CPU, RAM, system and process versions,"
+    say "  model and weights, measured model speed, health and node progress."
+    say "  When the readings are available, reports include GPU memory used beyond the engine's loaded models."
+    say "  The registry uses the card identifier to spot reports of the same card from multiple miner identities."
+    say "  Enrollment links reports to the registered miner operator."
   fi
   say "Then: docker compose pull, docker compose up -d --no-build, and refresh both private inventory inputs. No image is built here."
   [ "$IMAGE_FROM" != release ] || say "  (dendra-updater, the verifier, is compiled in a throwaway container of the pinned Go image, and installed with its checksum for subsequent controls.)"
@@ -1469,6 +1783,17 @@ reuse_payout(){
   fi
 }
 reuse_payout
+card_notice=0
+if [ "$NETWORK:$NO_GPU:$OWNER_SIGNS:$GPUS:$saved_cards" = mainnet:0:0:: ] && [ "$GPU_N" -ge 2 ] &&
+   [ ! -e "$ROOT_DIR" ] && [ ! -L "$ROOT_DIR" ]; then
+  card_notice=1
+fi
+show_card_notice(){
+  if [ "$card_notice" = 1 ]; then
+    say "$GPU_N NVIDIA cards detected. This installation uses one miner for the whole machine."
+    say "Use --gpus all to give each card its own miner."
+  fi
+}
 declare -A planned_ids=()
 plan_identity(){
   local STAKE="$STAKE" NO_AUTO_STAKE="$NO_AUTO_STAKE" JUDGE="$JUDGE" NODE_MODE="$NODE_MODE" NODE_WHY="$NODE_WHY" UPNP="$UPNP" UPNP_WHY="$UPNP_WHY"
@@ -1480,7 +1805,7 @@ plan_identity(){
 for slot in "${!SLOT_UUIDS[@]}"; do
   plan_identity "$slot"
 done
-DISK_REMOTE=0; WSL_DISK_PATH=""; SNAPSHOTTER_ROOT=""; CONTAINERD_ROOT=""
+DISK_REMOTE=0; WSL_DISK_PATH=""; WSL_HOST_MOUNT=""; DOCKER_DESKTOP_MOUNT=""; SNAPSHOTTER_ROOT=""; CONTAINERD_ROOT=""
 MIN_DISK_GB=""
 if [ "$YES" = 1 ]; then
   command -v docker >/dev/null 2>&1 || refuse "docker is not installed: nothing was written"
@@ -1491,12 +1816,27 @@ if [ "$YES" = 1 ]; then
       refuse "install python3 (3.7 or later) on the updater PATH to check the miner after an update."
   fi
 fi
+if [ "$NETWORK:$JUDGE:$JUDGE_REQUEST:$JUDGE_RECHECK:$GPU_STATE" = mainnet:on::0:seen ] && [ "$INSTALLED_JUDGE" != on ] &&
+   ! (check_mainnet_disk) >/dev/null 2>&1; then
+  JUDGE=off
+  say "  judge            off. Its model does not fit on this disk. A daily update visit tries again."
+fi
 [ "$NETWORK" != mainnet ] || check_mainnet_disk
+if [ "$judge_model_retry" = 1 ]; then
+  judge_recheck_project || fail "cannot read the installed project for the judge model retry"
+  COMPOSE_DEADLINE=120 compose --profile judge start judge-model-init || fail "cannot restart the judge model initializer"
+  exit 0
+fi
+if [ "$JUDGE_RECHECK" = 1 ]; then
+  recheck_judge
+  exit "$?"
+fi
 if [ "$NODE_MODE" = on ] && ! [ -r "$NODE_COMPOSE" ]; then
   refuse "the node's compose file $NODE_COMPOSE is not in this clone: pass --no-node, or use a clone of a release that ships it"
 fi
 show_node_plan
 show_update_plan
+show_card_notice
 if [ "$YES" != 1 ]; then
   say "Nothing was written and nothing was started. Run it again with --yes to apply this plan."
   exit 0
@@ -1536,34 +1876,33 @@ hold_installed_judge(){
   [ -f "$CHAINDIR/.kit-update.pending" ] || return 0
   local profiles
   profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$ENVF")" || refuse "cannot read the installed profiles"
-  case ",$profiles," in *,judge,*) ;; *) return 0 ;; esac
+  case ",$profiles," in *,judge,*) ;; *) [ -e "$CHAINDIR/.judge-recheck.pending" ] || return 0 ;; esac
   if ! [[ /proc/self/fd/8 -ef "$CONF.jury-lock" ]]; then
     unset JURY_UPDATE_TICKET
     [[ ! -L "$CONF.jury-lock" && ( ! -e "$CONF.jury-lock" || -f "$CONF.jury-lock" ) ]] || refuse "invalid judge update lock file"
     exec 8<>"$CONF.jury-lock" || refuse "cannot open the judge update lock"
   fi
-  if ! bash "$KITDIR/kit_update.sh" --installed-jury "$NETWORK" "$CHAIN" "$CHAINDIR"; then
+  # From here on bash waits for its child before it stops and returns the judge. Left behind, the check would ask
+  # the judge again, and Compose would replace a miner that judges.
+  trap 'exit 143' TERM HUP
+  if ! bash "$KITDIR/kit_update.sh" --installed-jury "$NETWORK" "$CHAIN" "$CHAINDIR" "$IMAGE"; then
     say "Update deferred until the installed judge clears its juries."
     exit 75
   fi
 }
-# put_file <path> <mode>: the content is read from the standard input; written aside and moved into place.
-put_file(){
-  local t
-  t="$(umask 077; mktemp "$1.XXXXXX")" || return 1
-  if ! cat > "$t" || ! chmod "$2" "$t"; then rm -f "$t"; return 1; fi
-  # Preserve an unchanged configuration's bind mount across a replay.
-  if [ "${3:-}" = mounted ] && [ -f "$1" ] && [ ! -L "$1" ] &&
-     [ "$(stat -c '%a:%h' "$1")" = "${2#0}:1" ] && cmp -s "$t" "$1"; then
-    rm -f "$t"
-  else
-    mv -f "$t" "$1" || { rm -f "$t"; return 1; }
-  fi
+# Undo the withdrawal asked of an older judge, including one left by an interrupted run.
+release_installed_judge(){
+  local try
+  [ -e "$ROOT_DIR/.jury-drain" ] || return 0
+  for try in 1 2 3; do
+    bash "$KITDIR/kit_update.sh" --release-jury "$ROOT_DIR" && return 0
+    [ "$try" = 3 ] || sleep 2
+  done
+  return 1
 }
-
 # The watch and installer share the update lock. Keep its authenticated node pin across every replay.
 NODE_PIN=""; NODE_EPOCH=""
-if [ -e "$ROOT_DIR/node-upgrade.json" ] || [ -e "$ROOT_DIR/node-pin.json" ] || { [ -f "$ROOT_ENV" ] && grep -q '^DENDRA_NODE_GO_IMAGE=' "$ROOT_ENV"; }; then
+if [ "$NODE_PIN_RECORDED" = 1 ]; then
   result="$(bash "$KITDIR/control.sh" --dir "$DIR" replay-pin)" || refuse "the governed node state could not be confirmed"
   if [ "$result" != staged ]; then
     read -r NODE_EPOCH NODE_PIN extra <<< "$result"
@@ -1584,7 +1923,6 @@ verify_release(){
   done
   [ -n "$D_config_url" ] || refuse "config_url is empty in $DECL: the consensus epoch of the chain cannot be read, and an image is never pinned below it; nothing was written"
   UPD="$(mktemp -d "${TMPDIR:-/tmp}/dendra-install.XXXXXX")" || fail "cannot create a temporary directory"
-  trap 'rm -rf "$UPD"' EXIT
 
   # 1. The consensus epoch the chain answers, over https only (redirects included), at most 65536 bytes.
   # -q first: no ~/.curlrc of the operator changes these options.
@@ -1678,6 +2016,8 @@ verify_release(){
   say "[ok] release $TAG verified at consensus epoch $CHAIN_EPOCH: image $IMAGE"
 }
 TAG=""; CHAIN_EPOCH=""; UPD=""; SIGNERS_SHA=""
+# An earlier updater rolls back on any failure and knows nothing of a withdrawal asked here.
+trap 'release_installed_judge || say "[!] The miner is still draining. Run this command again."; rm -rf "$UPD"' EXIT
 [ "$IMAGE_FROM" != release ] || verify_release
 
 # A card the host lists is given to the engine only when Docker can hand it to a container, tested the way compose asks
@@ -1859,28 +2199,6 @@ store_capacity_inventory(){
     printf '%s\n' "$body" | put_file "$CAPACITY_INPUT" 0444
 }
 
-# Compose reads the shell's environment before the --env-file: an exported DENDRA_NETWORK, DENDRA_SECRETS_DIR,
-# DENDRA_MINER_GO_IMAGE, COMPOSE_PROJECT_NAME or COMPOSE_PROFILES would win over the .env written above. Every
-# DENDRA_ and COMPOSE_ variable is removed for these calls (as the testnet kit does, slots.sh::slot_compose), and
-# the project is named here as well.
-compose(){
-  local drop=() v files=(-f "$KITDIR/docker-compose.yml")
-  [ "$NETWORK" != mainnet ] || files+=(-f "$KITDIR/docker-compose.app.yml")
-  for v in $(compgen -e); do
-    case "$v" in DENDRA_*|COMPOSE_*) drop+=(-u "$v") ;; esac
-  done
-  # The node of this machine (service node of this project, volumes dendra-<network>-*: deploy/uninstall.sh).
-  [ "$NODE_MODE" != on ] || files+=(-f "$NODE_COMPOSE")
-  # The card for the engine (docker-compose.gpu.yml), when this run saw it handed to a container (check_gpu above).
-  [ "$GPU_ON" != 1 ] || files+=(-f "$GPU_COMPOSE")
-  [ -z "$MEMORY_COMPOSE" ] || files+=(-f "$MEMORY_COMPOSE")
-  [ "$CPU_JUDGE" = 0 ] || files+=(-f "$KITDIR/docker-compose.cpu.yml")
-  if [ "$IMAGE_FROM" = release ]; then
-    files+=(-f "$UPD/verified-images.yml")
-  fi
-  env "${drop[@]}" docker compose -p "$PROJECT" --project-directory "$KITDIR" "${files[@]}" --env-file "$ENVF" "$@"
-}
-
 apply_identity(){
   UPNPDIR="$CHAINDIR/upnp"
   SEC_READY="${slot_secrets_ready[SLOT]}"
@@ -1962,6 +2280,10 @@ apply_identity(){
     put_file "$CHAINDIR/dendra-updater" 0700 < "$UPD/dendra-updater" || fail "cannot install the release verifier"
     printf '%s\n' "$IMAGE" | put_file "$CHAINDIR/miner-image" 0600 || fail "cannot record the authenticated miner image"
   fi
+  local app_release=""
+  if [ "$NETWORK:$SLOT" = mainnet:0 ] && [ -f "$ENVF" ]; then
+    app_release="$(sed -n '/^DENDRA_APP_RELEASE=/p' "$ENVF")" || fail "cannot read the installed release"
+  fi
   {
     printf '# Written by deploy/mainnet-miner/install.sh for network %s (chain id %s); rewritten on every run.\n' "$NETWORK" "$CHAIN"
     printf 'network=%s\n' "$NETWORK"
@@ -2024,7 +2346,8 @@ apply_identity(){
       app_lan="${DENDRA_APP_LAN-}"
       if [ -z "${DENDRA_APP_LAN+x}" ] && [ -f "$ROOT_ENV" ]; then app_lan="$(installed_setting "$ROOT_ENV" DENDRA_APP_LAN)"; fi
       if [[ $app_lan =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$ ]]; then printf 'DENDRA_APP_LAN=%s\n' "$app_lan"; fi
-      printf 'DENDRA_APP_RELEASE=%s\nDENDRA_APP_PUBLIC=%s/app-public\n' "$TAG" "$ROOT_DIR"
+      [ -z "$app_release" ] || printf '%s\n' "$app_release"
+      printf 'DENDRA_APP_PUBLIC=%s/app-public\n' "$ROOT_DIR"
     fi
     printf 'DENDRA_NETWORK=%s\n' "$NETWORK"
     if [ -n "$CARD_UUID" ]; then
@@ -2070,12 +2393,14 @@ apply_identity(){
     # seen). A reading, never an input: every run decides it again.
     printf 'DENDRA_GPU=%s\n' "$GPU_STATE"
     [ -z "$WPF" ] || printf 'DENDRA_WINDOWS_PORT_FORWARD=%s\n' "$WPF"
-    [ -z "$WSL_DISK_PATH" ] || printf 'DENDRA_WSL_HOST_MOUNT=%s\n' "$WSL_DISK_PATH"
+    [ -z "$WSL_HOST_MOUNT" ] || printf 'DENDRA_WSL_HOST_MOUNT=%s\n' "$WSL_HOST_MOUNT"
+    [ -z "$DOCKER_DESKTOP_MOUNT" ] || printf 'DENDRA_DOCKER_DESKTOP_MOUNT=%s\n' "$DOCKER_DESKTOP_MOUNT"
     [ -z "$SNAPSHOTTER_ROOT" ] || printf 'DENDRA_CONTAINERD_SNAPSHOTTER_ROOT=%s\n' "$SNAPSHOTTER_ROOT"
     [ -z "$CONTAINERD_ROOT" ] || printf 'DENDRA_CONTAINERD_ROOT=%s\n' "$CONTAINERD_ROOT"
     [ -z "$MIN_DISK_GB" ] || printf 'DENDRA_MIN_DISK_GB=%s\n' "$MIN_DISK_GB"
     [ -z "$MIN_DISK_GB_JUDGE" ] || printf 'DENDRA_MIN_DISK_GB_JUDGE=%s\n' "$MIN_DISK_GB_JUDGE"
     [ -z "$EXT" ] || printf 'DENDRA_EXTERNAL_ADDRESS=%s\n' "$EXT"
+    [ -z "$WSL_DISK_PATH" ] || wsl_disk_probe "$WSL_DISK_PATH"
     printf 'DENDRA_INSTALL_ARGS=%s\n' "${IARGS[*]}"
     printf '%s' "$JUDGE_KEPT"
   } | put_file "$ENVF" 0600 || fail "cannot write $ENVF"
@@ -2101,16 +2426,21 @@ apply_identity(){
     [ ! -L "$ROOT_DIR/app-public" ] && mkdir -p -m 0755 "$ROOT_DIR/app-public" || fail "cannot prepare the app address directory"
   fi
   compose pull || fail "docker compose pull failed: the files are written; run this command again once the image is reachable"
+  if [ "$SLOT:$INSTALLED_JUDGE:$JUDGE" = 0:on:off ]; then
+    remove_judge_services || fail "cannot stop and remove the previous judge services"
+  fi
   # --remove-orphans: a reinstall with the node off (--no-node, or the judge first) removes the node's container that an
   # earlier install started, since its compose file is no longer given; its volumes are kept.
   compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+  # The update lock keeps the new judge out of juries from here on.
+  [ "$SLOT" != 0 ] || release_installed_judge || fail "the miner is still draining: the request in its keys volume could not be removed. Run this command again"
 
   compose run --rm --no-deps -T hw-reader probe --hw --out /data/hw --once || echo "The initial hardware snapshot is unavailable. The reader runs during operation." >&2
   compose run --rm --no-deps -T inventory-init || echo "The initial capacity snapshot is unavailable. The miner refreshes it during operation." >&2
 
   # Even the v1.0.0 updater commits the transaction on this installer's exit code.
   if [ "$UPDATE_REPLAY" = 1 ] && [ -f "$ROOT_DIR/.kit-update.pending" ] &&
-     ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending"; then
+     ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending" 2>/dev/null; then
     timeout -k 2 120 bash "$KITDIR/miner-ready.sh" "$KITDIR" "$NETWORK$SUFFIX" "$IMAGE" ||
       fail "the miner did not report a fresh heartbeat for the expected image after startup."
   fi
@@ -2181,8 +2511,15 @@ apply_identity(){
   say "Logs: docker compose -p $PROJECT logs -f miner"
 }
 
+if [ "$NETWORK" = mainnet ] && ! [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then
+  # Keep a first single-slot install locked until it records the release.
+  ( umask 022; mkdir -p "$ROOT_DIR" ) || fail "cannot create $ROOT_DIR"
+  lock_kit_update
+fi
+
 for slot in "${!SLOT_UUIDS[@]}"; do
-  ( identity_settings "$slot"; apply_identity ) || exit $?
+  # A subshell does not inherit the trap of hold_installed_judge.
+  ( trap 'exit 143' TERM HUP; identity_settings "$slot"; apply_identity ) || exit $?
 done
 
 if [ "$UPDATE_REPLAY" = 0 ] && [ -r "$KITDIR/memtest_run.py" ]; then
@@ -2194,4 +2531,13 @@ if [ "$NETWORK" = mainnet ]; then
   install_miner_app
   # shellcheck disable=SC2181  # a plain call keeps errexit live inside install_miner_app; `|| fail` would switch it off there
   [ "$?" = 0 ] || fail "the miner app installation failed"
+  # Publish the kit release after all slot replays have passed their heartbeat checks.
+  release_env="$(sed '/^DENDRA_APP_RELEASE=/d' "$ROOT_ENV")" || fail "cannot read the installed settings"
+  printf '%s\nDENDRA_APP_RELEASE=%s\n' "$release_env" "$TAG" |
+    put_file "$ROOT_ENV" 0600 || fail "cannot record the installed release"
 fi
+if [ -f "$ROOT_DIR/.judge-recheck.pending" ]; then
+  rm -f -- "$ROOT_DIR/.judge-recheck.pending" || say "The old judge change record could not be removed."
+fi
+
+show_card_notice

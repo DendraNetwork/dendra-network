@@ -455,16 +455,17 @@ if [ "$HANDOVER" = go-miner ]; then
   if [ -n "$OWNER" ] && ! [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38,90}$ ]]; then
     refuse "--owner is not a dendra1 address of the form the Go miner's installer takes (dendra1 and 38 to 90 bech32 characters). Nothing was changed."; exit 2
   fi
-  # Without --judge or --no-judge, the seat follows the system memory: on when the judge and the node fit together
-  # (29 GB, NODE_JUDGE_MIN_MB of deploy/mainnet-miner/install.sh), off below, so that the node stays on. A memory
-  # that cannot be read decides nothing: the seat stays to be stated.
+  # Use the kit's RAM floor when planning disk for an automatic judge.
   ROLE_REQUESTED="$ROLE_GIVEN"
   if [ "$ROLE_GIVEN" != 1 ]; then
     _ram_kb="$(awk '$1 == "MemTotal:" && $3 == "kB" && $2 ~ /^[0-9]+$/ && length($2) <= 12 { print $2; exit }' "${DENDRA_MEMINFO:-/proc/meminfo}" 2>/dev/null)"
     if [ -n "$_ram_kb" ]; then
-      if [ "$((_ram_kb / 1024))" -ge $((29 * 1024)) ]; then ROLE=judge; else ROLE=miner; fi
+      _judge_ram="${DENDRA_MOE_CPU_MIN_RAM_MB:-26000}"
+      [[ $_judge_ram =~ ^[1-9][0-9]{0,8}$ ]] && [ "$_judge_ram" -ge 24000 ] || _judge_ram=24000
+      if [ "$NETWORK" != mainnet ] && [ "$_judge_ram" -lt $((29 * 1024)) ]; then _judge_ram=$((29 * 1024)); fi
+      if [ "$((_ram_kb / 1024))" -ge "$_judge_ram" ]; then ROLE=judge; else ROLE=miner; fi
       ROLE_GIVEN=1
-      say "  [i] no --judge or --no-judge given: judge $( [ "$ROLE" = judge ] && echo on || echo off ), from $((_ram_kb / 1024)) MB of memory (the judge and the node need 29 GB together)." >&2
+      say "  [i] no --judge or --no-judge given: planning for judge $( [ "$ROLE" = judge ] && echo on || echo off ), from $((_ram_kb / 1024)) MiB of memory and a floor of $_judge_ram MiB." >&2
     fi
   fi
   [ "$ROLE_GIVEN" = 1 ] || { refuse "on network $NETWORK the judge seat is stated when the memory cannot be read: --judge (the Go miner's judge=on) or --no-judge (judge=off). Nothing was changed."; exit 2; }
@@ -488,6 +489,9 @@ if [ "$HANDOVER" = go-miner ]; then
   [ -z "$GPUS" ] || GO_ARGS="$GO_ARGS --gpus $GPUS"
   [ -z "$MODEL" ] || GO_ARGS="$GO_ARGS --model $MODEL"
   [ "$ROLE_REQUESTED" != 1 ] || GO_ARGS="$GO_ARGS --judge $GO_JUDGE"
+  if [ "$NETWORK" = mainnet ] && [ "${DENDRA_HIVEOS:-}" = 1 ] && [ "$ROLE_REQUESTED" = 0 ]; then
+    GO_ARGS="$GO_ARGS --judge auto"
+  fi
   [ "$AUTO_UPDATE" != 0 ] || GO_ARGS="$GO_ARGS --no-auto-update"
   # The owner's form is checked below (letters and digits only), with join.sh's rule, before any change.
   [ -n "$OWNER" ] && GO_ARGS="$GO_ARGS --owner $OWNER"
@@ -536,11 +540,15 @@ if [ "$HANDOVER" = go-miner ]; then
   if [ -n "${DENDRA_WSL_HOST_MOUNT:-}" ] && ! [[ $DENDRA_WSL_HOST_MOUNT =~ ^/[A-Za-z0-9._/-]*$ ]]; then
     refuse "DENDRA_WSL_HOST_MOUNT holds a character this file does not pass on (letters, digits and ._/- only). Nothing was changed."; exit 2
   fi
+  if [ -n "${DENDRA_DOCKER_DESKTOP_MOUNT:-}" ] && ! [[ $DENDRA_DOCKER_DESKTOP_MOUNT =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    refuse "DENDRA_DOCKER_DESKTOP_MOUNT must be an absolute path using letters, digits and ._/-. Nothing was changed."; exit 2
+  fi
   if [ -n "${DENDRA_CONTAINERD_ROOT:-}" ] && ! [[ $DENDRA_CONTAINERD_ROOT =~ ^/[A-Za-z0-9._/-]+$ ]]; then
     refuse "DENDRA_CONTAINERD_ROOT must be an absolute path using letters, digits and ._/-. Nothing was changed."; exit 2
   fi
   GO_ENV="CONFIG_URL='$CONFIG_URL'$GO_ENV"
   [ -z "${DENDRA_WSL_HOST_MOUNT:-}" ] || GO_ENV="$GO_ENV DENDRA_WSL_HOST_MOUNT='$DENDRA_WSL_HOST_MOUNT'"
+  [ -z "${DENDRA_DOCKER_DESKTOP_MOUNT:-}" ] || GO_ENV="$GO_ENV DENDRA_DOCKER_DESKTOP_MOUNT='$DENDRA_DOCKER_DESKTOP_MOUNT'"
   [ -z "${DENDRA_CONTAINERD_ROOT:-}" ] || GO_ENV="$GO_ENV DENDRA_CONTAINERD_ROOT='$DENDRA_CONTAINERD_ROOT'"
   if [ -n "${DENDRA_APP_LAN+x}" ]; then
     [[ -z "$DENDRA_APP_LAN" || "$DENDRA_APP_LAN" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$ ]] || { refuse "the Windows app address must be private"; exit 2; }
@@ -700,6 +708,14 @@ net_epoch_gate(){
 # inst_word <word> -> the word bare when a shell reads it back unchanged, else quoted by printf %q.
 INST_BARE_RE='^[A-Za-z0-9,._:/@%+=-]+$'
 inst_word(){ if [[ $1 =~ $INST_BARE_RE ]]; then printf '%s' "$1"; else printf '%q' "$1"; fi; }
+if [ "$HANDOVER:$YES:$CHECK" = go-miner:1:0 ]; then
+  installed_kit="$HOME/dendra-miner/$NET_CHAIN_ID"
+  if [ -e "$installed_kit/.env" ] || [ -L "$installed_kit/.env" ] || [ -e "$installed_kit/.kit-update.pending" ]; then
+    refuse "This mainnet miner is already installed. Run the kit updater:"
+    say "  bash $(inst_word "$DENDRA_DIR/deploy/mainnet-miner/kit_update.sh") --network $NETWORK --dir $(inst_word "$HOME/dendra-miner")"
+    exit 2
+  fi
+fi
 # clone_epoch_gate [summary] -- without --ref, a clone already present whose docker/CONSENSUS_EPOCH is above the epoch
 # CONFIG_URL declares is refused before git moves anything: during a governed upgrade the network's file declares the
 # old epoch until its operator republishes it, and a node that passed the upgrade cannot run the release of the older
@@ -934,10 +950,15 @@ windows_drive_mount(){
 }
 
 DOCKER_ROOT=/var/lib/docker
+DESKTOP_ENGINE=0
 if [ "$DAEMON" = up ]; then
   _dr="$(dk info --format '{{.DockerRootDir}}' 2>/dev/null)" && [[ $_dr == /* && $_dr != *$'\n'* ]] ||
     unmeasurable "Docker's data root could not be read (?)."
   DOCKER_ROOT="$_dr"
+  if [ "$WSL:$NETWORK:$HANDOVER" = 1:mainnet:go-miner ] &&
+     desktop_os="$(dk info --format '{{.OperatingSystem}}' 2>/dev/null)" && [[ $desktop_os == "Docker Desktop"* ]]; then
+    DESKTOP_ENGINE=1
+  fi
 fi
 if [ "$WSL" = 1 ]; then
   _disk_path="$WSL_HOST_MOUNT"; DISK_NOTE="(Windows drive under $WSL_HOST_MOUNT)"
@@ -973,7 +994,11 @@ if [ "$GPU" != none ] && [ "$NO_GPU" = 0 ]; then
   # Configured is what can be read from the host without pulling an image; whether the card is
   # actually visible from a container is join.sh's test, made with the image it needs anyway. A
   # daemon that cannot be asked leaves the answer unknown, not "absent".
-  if [ "$DAEMON" = up ]; then
+  if [ "$DESKTOP_ENGINE" = 1 ]; then
+    # The daemon and its GPU runtime live in Docker Desktop's VM.
+    TOOLKIT=desktop
+    IN_GROUP=1
+  elif [ "$DAEMON" = up ]; then
     dk info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"' && TOOLKIT=present
   elif [ "$DOCKER" != missing ]; then
     TOOLKIT="?"
@@ -1149,9 +1174,19 @@ say "  distribution : ${OS_ID:-?} ${OS_CODENAME:-} $( [ "$HIVE" = 1 ] && printf 
 say "  RAM          : ${RAM_MB} MB"
 say "  free disk    : ${DISK_GB} GB under ${_disk_path} ${DISK_NOTE}"
 say "  GPU          : $GPU"
-[ "$GPU" != none ] && say "  GPUs         : $GPU_N NVIDIA card(s) ($( [ -n "$GPUS" ] && printf 'one miner identity per card selected by --gpus %s' "$GPUS" || { if [ -n "${saved_slots:-}" ]; then printf '%s installed card identities' "${#installed_cards[@]}"; else printf 'one miner identity unless --gpus all'; fi; } ))"
+if [ "$GPU" != none ]; then
+  gpu_plan=""
+  if [ -n "$GPUS" ]; then
+    gpu_plan=" (one miner identity per card selected by --gpus $GPUS)"
+  elif [ -n "${saved_slots:-}" ]; then
+    gpu_plan=" (${#installed_cards[@]} installed card identities)"
+  elif [ "$NETWORK" = testnet ]; then
+    gpu_plan=" (one miner identity unless --gpus all)"
+  fi
+  say "  GPUs         : $GPU_N NVIDIA card(s)$gpu_plan"
+fi
 say "  docker       : $DOCKER$( [ "$DOCKER" != missing ] && printf ' (daemon %s, %s running container(s)%s)' "$DAEMON" "$RUNNING" "$( [ "$RUNNING" = '?' ] && printf ' -- not readable from this account yet' )" )"
-say "  nvidia toolkit: $TOOLKIT"
+if [ "$TOOLKIT" = desktop ]; then say "  nvidia toolkit: managed by Docker Desktop"; else say "  nvidia toolkit: $TOOLKIT"; fi
 say "  kit pins     : $(pins_line)"
 say "  tools missing: ${NEED_TOOLS:-none}"
 say "  clone        : $CLONE ($DENDRA_DIR)$( [ "$PKG_PIN_OURS" = 1 ] && printf ', carrying the miner image pin this installer wrote into docker/MINER_IMAGE' )"
@@ -1282,7 +1317,9 @@ judge_probe(){
   return 0
 }
 DISK_FLOOR="$MIN_DISK_GB"
-if [ "$ROLE" = judge ]; then
+# The mainnet kit knows the available memory, installed seat and model stores
+# when it budgets disk for an automatic judge.
+if [ "$ROLE" = judge ] && [ "$HANDOVER:$NETWORK:${ROLE_REQUESTED:-}" != go-miner:mainnet:0 ]; then
   DISK_FLOOR="$MIN_DISK_GB_JUDGE"
   # The Go miner's --judge on pulls the judge model whatever this host's RAM (deploy/mainnet-miner/install.sh writes
   # COMPOSE_PROFILES=judge): the probe never lowers the floor there.
@@ -1299,6 +1336,7 @@ if [ "$ROLE" = judge ]; then
   fi
 fi
 kit_measures_volumes(){
+  [ "$DESKTOP_ENGINE" != 1 ] || return 0
   grep -Fxq -- "DENDRA_NETWORK=$NETWORK" "$HOME/dendra-miner/$NET_CHAIN_ID/.env" 2>/dev/null && return 0
   [ "$DISK_GB" -lt "$DISK_FLOOR" ] || return 1
   # The root alone cannot establish the model budget on a dedicated volume store or a local bind volume.
@@ -1471,6 +1509,11 @@ if [ "$HANDOVER" = go-miner ]; then
   add "The kit checks room for the selected models, Docker images and one local node. If only the models fit, it keeps the selected roles and verifies the project's public RPC before starting them."
   add "run: $GO_ENV bash deploy/mainnet-miner/install.sh $GO_ARGS --yes   (from $DENDRA_DIR): it verifies the release tag of the clone with the clone's docker/RELEASE_SIGNERS and records that file's SHA-256, reads the network rules $NET_CONFIG_URL declares over https (the declaration's config_url) and refuses a clone of other network rules, takes the image the release signs (miner-go-image.txt), writes its settings file, its keyring passphrase and its .env under \$HOME/dendra-miner/$NET_CHAIN_ID/, and starts the compose project dendra-miner-$NETWORK; any doubt is a refusal with nothing written"
   [ -z "$saved_slots" ] || add "${#installed_cards[@]} installed card identities ($saved_slots)."
+  if [ "$NETWORK:$NO_GPU:$OWNER_SIGNS:$GPUS:$saved_slots" = mainnet:0:0:: ] && [[ $GPU_N =~ ^([2-9]|[1-9][0-9]+)$ ]] &&
+     [ ! -e "$HOME/dendra-miner/$NET_CHAIN_ID" ] && [ ! -L "$HOME/dendra-miner/$NET_CHAIN_ID" ]; then
+    add "$GPU_N NVIDIA cards detected. This installation uses one miner for the whole machine."
+    add "Use --gpus all to give each card its own miner."
+  fi
   [ -z "$GPUS$saved_slots" ] || add "Each selected card registers with its own keys and stake. Any --stake-max applies to each identity. Only the first slot can run the node or judge."
   if [ "$OWNER_SIGNS" = 1 ]; then
     add "owner registration: the owner bonds the stake and signs the registration"

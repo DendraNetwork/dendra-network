@@ -2,7 +2,7 @@
 services:
   hw-reader:
     profiles: ["observer"]
-    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra.invalid/observer:unset}
     entrypoint: ["/usr/local/bin/dendra-miner"]
     command: ["probe", "--hw", "--out", "/data/hw"]
     user: "65532:65532"
@@ -24,7 +24,7 @@ services:
 
   observer:
     profiles: ["observer"]
-    image: ${DENDRA_OBSERVER_IMAGE:-dendra/observer:unset}
+    image: ${DENDRA_OBSERVER_IMAGE:-dendra.invalid/observer:unset}
     entrypoint: ["/usr/local/bin/dendra-observer"]
     command: []
     user: "65532:65532"

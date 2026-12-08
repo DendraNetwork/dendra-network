@@ -44,3 +44,22 @@ select_card_slots(){
   # shellcheck disable=SC2034  # read by install.sh, which sources this file
   SLOT_CARDS="$(IFS=,; echo "${SLOT_UUIDS[*]}")"
 }
+
+# List the running mainnet miners created by this clone.
+running_kit_miners(){
+  local kit="$1" rows id project slot
+  rows="$(docker ps --filter "label=com.docker.compose.project.working_dir=$kit" \
+    --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False \
+    --format '{{.ID}} {{.Label "com.docker.compose.project"}}')" || return 1
+  [ -n "$rows" ] || return 0
+  while read -r id project; do
+    slot=0
+    if [[ $project =~ ^dendra-miner-mainnet-g([1-9]|[1-5][0-9]|6[0-3])$ ]]; then
+      slot="${BASH_REMATCH[1]}"
+    elif [ "$project" != dendra-miner-mainnet ]; then
+      continue
+    fi
+    [[ $id =~ ^[0-9a-f]{12}$ ]] || return 1
+    printf '%s %s\n' "$id" "$slot"
+  done <<< "$rows"
+}

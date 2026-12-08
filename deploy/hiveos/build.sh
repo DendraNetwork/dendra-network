@@ -15,21 +15,16 @@
 # Run by .github/workflows/release.yml (job hiveos-package) on the tagged tree, with the miner-image.txt of the
 # same release; job hiveos-attach attaches both to the published release.
 #
-# The miner image of the release. A tagged tree pins no miner image (docker/MINER_IMAGE names none on a tag), so
-# a rig on the tag would compile the miner. Given the release's miner-image.txt, the package carries its two
-# lines. h-run.sh does not pass them on (the Go miner's installer refuses --miner-image-file and takes the image its
-# release signs). They are checked here before anything is packed: exactly two lines, `# built-for:` naming
+# The optional miner-image.txt is copied as release metadata. The mainnet installer reads its signed Go image
+# separately. The optional file is checked before packing: exactly two lines, `# built-for:` naming
 # this tag and this tree's gates (docker/KIT_VERSION, docker/CONSENSUS_EPOCH, line 1), then a value that names
-# an image by digest, never by tag. Anything else is refused: a package carrying an image of another release
-# or another kit would pull code other than the tree it installs. Without the third argument the package
-# carries no image, and says so.
+# an image by digest. A malformed pin or a pin for a different release or kit is refused.
 #
-# The upgrade plan. It is recorded in the manifest, and h-run.sh passes it to no installer: --after-upgrade is a
-# testnet gesture that the Go miner's installer refuses. The plan is read from this tree by the tree's own reader, `deploy/shared/upgrade-plans.sh` (plans_of_tree,
+# The upgrade plan is recorded in the manifest for reference. It is read by `deploy/shared/upgrade-plans.sh` (plans_of_tree,
 # the variable upgradePlans of chain/app/upgrades.go), and written into the manifest as DENDRA_UPGRADE_PLAN.
 # A tree that registers no plan writes it empty. One that registers several is refused: the package names one plan,
 # and nothing this file reads says which of them brings a network to this tree's epoch. A tree whose plans cannot
-# be read is refused too: a package that cannot tell would leave a rig stopped at the halt with nothing to pass it.
+# be read is refused too, so the manifest records only a plan verified against the tree.
 #
 # The version is the tag without its v, and it has no dash: HiveOS reads the archive name as
 # <name>-<version>.tar.gz, so a dash inside the version would be read as part of the name. Only
@@ -63,7 +58,7 @@ SVC=""
 for _d in "$ROOT/services" "$ROOT/services"; do
   [ -r "$_d/final_season_address.py" ] && { SVC="$_d"; break; }
 done
-for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
+for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
   [ -r "$_f" ] || refuse "$_f is missing from this tree."
 done
 if [ -z "$SVC" ] || [ ! -r "$SVC/modea/cosmos_addr.py" ] || [ ! -r "$SVC/modea/__init__.py" ]; then
@@ -71,7 +66,7 @@ if [ -z "$SVC" ] || [ ! -r "$SVC/modea/cosmos_addr.py" ] || [ ! -r "$SVC/modea/_
 fi
 # Line endings of the sources, before anything is read from them: a manifest checked out with CRLF would
 # otherwise be refused below for a name it does not have ('dendra' followed by a carriage return).
-for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh"; do
+for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh"; do
   if has_cr "$_f"; then refuse "${_f#"$ROOT"/} carries a carriage return (a Windows checkout?): HiveOS runs these files with bash."; fi
 done
 NAME="$(awk 'index($0, "CUSTOM_NAME=") == 1 { print substr($0, 13); exit }' "$SRC/h-manifest.conf")"
@@ -120,14 +115,14 @@ trap 'rm -rf "$STAGE"' EXIT
 P="$STAGE/dendra"
 mkdir -p "$P/lib/modea" || exit 1
 cp "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$P/" || exit 1
-cp "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
+cp "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
 cp "$SVC/final_season_address.py" "$P/lib/" || exit 1
 cp "$SVC/modea/__init__.py" "$SVC/modea/cosmos_addr.py" "$P/lib/modea/" || exit 1
 if [ -n "$MINER_PIN" ]; then
   cp "$MINER_PIN" "$P/lib/miner-image.txt" || exit 1
   printf '[hiveos] the package carries the miner image of %s (lib/miner-image.txt)\n' "$TAG"
 else
-  printf '[hiveos] no miner image given: the package carries none, and a rig builds the miner image from the clone\n'
+  printf '[hiveos] no miner image given: the mainnet installer reads its image from the signed release\n'
 fi
 # The version, the tag and the upgrade plan are written in; every other line of the manifest is copied as it is.
 awk -v ver="$VER" -v tag="$TAG" -v plan="$PLAN" '

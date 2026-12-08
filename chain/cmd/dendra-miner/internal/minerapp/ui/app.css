@@ -85,6 +85,7 @@ dd,dt,code {
 }
 
 input,select,button {
+  max-width: 100%;
   font: inherit;
   padding: .4rem .7rem;
   border-radius: .3rem;
@@ -100,8 +101,16 @@ button:disabled {
   cursor: default;
 }
 
-#controls {
+#controls, #checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
   margin-top: 1rem;
+}
+
+#message {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 p[role=alert] {

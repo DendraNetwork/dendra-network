@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -197,6 +196,9 @@ func TestCheckpointWaitsForIndexedSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(checkpoint.Paid) != 0 {
+		t.Fatal("a gateway answer without an indexed settlement was counted as paid", checkpoint.Paid)
+	}
 	foreign := true
 	fixture := mockSettlement(w, checkpoint.Pending, &foreign, 100)
 	if sent, err := w.step(ctx); sent || err == nil {
@@ -223,8 +225,44 @@ func TestCheckpointWaitsForIndexedSettlement(t *testing.T) {
 	if err != nil || s.Spent != 105 || s.DaySpent != 105 {
 		t.Fatal("bank debits lost after credit", s, err)
 	}
+	if s.PaidDay != s.Day || s.Paid["text-8gb"] != 1 {
+		t.Fatal("the indexed settlement missed the class's paid count", s.PaidDay, s.Paid)
+	}
 	if finalized == nil || *finalized.Cost != 105 || finalized.Escrow == nil || *finalized.Escrow != 100 || len(finalized.Debits) != 2 || finalized.Stages["open"].Height != 40 || finalized.Stages["settle"].Height != 41 {
 		t.Fatal("final observation did not retain both actual debits", finalized)
+	}
+}
+
+func TestRestartKeepsAnIndexedPaymentOnItsSettlementDay(t *testing.T) {
+	w, _, dir := stepSetup(t, "10000", goodAnswer, 200)
+	ctx := context.Background()
+	if sent, err := w.step(ctx); !sent || err != nil {
+		t.Fatal(sent, err)
+	}
+	path := filepath.Join(dir, "state.json")
+	s, err := loadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := false
+	mockSettlement(w, s.Pending, &foreign, 100)
+	at := w.now().Add(24 * time.Hour)
+	w.now = func() time.Time { return at }
+	base := w.http.Transport
+	w.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/blocks/latest") {
+			out := httptest.NewRecorder()
+			fmt.Fprintf(out, `{"block":{"header":{"height":"42","time":%q}}}`, at.Format(time.RFC3339))
+			return out.Result(), nil
+		}
+		return base.RoundTrip(r)
+	})
+	if _, err := restartDriver(w).step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s, err = loadState(path)
+	if err != nil || s.Spent != 105 || s.PaidDay != at.Format(time.DateOnly) || len(s.Paid) != 0 {
+		t.Fatalf("yesterday's indexed settlement changed today's paid count: day=%s paid=%v spent=%d err=%v", s.PaidDay, s.Paid, s.Spent, err)
 	}
 }
 
@@ -280,7 +318,7 @@ func TestReservationMatchesThePricedGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.jobMax != 100000+4*500 {
+	if c.jobMax != 100000+4*1000 {
 		t.Fatalf("incorrect reserve for one opening and three settlement attempts: %d", c.jobMax)
 	}
 }
@@ -633,12 +671,12 @@ func TestSettlementHistoryPages(t *testing.T) {
 			fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, count, key)
 		case strings.HasSuffix(r.URL.Path, "/txs"):
 			pages++
-			page, err := strconv.Atoi(r.URL.Query().Get("page"))
-			if err != nil || page < 1 {
-				t.Fatal("missing history page")
+			var first, last int
+			if _, err := fmt.Sscanf(r.URL.Query().Get("query"), "coin_spent.spender='"+testAddress+"' AND tx.height >= %d AND tx.height <= %d", &first, &last); err != nil || first < 1 || last > count {
+				t.Fatal("unbound history query", err)
 			}
 			var rows []string
-			for i := (page - 1) * 50; i < min(page*50, count); i++ {
+			for i := first - 1; i < min(first+99, last); i++ {
 				body := "{}"
 				if i == 0 {
 					body = fmt.Sprintf(`{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":"old","fee":"1"}]}`, testAddress)
@@ -646,9 +684,9 @@ func TestSettlementHistoryPages(t *testing.T) {
 						body = "{}"
 					}
 				}
-				rows = append(rows, fmt.Sprintf(`{"txhash":"%064X","height":"40","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"body":%s,"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]}}}`, i+1, testAddress, body, key, i))
+				rows = append(rows, fmt.Sprintf(`{"txhash":"%064X","height":"%d","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"body":%s,"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]}}}`, i+1, i+1, testAddress, body, key, i))
 			}
-			fmt.Fprintf(out, `{"total":"%d","tx_responses":[%s]}`, count, strings.Join(rows, ","))
+			fmt.Fprintf(out, `{"total":"%d","tx_responses":[%s]}`, last-first+1, strings.Join(rows, ","))
 		default:
 			return base.RoundTrip(r)
 		}
@@ -680,7 +718,7 @@ func TestSettlementHistoryPages(t *testing.T) {
 	}
 	pages = 0
 	h, err = w.debits(context.Background(), "2026-12-01", "old")
-	if err != nil || pages < 6 || h.total != int64(count) || h.cost != 0 {
+	if err != nil || pages < 4 || h.total != int64(count) || h.cost != 0 {
 		t.Fatal("changed prefix was not rebuilt from the complete sequence", pages, h.cost, err)
 	}
 }

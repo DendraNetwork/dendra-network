@@ -289,9 +289,8 @@ func networkFromStatus(cfg *config) string {
 }
 
 // txFrom signs and broadcasts one `dendrad tx jobs <sub>` with the account named by client.
-// The account is shared under concurrency, so an "account sequence mismatch" is retried,
-// dendrad reading the sequence again on each attempt. A call that cannot run at all is an
-// error of its own, and is never retried.
+// In the private gateway, wait out a pending sequence under the account lock before retrying
+// simulation. An attempt that has reached the signer is never repeated here.
 func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []string, meter *txMeter) (string, error) {
 	chainID, err := c.chainID()
 	if err != nil {
@@ -302,7 +301,7 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 	}
 	// The fee of the transaction, as the kit pays it (gas.go): a price the grammar refuses, or
 	// none outside the testnet, stops the transaction before anything is signed.
-	gas, err := gasFlags(chainID, c.cfg.gasPriceRaw)
+	price, err := gasPrice(chainID, c.cfg.gasPriceRaw)
 	if err != nil {
 		if sub == "open-job" {
 			return "", &beforeEscrowError{&notSentError{err}}
@@ -329,10 +328,10 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 	// anything is signed; otherwise it is sent with that gas fixed, its fee that gas at the price
 	// and never more, whatever the chain then does with it. A fee with no reserve to bound it is
 	// never sent: the kit's --gas auto, unbounded, is not a path of the gateway.
-	var signedUntil int64
 	declaration := sub == declarationCommand
 	private := c.cfg.workloadGate && !declaration
-	if declaration && (meter == nil || meter.authorizeDeclaration == nil || len(gas) == 0) {
+	adjustment := publicGasAdjustment
+	if declaration && (meter == nil || meter.authorizeDeclaration == nil || price == "") {
 		return "", notSent(errors.New("declaration requires bounded gas and a signer reservation"))
 	}
 	if private {
@@ -342,9 +341,17 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 		if sub == "open-job" && meter.openingQuote == nil {
 			return "", notSent(errors.New("missing private opening quote"))
 		}
-		extraFlags = append(extraFlags, "--timeout-height", "")
+		switch sub {
+		case "open-job":
+			adjustment = privateOpenGasAdjustment
+		case "settle-semantic":
+			adjustment = privateSettleGasAdjustment
+		default:
+			return "", notSent(errors.New("unsupported private transaction"))
+		}
+		extraFlags = append(extraFlags, "--broadcast-mode", "sync", "--timeout-height", "")
 	}
-	bounded := len(gas) > 0
+	bounded := price != ""
 	if bounded && c.cfg.gasReserve <= 0 {
 		return "", notSent(fmt.Errorf("%s carries a fee and DENDRA_GAS_RESERVE_UDNDR is not above zero: nothing bounds "+
 			"the fee, nothing was sent", sub))
@@ -361,50 +368,67 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 	}
 	var out string
 	lock := signLock(client)
+	lock.Lock()
+	defer lock.Unlock()
 	openingStopped := func() bool {
 		return sub == "open-job" && c.stopping != nil && c.stopping.Err() != nil
 	}
-	for attempt := 0; attempt < 6; attempt++ {
-		fee := gas
+	backOff := func(attempt int) {
+		lock.Unlock()
+		time.Sleep(time.Duration((1.0 + 0.8*float64(attempt)) * float64(time.Second)))
 		lock.Lock()
+	}
+	waitUntil := time.Now().Add(12 * time.Second)
+	var expiredHead int64
+	for attempt := 0; attempt < 6; attempt++ {
 		if openingStopped() {
-			lock.Unlock()
 			return "", notSent(errGatewayStopping)
 		}
+		var quoteHead, signedUntil int64
 		if private {
-			signedUntil, err = c.privateSigningDeadline(sub, meter)
+			quoteHead, signedUntil, err = c.privateSigningDeadline(sub, meter)
 			if err != nil {
-				lock.Unlock()
 				return "", notSent(err)
+			}
+			if quoteHead <= expiredHead {
+				return "", notSent(errExpiredSigningHeight)
 			}
 			extraFlags[len(extraFlags)-1] = strconv.FormatInt(signedUntil, 10)
 		}
+		var fee []string
 		if bounded {
-			price := gas[len(gas)-1]
 			var n int64
 			if declaration {
+				if c.cfg.workloadGate {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					head, heightErr := c.latestHeight(ctx)
+					cancel()
+					if heightErr != nil || head < 1 || head >= meter.declarationUntil {
+						return "", notSent(errDeclarationDeferred)
+					}
+				}
 				n, err = c.simulateDeclaration(positionals[0], dryFrom, chainID, price, extraFlags)
 				if err != nil {
-					lock.Unlock()
 					return "", notSent(err)
 				}
 			} else {
 				// The SDK's dry run names the address and prints the adjusted gas.
-				dry, derr := runCommand(argvWith(dryFrom, []string{"--gas-adjustment", "1.6", "--gas-prices", price}, "--dry-run"), 120)
+				dry, derr := runCommand(argvWith(dryFrom, []string{"--gas-adjustment", adjustment, "--gas-prices", price}, "--dry-run"), 120)
 				var exit *exec.ExitError
 				if derr != nil && !errors.As(derr, &exit) {
-					lock.Unlock()
 					return dry, notSent(derr)
 				}
 				var ok bool
 				n, ok = gasEstimate(dry)
 				if !ok || (private && derr != nil) {
-					lock.Unlock()
-					// The private driver renews its two-block authorization on the next turn.
-					privateSettlement := private && sub == "settle-semantic"
-					if !privateSettlement && reSeqMismatch.MatchString(dry) && attempt < 5 {
-						time.Sleep(time.Duration((1.0 + 0.8*float64(attempt)) * float64(time.Second)))
-						continue
+					if attempt < 5 && reSeqMismatch.MatchString(dry) {
+						if !private {
+							backOff(attempt)
+							continue
+						}
+						if c.waitPrivateSigningHead(waitUntil, quoteHead, meter.retryUntil) {
+							continue
+						}
 					}
 					reason := txReason(dry)
 					err := fmt.Errorf("the dry run of %s gave no gas estimate, nothing was sent: %s", sub, reason)
@@ -416,31 +440,36 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 			}
 			cost, ok := gasFee(n, price)
 			if !ok || cost > c.cfg.gasReserve {
-				lock.Unlock()
 				return "", notSent(fmt.Errorf("%s needs %d gas, %d udndr at %s, above DENDRA_GAS_RESERVE_UDNDR (%d udndr): "+
 					"nothing was sent", sub, n, cost, price, c.cfg.gasReserve))
 			}
 			if declaration {
 				if err := meter.authorizeDeclaration(dryFrom, cost); err != nil {
-					lock.Unlock()
 					return "", notSent(err)
 				}
 			}
 			fee = []string{"--gas", strconv.FormatInt(n, 10), "--gas-prices", price}
 		}
+		// Shutdown may begin while simulation or the reservation check runs.
+		if openingStopped() {
+			return "", notSent(errGatewayStopping)
+		}
 		if private {
+			if err := meter.persistSigningDeadline(sub, c.cfg.homeDir, signedUntil); err != nil {
+				return "", notSent(err)
+			}
 			if err := c.consumeWorkload(meter, dryFrom, sub, positionals[1], signedUntil); err != nil {
-				lock.Unlock()
+				if err == errExpiredSigningHeight && attempt < 5 && time.Now().Before(waitUntil) {
+					expiredHead = quoteHead
+					continue
+				}
 				return "", notSent(err)
 			}
 		}
-		// Shutdown may begin while simulation or the private reservation check runs.
 		if openingStopped() {
-			lock.Unlock()
 			return "", notSent(errGatewayStopping)
 		}
 		out, err = runCommand(argvWith(client, fee), 120)
-		lock.Unlock()
 		if err != nil {
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) {
@@ -451,17 +480,39 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 			}
 		}
 		reason := out
-		if doc := parseTxDoc(out); doc != nil {
+		doc := parseTxDoc(out)
+		if doc != nil {
 			reason = doc.rawLog
 		}
-		if declaration || private || !reSeqMismatch.MatchString(reason) {
+		if declaration || private || !reSeqMismatch.MatchString(reason) || c.freeOpeningUnproven(sub, doc) {
 			return out, nil
 		}
-		time.Sleep(time.Duration((1.0 + 0.8*float64(attempt)) * float64(time.Second)))
+		backOff(attempt)
 	}
 	// The output comes back even on failure: the caller only gets a boolean from waitTx, and
 	// without this text a signing failure would look like a sequence failure or a silent node.
 	return out, nil
+}
+
+// CheckTx advances the simulator's sequence before account queries see it. Observe a new
+// committed head before taking another quote and simulating again. An externally authorized
+// settlement can wait only while that same signed window still admits a transaction.
+func (c *chainClient) waitPrivateSigningHead(until time.Time, after, authorizedUntil int64) bool {
+	ctx, cancel := context.WithDeadline(context.Background(), until)
+	defer cancel()
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		height, err := c.latestHeight(ctx)
+		if err == nil && height > after {
+			return authorizedUntil == 0 || height < authorizedUntil
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+	}
 }
 
 // waitTxReason judges one broadcast output: (true, "") only for a code read as zero at both
@@ -497,6 +548,8 @@ type txRecord struct {
 // txMeter collects the broadcasts of one question, in order. A nil meter records nothing.
 type txMeter struct {
 	authorizeDeclaration      func(address string, gas int64) error
+	declarationUntil          int64
+	legacy                    *acknowledgedSettlement
 	retryUntil                int64
 	reservation               *signerReservation
 	delivery                  *privateDelivery

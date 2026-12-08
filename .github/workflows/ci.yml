@@ -37,14 +37,14 @@ permissions:
 jobs:
   wallet-bundle:
     name: Reproduce the wallet bundle and check served bytes
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # setup-node v4 leaves the npm cache integration off unless cache is set.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "20.20.2"
+          node-version: "26.13.1"
       - name: Check the recorded digest and source bundle
         run: bash wallet/build-vendor.sh --check-source
       - name: Check the bytes served to wallet users
@@ -53,7 +53,7 @@ jobs:
 
   chain:
     name: Chain build, vet and test (Go)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -93,7 +93,7 @@ jobs:
 
   proto:
     name: Generated protobuf code is reproducible
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -116,14 +116,14 @@ jobs:
 
   services:
     name: Services and tokenomics (syntax, lint, tests, benches)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.14.10"
 
       - name: Install dependencies
         id: deps

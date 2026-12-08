@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -93,7 +94,7 @@ func (c *chainClient) unpaidPrimaryAt(id, primary, address string, fee, height i
 
 // A finished journal may have outlived its budget entry. Recover only the confirmed
 // opening, and reserve one settlement fee under the same lock as all new admissions.
-func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, until int64) (signerReservation, error) {
+func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, until int64, legacy *acknowledgedSettlement) (signerReservation, error) {
 	var r signerReservation
 	address, err := c.fromAddress(c.cfg.paidClient)
 	if err != nil {
@@ -116,16 +117,19 @@ func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, un
 		return r, errors.New("late settlement authorization has expired or exceeds the signing window")
 	}
 	o := h.Openings[receipt.JobID]
-	if h.Head <= receipt.DebitUntil || !h.MatchesUnpaid(receipt.JobID, receipt.Hashes, receipt.OpenUntil, receipt.Reopenings) {
+	if h.Head <= receipt.DebitUntil || !settlementHistory(h, receipt, legacy) {
 		return r, errors.New("late settlement needs a confirmed unpaid opening")
 	}
 	fee := o.Fee
+	if err := declarationWindow(filepath.Join(root, receipt.JobID), h.Head); err != nil {
+		return r, err
+	}
 	if err := c.unpaidPrimaryAt(receipt.JobID, receipt.Miner, address, fee, h.Head); err != nil {
 		return r, err
 	}
 	r, exists := book.Jobs[receipt.JobID]
 	if exists {
-		if r.Job != receipt.JobID || r.Address != address || r.Fee != fee || r.Calls < 1 || r.Calls > 1+workloadbudget.PricedSettlements || r.Until >= h.Head {
+		if r.Job != receipt.JobID || r.Address != address || r.Fee != fee || r.Calls < 1 || r.Calls > 1+workloadbudget.PricedSettlements || r.Until >= h.Head || r.checkHistory(h) != nil {
 			return r, errors.New("inconsistent late settlement reservation")
 		}
 	} else {
@@ -138,6 +142,10 @@ func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, un
 			r.Calls++
 		}
 	}
+	if r.Calls < 1 || r.Calls > workloadbudget.PricedSettlements || c.cfg.gasReserve < 1 ||
+		c.cfg.gasReserve > workloadbudget.LifetimeLimit || fee < 1 || fee > workloadbudget.LifetimeLimit {
+		return r, errors.New("invalid or exhausted settlement allowance")
+	}
 	r.Gas = c.cfg.gasReserve
 	if err = c.available(root, book, h, address, r.Job, r.Gas); err != nil {
 		return r, err
@@ -148,6 +156,40 @@ func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, un
 	r.Head, r.Until, r.Day, r.Spent, r.Today = h.Head, h.Head, h.Time.UTC().Format(time.DateOnly), h.Total, h.Today
 	r.SettlementOnly = true
 	return r, book.save(root, r)
+}
+
+func settlementHistory(h workloadbudget.History, receipt workloadReceipt, legacy *acknowledgedSettlement) bool {
+	if h.Declared() {
+		return false
+	}
+	if legacy != nil {
+		return legacy.matches(h, receipt.JobID)
+	}
+	return h.MatchesUnpaid(receipt.JobID, receipt.Hashes, receipt.OpenUntil, receipt.Reopenings)
+}
+
+func settlementWindow(dir string, head int64) error {
+	intent, err := readAcknowledgedSettlement(dir)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "reply"))
+	if err != nil {
+		return err
+	}
+	var entry privateJournalEntry
+	var doc struct{ Workload workloadReceipt }
+	if json.Unmarshal(raw, &entry) != nil || json.Unmarshal(entry.Body, &doc) != nil {
+		return errors.New("unreadable signing window")
+	}
+	until := max(intent.Until, doc.Workload.DebitUntil)
+	if p := entry.Pending; p != nil {
+		until = max(until, p.OpenUntil, p.Opening.DebitUntil)
+	}
+	if head <= until {
+		return errors.New("previous signing window is still open")
+	}
+	return nil
 }
 
 type settlementDocument struct {
@@ -246,12 +288,18 @@ func (g *gateway) recoverSettlement(dir, id string, prior workloadReply) (worklo
 		r.Hashes = r.Hashes[:1]
 		r.Hashes = append(r.Hashes, event.Hash)
 	}
+	attempts := len(tail)
+	for _, earlier := range r.Reopenings {
+		if earlier.Code != nil {
+			attempts++
+		}
+	}
 	switch {
 	case included && *event.Code == 0:
-		r.Retries = new(len(h.Receipts) - 1)
+		r.Retries = &attempts
 		r.Message = "settlement broadcast confirmed by the signer index"
-	case included && len(h.Receipts)-1 >= workloadbudget.PricedSettlements:
-		r.Retries = new(len(h.Receipts) - 1)
+	case included && attempts >= workloadbudget.PricedSettlements:
+		r.Retries = &attempts
 		r.Message = workloadbudget.SettlementLimitReached
 	default:
 		if recordReopening {
@@ -295,7 +343,7 @@ func (g *gateway) retrySettlement(dir, id string, prior workloadReply, until int
 	if !canRetry || r.JobID != id || doc.Dendra.ID != id || doc.Model == "" || doc.Model != r.Model || len(doc.Choices) != 1 || doc.Choices[0].Message.Content == "" || r.Unsent || r.NoDebit || r.Refused || r.Interrupted || r.OpeningUnknown || r.UnknownBroadcast || len(r.Hashes) != 1 || r.OpenUntil <= 1 || r.DebitUntil < r.OpenUntil {
 		return prior, nil
 	}
-	reservation, err := g.payer.reserveSettlement(filepath.Dir(dir), r, until)
+	reservation, err := g.payer.reserveSettlement(filepath.Dir(dir), r, until, nil)
 	if err != nil {
 		return workloadReply{}, err
 	}

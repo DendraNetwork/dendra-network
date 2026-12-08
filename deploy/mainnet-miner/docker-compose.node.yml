@@ -92,6 +92,7 @@ services:
       DENDRA_EXTERNAL_ADDRESS: "${DENDRA_EXTERNAL_ADDRESS:-}"
       # nat: Windows forwards the port to WSL, every peer then comes from one address (allow_duplicate_ip).
       DENDRA_WINDOWS_PORT_FORWARD: "${DENDRA_WINDOWS_PORT_FORWARD:-}"
+      DENDRA_NODE_DISK_SAMPLE: /run/dendra-observations/node-disk.json
       # The Go runtime's soft bound, under the container's limit, so that the collector works before the kernel kills.
       GOMEMLIMIT: "2700MiB"
     volumes:
@@ -123,8 +124,11 @@ services:
   # them, are the ones of docker-compose.yml: compose merges the two files, and a list written again in both is
   # refused (security_opt items equal).
   miner:
+    environment:
+      DENDRA_NODE_DISK_SAMPLE: /run/dendra-observations/node-disk.json
     volumes:
       - "mesh-status:/data/mesh:ro"
+      - "node-readings:/run/dendra-observations:ro"
     network_mode: "service:node-net"
     depends_on:
       node-net:

@@ -176,7 +176,7 @@ func (a *app) checkServices(ctx context.Context, view chainView) []namedResult {
 		key := "service-" + service
 		r := checkResult{Note: service + " is running", Err: err}
 		if err == nil && !running[service] {
-			if planned, why := a.stopPlanned(view); planned && service == "dendra-validator/node" {
+			if planned, why := a.stopPlanned(view); planned && (service == "dendra-validator/node" || (a.cfg.mainnet && service == "dendra-node/gate")) {
 				r = checkResult{Note: why, paused: true}
 			} else {
 				r = checkResult{Findings: []finding{{Key: key, Fingerprint: "missing", Text: "No running container for " + service + ".", Read: "docker compose ls"}}}

@@ -19,6 +19,9 @@ import (
 )
 
 type jobSlot struct {
+	// The age of the open job as the driver saw it, and the height it last saw. See workload.seeAge.
+	SeenBlocks        int64                              `json:"seen_blocks,omitempty"`
+	SeenHeight        int64                              `json:"seen_height,omitempty"`
 	DeclarationGas    int64                              `json:"declaration_gas_udndr,omitempty"`
 	Declaration       *workloadbudget.DeclarationAttempt `json:"declaration,omitempty"`
 	AwaitingReply     bool                               `json:"awaiting_reply,omitempty"`
@@ -34,17 +37,39 @@ type jobSlot struct {
 	Reservation       int64                              `json:"reserved_udndr,omitempty"`
 }
 
+type modelRotation struct {
+	Class     string `json:"class,omitempty"`
+	RefusedAt int64  `json:"refused_at_ms,omitempty"`
+}
+
 type state struct {
-	jobSlot       // The selected worker. Version 2 and 3 kept this slot at the top level.
-	openFees      map[string]int64
-	worker        int
-	debitHead     int64
-	PaymentHeight int64                       `json:"payment_observed_height,omitempty"`
-	PaidElsewhere map[string]int64            `json:"paid_opening_heights,omitempty"`
-	Refunds       workloadbudget.Refunds      `json:"refund_heights,omitempty"`
-	Gross         int64                       `json:"gross_udndr,omitempty"`
-	DayGross      int64                       `json:"day_gross_udndr,omitempty"`
-	Detached      map[string]*workloadobs.Job `json:"unserved,omitempty"`
+	jobSlot              // The selected worker. Version 2 and 3 kept this slot at the top level.
+	detachedLoad         map[string]int
+	openFees             map[string]int64
+	worker               int
+	debitHead            int64
+	PaymentHeight        int64                                        `json:"payment_observed_height,omitempty"`
+	PaidElsewhere        map[string]int64                             `json:"paid_opening_heights,omitempty"`
+	Refunds              workloadbudget.Refunds                       `json:"refund_heights,omitempty"`
+	Gross                int64                                        `json:"gross_udndr,omitempty"`
+	DayGross             int64                                        `json:"day_gross_udndr,omitempty"`
+	Detached             map[string]*workloadobs.Job                  `json:"unserved,omitempty"`
+	DetachedDeclarations map[string]workloadbudget.DeclarationAttempt `json:"unserved_declarations,omitempty"`
+	LateCutoff           int64                                        `json:"late_settlement_cutoff,omitempty"`
+	LateAfter            string                                       `json:"late_settlement_after,omitempty"`
+	Late                 map[string]lateAttempt                       `json:"late_settlements,omitempty"`
+	DetachedAcks         map[string]string                            `json:"unserved_acknowledgements,omitempty"`
+	DetachedAfter        string                                       `json:"unserved_after,omitempty"`
+	DetachedHeight       int64                                        `json:"unserved_declaration_height,omitempty"`
+	DetachedGas          int64                                        `json:"unserved_declaration_gas_udndr,omitempty"`
+	QuestionSecret       []byte                                       `json:"question_secret,omitempty"`
+
+	// The miners that left a question of a model unanswered since its last answer, by model and question.
+	SilentQuestions map[string]map[string][]string `json:"silent_questions,omitempty"`
+
+	PaidDay  string                   `json:"paid_day,omitempty"`
+	Paid     map[string]int           `json:"paid_by_class,omitempty"`
+	Rotation map[string]modelRotation `json:"model_rotation,omitempty"`
 
 	Slots       map[int]jobSlot  `json:"workers"`
 	DayBudget   int64            `json:"day_cap,omitempty"`
@@ -124,6 +149,9 @@ func decodeWorker(raw []byte, worker int) (state, error) {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return s, err
 	}
+	if _, exists := fields["question_secret"]; exists && len(s.QuestionSecret) != questionSecretSize {
+		return s, errors.New("invalid private question secret")
+	}
 	if s.PendingOccurrence != "" && s.Pending != "unresolved" {
 		return s, errors.New("budget occurrence has no unresolved reservation")
 	}
@@ -135,8 +163,27 @@ func decodeWorker(raw []byte, worker int) (state, error) {
 			return s, errors.New("invalid gross debit checkpoint")
 		}
 		for id, j := range s.Detached {
-			if j == nil || id != j.JobID || j.Fee <= 0 || j.Stages["open"].Height < 1 {
+			if j == nil || id != j.JobID || j.Fee <= 0 || j.Fee > workloadbudget.LifetimeLimit || j.Stages["open"].Height < 1 {
 				return s, errors.New("invalid unserved job checkpoint")
+			}
+		}
+		if s.DetachedHeight < 0 || s.DetachedHeight > math.MaxInt64-workloadbudget.DeclarationWindow ||
+			s.DetachedGas < 0 || s.DetachedGas > workloadbudget.LifetimeLimit || s.DetachedGas > 0 && s.DetachedHeight == 0 {
+			return s, errors.New("invalid unserved declaration reservation")
+		}
+		if s.LateCutoff < 0 {
+			return s, errors.New("invalid late settlement cutoff")
+		}
+		for id, attempt := range s.Late {
+			if s.Detached[id] == nil || attempt.Until < 1 || attempt.Next <= attempt.Until ||
+				attempt.Attempts < 1 || attempt.Attempts > maxLateReads || attempt.Gas < 1 || attempt.Gas > workloadbudget.LifetimeLimit {
+				return s, errors.New("invalid late settlement reservation")
+			}
+		}
+		for id, attempt := range s.DetachedDeclarations {
+			if s.Detached[id] == nil || attempt.Height < 1 || attempt.Height > math.MaxInt64-workloadbudget.DeclarationWindow ||
+				attempt.Attempts < 0 || attempt.Attempts > workloadbudget.MaxDeclarationAttempts {
+				return s, errors.New("invalid unserved declaration checkpoint")
 			}
 		}
 	}
@@ -179,6 +226,16 @@ func decodeWorker(raw []byte, worker int) (state, error) {
 		for _, u := range s.Use {
 			if u.Reserved < 0 || u.Turns < 0 || u.Turns > hardQuestionsPerDay || u.Refused < 0 || u.Refused > hardQuestionsPerDay {
 				return s, errors.New("invalid class reservation")
+			}
+		}
+	}
+	if s.PaidDay != "" || len(s.Paid) > 0 {
+		if _, err := time.Parse(time.DateOnly, s.PaidDay); err != nil {
+			return s, errors.New("invalid class payment day")
+		}
+		for class, n := range s.Paid {
+			if class == "" || n < 1 || int64(n) > workloadbudget.LifetimeLimit {
+				return s, errors.New("invalid class payment count")
 			}
 		}
 	}
@@ -260,6 +317,7 @@ func (s *state) observe(day string, h history) error {
 		s.Day = day
 		s.Questions = 0
 	}
+	s.advancePaidDay(day)
 	s.openFees = h.indexed.OpenFees
 	s.debitHead = h.head
 	s.Gross, s.DayGross = h.total, h.today
@@ -268,6 +326,47 @@ func (s *state) observe(day string, h history) error {
 		s.Pending = ""
 	}
 	return nil
+}
+
+func (s *state) advancePaidDay(day string) {
+	if day > s.PaidDay {
+		s.PaidDay, s.Paid = day, nil
+	}
+}
+
+func (s *state) creditPayment(day, class string) {
+	if class == "" || day < s.PaidDay {
+		return
+	}
+	s.advancePaidDay(day)
+	if s.Paid == nil {
+		s.Paid = map[string]int{}
+	}
+	s.Paid[class]++
+}
+
+func (s *state) creditSettlement(j *workloadobs.Job, observedAt time.Time) {
+	// A receipt dates the settlement even if it is first read after a restart.
+	if at := j.Stages["settle"].Time; at != nil {
+		observedAt = *at
+	}
+	s.creditPayment(observedAt.UTC().Format(time.DateOnly), j.Class)
+}
+
+func (s *state) coolModel(model string, now time.Time) {
+	if s.Rotation == nil {
+		s.Rotation = map[string]modelRotation{}
+	}
+	entry := s.Rotation[model]
+	entry.RefusedAt = now.UnixMilli()
+	s.Rotation[model] = entry
+}
+
+func (s *state) recordClass(model, class string) {
+	if s.Rotation == nil {
+		s.Rotation = map[string]modelRotation{}
+	}
+	s.Rotation[model] = modelRotation{Class: class}
 }
 
 func (s *state) rememberPayment(j *workloadobs.Job, o workloadbudget.Opening, h history) {
@@ -322,9 +421,13 @@ func (w *workload) reconcileRefunds(ctx context.Context, s *state, h *history) e
 	for id, j := range s.Detached {
 		opening, ok := h.indexed.Openings[id]
 		paid := opening.Paid()
+		refunded := ok && s.Refunds[opening.Hash] > 0
+		if s.DetachedDeclarations[id].Height == s.DetachedHeight && s.detachedGasHeld(h.head) > 0 || h.head <= max(j.DebitUntil, s.Late[id].Until) {
+			continue
+		}
 		// Read removes an opening only after this signer successfully settles it.
 		ownSettlement := !ok && h.indexed.OpenFees[id] == j.Fee
-		if paid || ownSettlement {
+		if paid || ownSettlement || refunded {
 			indexed, err := w.debits(ctx, h.indexed.Time.UTC().Format(time.DateOnly), id)
 			if err != nil {
 				return err
@@ -332,6 +435,9 @@ func (w *workload) reconcileRefunds(ctx context.Context, s *state, h *history) e
 			if indexed.head < h.head || indexed.indexed.OpenFees[id] != j.Fee || ownSettlement && !indexed.settled {
 				continue
 			}
+			credited := j.Stages["settle"].Height > 0 && j.Cost != nil
+			answerPending := ownSettlement && s.Late[id].Until > 0 && !s.Late[id].Legacy && !hasAnswer(j) &&
+				!w.readDetachedAnswer(ctx, j)
 			var previouslyCharged int64
 			for _, d := range j.Debits {
 				previouslyCharged += d.Amount
@@ -339,7 +445,12 @@ func (w *workload) reconcileRefunds(ctx context.Context, s *state, h *history) e
 			if indexed.cost < previouslyCharged {
 				continue
 			}
-			j.Cost = &indexed.cost
+			cost := indexed.cost
+			if refunded {
+				cost -= opening.Fee
+				j.Stages["refund_observed"] = workloadobs.Stage{Height: s.Refunds[opening.Hash]}
+			}
+			j.Cost = &cost
 			j.Debits = nil
 			if paid {
 				s.rememberPayment(j, opening, *h)
@@ -357,38 +468,81 @@ func (w *workload) reconcileRefunds(ctx context.Context, s *state, h *history) e
 					mark(j, "settle", r)
 				}
 			}
+			if hasAnswer(j) && s.Late[id].Until > 0 {
+				if err := w.archiveDetached(j); err != nil {
+					return err
+				}
+			}
+			if ownSettlement && s.Late[id].Legacy {
+				j.Error, j.ErrorCode = "", ""
+			}
+			if j.FinishedAt == nil {
+				j.FinishedAt = &h.indexed.Time
+			}
 			if err := w.put(ctx, j); err != nil {
 				return err
 			}
+			if !refunded && !credited {
+				s.creditSettlement(j, h.indexed.Time)
+				s.clearSilentQuestion(j)
+			}
 			if s.Day == admissionDay(j) {
 				u := s.Use[j.Model]
-				u.Reserved += indexed.cost - previouslyCharged
+				u.Reserved += cost - previouslyCharged
 				s.Use[j.Model] = u
 			}
+			// Even if the answer archive must wait, save the indexed debit and
+			// the payment day's class credit with the detached record.
+			if answerPending {
+				continue
+			}
+			if j.Journal != "" {
+				if s.DetachedAcks == nil {
+					s.DetachedAcks = map[string]string{}
+				}
+				s.DetachedAcks[id] = j.Journal
+			}
 			delete(s.Detached, id)
-			continue
+			delete(s.DetachedDeclarations, id)
+			delete(s.Late, id)
 		}
-		if !ok || s.Refunds[opening.Hash] == 0 {
-			continue
-		}
-		// Include any failed settlement gas already present at detachment.
-		cost := -opening.Fee
-		for _, d := range j.Debits {
-			cost += d.Amount
-		}
-		j.Cost = &cost
-		j.Stages["refund_observed"] = workloadobs.Stage{Height: s.Refunds[opening.Hash]}
-		if err := w.put(ctx, j); err != nil {
-			return err
-		}
-		if s.Day == admissionDay(j) {
-			u := s.Use[j.Model]
-			u.Reserved -= opening.Fee
-			s.Use[j.Model] = u
-		}
-		delete(s.Detached, id)
 	}
 	return nil
+}
+
+func (s *state) recordSilentQuestion(j *workloadobs.Job) {
+	if j.Model == "" || j.ID == "" || j.MinerID == "" {
+		return
+	}
+	if s.SilentQuestions == nil {
+		s.SilentQuestions = map[string]map[string][]string{}
+	}
+	questions := s.SilentQuestions[j.Model]
+	if questions == nil {
+		questions = map[string][]string{}
+		s.SilentQuestions[j.Model] = questions
+	}
+	if !slices.Contains(questions[j.ID], j.MinerID) {
+		questions[j.ID] = append(questions[j.ID], j.MinerID)
+	}
+}
+
+func (s *state) clearSilentQuestion(j *workloadobs.Job) {
+	questions := s.SilentQuestions[j.Model]
+	delete(questions, j.ID)
+	if len(questions) == 0 {
+		delete(s.SilentQuestions, j.Model)
+	}
+}
+
+// retrySilentQuestions brings every question back for a new day. One miner stays on record, so a
+// question that is still unanswered is set aside again after one more.
+func (s *state) retrySilentQuestions() {
+	for _, questions := range s.SilentQuestions {
+		for id, miners := range questions {
+			questions[id] = miners[:min(1, len(miners))]
+		}
+	}
 }
 
 func (w *workload) decide(s *state, bal, maximum int64) string {
@@ -414,7 +568,27 @@ func (slot jobSlot) declarationInFlight(head int64) bool {
 	return slot.Declaration != nil && slot.DeclarationGas > 0 && head <= slot.Declaration.Height+workloadbudget.DeclarationWindow
 }
 
+func (s *state) detachedGasHeld(head int64) int64 {
+	if head <= s.DetachedHeight+workloadbudget.DeclarationWindow {
+		return s.DetachedGas
+	}
+	return 0
+}
+
 func (w *workload) fundsAvailable(s *state, bal, maximum int64) string {
+	detachedGas := s.detachedGasHeld(s.debitHead)
+	if maximum > math.MaxInt64-detachedGas {
+		return "outstanding declarations exceed available funds"
+	}
+	maximum += detachedGas
+	for _, attempt := range s.Late {
+		if s.debitHead <= attempt.Until {
+			if maximum > math.MaxInt64-attempt.Gas {
+				return "outstanding settlements exceed available funds"
+			}
+			maximum += attempt.Gas
+		}
+	}
 	for _, slot := range s.Slots {
 		if slot.Unarchived != nil {
 			return "a previous workload reply needs archiving"

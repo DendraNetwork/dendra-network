@@ -317,7 +317,7 @@ const stageDiskFloorDefault = 10240
 
 // stageDisk is kit_update.sh::stage_disk: (ok | low | unmeasured, why, floor in MiB, the place read, the free MiB
 // said and never written). The free space where the images land, read before any image of a stage is pulled or
-// built: under WSL the Windows drive (DENDRA_WSL_HOST_MOUNT, /mnt/c by default), elsewhere the engine's data root
+// built: under WSL the kit's Windows drive, elsewhere the engine's data root
 // (docker info), read by df -Pk as the script reads it. A size that could not be read is not a zero that passes.
 func (r *runner) stageDisk() (state, why string, floor int, place, free string) {
 	v := os.Getenv("DENDRA_STAGE_MIN_FREE_MIB")
@@ -325,10 +325,22 @@ func (r *runner) stageDisk() (state, why string, floor int, place, free string) 
 		v = r.k.val("DENDRA_STAGE_MIN_FREE_MIB")
 	}
 	floor = boundedInt(v, stageDiskFloorDefault, 1048576)
-	if pv, err := os.ReadFile("/proc/version"); err == nil && strings.Contains(strings.ToLower(string(pv)), "microsoft") {
-		place = os.Getenv("DENDRA_WSL_HOST_MOUNT")
-		if place == "" {
-			place = "/mnt/c"
+	wsl, err := runningWSL()
+	if err != nil {
+		return "unmeasured", err.Error(), floor, "", ""
+	}
+	if wsl {
+		settings, err := loadKitSettings(r.k.env())
+		if err != nil {
+			return "unmeasured", err.Error(), floor, "", ""
+		}
+		var legacyDrive string
+		if settings.values["DENDRA_NETWORK"] == "testnet" {
+			legacyDrive = os.Getenv("DENDRA_WSL_HOST_MOUNT")
+		}
+		place, err = windowsDrive(settings.values, legacyDrive)
+		if err != nil {
+			return "unmeasured", err.Error(), floor, place, ""
 		}
 	} else {
 		place, _, _ = strings.Cut(runCmd("", nil, time.Minute, "docker", "info", "--format", "{{.DockerRootDir}}").text(), "\n")
@@ -337,7 +349,8 @@ func (r *runner) stageDisk() (state, why string, floor int, place, free string) 
 		return "unmeasured", "docker info named no data root, so the free space where the images land was not read", floor, place, ""
 	}
 	kb := ""
-	if ls := strings.Split(strings.ReplaceAll(string(runCmd("", nil, time.Minute, "df", "-Pk", place).Out), "\r", ""), "\n"); len(ls) >= 2 {
+	probe := runCmd("", nil, time.Minute, "df", "-Pk", "--", place)
+	if ls := strings.Split(probe.text(), "\n"); probe.ok() && len(ls) >= 2 {
 		if fs := strings.Fields(ls[1]); len(fs) >= 4 {
 			kb = fs[3]
 		}

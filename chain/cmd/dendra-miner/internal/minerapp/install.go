@@ -218,15 +218,25 @@ type slotAction struct {
 	stopping bool
 }
 
-func (i *installation) act(ctx context.Context, slot int, id, name, verb string) error {
-	if slot < 0 || slot >= 64 || !cidRE.MatchString(id) || (verb != "start" && verb != "stop" && verb != "restart") {
-		return errUnavailable
+func stopAction(verb string) bool { return verb == "stop" || verb == "gpu-off" }
+
+func (i *installation) act(ctx context.Context, slot int, id, name, verb string) (string, error) {
+	if slot < 0 || slot >= 64 || !cidRE.MatchString(id) {
+		return "", errUnavailable
+	}
+	switch verb {
+	case "judge-on", "judge-off":
+		return i.queueJudge(ctx, slot, id, name, strings.TrimPrefix(verb, "judge-"))
+	case "start", "stop", "restart", "gpu-on", "gpu-off", "health-check", "machine-test", "reachability-test":
+	default:
+		return "", errUnavailable
 	}
 	s := &i.actions[slot]
 	s.mu.Lock()
-	if s.stopping || (s.done != nil && verb != "stop") {
+	stopping := stopAction(verb)
+	if s.stopping || (s.done != nil && !stopping) || (slot == 0 && i.judgePending()) {
 		s.mu.Unlock()
-		return errors.New("an action is already running")
+		return "", errors.New("an action is already running")
 	}
 	previous := s.done
 	if previous != nil {
@@ -234,7 +244,7 @@ func (i *installation) act(ctx context.Context, slot int, id, name, verb string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	done := make(chan struct{})
-	s.done, s.cancel, s.stopping = done, cancel, verb == "stop"
+	s.done, s.cancel, s.stopping = done, cancel, stopping
 	s.mu.Unlock()
 	defer func() {
 		cancel()
@@ -250,49 +260,66 @@ func (i *installation) act(ctx context.Context, slot int, id, name, verb string)
 		select {
 		case <-previous:
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 	}
 	u, err := lock(filepath.Join(i.root, ".kit-update.lock"), syscall.LOCK_SH)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return "", err
 	}
 	if u != nil {
 		defer u.Close()
 	}
 	f, err := lock(i.root, syscall.LOCK_EX)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	if slot > 0 {
 		sf, err := lock(filepath.Join(i.root, "gpu", strconv.Itoa(slot)), syscall.LOCK_EX)
 		if err != nil {
-			return err
+			return "", err
 		}
 		defer sf.Close()
 	}
 	t, err := i.target(ctx, slot)
 	if err != nil || t.CID != id || t.Name != name {
-		return errUnavailable
+		return "", errUnavailable
+	}
+	switch verb {
+	case "health-check", "machine-test":
+		return i.selfTest(ctx, t, verb)
+	case "reachability-test":
+		return i.reachability(ctx, t)
+	case "gpu-on", "gpu-off":
+		if !t.gpuInstalled() {
+			return "", errors.New("this slot has no verified graphics card setting")
+		}
+		if t.Conf["judge"] != "off" {
+			return "", errors.New("turn the judge off before changing GPU mining on this slot")
+		}
+		verb = map[string]string{"gpu-on": "start", "gpu-off": "stop"}[verb]
+		if (verb == "start" && t.State == "running") || (verb == "stop" && t.State == "exited") {
+			return "", nil
+		}
 	}
 	if verb == "restart" {
 		if _, err = i.run(ctx, "stop", id); err != nil {
-			return errors.New("docker could not stop the miner")
+			return "", errors.New("docker could not stop the miner")
 		}
 		verb = "start"
 	}
 	if err = ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	if _, err = i.run(ctx, verb, id); err != nil {
-		return fmt.Errorf("docker could not %s the miner", verb)
+		return "", fmt.Errorf("docker could not %s the miner", verb)
 	}
 	t, err = i.target(ctx, slot)
 	if err != nil || t.CID != id || ((verb == "stop") != (t.State == "exited")) || (verb == "start" && t.State != "running") {
-		return errors.New("docker has not confirmed the requested state")
+		return "", errors.New("docker has not confirmed the requested state")
 	}
-	return nil
+	return "", nil
 }
 func decode(raw []byte) map[string]any {
 	var v map[string]any

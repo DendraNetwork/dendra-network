@@ -957,7 +957,7 @@ func TestMainnetWatchFiveMinuteCycle(t *testing.T) {
 	pass("firing kit-adoption")
 	f.chainEvery(460, 5)
 	pass("resolved kit-adoption")
-	f.chainEvery(500, 5)
+	f.chainEvery(501, 5)
 	pass()
 	dockerFor(f, "", "")
 	f.rpc = func() (int, string) { return 503, "" }

@@ -1,9 +1,8 @@
 # Running Dendra — node, miner, validator
 
-This is the entry point for the kits in this repository: first how a machine joins the mainnet, then the testnet
-kit's guide.
+Start here to join the mainnet as a miner, judge or full node. The old testnet guide is kept below as history.
 
-> **Two kits.** The mainnet, chain id `dendra`, starts on 1 December 2026, 12:00 UTC, on a permanent chain;
+> The mainnet, chain id `dendra`, started on 1 December 2026, 12:00 UTC, on a permanent chain;
 > [Joining the mainnet](#joining-the-mainnet) is its section. Everything from
 > [The testnet kit's guide](#the-testnet-kits-guide) to the end of the page is about `dendra-testnet`, which ended on
 > 7 November 2026 at 23:59 UTC: no testnet is open. `$DNDR` pays for inference and rewards miners inside the protocol.
@@ -18,9 +17,10 @@ do not join the mainnet.
 
 A machine of the mainnet kit serves a model on an **NVIDIA card**. A judge is added beside the miner on a machine with
 enough system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). The kit picks the model that fits
-the smallest card and takes the judge seat when the memory allows it. Use `--judge` or `--no-judge` to set the judge
+the smallest card by default. Pass `--gpus all` (`-Gpus all` on Windows) for one identity per card, with its own model, key and stake. Only the first slot can run the judge and node. The kit checks RAM, CPU and disk before enabling the judge. Use `--judge` or `--no-judge` to set the judge
 seat explicitly. A host with enough RAM can run a CPU judge without a usable card; mining still needs the card, and
-`deploy/install.sh` refuses a host that has neither.
+`deploy/install.sh` refuses a host that can do neither. On Linux, pass `--no-gpu --judge` to run a CPU judge on a
+machine whose NVIDIA card cannot serve a supported model.
 
 ### Mainnet: install
 
@@ -78,7 +78,7 @@ Removal:
 
 ```bash
 bash deploy/uninstall.sh --network mainnet          # plan only
-bash deploy/uninstall.sh --network mainnet --yes    # remove the miner, keep its keys
+bash deploy/uninstall.sh --network mainnet --yes    # remove an unregistered miner, keep its keys
 ```
 
 The keys, the settings and the passphrase stay, and the command that backs the keys up is printed. While the miner is
@@ -89,6 +89,18 @@ then `-Yes` to apply it.
 The mainnet guides are at [miner.dendranetwork.com](https://miner.dendranetwork.com). Outside validators are closed
 at launch, until a governance vote opens them.
 
+### Restart an existing node
+
+Run these commands from the node kit directory, `deploy/node-kit` in the published tree. If your
+settings are still in `deploy/testnet-node/.env`, copy that file into the new kit with access restricted
+to your account. Use the first command only when migrating a node installed by v1.0.3 or earlier
+that uses the default image.
+
+```bash
+docker tag "$(docker inspect -f '{{.Image}}' "$(docker compose ps -q node)")" dendra.invalid/node:latest
+docker compose up -d --no-build
+```
+
 ---
 
 ## The testnet kit's guide
@@ -97,7 +109,7 @@ Everything below is about the testnet kit (`deploy/join.sh`, [`testnet-miner/`](
 [`testnet-node/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-node/)) and `dendra-testnet`: its commands, hosts and figures do not apply to the mainnet.
 The testnet kit's scripts are no longer part of this repository: they stay at the `v0.3.0` tag. Where a command
 below names one, `<kit>` stands for `deploy/testnet-miner` in a clone checked out at that tag (`git checkout v0.3.0`).
-The [Final Testnet Season](https://dendranetwork.com/final-season/) ended on 7 November 2026 at 23:59 UTC; passages
+The [Final Testnet Season](../docs/snapshots/final-season/README.md) ended on 7 November 2026 at 23:59 UTC; passages
 that speak of it as running describe it as it ran. The season paid rewards in testnet DNDR by a published formula,
 and each testnet DNDR it paid becomes one mainnet DNDR, credited in the mainnet genesis to the address that received
 it. The testnet chain is resettable: a reset erases balances; the season's published rankings are archived before any
@@ -108,10 +120,10 @@ reset.
 | Role | You provide | You get | Command |
 |------|-------------|---------|---------|
 | **Validator** | A small server that is truly always on, plus stake. **No GPU.** Downtime is *slashed*, not just unproductive: [read the cost first](#the-role-costs-money-when-your-machine-goes-quiet-read-this-before-you-bond) | Produce blocks and **contribute to the VRF beacon** (see the note below). Which role the network is short of changes over time: read it from the two counters below (`latest_contributors` against `committee_min_vrf_contributors`, and the registered-miner total, an upper bound since only present miners are drawn, against `audit_min_quorum` + 1) rather than from this table, which cannot follow a bond | `bash deploy/join.sh --validator` |
-| **Miner** | An NVIDIA GPU (no mining model runs on the CPU: a machine without a usable card judges, or has no role, as `deploy/hw_probe.sh --role` decides) | Serve encrypted inference locally and be **paid** per job at its audit checkpoint (*paid, then held*: read the note below before you budget for it), plus [Final Testnet Season](https://dendranetwork.com/final-season/) rewards, **and your own full node** | On Ubuntu or Debian, download and read [`install.sh`](install.sh), then `bash install.sh --yes` (it asks for the judge role by default; the judge's higher disk floor, `MIN_DISK_GB_JUDGE` in `install.sh`, applies only to a host that `deploy/hw_probe.sh --can-judge` says can judge, and a host it says cannot keeps the miner floor; downloaded alone, it decides the role with the probe of the clone it places, before it installs Docker; on a machine with a card, the judge seat is downgraded to miner-only at join time when the RAM does not qualify; `--miner` installs a miner only, on a usable card) and, on a graphical session, adds **Dendra Testnet** to the applications menu. Manual path: `bash deploy/join.sh` |
+| **Miner** | An NVIDIA GPU (no mining model runs on the CPU: a machine without a usable card judges, or has no role, as `deploy/hw_probe.sh --role` decides) | Serve encrypted inference locally and be **paid** per job at its audit checkpoint (*paid, then held*: read the note below before you budget for it), plus [Final Testnet Season](../docs/snapshots/final-season/README.md) rewards, **and your own full node** | On Ubuntu or Debian, download and read [`install.sh`](install.sh), then `bash install.sh --yes` (it asks for the judge role by default; the judge's higher disk floor, `MIN_DISK_GB_JUDGE` in `install.sh`, applies only to a host that `deploy/hw_probe.sh --can-judge` says can judge, and a host it says cannot keeps the miner floor; downloaded alone, it decides the role with the probe of the clone it places, before it installs Docker; on a machine with a card, the judge seat is downgraded to miner-only at join time when the RAM does not qualify; `--miner` installs a miner only, on a usable card) and, on a graphical session, adds **Dendra Testnet** to the applications menu. Manual path: `bash deploy/join.sh` |
 | **Miner + Judge** | At least `MOE_CPU_MIN_RAM_MB` of system RAM (the floor `deploy/hw_probe.sh` applies; `bash deploy/hw_probe.sh --judge-floor-mb` prints it), with or without a GPU (under Windows, the RAM of WSL 2): the network's judge model, a mixture-of-experts, runs on the CPU. A box with a usable card mines on it; a box without one serves the requests the chain assigns it with that same judge model, on its CPU instance — never a mining model | Miner + a seat on the audit committee, and Final Testnet Season juror rewards for each verdict, given when drawn on an audit of a programme request, that is consistent with the job's outcome | `bash deploy/join.sh --judge` |
 | **Node only** | A machine that stays online | A synced full node / RPC / network peer | see [`testnet-node/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-node/) |
-| **Operator** | A server + public IP | Host the whole network for others to join | see [`launch/`](launch/) |
+| **Operator** | A server + public IP | Host the whole network for others to join | see the launch scripts under `deploy/launch/` |
 
 > ### Read this before you pick a role: what your pay does
 >
@@ -181,7 +193,7 @@ reset.
 > [Read it before you bond](#the-role-costs-money-when-your-machine-goes-quiet-read-this-before-you-bond).
 >
 > A reset erases every balance; the published rankings of the
-> **[Final Testnet Season](https://dendranetwork.com/final-season/)** are archived before any reset. The
+> **[Final Testnet Season](../docs/snapshots/final-season/README.md)** are archived before any reset. The
 > season pays DNDR weekly, per miner identity and
 > with no registration, by a published formula — work per verified programme request, juror rewards per
 > verdict consistent with the outcome, presence per availability window proven on chain, paid only on
@@ -322,6 +334,16 @@ Two numbers rather than one, because a script fix must not lock you out, and a c
 - **Judges:** at least `MOE_CPU_MIN_RAM_MB` of system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints it), with or without a GPU, since the judge model runs on the CPU; the installers ask for the judge role by default, and `install.sh` applies the judge's higher disk floor (`MIN_DISK_GB_JUDGE`) only to a host that `deploy/hw_probe.sh --can-judge` says can judge (`install.ps1` checks the miner floor on the Windows drive and leaves that decision to `install.sh`, inside the distribution); pass `--miner` (`-Miner` on Windows) to install a miner only. Under Windows the RAM that counts is the WSL 2 VM's, about half the PC's by default; `memory=` in the `[wsl2]` section of `%UserProfile%\.wslconfig` raises it.
 - **Bare machine?** Two bootstrap files do the three lines above for you and then run `join.sh`: `deploy/install.sh` (Ubuntu, Debian, HiveOS: Docker, Compose v2, the NVIDIA toolkit, the `docker` group, the clone) and `deploy/install.ps1` (Windows: WSL 2 + Ubuntu, systemd, a logon task that keeps the WSL VM alive, then `install.sh` inside it). When it has just installed WSL, Windows has to restart: `install.ps1` then leaves a one-time logon task that runs it again, with the same options, at your next logon, and a window opens by itself and goes on (`-NoResume` leaves it out; you then run the file again yourself). Only one run of `install.ps1` works at a time: a second run, by hand while that window is open or the other way round, refuses and changes nothing. Both print their plan and change nothing without `--yes` / `-Yes`; both refuse a host under their disk and memory floors up front. Download them, read them, then run them: they are not meant to be piped from a URL.
 - **No inbound port for a miner.** It dials out to the relay, the RPC and the faucet; nothing listens. A connection behind carrier-grade NAT qualifies. A validator is different: 26656 is meant to be reachable, and `deploy/node_reachability.sh` measures whether it is.
+
+### Windows startup
+
+The installer starts the miner's distribution at sign-in by running a foreground WSL command as the Windows account that installed it. Leave that account signed in. Locking the desktop is fine. Windows sleep and hibernation suspend the miner. If the machine should mine while unattended, set its plugged-in sleep policy in Windows Power settings. The keep-alive task retries after a WSL shutdown. End the task in Task Scheduler before shutting down WSL for maintenance.
+
+On Windows 10 and 11, you can try unattended boot with the password-backed logon in Task Scheduler. In **Dendra WSL keep-alive**, keep the account that owns the distribution, select **Run whether user is logged on or not**, and leave **Do not store password** and **Run with highest privileges** clear. Add an **At startup** trigger with a one-minute delay and keep the sign-in trigger. Save and enter the account password in the Windows prompt. Task Scheduler keeps the credential. Use the account password in this prompt. Windows Hello PINs are for interactive sign-in. Local policy must allow the account to log on as a batch job. Use the sign-in task if the account has no usable password or batch logon is unavailable.
+
+Inside WSL, check that `systemctl is-enabled docker` prints `enabled` so Docker brings back the miner containers. Verify after a reboot by checking for miner logs written before the first sign-in. WSL and GPU access under the batch logon need to work on that machine. The Windows port-forwarding tasks for the node and browser still run at sign-in. The keep-alive task holds no administrator rights, and the same task is removed by `-Uninstall -Yes` when no Dendra kit still runs in the distribution.
+
+[Task Scheduler logon types](https://learn.microsoft.com/windows/win32/api/taskschd/ne-taskschd-task_logon_type) · [WSL systemd documentation](https://learn.microsoft.com/windows/wsl/systemd)
 
 ---
 
@@ -525,8 +547,6 @@ The one-command script wraps these kits; use them directly if you prefer to edit
 - **Node / validator:** [`testnet-node/`](https://github.com/DendraNetwork/dendra-network/tree/v0.3.0/deploy/testnet-node/) — sync from the public genesis + seeds, then bond a validator manually.
 
 Both READMEs cover the details (GPU toggle, validator bond via the SDK 0.50+ `validator.json`, VRF anchoring).
-
----
 
 ## Judging (why `--judge` can be refused)
 
@@ -734,7 +754,7 @@ be read. A validator's node joined by `join.sh --validator` replays from the gen
 
 ## Wallet
 
-Hosted at [dendranetwork.com/wallet](https://dendranetwork.com/wallet/): create or import an account, check your balance, send `DNDR`. Keys stay in that browser tab and never leave it.
+Hosted at [Dendra Wallet](https://app.dendranetwork.com/wallet/): create or import an account, check your balance, send `DNDR`. Keys stay in that browser tab and never leave it.
 
 The same page ships here as [`../wallet/web/index.html`](../wallet/web/index.html) — open it locally if you would rather not depend on a host for a page that touches keys. See [`../wallet/README.md`](../wallet/README.md).
 
@@ -742,7 +762,7 @@ The same page ships here as [`../wallet/web/index.html`](../wallet/web/index.htm
 
 ## Hosting the network (operators)
 
-To run the network others join, see [`launch/`](launch/): a one-command public launch that brings up the chain from a genesis with a single validator, the relay, faucet and gateway, the proof page and the Final Testnet Season service, publishes the `network-info.txt` joiners consume, then prints the follow-up steps (audit judges among them).
+To run the network others join, see the launch scripts under `deploy/launch/`: a one-command public launch that brings up the chain from a genesis with a single validator, the relay, faucet and gateway, the proof page and the Final Testnet Season service, publishes the `network-info.txt` joiners consume, then prints the follow-up steps (audit judges among them).
 
 ```bash
 tr -d '\r' < deploy/launch/launch_env_check.sh | bash -s -- --init   # once: generate ~/.dendra-launch.env

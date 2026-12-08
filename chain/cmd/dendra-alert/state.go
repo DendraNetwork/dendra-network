@@ -14,6 +14,7 @@ import (
 // how many passes in a row each check could not read, the alerts that are firing, and the board.
 type alertState struct {
 	Blocks  blockState             `json:"blocks"`
+	Halt    *blockState            `json:"halt,omitempty"`
 	Unknown map[string]int         `json:"unknown"`
 	Alerts  map[string]alertRecord `json:"alerts"`
 	// Board is nil, and out of the file, while the board is off (runBoard drops it then): a state

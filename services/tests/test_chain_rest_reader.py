@@ -40,6 +40,8 @@ sys.path.insert(0, MODEA or os.path.dirname(os.path.dirname(os.path.abspath(__fi
 
 import client as dc  # noqa: E402
 
+REAL_RUN = dc.subprocess.run
+
 J1 = {"job_id": "j1", "state": "open+paid+optimistic", "miner_id": "m1", "client": "c1", "fee": "100"}
 J2 = {"job_id": "j2", "state": "open", "miner_id": "m2", "client": "c2", "fee": "50"}
 KEY = "QUJD+/=="            # a continuation key as the SDK writes it: base64, with the three characters a URL changes
@@ -146,6 +148,37 @@ def test_pinned_job_listing_requires_the_same_height_on_every_page(node, second)
     else:
         assert rows is None
     assert node.heights == ["42", "42"]
+
+
+def test_the_mainnet_proof_bounds_hold_a_long_job_history(node):
+    """The chain keeps every job. A bound of a few thousand rows froze the public page within the first week."""
+    src = os.path.join(os.path.dirname(os.path.abspath(dc.__file__)), "the_proof.py")
+    out = REAL_RUN([sys.executable, "-c", "import json, the_proof as p; "
+                    "print(json.dumps([p.LIST_BOUNDS, p.COMMIT_PAGE, p.COMMIT_MAX_PAGES]))"],
+                   cwd=os.path.dirname(src), env={**os.environ, "DENDRA_PROOF_MAINNET": "1"},
+                   capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    bounds, commit_page, commit_pages = json.loads(out.stdout.splitlines()[-1])
+    assert bounds["max_pages"] * bounds["page_limit"] >= 100000
+    assert commit_page * commit_pages >= 100000
+    pages = 60
+
+    def job(qs):
+        i, limit = int(qs.get("pagination.key", ["0"])[0]), int(qs["pagination.limit"][0])
+        return 200, {"job": [dict(J1, job_id=f"{i}-{n}") for n in range(limit)],
+                     "pagination": {"next_key": str(i + 1) if i + 1 < pages else None}}
+    node.routes["/dendra/jobs/v1/job"] = job
+    rows = dc.list_jobs_full(**bounds)
+    assert len(rows) == pages * bounds["page_limit"] and len({r["id"] for r in rows}) == len(rows)
+    assert rows[0]["client"] is rows[-1]["client"]
+
+
+def test_each_page_of_jobs_is_reduced_before_the_next_is_asked(node, monkeypatch):
+    _jobs_two_pages(node)
+    seen, keep = [], dc._job_row
+    monkeypatch.setattr(dc, "_job_row", lambda j: (seen.append(len(node.requests)), keep(j))[1])
+    assert [r["id"] for r in dc.list_jobs_full()] == ["j1", "j2"]
+    assert seen == [1, 2]
 
 
 def test_pinned_job_listing_refuses_a_reader_without_height_confirmation(node, monkeypatch):

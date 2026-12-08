@@ -25,7 +25,7 @@ bash install.sh --network mainnet --no-judge --owner dendra1...
 
 The bootstrap asks for the address of your wallet. Put it in place of `dendra1...`.
 The last command prints the plan. Add `--yes` to apply it.
-The kit picks the model that fits the smallest card, and the bootstrap installs it from the newest signed release.
+The kit sizes the model for the smallest card by default. On Linux, add `--gpus all` to run a separate identity and model on each card.
 For Windows and the judge role, see the [miner guide](https://miner.dendranetwork.com/#install).
 
 No stake for 30 days; it then rises until day 60, to 20 DNDR for a miner, 10 DNDR for a judge only. Except in owner
@@ -58,7 +58,8 @@ Genesis allocation: reserve 30% / community 28% / treasury 20% / startup 10% / v
 ## Links
 
 [Website](https://dendranetwork.com) · [Docs](https://docs.dendranetwork.com) ·
-[Miner guides](https://miner.dendranetwork.com) (Windows too) · [Explorer](https://explorer.dendranetwork.com) ·
+[API quickstart](docs/INTEGRATOR-QUICKSTART.md) ·
+[Miner guides](https://miner.dendranetwork.com) · [Explorer](https://explorer.dendranetwork.com) ·
 [Discord](https://discord.gg/bFc4kqBXW4) · [Litepaper](docs/litepaper.md) · [Verification](docs/verification.md) ·
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) (report privately) · [License](LICENSE) ·
 [Notice](NOTICE)

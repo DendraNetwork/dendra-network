@@ -83,11 +83,19 @@ func checkPriorReceipts(root, current string, head int64) error {
 		if entry.Name() == current || !workloadID.MatchString(entry.Name()) {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(root, entry.Name(), "reply"))
+		dir := filepath.Join(root, entry.Name())
+		if err := declarationWindow(dir, head); err != nil {
+			return err
+		}
+		intent, err := readAcknowledgedSettlement(dir)
+		if err != nil || head <= intent.Until {
+			return errors.New("previous workload debit still unresolved")
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "reply"))
 		if err != nil {
 			return err
 		}
-		var saved workloadReply
+		var saved privateJournalEntry
 		var doc struct {
 			Workload *workloadReceipt
 			Status   string
@@ -95,7 +103,7 @@ func checkPriorReceipts(root, current string, head int64) error {
 		if json.Unmarshal(raw, &saved) != nil || json.Unmarshal(saved.Body, &doc) != nil {
 			return errors.New("unreadable prior workload receipt")
 		}
-		if saved.Status == 410 && doc.Status == "acknowledged" {
+		if saved.Pending != nil && saved.pendingWindowEnded(entry.Name(), head) || saved.Pending == nil && saved.Status == 410 && doc.Status == "acknowledged" {
 			continue
 		}
 		if r := doc.Workload; r != nil && r.JobID == entry.Name() && (r.Unsent || r.NoDebit || r.OpenUntil > 1 && r.DebitUntil >= r.OpenUntil && head > r.DebitUntil) {
@@ -129,9 +137,10 @@ func (r signerReservation) covers(h workloadbudget.History, cfg *config, maximum
 
 // The whole set is replaced atomically. Older signers reject this format.
 type reservationBook struct {
-	Refunds workloadbudget.Refunds `json:",omitempty"`
-	Version int
-	Jobs    map[string]signerReservation
+	Refunds      workloadbudget.Refunds      `json:",omitempty"`
+	AuditRefunds workloadbudget.AuditRefunds `json:",omitempty"`
+	Version      int
+	Jobs         map[string]signerReservation
 }
 
 func readBook(root string) (reservationBook, error) {
@@ -208,8 +217,8 @@ func releaseRefusedReservation(root, id string, reply workloadReply) error {
 	return storeJournalJSON(root, "budget", book)
 }
 
-// A live handler or a pending primary can still settle after its opening expires.
-func quiescent(root, id string) (bool, error) {
+// The job lock proves that an expired opening has no live handler that could use it.
+func quiescent(root, id string, head int64) (bool, error) {
 	dir := filepath.Join(root, id)
 	lock, busy, err := lockWorkloadJournal(dir)
 	if err != nil || busy {
@@ -224,7 +233,7 @@ func quiescent(root, id string) (bool, error) {
 	if json.Unmarshal(raw, &entry) != nil || entry.Status < 200 || entry.Status > 599 || len(entry.Body) == 0 {
 		return false, errors.New("invalid prior receipt")
 	}
-	return entry.Pending == nil, nil
+	return entry.Pending == nil || entry.pendingWindowEnded(id, head), nil
 }
 
 func (c *chainClient) available(root string, b reservationBook, h workloadbudget.History, address, id string, maximum int64) error {
@@ -244,7 +253,13 @@ func (c *chainClient) available(root string, b reservationBook, h workloadbudget
 			return err
 		}
 		if h.Head > r.Until {
-			done, err := quiescent(root, key)
+			// A confirmed settlement closes the old allowances even if a
+			// crash left a pending journal entry behind.
+			if r.Calls > 0 && h.OpenFees[key] == r.Fee && h.Openings[key].Hash == "" {
+				delete(b.Jobs, key)
+				continue
+			}
+			done, err := quiescent(root, key, h.Head)
 			if err != nil {
 				return err
 			}
@@ -269,24 +284,35 @@ func (c *chainClient) available(root string, b reservationBook, h workloadbudget
 		}
 		maximum += held
 	}
-	var get workloadbudget.ReadJSON
+	var get, rpc workloadbudget.ReadJSON
+	refundCtx := context.Background()
 	// Only a new admission polls for refunds. Signing reuses the proofs saved at
 	// reservation time so additional job lookups cannot consume the price window.
 	if _, reserved := b.Jobs[id]; !reserved {
-		pollCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		var cancel context.CancelFunc
+		refundCtx, cancel = context.WithTimeout(refundCtx, 500*time.Millisecond)
 		defer cancel()
 		get = func(_ context.Context, path string, height int64, out any) error {
-			return workloadbudget.GetAt(pollCtx, c.http, c.restBase(), path, height, out)
+			return workloadbudget.GetAt(refundCtx, c.http, c.restBase(), path, height, out)
+		}
+		rpc = func(ctx context.Context, path string, height int64, out any) error {
+			return workloadbudget.GetAt(ctx, c.http, c.rpcBase(), path, height, out)
 		}
 	}
 	if b.Refunds == nil {
 		b.Refunds = workloadbudget.Refunds{}
 	}
-	before := len(b.Refunds)
+	if b.AuditRefunds == nil {
+		b.AuditRefunds = workloadbudget.AuditRefunds{}
+	}
+	before := len(b.Refunds) + len(b.AuditRefunds)
 	if err = h.InspectOpenings(context.Background(), get, address, b.Refunds, "", &c.refundCursor); err != nil {
 		return err
 	}
-	if len(b.Refunds) > before {
+	if err = c.auditRefundReader.Inspect(refundCtx, rpc, &h, b.Refunds, b.AuditRefunds); err != nil {
+		return err
+	}
+	if len(b.Refunds)+len(b.AuditRefunds) > before {
 		// Retain a proven refund even when the remaining budget refuses this admission.
 		b.Version = 5
 		if err := storeJournalJSON(root, "budget", b); err != nil {
@@ -355,6 +381,8 @@ func (c *chainClient) reserveWorkload(m *txMeter, fee int64) error {
 	return nil
 }
 
+var errExpiredSigningHeight = errors.New("expired or inconsistent private signing height")
+
 // Consume a slot after simulation, before the CLI can sign. An ambiguous call
 // keeps its slot until an indexed head is strictly past the signed timeout.
 func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, signedUntil int64) error {
@@ -380,7 +408,7 @@ func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, si
 		}
 		maximum = r.Fee + r.Gas*(1+workloadbudget.PricedSettlements)
 	case "settle-semantic":
-		if r.Calls < 1 || r.Calls > workloadbudget.PricedSettlements || m.delivery == nil || m.delivery.Answer == "" {
+		if r.Calls < 1 || r.Calls > workloadbudget.PricedSettlements || m.legacy == nil && (m.delivery == nil || m.delivery.Answer == "") {
 			return errors.New("settlement has no accepted answer or gas slot")
 		}
 	default:
@@ -391,13 +419,21 @@ func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, si
 		return err
 	}
 	if signedUntil <= h.Head || signedUntil > m.debitUntil || signedUntil-h.Head > workloadbudget.SettlementBlocks || m.debitUntil < r.Until {
-		return errors.New("expired or inconsistent private signing height")
+		if signedUntil <= h.Head {
+			return errExpiredSigningHeight
+		}
+		return errors.New("inconsistent private signing height")
 	}
 	if op == "open-job" && r.Day != h.Time.UTC().Format(time.DateOnly) {
 		return errors.New("opening reservation is from an earlier UTC day")
 	}
-	if op == "settle-semantic" && (len(h.Receipts) == 0 || h.FailedOpen || h.Settled) {
+	if op == "settle-semantic" && (len(h.Receipts) == 0 || h.FailedOpen || h.Settled || h.Declared()) {
 		return errors.New("no indexed unpaid opening for this settlement")
+	}
+	if op == "settle-semantic" {
+		if err := declarationWindow(filepath.Join(root, r.Job), h.Head); err != nil {
+			return err
+		}
 	}
 	if op == "settle-semantic" && m.primary != "" {
 		if err := c.unpaidPrimaryAt(r.Job, m.primary, address, r.Fee, h.Head); err != nil {
@@ -412,7 +448,11 @@ func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, si
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		latest, err := c.latestHeight(ctx)
-		if err != nil || latest < h.Head || latest >= signedUntil || !h.MatchesUnpaid(r.Job, m.delivery.Opening.Hashes, m.openUntil, m.delivery.Opening.Reopenings) {
+		opening := workloadReceipt{JobID: r.Job}
+		if m.delivery != nil {
+			opening = m.delivery.Opening
+		}
+		if err != nil || latest < h.Head || latest >= signedUntil || !settlementHistory(h, opening, m.legacy) {
 			return errors.New("late settlement window or indexed opening changed before signing")
 		}
 	}

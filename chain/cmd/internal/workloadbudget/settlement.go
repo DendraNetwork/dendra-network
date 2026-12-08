@@ -11,6 +11,8 @@ const SettlementBlocks = 2
 
 const DeferredSettlement = "private settlement deferred before signing: "
 
+const AcknowledgedSettlementNotSent = "acknowledged settlement not sent"
+
 const RejectedAtCheckTx = "private settlement refused at CheckTx: "
 
 const WaitingForPrimary = "waiting for primary commit"

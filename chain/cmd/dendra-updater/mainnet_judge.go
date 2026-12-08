@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -37,10 +38,79 @@ func judgeArgs(args, role string) (string, error) {
 type judgeChange struct {
 	Role, Args, Profiles string
 	EngineRunning        bool
+	Limits               *judgeLimits `json:",omitempty"`
+}
+
+type judgeLimits struct{ CPUs, Memory string }
+
+func (k *installedMiner) measureJudgeLimits() (judgeLimits, error) {
+	pct := k.env.values["DENDRA_JUDGE_CPU_PCT"]
+	if pct == "" {
+		pct = "75"
+	}
+	r := runCmd(k.kitDir, nil, time.Minute, "bash", "-ec", `source "$1"
+kit_judge_cpus "$2"
+kit_ram_mb MemTotal
+kit_ram_mb MemAvailable`, "judge-limits", filepath.Join(k.kitDir, "hardware-policy.sh"), pct)
+	unread := errors.New("the judge CPU and memory limits could not be measured")
+	fields := strings.Fields(r.text())
+	if !r.ok() || len(fields) != 3 {
+		return judgeLimits{}, unread
+	}
+	cpus, cpuErr := strconv.ParseUint(fields[0], 10, 32)
+	total, totalErr := strconv.ParseUint(fields[1], 10, 32)
+	available, availableErr := strconv.ParseUint(fields[2], 10, 32)
+	if cpuErr != nil || totalErr != nil || availableErr != nil || cpus == 0 || available < 6 || available > total {
+		return judgeLimits{}, unread
+	}
+	// Keep the same host reserve as the installer.
+	if total > 2048 {
+		available = min(available, total-2048)
+	}
+	return judgeLimits{strconv.FormatUint(cpus, 10), strconv.FormatUint(available, 10) + "m"}, nil
 }
 
 func (k *installedMiner) recreateMiner() error {
 	return checked(k.compose("up", "-d", "--no-deps", "--no-build", "--force-recreate", "miner"))
+}
+
+var windowsDrivePath = regexp.MustCompile(`^/[A-Za-z0-9._/-]+$`)
+var drvfsOption = regexp.MustCompile(`(^|,)aname=drvfs([;,]|$)`)
+
+func runningWSL() (bool, error) {
+	kernel, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	name := strings.ToLower(string(kernel))
+	return strings.Contains(name, "microsoft") || strings.Contains(name, "wsl"), err
+}
+
+func windowsDrive(settings map[string]string, fallback string) (string, error) {
+	// The Desktop installer may keep the WSL distribution's drive for a later reinstall.
+	path, recorded := settings["DENDRA_DOCKER_DESKTOP_MOUNT"]
+	if !recorded {
+		path, recorded = settings["DENDRA_WSL_HOST_MOUNT"]
+	}
+	if !recorded {
+		path = fallback
+		if path == "" {
+			path = "/mnt/c"
+		}
+	}
+	if !windowsDrivePath.MatchString(path) {
+		return path, fmt.Errorf("invalid Windows drive path %q", path)
+	}
+	mount := runCmd("", nil, time.Minute, "findmnt", "-rn", "-M", path, "-o", "FSTYPE,SOURCE,OPTIONS")
+	row := mount.text()
+	fields := strings.Fields(row)
+	if !mount.ok() || strings.Contains(row, "\n") || len(fields) != 3 ||
+		(fields[0] != "drvfs" && (fields[0] != "9p" || !drvfsOption.MatchString(fields[2]))) {
+		return path, fmt.Errorf("cannot read a Windows drive mounted at %s", path)
+	}
+	clean := strings.ToLower(filepath.Clean(path))
+	if drive, ok := strings.CutPrefix(clean, "/mnt/"); ok && len(drive) == 1 &&
+		strings.Contains("abcdefghijklmnopqrstuvwxyz", drive) && !strings.HasPrefix(strings.ToLower(fields[1]), drive+":") {
+		return path, fmt.Errorf("the Windows drive mounted at %s has source %s", path, fields[1])
+	}
+	return path, nil
 }
 
 // The host sees Docker's data disk and the CPU engine's share of available memory.
@@ -50,17 +120,20 @@ func (k *installedMiner) judgeResources() error {
 		return err
 	}
 	path := disk.text()
-	kernel, err := os.ReadFile("/proc/sys/kernel/osrelease")
+	wsl, err := runningWSL()
 	if err != nil {
 		return err
 	}
-	if strings.Contains(strings.ToLower(string(kernel)), "microsoft") {
-		path = "/mnt/c"
+	if wsl {
+		path, err = windowsDrive(k.env.values, "")
+		if err != nil {
+			return err
+		}
 	}
 	if !filepath.IsAbs(path) {
 		return errors.New("unreadable Docker data directory")
 	}
-	free := runCmd(k.repo, nil, time.Minute, "df", "-BG", "--output=avail", path)
+	free := runCmd(k.repo, nil, time.Minute, "df", "-BG", "--output=avail", "--", path)
 	if err := checked(free); err != nil {
 		return err
 	}
@@ -133,11 +206,20 @@ func (k *installedMiner) switchJudge(role string) error {
 		conf.set("judge", old.Role)
 		k.env.set("DENDRA_INSTALL_ARGS", old.Args)
 		k.env.set("COMPOSE_PROFILES", old.Profiles)
+		if old.Limits != nil {
+			k.env.set("DENDRA_JUDGE_CPUS", old.Limits.CPUs)
+			k.env.set("DENDRA_JUDGE_MEMORY", old.Limits.Memory)
+		}
 		if err := conf.save(); err != nil {
 			return err
 		}
 		if err := k.env.save(); err != nil {
 			return err
+		}
+		if old.Limits != nil {
+			if err := k.checkComposeImage("miner", image); err != nil {
+				return err
+			}
 		}
 		if old.EngineRunning {
 			if err := checked(k.compose("--profile", "judge", "up", "-d", "--no-deps", "ollama-cpu")); err != nil {
@@ -174,6 +256,11 @@ func (k *installedMiner) switchJudge(role string) error {
 		if json.Unmarshal(b, &old) != nil || (old.Role != "on" && old.Role != "off" && old.Role != "auto") || old.Args == "" {
 			return errors.New("unreadable pending judge switch")
 		}
+		recorded, oldErr := judgeArgs(old.Args, "off")
+		installed, newErr := judgeArgs(k.env.values["DENDRA_INSTALL_ARGS"], "off")
+		if oldErr != nil || newErr != nil || recorded != installed {
+			return errors.New("the pending judge switch belongs to a different installation")
+		}
 		if err := restore(old); err != nil {
 			return fmt.Errorf("restore interrupted judge switch: %w", err)
 		}
@@ -198,13 +285,17 @@ func (k *installedMiner) switchJudge(role string) error {
 	if err != nil {
 		return err
 	}
-	old := judgeChange{conf.values["judge"], k.env.values["DENDRA_INSTALL_ARGS"], k.env.values["COMPOSE_PROFILES"], cpu != ""}
+	old := judgeChange{
+		Role: conf.values["judge"], Args: k.env.values["DENDRA_INSTALL_ARGS"],
+		Profiles: k.env.values["COMPOSE_PROFILES"], EngineRunning: cpu != "",
+	}
 	if old.Role != "on" && old.Role != "off" && old.Role != "auto" {
 		return errors.New("unreadable installed judge role")
 	}
 	if old.Profiles != "" && old.Profiles != "judge" {
 		return errors.New("unexpected installed Compose profiles")
 	}
+	var measured judgeLimits
 	if role == "on" {
 		if engine, ok := conf.values["judge_engine"]; ok && engine != "http://ollama-cpu:11434" {
 			return errors.New("the configured judge must use the CPU engine whose weights the kit verifies")
@@ -216,13 +307,24 @@ func (k *installedMiner) switchJudge(role string) error {
 				return err
 			}
 		}
+		saved := judgeLimits{k.env.values["DENDRA_JUDGE_CPUS"], k.env.values["DENDRA_JUDGE_MEMORY"]}
+		if saved.CPUs == "" || saved.Memory == "" {
+			measured, err = k.measureJudgeLimits()
+			if err != nil {
+				return err
+			}
+			old.Limits = &saved
+			if err := k.checkComposeImage("miner", image, "DENDRA_JUDGE_CPUS="+measured.CPUs, "DENDRA_JUDGE_MEMORY="+measured.Memory); err != nil {
+				return err
+			}
+		}
 		if err := checked(k.compose("run", "--rm", "--no-deps", "-T", "miner", "judge-check", "ram", k.env.values["DENDRA_NODE_MODE"])); err != nil {
-			return err
+			return fmt.Errorf("the judge memory check failed\n%w", err)
 		}
 	}
 	if role == "off" {
 		if err := checked(k.docker("exec", id, "dendra-miner", "judge-check", "withdraw")); err != nil {
-			return err
+			return fmt.Errorf("the judge could not confirm withdrawal from the jury\n%w", err)
 		}
 	}
 	b, err := json.Marshal(old)
@@ -233,14 +335,18 @@ func (k *installedMiner) switchJudge(role string) error {
 		return err
 	}
 	if role == "on" {
+		stage := "the judge engine could not start"
 		err = checked(k.compose("--profile", "judge", "up", "-d", "--no-deps", "ollama-cpu"))
 		if err == nil {
+			stage = "the judge model download failed"
 			err = checked(k.compose("--profile", "judge", "run", "--rm", "--no-deps", "-T", "judge-model-init"))
 		}
 		if err == nil {
+			stage = "the judge model verification failed"
 			err = checked(k.compose("run", "--rm", "--no-deps", "-T", "miner", "judge-check", "model"))
 		}
 		if err != nil {
+			err = fmt.Errorf("%s\n%w", stage, err)
 			if !old.EngineRunning {
 				if cleanup := checked(k.compose("--profile", "judge", "stop", "ollama-cpu")); cleanup != nil {
 					return errors.Join(err, cleanup)
@@ -256,6 +362,10 @@ func (k *installedMiner) switchJudge(role string) error {
 	conf.set("judge", role)
 	k.env.set("COMPOSE_PROFILES", profile)
 	k.env.set("DENDRA_INSTALL_ARGS", args)
+	if old.Limits != nil {
+		k.env.set("DENDRA_JUDGE_CPUS", measured.CPUs)
+		k.env.set("DENDRA_JUDGE_MEMORY", measured.Memory)
+	}
 	if err = conf.save(); err == nil {
 		err = k.env.save()
 	}
@@ -266,7 +376,7 @@ func (k *installedMiner) switchJudge(role string) error {
 		err = checked(k.compose("--profile", "judge", "stop", "judge-model-init", "ollama-cpu"))
 	}
 	if err != nil {
-		return errors.Join(err, restore(old))
+		return errors.Join(fmt.Errorf("the kit could not apply the judge setting\n%w", err), restore(old))
 	}
 	return os.Remove(marker)
 }

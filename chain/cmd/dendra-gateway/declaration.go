@@ -79,7 +79,10 @@ func (c *chainClient) simulateDeclaration(id, address, chainID, price string, fl
 	argv := []string{"dendrad", "tx", "simulate", "-", "--from", address, "--chain-id", chainID,
 		"--gas-prices", price, "--dry-run", "--output", "json"}
 	argv = append(append(append(argv, flags...), keyFlags(c.cfg)...), nodeFlags(c.cfg)...)
-	out, _, err := runCommandStreams(argv, 20, draft)
+	out, stderr, err := runCommandStreams(argv, 20, draft)
+	if reSeqMismatch.MatchString(out) || reSeqMismatch.MatchString(stderr) {
+		return 0, errDeclarationDeferred
+	}
 	var simulation struct {
 		GasInfo struct {
 			Used json.Number `json:"gas_used"`
@@ -96,7 +99,7 @@ func (c *chainClient) simulateDeclaration(id, address, chainID, price string, fl
 }
 
 func (c *chainClient) declareUnserved(id, signer string, until int64, authorize func(string, int64) error) (txRecord, error) {
-	meter := &txMeter{authorizeDeclaration: authorize}
+	meter := &txMeter{authorizeDeclaration: authorize, declarationUntil: until}
 	flags := []string{"--timeout-height", strconv.FormatInt(until, 10)}
 	out, err := c.txFrom(signer, declarationCommand, []string{id}, flags, meter)
 	if err != nil {
@@ -246,6 +249,33 @@ func (g *gateway) declarePublic(ctx context.Context, dir, id string, job publicD
 	}
 }
 
+func readDeclaration(dir string) (workloadbudget.DeclarationAttempt, error) {
+	var attempt workloadbudget.DeclarationAttempt
+	raw, err := os.ReadFile(filepath.Join(dir, "declaration"))
+	if os.IsNotExist(err) {
+		return attempt, nil
+	}
+	if err != nil {
+		return attempt, err
+	}
+	if json.Unmarshal(raw, &attempt) != nil || attempt.Height < 1 || attempt.Height > math.MaxInt64-workloadbudget.DeclarationWindow ||
+		attempt.Attempts < 0 || attempt.Attempts > workloadbudget.MaxDeclarationAttempts {
+		return attempt, errors.New("invalid declaration checkpoint")
+	}
+	return attempt, nil
+}
+
+func declarationWindow(dir string, head int64) error {
+	a, err := readDeclaration(dir)
+	if err != nil {
+		return err
+	}
+	if a.Height > 0 && a.Final && head <= a.Height+workloadbudget.DeclarationWindow {
+		return errDeclarationDeferred
+	}
+	return nil
+}
+
 // The private workload driver holds its own spending reservation. The signer
 // independently verifies the same opening, height and caps before paying any gas.
 func (g *gateway) workloadDeclaration(w http.ResponseWriter, r *http.Request, root, dir, id string) {
@@ -256,13 +286,12 @@ func (g *gateway) workloadDeclaration(w http.ResponseWriter, r *http.Request, ro
 		g.writeJSON(w, http.StatusAccepted, map[string]string{"status": "declaration authorization unavailable"})
 		return
 	}
-	var attempt workloadbudget.DeclarationAttempt
-	raw, err := os.ReadFile(filepath.Join(dir, "declaration"))
-	if err == nil && json.Unmarshal(raw, &attempt) != nil || err != nil && !os.IsNotExist(err) {
+	attempt, err := readDeclaration(dir)
+	if err != nil {
 		g.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "declaration checkpoint unavailable"})
 		return
 	}
-	if attempt.Final {
+	if attempt.Done {
 		g.writeJSON(w, http.StatusOK, map[string]string{"status": "declaration already attempted"})
 		return
 	}
@@ -273,7 +302,11 @@ func (g *gateway) workloadDeclaration(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 	h, err := c.budgetSnapshot(addr, id)
-	if err != nil || !attempt.CanTry(h.Head) || h.Head < height || h.Head >= until || h.Openings[id].Hash == "" {
+	if err == nil && attempt.Final && h.Head-attempt.Height <= workloadbudget.DeclarationWindow {
+		g.writeJSON(w, http.StatusOK, map[string]string{"status": "declaration already attempted"})
+		return
+	}
+	if err != nil || !attempt.CanTry(h.Head) || height <= attempt.Height || h.Head < height || h.Head >= until || h.Openings[id].Hash == "" || h.Declared() || settlementWindow(dir, h.Head) != nil {
 		g.writeJSON(w, http.StatusAccepted, map[string]string{"status": "declaration deferred"})
 		return
 	}
@@ -290,7 +323,7 @@ func (g *gateway) workloadDeclaration(w http.ResponseWriter, r *http.Request, ro
 		g.writeJSON(w, http.StatusAccepted, map[string]string{"status": "declaration deferred"})
 		return
 	}
-	attempt = attempt.Start(h.Head)
+	attempt = attempt.Start(height)
 	if err := storeJournalJSON(dir, "declaration", attempt); err != nil {
 		g.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "declaration checkpoint unavailable"})
 		return
@@ -316,6 +349,13 @@ func (g *gateway) workloadDeclaration(w http.ResponseWriter, r *http.Request, ro
 			return
 		}
 	}
+	if rec.class == txIncludedOK || rec.class == txCheckRefused || rec.class == txIncludedFailed {
+		attempt.Done = true
+		if err := storeJournalJSON(dir, "declaration", attempt); err != nil {
+			g.writeJSON(w, http.StatusOK, map[string]string{"status": "declaration attempted"})
+			return
+		}
+	}
 	if rec.class == txCheckRefused || rec.class == txIncludedFailed {
 		g.writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"status": "declaration refused by chain"})
 		return
@@ -338,7 +378,7 @@ func (c *chainClient) reserveDeclaration(root, id, address string, fee, until in
 		return err
 	}
 	o := h.Openings[id]
-	if h.Head >= until || until-h.Head > workloadbudget.DeclarationWindow || o.Hash == "" || o.Fee != fee {
+	if h.Head >= until || until-h.Head > workloadbudget.DeclarationWindow || o.Hash == "" || o.Fee != fee || h.Declared() {
 		return errors.New("declaration opening or signing height changed")
 	}
 	prior, exists := book.Jobs[id]
@@ -346,7 +386,7 @@ func (c *chainClient) reserveDeclaration(root, id, address string, fee, until in
 		return errors.New("previous signer authorization still held or unreadable")
 	}
 	gas := c.cfg.gasReserve
-	if gas <= 0 || gas > (math.MaxInt64-fee)/(1+workloadbudget.PricedSettlements) {
+	if fee < 1 || fee > workloadbudget.LifetimeLimit || gas < 1 || gas > workloadbudget.LifetimeLimit || gas > (math.MaxInt64-fee)/(1+workloadbudget.PricedSettlements) {
 		return errors.New("unbounded declaration gas")
 	}
 	if err := c.available(root, book, h, address, id, gas); err != nil {

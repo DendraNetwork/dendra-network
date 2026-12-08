@@ -110,7 +110,7 @@ and no `$HOME`, reads nothing on the host, and writes nothing anywhere. It print
 | `min kit` | `params.min_kit_version` of x/jobs, from the REST `/dendra/jobs/v1/params` (`query.proto`); the on-chain floor, distinct from `KIT_MIN` of `network-info.txt`. An omitted field is 0, no floor enforced |
 | `seed` | the REST `/dendra/jobs/v1/committee_seed_health` (`QueryCommitteeSeedHealthResponse`): the seed source in force, and for the decentralized one the height of the latest seed, its contributors against the floor, and their share of the power against the bar. Source 1 with no recent seed is a defect (see below) |
 | `vrf key` | the REST `/dendra/jobs/v1/validator_vrf_key/<operator>`, only when `DENDRA_ALERT_NET_VRF_OPERATOR` and `DENDRA_ALERT_NET_VRF_PUBKEY` are set; otherwise the line says `not configured` and is no defect. An anchored key equal to the expected one is fine; a key that is different, or none anchored yet (the message says `host.sh anchor`), is a defect |
-| `on chain`, `nodes`, `kits`, `judges` | the capacity registry, with the same readers as the board: registered and present on chain, live and proven nodes, proven nodes by kit, declared active judges. The mainnet has no registry: the lines say `not applicable on this network` |
+| `active miners`, `nodes`, `kits`, `judges` | the capacity registry, with the same readers as the board: miners present on chain, live and proven nodes, proven nodes by kit, declared active judges. The mainnet reads `/hw-report/totals`. |
 | `proposals` | the REST `/cosmos/gov/v1/proposals` asked for the voting period: id, title, end time, expedited. More than one page is reported as unread |
 | `season`, `ungraded` | the season programme status: day (or `ended`), end time, ranked days with no grade. The mainnet has no programme: the lines say `not applicable on this network` |
 
@@ -243,14 +243,13 @@ zero. The message gives the number of events, the time they took, the amount sla
 the threshold; it names no miner and claims no share of stake, since the feed carries neither for the
 window.
 
-A stop the owner planned does not raise the proof and interval checks. The owner writes the height of the
-upgrade plan in `DENDRA_ALERT_PLAN_HEIGHT`: the node then stops at the block before it. The stop counts as
-planned when the last height the blocks check saw is exactly that one (the node has usually exited, so
-this is the height of the last answer kept in `state.json`), for `DENDRA_ALERT_PLAN_GRACE_H` hours from the
-moment that height was first seen. Past the grace, or once the chain has moved on, or with no height ever
-seen, normal alerting applies. If the mainnet node exited between polls, the host can read the exact
-halt height in its upgrade-info.json and bounds the grace from that file's timestamp. The mainnet
-profile holds alarms caused by the node stopping during this window. Disk and service checks continue.
+A planned stop pauses the proof and interval checks. Set the voted height in `DENDRA_ALERT_PLAN_HEIGHT`.
+At the halt, `/status` reports that height while the application still has the preceding block committed.
+The blocks check keeps its last observation in `state.json` so the watch can continue if RPC goes away.
+The grace runs for `DENDRA_ALERT_PLAN_GRACE_H` hours from the first observation of the halt. When configured,
+a matching mainnet `upgrade-info.json` can confirm a halt between polls and anchor grace to the marker's
+timestamp. Normal alerting applies once grace expires, the chain advances past the planned height, or no
+height has ever been observed. Disk and unrelated service checks continue during the planned stop.
 
 A check that cannot read its source does not fire at once: after `DENDRA_ALERT_UNKNOWN_PASSES`
 failed passes in a row it raises an unreadable alert. A check named in `DENDRA_ALERT_SKIP_CHECKS`
@@ -307,13 +306,13 @@ and when the board was turned off (see below); the next pass posts a new message
 | Last block | the age of `latest_block_time` against the clock of the pass |
 | Block interval | what the `interval` check measured: seconds per block over its window, the assumed interval and their ratio. Shown only while that check runs |
 | Node memory | resident memory plus swap of `dendrad`, as the `memory` check measured it, and the limit `DENDRA_ALERT_CHAIN_MEM_MIB` (the alert fires from that value) |
-| Nodes | capacity `live_nodes` and `verified.live_nodes` |
-| GPUs proven | capacity `verified.gpus` and `verified.vram_total_mb`, in GiB |
-| Judges | capacity `verified.judge_roles.active` |
-| On chain | capacity `onchain.registered` and `onchain.present`, when `onchain.measured` is true |
+| Nodes (mainnet: Machines reporting) | capacity `live_nodes` and `verified.live_nodes`; on the mainnet, `live_nodes`, the machines that send their hardware |
+| GPUs proven (mainnet: GPUs reported) | capacity `verified.gpus` and `verified.vram_total_mb`, in GiB |
+| Judges | capacity `verified.judge_roles.active`; on the mainnet, the miners present that hold a judge seat |
+| Active miners | capacity `onchain.present`, when `onchain.measured` is true |
 | Kits proven | capacity `verified.kit_versions`, highest kit first |
 | Jobs | proof `jobs.total` and `jobs.settled` |
-| Audits | proof `audit_outcomes.audits_opened`, `.verified` (concluded by a jury) and `.in_progress` |
+| Audits | proof `audit_outcomes.audits_opened`, `.verified` (concluded by a jury) and `.in_progress`; when the feed cannot give one, proof `jobs.resolved_by_quorum` plus `.resolved_by_adjudication`, and `jobs.audit_pending` plus `.deferred_no_jury` |
 | Held | proof `held.count` and `held.total_udndr`, in DNDR with two decimals |
 | Slashes | proof `slashes.events` |
 | Season | programme status `day`, `ended` and `rules.end_time` |
@@ -321,8 +320,8 @@ and when the board was turned off (see below); the next pass posts a new message
 | Payout cron | what the `payout` check concluded: `ok` and its note, or the alert keys |
 
 The summary gives Blocks, Jobs settled, Audits opened and Concluded by a jury as a change and the
-value now (`+16,900 (height 387,116)`), then Nodes, Judges active now, Season day and the alerts
-firing now. The figures it showed are kept in `state.json` for the next one.
+value now (`+16,900 (height 387,116)`), then Nodes, Judges active now and Season day (on the mainnet,
+Active miners and Judges present), and the alerts firing now. The figures it showed are kept in `state.json` for the next one.
 
 The zero rule holds on every field. A source that answered but omits a number shows 0, the zero
 value of the field. A value or a section the source sent as null shows `?` in its place, and the
@@ -370,8 +369,8 @@ to an absolute path.
 | `DENDRA_ALERT_BOT_PROJECT` | `dendra-bot` | compose project name of the Discord bot, watched by the bot check |
 | `DENDRA_ALERT_BOT_SERVICE` | `bot` | compose service name of the Discord bot |
 | `DENDRA_ALERT_BOT_EXPECTED` | `0` | `1` once the Discord bot is reinstalled on this host: no container then fires `bot-missing`, a running one with no health check fires `bot-blind`. Only 0 or 1 |
-| `DENDRA_ALERT_PLAN_HEIGHT` | `0` | height of the upgrade plan the owner wrote down (the node stops at the block before it); 0 means no plan |
-| `DENDRA_ALERT_PLAN_GRACE_H` | `6` | hours after the chain stood still at the block before the plan height during which the stop counts as planned |
+| `DENDRA_ALERT_PLAN_HEIGHT` | `0` | upgrade plan height reported by `/status` at the halt. Zero means no plan |
+| `DENDRA_ALERT_PLAN_GRACE_H` | `6` | hours during which the halt at the plan height counts as planned |
 | `DENDRA_ALERT_PROOF_MAX_AGE_S` | `300` | seconds the snapshot the proof feed serves may be old before `proof-stale` fires |
 | `DENDRA_ALERT_SLASH_BURST_EVENTS` | `5` | slash events the proof feed may add within one window before `slash-burst` fires |
 | `DENDRA_ALERT_SLASH_WINDOW_H` | `1` | hours of that window, 1 to 48 |

@@ -659,7 +659,7 @@ fi
 # contributors count that never moves), and nothing on screen reports it: the step prints "OK".
 # A recreate also repoints the container at whatever its image tag now resolves to, and a tag is mutable:
 # any local `docker build` of this Dockerfile (a second node tried out, a rebuild from a different
-# checkout) moves `dendra/node:latest` under a container that is still running the old image. Recreating
+# checkout) moves `dendra.invalid/node:latest` under a container that is still running the old image. Recreating
 # then swaps the consensus binary of a node that is producing blocks on a live chain. A binary that
 # computes state differently produces a different app hash, and the node forks or halts, which looks
 # like the network breaking rather than a bond.
@@ -667,11 +667,19 @@ fi
 # The image the recreate would start is the one compose resolves (shell, then $KIT/.env, then the file's
 # default), so compose is asked. Reading it from the shell alone would miss a pin in $KIT/.env, where the
 # remedy below tells the operator to put it: the guard would compare the running node with
-# dendra/node:latest, and refuse a correctly pinned node (or pass a wrong one).
+# dendra.invalid/node:latest, and judge the wrong image.
 _img_ref="$(dc config --images node 2>/dev/null | head -1 | tr -d '\r')"
 [ -n "$_img_ref" ] || die "the image a recreate of the node would start could not be resolved ('docker compose config --images node' answered nothing); refusing to let a recreate resolve it on its own."
 _img_run="$(docker inspect "$(dc ps -q node 2>/dev/null | head -1)" --format '{{.Image}}' 2>/dev/null || true)"
 _img_tag="$(docker image inspect "$_img_ref" --format '{{.Id}}' 2>/dev/null || true)"
+if [ "$_img_ref" = dendra.invalid/node:latest ] && [ -z "$_img_tag" ]; then
+  _legacy_img="$(docker image inspect dendra/node:latest --format '{{.Id}}' 2>/dev/null || true)"
+  if [ -n "$_legacy_img" ] && [ "$_legacy_img" = "$_img_run" ] &&
+     docker tag "$_legacy_img" "$_img_ref"; then
+    _img_tag="$_legacy_img"
+    say "  Existing local node image is also tagged $_img_ref"
+  fi
+fi
 if [ -n "$_img_run" ] && [ -n "$_img_tag" ] && [ "$_img_run" != "$_img_tag" ]; then
   die "the image moved under this node: it runs ${_img_run%%:*}...${_img_run: -12}, while $_img_ref now points at ${_img_tag%%:*}...${_img_tag: -12}.
    Recreating here would restart consensus on a different binary and can fork this node off the chain.

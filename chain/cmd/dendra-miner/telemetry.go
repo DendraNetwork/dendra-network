@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -188,12 +189,52 @@ func operatorProof(c *chaincli.Chain, address, dir string) telemetry.OperatorPro
 
 type processProbe struct {
 	cloud                   bool
+	cardEngine              bool
 	endpoint, model, source string
 	version                 *uint64
 	samples                 *telemetry.Samples
 	chainRPC                string
 	healthFile              string
 	judge                   bool
+}
+
+type residentModel struct {
+	Name string
+	VRAM json.RawMessage `json:"size_vram"`
+}
+
+// PCI-only entries can describe controllers outside the engine container.
+func engineCard(cards []telemetry.Card) *telemetry.Card {
+	var card *telemetry.Card
+	for i := range cards {
+		if telemetry.SafeDigest(cards[i].Details["fingerprint"]) == "" {
+			continue
+		}
+		if card != nil {
+			return nil
+		}
+		card = &cards[i]
+	}
+	return card
+}
+
+func otherVRAM(card telemetry.Card, models []residentModel) *int64 {
+	const bytesPerMiB = 1 << 20
+	const maxMiB = 1 << 40
+	used, err := strconv.ParseInt(card.Details["memory_used_mb"], 10, 64)
+	if err != nil || used < 0 || used > maxMiB {
+		return nil
+	}
+	var engineBytes int64
+	for _, model := range models {
+		size, err := strconv.ParseInt(string(model.VRAM), 10, 64)
+		if err != nil || size < 0 || size > maxMiB*bytesPerMiB-engineBytes {
+			return nil
+		}
+		engineBytes += size
+	}
+	other := max(0, used*bytesPerMiB-engineBytes) / bytesPerMiB
+	return &other
 }
 
 func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetry.Payload {
@@ -222,8 +263,13 @@ func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetr
 		if q.version != nil {
 			h.Kit = fmt.Sprint(*q.version)
 		}
-		var residents struct{ Models *[]struct{ Name string } }
+		var residents struct{ Models *[]residentModel }
 		if telemetry.ReadJSON(ctx, q.endpoint, "/api/ps", &residents) == nil && residents.Models != nil && len(*residents.Models) <= 64 {
+			if q.cardEngine {
+				if card := engineCard(h.Cards); card != nil {
+					card.OtherVRAM = otherVRAM(*card, *residents.Models)
+				}
+			}
 			names := make([]string, 0, len(*residents.Models))
 			for _, model := range *residents.Models {
 				if name := telemetry.SafeLabel(model.Name); name != "" {

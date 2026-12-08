@@ -14,10 +14,10 @@
 #   docker buildx imagetools inspect <image>:<tag>
 # and replace the tag and the digest together. The image-bases guard of the development repository refuses a
 # base without a digest and a compiler that differs from the toolchain line of go.mod.
-FROM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS build
 
 # git resolves Go modules.
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
 # The compiler is the one pinned by the `toolchain` directive of chain/go.mod. The official golang
@@ -53,7 +53,7 @@ RUN cd /chain && CGO_ENABLED=0 go build -trimpath -buildvcs=false \
 # validator's VRF key on its own. It carries no cosmos version variables, only the reproducibility flags.
 RUN cd /chain && CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-vrf ./cmd/dendra-vrf
 
-FROM debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN install -d -m 1777 /run/dendra-observations
 # jq and python3 build the genesis (params patch, module address derivation); curl is the entrypoint's
 # readiness probe and the operator scripts' RPC client. The binaries keep their /go/bin path: the services

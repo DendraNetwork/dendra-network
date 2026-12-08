@@ -115,3 +115,62 @@ exec "$REAL_GIT" "$@"
 		})
 	}
 }
+
+func TestGovernedImageRetriesRepublishedTag(t *testing.T) {
+	r := newPinRelease(t)
+	const plan = "epoch-16-fixture"
+	origin := filepath.Join(r.dir, "origin")
+	for file, contents := range map[string]string{
+		"docker/RELEASE_SIGNERS":    r.signers,
+		"docker/CONSENSUS_EPOCH":    "16",
+		"chain/app/upgrades.go": "var upgradePlans = []string{" + strconv.Quote(plan) + "}",
+	} {
+		path := filepath.Join(origin, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustRun(t, origin, "git", "init", "-q")
+	mustRun(t, origin, "git", "add", ".")
+	tree := mustRun(t, origin, "git", "write-tree")
+	commit := mustRun(t, origin, "git", "commit-tree", tree, "-m", "fixture")
+	mustRun(t, origin, "git", "update-ref", "HEAD", commit)
+	repo := filepath.Join(r.dir, "clone")
+	mustRun(t, origin, "git", "clone", "-q", "--no-tags", origin, repo)
+	signed, err := fabricatedTag(r.key.Priv, pinTag, commit, []byte("Release"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "refs/tags/" + pinTag
+	publish := func(data []byte) string {
+		t.Helper()
+		object, err := run(t, origin, data, "git", "hash-object", "-t", "tag", "-w", "--stdin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := strings.TrimSpace(string(object))
+		mustRun(t, origin, "git", "update-ref", ref, id)
+		return id
+	}
+	unsigned := publish(signed[:strings.Index(string(signed), armorBegin)])
+	root := sha256Hex([]byte(r.signers))
+	if pin, err := governedImage(repo, root, plan, "", pinBase, r.transport()); err == nil || pin != nil {
+		t.Fatalf("selected an unsigned release: %v, %v", pin, err)
+	}
+	if _, err := run(t, repo, nil, "git", "show-ref", "--verify", "--quiet", ref); err == nil {
+		t.Fatal("the refused object was recorded as a release tag")
+	}
+	// Older verifiers may already have saved the refused object.
+	mustRun(t, repo, "git", "update-ref", ref, unsigned)
+	publish(signed)
+	pin, err := governedImage(repo, root, plan, "", pinBase, r.transport())
+	if err != nil || pin == nil || pin.Reference != pinMinerGoRef {
+		t.Fatalf("republished release was not selected: %v, %v", pin, err)
+	}
+	if got, want := mustRun(t, repo, "git", "rev-parse", ref), mustRun(t, origin, "git", "rev-parse", ref); got != want {
+		t.Fatalf("local tag is %s, want verified object %s", got, want)
+	}
+}

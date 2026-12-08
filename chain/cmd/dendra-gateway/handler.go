@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -268,6 +269,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	guardBody(w, r)
 	defer bodyDone(w)
+	if g.cfg.freeBudget && (p == "/v1/chat/completions" || p == "/chat/completions") &&
+		r.Method != "POST" && r.Method != "OPTIONS" {
+		w.Header().Set("Allow", "POST, OPTIONS")
+		g.freeError(w, 405, "method_not_allowed", "send chat completions with POST")
+		return
+	}
 	if (r.Method == "GET" || r.Method == "POST") && g.handleFree(w, r, p) {
 		return
 	}
@@ -399,12 +406,15 @@ func (g *gateway) priceEntry(e *modelEntry, info modelInfo) {
 		return
 	}
 	free := false
-	full := int64(g.cfg.maxPromptChars) / 4
-	if fee, ok := questionFee(max64(1, full), g.cfg.outAllow, info); ok {
+	if fee, ok := g.freeModelMaxFee(info); ok {
 		e.FreeQuestionMaxUdndr = &fee
 		free = fee <= g.cfg.freeMaxFee
 	}
 	e.Free = &free
+}
+
+func (g *gateway) freeModelMaxFee(info modelInfo) (int64, bool) {
+	return questionFee(max64(1, int64(g.cfg.maxPromptChars)/4), g.cfg.outAllow, info)
 }
 
 type modelsResponse struct {
@@ -424,22 +434,35 @@ type completionResp struct {
 	Dendra *dendraMeta `json:"dendra,omitempty"`
 }
 
+func (g *gateway) chatError(w http.ResponseWriter, status int, code, message string) {
+	if g.cfg.freeBudget {
+		g.freeError(w, status, code, message)
+		return
+	}
+	g.writeJSON(w, status, map[string]any{"error": message})
+}
+
 func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	if (g.cfg.workloadGate && p != workloadPath) || (!g.cfg.workloadGate && p != "/v1/chat/completions" && p != "/chat/completions") {
 		g.writeJSON(w, 404, map[string]any{"error": "not found"})
 		return
 	}
-	// With the free budget every question carries a trial token, as the bearer (a client of the
-	// API, G94) or beside the operator's key (X-Dendra-Trial, the page behind the proxy).
-	var trialID string
+	var credential string
 	if g.cfg.freeBudget {
-		id, ok := g.trial.check(trialToken(r))
-		if !ok {
-			g.freeError(w, 401, "trial_token_required",
-				"[Free tier] a valid trial token is required: ask one at /v1/free/challenge, then /v1/free/token.")
-			return
+		if key, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && strings.HasPrefix(key, freeKeyPrefix) {
+			if credential, ok = g.checkFreeKey(key); !ok {
+				g.freeError(w, 401, "invalid_api_key", "[Free tier] the free API key is invalid or expired.")
+				return
+			}
+		} else {
+			id, ok := g.trial.check(trialToken(r))
+			if !ok {
+				g.freeError(w, 401, "trial_token_required",
+					"[Free tier] a valid trial token is required: ask one at /v1/free/challenge, then /v1/free/token.")
+				return
+			}
+			credential = "tok:" + id
 		}
-		trialID = id
 	} else if !g.authorized(r) { // Bearer
 		g.writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 		return
@@ -447,33 +470,36 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	// Checked before the body is read: the media type is the one thing that forces a browser
 	// preflight, so this is the second bound after the proxy's own origin check.
 	if !isJSONBody(r.Header.Get("Content-Type")) {
-		g.writeJSON(w, 415, map[string]any{"error": "unsupported media type: send Content-Type: application/json"})
+		g.chatError(w, 415, "unsupported_media_type", "unsupported media type: send Content-Type: application/json")
 		return
 	}
-	// The body cap, bounded on both sides: Content-Length comes from the client, and an upper
-	// bound alone would let a negative value through.
-	n := 0
-	if cl := r.Header.Get("Content-Length"); cl != "" {
-		if v, err := strconv.Atoi(cl); err == nil {
-			n = v
+	n := r.ContentLength
+	if !g.cfg.freeBudget {
+		n = 0
+		if cl := r.Header.Get("Content-Length"); cl != "" {
+			if v, err := strconv.Atoi(cl); err == nil {
+				n = int64(v)
+			}
 		}
 	}
-	if n < 0 || int64(n) > g.cfg.maxBody {
-		g.writeJSON(w, 413, map[string]any{"error": "payload too large"})
+	// net/http removes Content-Length on chunked requests and sets ContentLength to -1.
+	unknownLength := g.cfg.freeBudget && n == -1
+	if (n < 0 && !unknownLength) || n > g.cfg.maxBody {
+		g.chatError(w, 413, "payload_too_large", "payload too large")
 		return
 	}
 	// The body grows with what arrives, never allocated from Content-Length, and has its own
 	// deadline: a client that sends all but its last byte holds neither the memory nor the
 	// request (security review S3). The long answer that follows is not under it.
 	var body []byte
-	if n > 0 {
+	if n > 0 || unknownLength {
 		// The slots are held per address bucket, per /48 and per token: a token is not tied to an
 		// address, so one token from many buckets held every slot (security review R1).
 		var slotKeys []string
 		var slotCaps []int
-		if trialID != "" {
+		if credential != "" {
 			bucket, net48 := addressBucket(g.clientIP(r))
-			slotKeys, slotCaps = []string{"b:" + bucket, "t:" + trialID}, []int{g.cfg.freeMaxInflightIP, g.cfg.freeMaxInflightIP}
+			slotKeys, slotCaps = []string{"b:" + bucket, credential}, []int{g.cfg.freeMaxInflightIP, g.cfg.freeMaxInflightIP}
 			if net48 != "" {
 				slotKeys, slotCaps = append(slotKeys, "n:"+net48), append(slotCaps, 2*g.cfg.freeMaxInflightIP)
 			}
@@ -483,14 +509,23 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 			}
 		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
-		got, err := io.ReadAll(io.LimitReader(r.Body, int64(n)))
-		if trialID != "" {
+		reader := io.LimitReader(r.Body, n)
+		if g.cfg.freeBudget {
+			reader = http.MaxBytesReader(w, r.Body, g.cfg.maxBody)
+		}
+		got, err := io.ReadAll(reader)
+		if credential != "" {
 			g.bodies.give(slotKeys) // held for the read alone
+		}
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			g.chatError(w, 413, "payload_too_large", "payload too large")
+			return
 		}
 		if err != nil {
 			// Cut by the deadline or by the client: the deadline and Connection: close stay
 			// (guardBody), so the 400 is sent and the connection closed.
-			g.writeJSON(w, 400, map[string]any{"error": "invalid json"})
+			g.chatError(w, 400, "invalid_json", "invalid json")
 			return
 		}
 		bodyRead(w)
@@ -501,30 +536,43 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	}
 	var req map[string]json.RawMessage
 	if !json.Valid(body) {
-		g.writeJSON(w, 400, map[string]any{"error": "invalid json"})
+		g.chatError(w, 400, "invalid_json", "invalid json")
 		return
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req == nil {
-		g.writeJSON(w, 400, map[string]any{"error": "request must be a JSON object"})
+		g.chatError(w, 400, "invalid_json", "request must be a JSON object")
 		return
 	}
 	refused := []string{}
 	for _, key := range []string{"response_format", "tool_choice", "tools"} {
-		if _, ok := req[key]; ok {
+		if raw, ok := req[key]; ok && (!g.cfg.freeBudget || !freeNoOp(key, raw, req["tools"])) {
 			refused = append(refused, key)
 		}
 	}
 	if len(refused) > 0 {
-		g.writeJSON(w, 400, map[string]any{"error": "unsupported parameters: " + strings.Join(refused, ", ")})
+		g.chatError(w, 400, "unsupported_parameters", "unsupported parameters: "+strings.Join(refused, ", "))
 		return
 	}
 	limit := g.outputLimit()
 	clamped := false
+	limitParam := "max_tokens"
+	if g.cfg.freeBudget {
+		for _, name := range []string{"max_tokens", "max_completion_tokens"} {
+			if jsonNull(req[name]) {
+				delete(req, name)
+			}
+		}
+		if req["max_tokens"] == nil && req["max_completion_tokens"] != nil {
+			limitParam = "max_completion_tokens"
+			req["max_tokens"] = req[limitParam]
+			delete(req, limitParam)
+		}
+	}
 	if raw, present := req["max_tokens"]; present {
 		// Keep JSON integer syntax distinct from bool, decimal and exponent forms.
 		var number json.Number
 		if json.Unmarshal(raw, &number) != nil || !reDigits.MatchString(string(raw)) || string(raw) == "0" {
-			g.writeJSON(w, 400, map[string]any{"error": "max_tokens must be a positive integer"})
+			g.chatError(w, 400, "invalid_output_limit", limitParam+" must be a positive integer")
 			return
 		}
 		requested, err := strconv.ParseInt(string(raw), 10, 64)
@@ -535,16 +583,29 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 	}
 	msgs, msgsOK := parseMessages(req["messages"])
-	if !msgsOK || len(msgs) > g.cfg.maxMessages {
-		g.writeJSON(w, 400, map[string]any{"error": "too many messages"})
+	if g.cfg.freeBudget && (!msgsOK || len(msgs) == 0) {
+		g.chatError(w, 400, "invalid_messages", "messages must be a non-empty array of message objects")
 		return
 	}
-	total := 0
+	if !msgsOK || len(msgs) > g.cfg.maxMessages {
+		g.chatError(w, 400, "invalid_messages", "too many messages")
+		return
+	}
+	total, hasText := 0, false
 	for _, m := range msgs {
+		if g.cfg.freeBudget && !validFreeMessage(m) {
+			g.chatError(w, 400, "invalid_messages", "each message must be an object and its content may contain only text")
+			return
+		}
 		total += m.capLen()
+		hasText = hasText || strings.TrimSpace(m.contentText()) != ""
+	}
+	if g.cfg.freeBudget && !hasText {
+		g.chatError(w, 400, "invalid_messages", "at least one message must have text")
+		return
 	}
 	if total > g.cfg.maxPromptChars { // a giant prompt means an inflated escrow
-		g.writeJSON(w, 413, map[string]any{"error": "prompt too long"})
+		g.chatError(w, 413, "prompt_too_long", "prompt too long")
 		return
 	}
 	for _, m := range msgs {
@@ -557,7 +618,11 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		v := g.filter.screen(flat)
 		if v.blocked {
 			g.filter.logRefusal(g.acct(r), v, flat) // the hash of the text, never the text
-			g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content"})
+			if g.cfg.freeBudget {
+				g.freeError(w, 403, "illegal_content", "content refused")
+			} else {
+				g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content"})
+			}
 			return
 		}
 	}
@@ -569,9 +634,13 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 	// The model the caller asked for: a registry-enforcing chain judges it, any other chain ignores it.
-	// A value that is not a string names no model.
+	// Older modes treat a value that is not a string as an empty model name.
 	var model string
 	if raw, present := req["model"]; present && json.Unmarshal(raw, &model) != nil {
+		if g.cfg.freeBudget {
+			g.freeError(w, 400, "model_not_accepted", "model must be a model name or auto")
+			return
+		}
 		model = ""
 	}
 	var answer string
@@ -586,7 +655,7 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		private = &receipt
 	} else if g.cfg.freeBudget {
 		bucket, _ := addressBucket(g.clientIP(r))
-		answer, out = g.runFree(msgs, model, g.quota.privateKey(bucket), trialID, limit)
+		answer, out = g.runFree(msgs, model, g.quota.privateKey(bucket), credential, limit)
 	} else if _, present := req["max_tokens"]; present {
 		copyGateway := *g
 		copyConfig := *g.cfg
@@ -606,6 +675,10 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		if ov.blocked {
 			g.filter.logRefusal(g.acct(r), ov, answer)
 			meta := map[string]any{"error": "content refused", "code": "illegal_content", "dendra": g.outputRefusalMeta(out.res)}
+			if g.cfg.freeBudget {
+				meta["error"] = freeErrorDetails(403, "illegal_content", "content refused")
+				delete(meta, "code")
+			}
 			if private != nil {
 				meta["workload"] = private
 			}
@@ -676,6 +749,57 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		return
 	}
 	g.streamAnswer(w, cid, created, served, answer, inTok, outTok, dmeta)
+}
+
+func jsonNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func freeNoOp(name string, raw, tools json.RawMessage) bool {
+	if jsonNull(raw) {
+		return true
+	}
+	switch name {
+	case "tools":
+		var list []json.RawMessage
+		return json.Unmarshal(raw, &list) == nil && len(list) == 0
+	case "tool_choice":
+		var choice string
+		return (tools == nil || freeNoOp("tools", tools, nil)) &&
+			json.Unmarshal(raw, &choice) == nil && (choice == "none" || choice == "auto")
+	case "response_format":
+		var format map[string]json.RawMessage
+		var kind string
+		return json.Unmarshal(raw, &format) == nil && len(format) == 1 &&
+			json.Unmarshal(format["type"], &kind) == nil && kind == "text"
+	}
+	return false
+}
+
+func validFreeMessage(m chatMessage) bool {
+	if !m.isObject {
+		return false
+	}
+	if len(m.rawContent) == 0 {
+		return true
+	}
+	var text string
+	if json.Unmarshal(m.rawContent, &text) == nil {
+		return true
+	}
+	var parts []map[string]json.RawMessage
+	if json.Unmarshal(m.rawContent, &parts) != nil {
+		return false
+	}
+	for _, part := range parts {
+		var kind string
+		var text *string
+		if json.Unmarshal(part["type"], &kind) != nil || kind != "text" ||
+			json.Unmarshal(part["text"], &text) != nil || text == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // parseMessages decodes the raw messages field. Absent is empty; a present null or a value
@@ -908,7 +1032,7 @@ func (g *gateway) contractMeta(req map[string]json.RawMessage, result *jobResult
 	}
 	ignored := []string{}
 	for key := range req {
-		if key == "model" && (g.cfg.workloadGate || served != modelID) {
+		if key == "model" && (g.cfg.workloadGate || g.cfg.freeBudget || served != modelID) {
 			continue
 		}
 		if key != "messages" && key != "stream" && key != "max_tokens" {

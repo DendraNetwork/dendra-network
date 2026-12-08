@@ -12,10 +12,9 @@ import (
 
 // The gas of the gateway's transactions. The mainnet's nodes set a non-zero minimum gas price
 // (node.minimum_gas_prices), and neither open-job nor settle-semantic is exempt from it
-// (chain/app/free_work.go::freeWorkMiner): a transaction sent without a fee is refused at
-// CheckTx. The gateway pays as the miner kit does: `--gas auto --gas-adjustment 1.6
-// --gas-prices <price>` (chain/cmd/dendra-miner/internal/chaincli/chain.go::Chain.TxRetry),
-// the price read from the same variable with the same grammar (chaincli/chain.go::GasPrice).
+// (chain/x/jobs/keeper/free_work.go::Keeper.FreeWork): a transaction sent without a fee is refused at
+// CheckTx. The gateway reads the price from the same variable with the same grammar as the
+// kit (chaincli/chain.go::GasPrice).
 // The kit's package is internal and is not imported; gas_test.go reads the kit's source and
 // checks its pattern, its testnet id and its decimal bound against these.
 
@@ -58,19 +57,16 @@ func gasPrice(chainID, raw string) (string, error) {
 	return raw, nil
 }
 
-// gasFlags is what a signed transaction carries for its fee: nothing on the testnet without a
-// price, the kit's three flags otherwise. A price the grammar refuses is an error, and the
-// transaction is never sent (outcome (a) of the ledger).
-func gasFlags(chainID, raw string) ([]string, error) {
-	price, err := gasPrice(chainID, raw)
-	if err != nil {
-		return nil, err
-	}
-	if price == "" {
-		return nil, nil
-	}
-	return []string{"--gas", "auto", "--gas-adjustment", "1.6", "--gas-prices", price}, nil
-}
+const (
+	publicGasAdjustment = "1.6"
+	// At four million gas, this allows 64 changes to the live and held job scans at the
+	// observed 7000 gas per change, with 32000 gas left for other changes. The private
+	// quote expires in one block. Chain activity can exceed this operating envelope.
+	privateOpenGasAdjustment = "1.12"
+	// The usual optimistic settlement reads the anchored committee and one commit.
+	// At 119250 gas, this leaves 11925 gas; a settlement that runs out pays its fee for nothing.
+	privateSettleGasAdjustment = "1.10"
+)
 
 // gasFee is the fee a transaction with this gas pays at this price, rounded up as the SDK rounds
 // it (gas times the decimal price, the ceiling): false for a gas at or below zero, a price the

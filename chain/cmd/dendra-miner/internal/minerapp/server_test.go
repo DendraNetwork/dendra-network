@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const testHost = "192.168.1.4:47860"
+const testHost = "127.0.0.1:47860"
 
 var firstID = strings.Repeat("a", 64)
 var secondID = strings.Repeat("b", 64)
@@ -120,7 +120,7 @@ esac
 }
 func exchange(s *server, method, path, body, cookie, tab string, mutate func(*http.Request)) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, "https://"+testHost+path, strings.NewReader(body))
-	r.RemoteAddr = "192.168.1.9:54321"
+	r.RemoteAddr = "127.0.0.1:54321"
 	r.Header.Set("Origin", "https://"+testHost)
 	r.Header.Set("Content-Type", "application/json")
 	if cookie != "" {
@@ -238,8 +238,15 @@ func TestEveryActionRequiresSessionAndConfirmation(t *testing.T) {
 		t.Fatal("unauthorized Docker action")
 	}
 }
-func TestLANAndOrigin(t *testing.T) {
+func TestLocalHostAndOrigin(t *testing.T) {
 	s := rig(t)
+	s.advertised = "192.168.1.4:47860"
+	if got := exchange(s, "GET", "/app.js", "", "", "", func(r *http.Request) {
+		r.RemoteAddr = "192.168.1.9:43210"
+		r.Host = s.advertised
+	}).Code; got != http.StatusOK {
+		t.Fatalf("private peer received %d", got)
+	}
 	// A GET reaches the Host check independently of the POST origin check.
 	if got := exchange(s, "GET", "/app.js", "", "", "", func(r *http.Request) {
 		r.Host = "another.invalid"
@@ -252,8 +259,10 @@ func TestLANAndOrigin(t *testing.T) {
 			t.Fatal("cross-origin or public request accepted")
 		}
 	}
+	root := t.TempDir()
+	put(t, root, "app", "stop before opening a listener")
 	for _, ip := range []string{"0.0.0.0", "::", "203.0.113.88", "::ffff:198.51.100.1"} {
-		if e := Serve(t.TempDir(), ip); e == nil || !strings.Contains(e.Error(), "private interface") {
+		if e := Serve(root, ip); e == nil || !strings.Contains(e.Error(), "private interface") {
 			t.Fatal(ip, e)
 		}
 	}

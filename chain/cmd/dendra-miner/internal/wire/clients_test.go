@@ -28,6 +28,7 @@ var clientsAllowed = map[string]string{
 	"internal/judgeseat/ready.go":   "a JSON request to the judge's engine: an engine is not a network address",
 	"internal/judgeseat/watcher.go": "a JSON request to the judge's engine: an engine is not a network address",
 	"internal/judgerole/read.go":    "EngineAnswers, a JSON request to the judge's engine /api/version: an engine is not a network address",
+	"internal/minerapp/alerts.go":   "the miner app's HTTPS health webhook uses NetworkClient with a direct transport that checks each resolved address before connecting",
 	"engine.go":                     "httpJSON, main's name for wire.HTTPJSON, the engines' client: an engine is not a network address",
 	"judge_engine.go":               "httpJSON to the judge's engine: an engine is not a network address",
 	"hourly_health.go":              "alert_url is an operator webhook that can be on the LAN; its payload is the alert and check counts",

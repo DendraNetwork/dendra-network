@@ -303,7 +303,11 @@ func TestFiftyFirstOpeningOfTheDayIsRefused(t *testing.T) {
 	}
 }
 
-func TestOneSourceTakesTwoPlacesADay(t *testing.T) {
+// A server of eight cards opens its eight miners in one day, and the ninth opening waits for the next.
+func TestOneSourceTakesEightPlacesADay(t *testing.T) {
+	if perSourceCap != 8 {
+		t.Fatalf("perSourceCap is %d, want 8", perSourceCap)
+	}
 	f := newFake()
 	trusted := "192.0.2.254:5555"
 	s := bench(t, f, t.TempDir(), newClock())
@@ -316,7 +320,7 @@ func TestOneSourceTakesTwoPlacesADay(t *testing.T) {
 	// The client writes its own X-Forwarded-For first; the front appends the real address last.
 	code, doc := post(s, openBody(testAddr(610)), trusted, "192.0.2.99, 203.0.113.7")
 	if code != 429 || doc["error"] != errDailyCap {
-		t.Fatalf("third from one source: %d %v, want 429 daily_cap", code, doc)
+		t.Fatalf("ninth from one source: %d %v, want 429 daily_cap", code, doc)
 	}
 	if code, _ := post(s, openBody(testAddr(611)), trusted, "203.0.113.8"); code != 200 {
 		t.Fatalf("another source: %d", code)
@@ -336,30 +340,38 @@ func TestTheSourceIsTheSlash64OrTheIPv4Address(t *testing.T) {
 		code, _ := post(s, openBody(testAddr(n)), peer, xff...)
 		return code
 	}
+	// Each of the three sources below spends all its places but two first.
+	for i := 0; i < perSourceCap-2; i++ {
+		for _, c := range [][2]string{{front, "2001:db8:1:2::b"}, {front, "203.0.113.7"}, {"192.0.2.50:1", "203.0.113.19"}} {
+			if got := open(c[0], c[1]); got != 200 {
+				t.Fatalf("opening %d of %v: %d", i, c, got)
+			}
+		}
+	}
 	for _, c := range []struct {
 		name string
 		peer string
 		xff  string
 		want int
 	}{
-		{"first address of a /64", front, "2001:db8:1:2::a", 200},
-		{"second address of the same /64", front, "2001:db8:1:2:ffff:ffff:ffff:ffff", 200},
-		{"third address of the same /64", front, "2001:db8:1:2:1234::1", 429},
+		{"an address of a /64, one place left after it", front, "2001:db8:1:2::a", 200},
+		{"the last place of the same /64", front, "2001:db8:1:2:ffff:ffff:ffff:ffff", 200},
+		{"one more address of the same /64", front, "2001:db8:1:2:1234::1", 429},
 		{"another /64 of the same /48", front, "2001:db8:1:3::a", 200},
-		{"first IPv4 address", front, "203.0.113.7", 200},
+		{"an IPv4 address, one place left after it", front, "203.0.113.7", 200},
 		{"the same IPv4 address mapped in IPv6", front, "::ffff:203.0.113.7", 200},
-		{"the IPv4 address a third time", front, "203.0.113.7", 429},
+		{"the IPv4 address once more", front, "203.0.113.7", 429},
 		{"its neighbour in the same /24", front, "203.0.113.8", 200},
-		{"a peer that is not the front, first", "192.0.2.50:1", "203.0.113.20", 200},
+		{"a peer that is not the front, one place left after it", "192.0.2.50:1", "203.0.113.20", 200},
 		{"the same peer, another header", "192.0.2.50:1", "203.0.113.21", 200},
-		{"the same peer a third time", "192.0.2.50:1", "203.0.113.22", 429},
+		{"the same peer once more", "192.0.2.50:1", "203.0.113.22", 429},
 	} {
 		if got := open(c.peer, c.xff); got != c.want {
 			t.Errorf("%s (%s, %s): %d, want %d", c.name, c.peer, c.xff, got, c.want)
 		}
 	}
-	if f.sendCount() != 8 {
-		t.Fatalf("%d sends, want 8", f.sendCount())
+	if want := 8 + 3*(perSourceCap-2); f.sendCount() != want {
+		t.Fatalf("%d sends, want %d", f.sendCount(), want)
 	}
 }
 

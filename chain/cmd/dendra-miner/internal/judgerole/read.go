@@ -11,9 +11,9 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// meminfo is the figures of root/proc/meminfo in MiB, the field names as deploy/hw_probe.sh::_sv_meminfo takes them:
+// meminfo is the figures of root/proc/meminfo in KiB, the field names as deploy/hw_probe.sh::_sv_meminfo takes them:
 // the first word without its colon, a second word made of digits only (a line without one is skipped, and a later
-// line of the same name replaces an earlier one), kB cut to MiB by truncation as `free -m` does.
+// line of the same name replaces an earlier one).
 func meminfo(root string) map[string]int64 {
 	out := map[string]int64{}
 	b, err := os.ReadFile(filepath.Join(root, "proc", "meminfo"))
@@ -35,7 +35,7 @@ func meminfo(root string) map[string]int64 {
 			kb = kb*10 + int64(c-'0')
 		}
 		if digits {
-			out[strings.TrimSuffix(f[0], ":")] = kb / 1024
+			out[strings.TrimSuffix(f[0], ":")] = kb
 		}
 	}
 	return out
@@ -45,7 +45,8 @@ func meminfo(root string) map[string]int64 {
 // cannot be read (the file is missing, or has no MemTotal of digits).
 func MemTotalMB(root string) *int64 {
 	if v, ok := meminfo(root)["MemTotal"]; ok {
-		return &v
+		mb := v / 1024
+		return &mb
 	}
 	return nil
 }
@@ -55,16 +56,14 @@ func MemTotalMB(root string) *int64 {
 // the room it computes can come out impossible, which keeps a first seat out (judge_survey_apply).
 const EngineShareUnseen = "this container cannot measure the judge engine's share of memory. A first seat waits for the host's reading. An existing seat is kept"
 
-// ReadSurvey is the part of `hw_probe.sh --judge-survey` a miner container can run. It sees neither the judge
-// engine's share (that is Docker's) nor the Windows side of a WSL machine, so it never measures a room: unknown,
-// with the figures of root/proc/meminfo the survey needs that are not read (MemTotal, MemAvailable, Active(file),
-// SwapTotal, SwapFree, and MemFree under WSL), and unknown with EngineShareUnseen when they are all read. Where the
-// probe, without Docker, gives on-demand by its branch "the judge engine's share could not be told apart", that
-// figure is a reading this container is missing, so unread here, never a pass.
-func ReadSurvey(root string) (Survey, string) {
+// ReadSurvey uses the kernel counters to bound room for the judge. Leaving out the
+// engine's nonnegative share only reduces the bound. On WSL the host still has to
+// measure the Windows side.
+func ReadSurvey(root string, floorMB int64) (Survey, string) {
 	m := meminfo(root)
 	need := []string{"MemTotal", "MemAvailable", "Active(file)", "SwapTotal", "SwapFree"}
-	if hw.IsWSL(root) {
+	wsl := hw.IsWSL(root)
+	if wsl {
 		need = append(need, "MemFree")
 	}
 	var missing []string
@@ -75,6 +74,18 @@ func ReadSurvey(root string) (Survey, string) {
 	}
 	if len(missing) > 0 {
 		return SurveyUnknown, strings.Join(missing, ", ") + " could not be read in " + filepath.Join(root, "proc", "meminfo")
+	}
+	total, available, active := m["MemTotal"], m["MemAvailable"], m["Active(file)"]
+	swapTotal, swapFree := m["SwapTotal"], m["SwapFree"]
+	if available > total || active > total || swapFree > swapTotal {
+		return SurveyUnknown, "the memory counters are inconsistent"
+	}
+	if roomMB := (max(available-active, 0) - (swapTotal - swapFree)) / 1024; !wsl && roomMB >= floorMB {
+		version, err := os.ReadFile(filepath.Join(root, "proc", "version"))
+		if err != nil || len(strings.TrimSpace(string(version))) == 0 {
+			return SurveyUnknown, "the kernel could not be identified for the memory survey"
+		}
+		return SurveyOnDemand, fmt.Sprintf("the kernel counters show at least %d MiB of room for the judge", roomMB)
 	}
 	return SurveyUnknown, EngineShareUnseen
 }

@@ -668,6 +668,24 @@ _expo_read(){ # $1 = port, $2 = knob name
   [ -n "$_n" ] && _expo_map="$(docker port "$_n" "$1" 2>/dev/null | head -1)"
 }
 _expo_wide(){ printf '%s' "$_expo_map" | grep -qE '^(0\.0\.0\.0|\[::\]|::):'; }
+_node_bind_advice(){
+  if [ -z "$COMPOSE" ]; then
+    printf '     Set %s=127.0.0.1 in the .env of your node kit and enter that directory.\n' "$1"
+  else
+    if [ "$NODE_SETTINGS" != "$NODE_KIT/.env" ]; then
+      printf '     Copy the existing node settings into this kit before editing them.\n'
+      printf '       (umask 077 && cp -n -- %q %q)\n' "$NODE_SETTINGS" "$NODE_KIT/.env"
+    fi
+    printf '     Set %s=127.0.0.1 in %q and enter the kit directory.\n' "$1" "$NODE_KIT/.env"
+    printf '       cd %q\n' "$NODE_KIT"
+  fi
+  cat <<'EOF'
+     If the node was installed by v1.0.3 or earlier and uses the default image, tag its running image first.
+       docker tag "$(docker inspect -f '{{.Image}}' "$(docker compose ps -q node)")" dendra.invalid/node:latest
+     Apply the bind change with the local image.
+       docker compose up -d --no-build
+EOF
+}
 
 printf '\n'
 
@@ -691,9 +709,9 @@ elif _expo_wide; then
   printf '     failure stops the chain) and /dump_consensus_state. CometBFT has no per-method filter:\n'
   printf '     `unsafe = false` closes the destructive commands, not these two. It is the whole port\n'
   printf '     or nothing, so the only lever is the bind address.\n'
-  printf '     To close it, set DENDRA_RPC_BIND=127.0.0.1 in deploy/testnet-node/.env, then from that\n'
-  printf '     directory: docker compose up -d. If this node serves a public RPC on purpose (an operator\n'
-  printf '     DENDRA_NODE, a state-sync source), declare DENDRA_RPC_BIND=0.0.0.0 instead and this goes quiet.\n'
+  _node_bind_advice DENDRA_RPC_BIND
+  printf '     If this node serves a public RPC on purpose (an operator DENDRA_NODE or a state-sync source),\n'
+  printf '     declare DENDRA_RPC_BIND=0.0.0.0 and this goes quiet.\n'
   printf '     A miner kit on this host loses nothing: it reaches the node on the dendra-chain network.\n'
 else
   printf '  ok RPC published on %s — not reachable from outside this host.\n' "$_expo_map"
@@ -738,8 +756,7 @@ elif _expo_wide; then
   printf '  !! gRPC (9090) is published on every interface (%s), and nothing published reads it.\n' "$_expo_map"
   printf '     No script, page or document in this repository consumes the chain gRPC from outside;\n'
   printf '     it is reachable because it was never given a knob, not because something needs it.\n'
-  printf '     That makes it the cheapest hardening available on a validator:\n'
-  printf '       echo DENDRA_GRPC_BIND=127.0.0.1 >> .env && docker compose up -d\n'
+  _node_bind_advice DENDRA_GRPC_BIND
   printf '     If your tooling uses it, declare DENDRA_GRPC_BIND=0.0.0.0 and this line goes quiet.\n'
 else
   printf '  ok gRPC (9090) published on %s — not reachable from outside this host.\n' "$_expo_map"

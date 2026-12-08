@@ -80,8 +80,8 @@ def main():
         err = resp.get("error") if isinstance(resp, dict) else None
         # A failed job carries an error object with a "code": quota_exhausted (429), upstream_error or
         # no_result (502), quota_unavailable (503), no_committee_response (504). The free tier adds
-        # trial_token_required (401), free_budget_empty and free_busy (503). The content filter's 403 puts
-        # "code": "illegal_content" beside a plain "error" string.
+        # trial_token_required (401), free_budget_empty and free_busy (503). For a content-filter 403,
+        # read "illegal_content" in error.code on the free tier or in top-level code when self-hosted.
         if isinstance(err, dict):
             code = err.get("code", "")
         else:

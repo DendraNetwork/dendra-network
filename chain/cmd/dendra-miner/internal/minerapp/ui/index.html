@@ -53,7 +53,7 @@
     <section>
       <h2>{{.Title}}</h2>
       <dl>
-        {{range .Fields}}<div><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}
+        {{range .Fields}}<div><dt>{{.Label}}</dt><dd>{{if eq .Label "Change payment destination"}}<code>{{.Value}}</code>{{else}}{{.Value}}{{end}}</dd></div>{{end}}
       </dl>
     </section>
     {{end}}
@@ -67,9 +67,39 @@
       <p>Read the current token on the rig with <code>~/.local/bin/dendra --token</code>.</p>
     </form>
     <div id="controls">
-      {{range $v := verbs}}<button type="button" disabled data-verb="{{$v}}">{{$v}}</button> {{end}}
+      {{if .GPUControls}}
+      <button type="button" disabled data-verb="gpu-on">Start GPU mining</button>
+      <button type="button" disabled data-verb="gpu-off">Stop GPU mining</button>
+      {{else}}
+      <button type="button" disabled data-verb="start">Start miner</button>
+      <button type="button" disabled data-verb="stop">Stop miner</button>
+      {{end}}
+      <button type="button" disabled data-verb="restart">Restart miner</button>
+      {{if .JudgeControls}}
+        {{if ne .JudgeSetting "on"}}<button type="button" disabled data-verb="judge-on">Turn judge on</button>{{end}}
+        {{if ne .JudgeSetting "off"}}<button type="button" disabled data-verb="judge-off">Turn judge off</button>{{end}}
+      {{end}}
+    </div>
+    {{if .JudgeResult}}<p>{{.JudgeResult}}</p>{{end}}
+    <div id="checks">
+      <button type="button" disabled data-verb="health-check">Run health check</button>
+      <button type="button" disabled data-verb="machine-test">Test this machine</button>
+      {{if .HasLocalNode}}<button type="button" disabled data-verb="reachability-test">Test node reachability</button>{{end}}
     </div>
     <p id="message" role="status" aria-live="polite"></p>
+  </section>
+  <section>
+    <h2>Health alerts</h2>
+    <p id="alert-state">{{if .AlertsOn}}Webhook configured.{{else}}Alerts are off.{{end}}</p>
+    {{if .AlertFailed}}<p>The app could not confirm a delivery. Check the webhook.</p>{{end}}
+    <form id="alert-settings">
+      <label>HTTPS webhook address
+        <input id="alert-url" type="password" maxlength="700" autocomplete="off" disabled>
+      </label>
+      <button type="submit" id="save-alert" disabled>Save alerts</button>
+      <p>Leave the address blank and save to turn alerts off.</p>
+    </form>
+    <p id="alert-message" role="status" aria-live="polite"></p>
   </section>
   {{end}}
 </main>

@@ -109,7 +109,7 @@ fi
 
 # No interpreter here, but no blind grep either. This script does not only run on an operator's host:
 # `deploy/bond_validator.sh` pipes it into the `node` container
-# (`docker compose exec -T node bash -s`), and that image is `debian:bookworm-slim` plus
+# (`docker compose exec -T node bash -s`), and that image is `debian:trixie-slim` plus
 # ca-certificates, curl and coreutils, nothing else (`docker/Dockerfile.node`): no python3, no jq.
 # A reader that needs one would print nothing there, and a VRF anchoring that worked would be reported as
 # "Anchoring failed" with exit 1, after a bond that went through.

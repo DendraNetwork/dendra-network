@@ -36,6 +36,9 @@ type page struct {
 	Slots                                    []int
 	View, Service, Name, CID, State, Problem string
 	Groups                                   []group
+	GPUControls, JudgeControls               bool
+	JudgeSetting, JudgeResult                string
+	HasLocalNode, AlertsOn, AlertFailed      bool
 }
 
 func item(v map[string]any, keys ...string) any {
@@ -162,6 +165,17 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		p.Problem = sentence(err)
 	}
 	p.Name, p.CID, p.State = t.Name, t.CID, t.State
+	if view == "status" && slot == 0 {
+		p.JudgeResult = i.judgeResult()
+	}
+	if view == "status" && t.CID != "" {
+		p.GPUControls = t.gpuInstalled() && t.Conf["judge"] == "off"
+		p.JudgeSetting = word(t.Conf["judge"])
+		p.HasLocalNode = settings(filepath.Join(i.root, ".env"))["DENDRA_NODE_MODE"] == "on"
+		if slot == 0 {
+			p.JudgeControls = i.judgeScript() != ""
+		}
+	}
 	switch view {
 	case "updates":
 		p.Groups = []group{i.updates(t)}
@@ -196,7 +210,6 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			}
 		}
 		config.add("Configured registration mode", mode)
-		config.add("Configured wallet", account(t.Conf["wallet"]))
 		observed := group{Title: "Miner readings"}
 		observed.add("Container", t.State)
 		stamp, _ := time.Parse(time.RFC3339Nano, value(d, "written_at"))
@@ -276,7 +289,7 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 				}
 			}
 		}
-		p.Groups = []group{config, observed, health}
+		p.Groups = []group{i.earningPanel(ctx, t, d, h, gpu, time.Now()), config, observed, health}
 	}
 	return p
 }

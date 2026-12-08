@@ -8,19 +8,20 @@ import (
 
 func TestJudgeSwitchChecks(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		ram          int64
-		node, listed bool
-		model        string
-		want         bool
+		name, network string
+		ram           int64
+		node, listed  bool
+		model         string
+		want          bool
 	}{
-		{"ready", 32000, true, true, "", true},
-		{"unread RAM", -1, false, true, "", false},
-		{"below floor", 23000, false, true, "", false},
-		{"node shares memory", 27000, true, true, "", false},
-		{"without node", 27000, false, true, "", true},
-		{"wrong model", 32000, false, true, "unknown", false},
-		{"missing weights", 32000, false, false, "", false},
+		{"ready", "mainnet", 32000, true, true, "", true},
+		{"unread RAM", "mainnet", -1, false, true, "", false},
+		{"below floor", "mainnet", 23000, false, true, "", false},
+		{"node shares memory on mainnet", "mainnet", 27000, true, true, "", true},
+		{"node shares memory on testnet", "testnet", 27000, true, true, "", false},
+		{"without node", "mainnet", 27000, false, true, "", true},
+		{"wrong model", "mainnet", 32000, false, true, "unknown", false},
+		{"missing weights", "mainnet", 32000, false, false, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var ram *int64
@@ -39,7 +40,7 @@ func TestJudgeSwitchChecks(t *testing.T) {
 				}
 				return tc.listed, "missing weights"
 			}
-			err := checkJudgeSwitch(ram, get, tc.node, "http://cpu:11434", ready)
+			err := checkJudgeSwitch(ram, get, tc.node, tc.network, "http://cpu:11434", ready)
 			if (err == nil) != tc.want {
 				t.Fatalf("gate returned %v, want ready=%t", err, tc.want)
 			}

@@ -144,12 +144,12 @@ func main() {
 		}
 		fmt.Println("plans=" + plans.Plans)
 		return
-	case "mainnet-control":
+	case "mainnet-control", "mainnet-node-control":
 		if len(rest) != 3 {
-			fmt.Fprintln(os.Stderr, "mainnet-control needs the clone, installed chain directory and action (watch, judge-on or judge-off)")
+			fmt.Fprintln(os.Stderr, "The mainnet control needs the clone, installed chain directory and action.")
 			os.Exit(codeRefused)
 		}
-		err := mainnetControl(rest[0], rest[1], rest[2], func(repo, root, plan, tag string) (*imagePinResult, error) {
+		err := controlInstalled(rest[0], rest[1], rest[2], verb == "mainnet-node-control", func(repo, root, plan, tag string) (*imagePinResult, error) {
 			return governedImage(repo, root, plan, tag, "", nil)
 		})
 		if err != nil {

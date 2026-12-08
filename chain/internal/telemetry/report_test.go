@@ -76,6 +76,42 @@ func TestClosedPayload(t *testing.T) {
 	}
 }
 
+func TestOtherVRAMReportContract(t *testing.T) {
+	for _, tt := range []struct {
+		field string
+		want  any
+	}{
+		{want: "?"},
+		{field: `,"other_vram_mib":0`, want: float64(0)},
+		{field: `,"other_vram_mib":1099511627776`, want: float64(1 << 40)},
+		{field: `,"other_vram_mib":-1`},
+		{field: `,"other_vram_mib":1099511627777`},
+		{field: `,"other_vram_mib":null`},
+		{field: `,"other_vram_mib":"1"`},
+		{field: `,"processes":["local process"]`},
+	} {
+		raw := json.RawMessage(`{"hardware":{"cards_state":"measured","cards":[{"model":"Bench GPU"` + tt.field + `}]}}`)
+		_, err := DecodePayload(raw)
+		if tt.want == nil {
+			if err == nil {
+				t.Fatalf("accepted invalid reading: %s", raw)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("rejected valid report %s: %v", raw, err)
+		}
+		h, err := InventoryView(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := h["cards"].([]any)[0].(map[string]any)["other_vram_mib"]
+		if got != tt.want {
+			t.Fatalf("other VRAM from %s = %v, want %v", raw, got, tt.want)
+		}
+	}
+}
+
 func TestQueueRetryAndRestart(t *testing.T) {
 	path := t.TempDir()
 	q, err := OpenQueue(path, Miner)

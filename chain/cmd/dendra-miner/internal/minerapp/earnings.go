@@ -5,6 +5,7 @@ package minerapp
 import (
 	"context"
 	"math/big"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -98,7 +99,22 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 		}
 	}
 	g.add("Registration mode", mode)
-	g.add("Payment destination", pay)
+	if requested == "" {
+		g.add("Payment destination", pay)
+	} else {
+		g.add("Payment destination at this block", pay)
+	}
+	if requested == "" && pay != "" && mode != "" {
+		command := `read -r -p 'New payout address: ' payout && [[ "$payout" == dendra1* ]] && bash deploy/mainnet-miner/install.sh --network mainnet --dir ` + shellQuote(filepath.Dir(i.root))
+		if mode == "Owner wallet" {
+			command += " --owner-signs --owner " + owner
+		}
+		g.add("Change payment destination", command+` --wallet "$payout"`)
+		g.add("Review before applying", "Run this plan from the signed kit clone. The installer applies the wallet setting to the rig's installed slots.")
+		if mode == "Owner wallet" {
+			g.add("Owner signature", "The owner must sign the change on chain.")
+		}
+	}
 	label := func(s, a string) string {
 		if a == "" {
 			a = unknown
@@ -151,6 +167,16 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 		block = nil
 	}
 	events, ok := paymentEvents(block)
+	if ok && id != "" {
+		for _, event := range events {
+			if event.kind == "held_pay_paid" && event.a["miner_id"] == id && account(event.a["recipient"]) != "" {
+				if n, err := strconv.ParseUint(event.a["amount_udndr"], 10, 64); err == nil && n > 0 {
+					ledger.add("Earning status", "This block released held pay for this miner.")
+					break
+				}
+			}
+		}
+	}
 	addPayments(&ledger, events, ok, id, owner, pay, q)
 	hold := group{Title: "Job settlement"}
 	hold.add("Job ID", word(jobID))
@@ -372,4 +398,8 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 			g.add(l+" · "+a, v)
 		}
 	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }

@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Status: mainnet, chain id `dendra`.** The mainnet starts on 1 December 2026, 12:00 UTC, from a fresh genesis, on a permanent chain. The first mainnet kit, `v1.0.0`, was published after the genesis; the [latest release](https://github.com/DendraNetwork/dendra-network/releases/latest) is the one to install, and the `v0.x` releases of the testnet do not join the mainnet. The software is young, and beyond what the chain does this repository makes no promise.
+> **Status: mainnet, chain id `dendra`.** The mainnet started on 1 December 2026, 12:00 UTC, from a fresh genesis, on a permanent chain. The first mainnet kit, `v1.0.0`, was published after the genesis; the [latest release](https://github.com/DendraNetwork/dendra-network/releases/latest) is the one to install, and the `v0.x` releases of the testnet do not join the mainnet. The software is young, and beyond what the chain does this repository makes no promise.
 
 > **What the public host serves.** The project's public host is `https://api.dendranetwork.com`: the gateway (`/v1`), the chain's RPC (`/rpc`) and REST API (`/rest`), the genesis file (`/genesis.json`), the network description (`/network-info.txt`) and the account service (`/account/v1/open`).
 >
@@ -38,7 +38,7 @@ Particularly valuable reports:
 - Bypassing the **regex floor** by defeating the mechanism itself: making a request skip the filter stage, or disabling it remotely. Content the filter misses is not a finding: it misses a great deal by construction, and this project makes no claim that illegal content is filtered out.
 - Going past the limits of the gateway's **free tier** (a trial token without its proof of work, or more than the free allowances and the day's budget permit) or of the **account service** (0.000001 DNDR per opening, at most 50 openings a UTC day in all and 2 for each client), or getting the relay to accept a signed request from a key that did not pay for the job.
 - Making a kit, an installer or a project service expose a key, a wallet's recovery words or a passphrase, send pay anywhere other than where its owner set it, or run code or an image that no release signing key signed (`docker/RELEASE_SIGNERS`).
-- The **conversion of the [Final Testnet Season](https://dendranetwork.com/final-season/)**: a mainnet genesis that credits an address with anything other than what `docs/snapshots/final-season/season-list.json` lists for it.
+- The **conversion of the [Final Testnet Season](docs/snapshots/final-season/README.md)**: a mainnet genesis that credits an address with anything other than what `docs/snapshots/final-season/season-list.json` lists for it.
 
 ## Out of scope
 

@@ -124,7 +124,8 @@ func deliveryNetwork(t *testing.T, g *gateway, dir string, readable bool, answer
 	var mu sync.Mutex
 	var reply []byte
 	var readCount atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	relay := newRelayClient("http://relay.invalid", "", nil)
+	relay.http.Transport = fixtureTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
@@ -178,15 +179,14 @@ func deliveryNetwork(t *testing.T, g *gateway, dir string, readable bool, answer
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(srv.Close)
 	cfg := g.cfg
 	cfg.chainRead = "cli"
-	cfg.relay = srv.URL
+	cfg.relay = relay.base
 	cfg.chainIDEnv = "workload-test"
 	chain := newChainClient(cfg, t.Logf)
 	g.payer = chain
 	installSignerIndex(t, chain)
-	n := &networkJobs{cfg: cfg, chain: chain, relay: newRelayClient(srv.URL, "", nil), logf: t.Logf}
+	n := &networkJobs{cfg: cfg, chain: chain, relay: relay, logf: t.Logf}
 	if os.Getenv("DENDRA_TEST_DELIVERY_CHILD") != "" {
 		g.jobs = paidBarrier{n, dir}
 	} else {
@@ -235,6 +235,8 @@ func TestSettleOnlyWithPrimaryAnswer(t *testing.T) {
 					t.Fatal(err)
 				}
 				restarted := newGateway(g.cfg, t.Logf)
+				restarted.payer.http.Transport = g.payer.http.Transport
+				restarted.jobs.(*networkJobs).relay.http.Transport = g.jobs.(*networkJobs).relay.http.Transport
 				recovered := deliveryPost(t, restarted, "/internal/workload/reconcile")
 				replay := deliveryPost(t, restarted, workloadPath)
 				calls, err := os.ReadFile(filepath.Join(dir, "ledger"))
@@ -539,4 +541,99 @@ func TestLatePrimarySettlement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPendingAnswerSettlesWithPrunedReservation(t *testing.T) {
+	dir := t.TempDir()
+	g := deliveryGateway(t, dir)
+	deliveryNetwork(t, g, dir, false)
+	idx := installSignerIndex(t, g.payer)
+	if reply := deliveryPost(t, g, workloadPath); reply.Code != http.StatusAccepted {
+		t.Fatalf("opening did not leave a pending answer: %d %s", reply.Code, reply.Body)
+	}
+	root := filepath.Join(dir, "workload-receipts")
+	idx.height = 45
+	book, err := readBook(root)
+	if err != nil || len(book.Jobs) != 1 {
+		t.Fatalf("opening lacked its initial reservation: %+v %v", book, err)
+	}
+	h, err := g.payer.budgetSnapshot(signerAddress, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = g.payer.available(root, book, h, signerAddress, "other", 1); err != nil || len(book.Jobs) != 0 {
+		t.Fatalf("expired pending journal held a signer place: %+v %v", book, err)
+	}
+	if err := storeJournalJSON(root, "budget", book); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "relay-online"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := lateBench{cli: filepath.Join(dir, "dendrad")}
+	b.cliAt(t, "45", nil)
+	reply := deliveryRequest(t, g, "/internal/workload/settle", 47)
+	raw, _ := os.ReadFile(filepath.Join(dir, "ledger"))
+	if reply.Code != 200 || !strings.Contains(reply.Body.String(), "42") || string(raw) != "open-job\nsettle-semantic\n" {
+		t.Fatalf("late settlement did not deliver the answer and pay: %d %s, ledger %q", reply.Code, reply.Body, raw)
+	}
+}
+
+func TestPendingJournalGuards(t *testing.T) {
+	dir := t.TempDir()
+	g := deliveryGateway(t, dir)
+	installSignerIndex(t, g.payer)
+	root := filepath.Join(dir, "workload-receipts")
+	if err := os.MkdirAll(filepath.Join(root, deliveryID), 0700); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := journalGeneration(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pendingResult{Job: deliveryID, Model: "bench-text", Primary: "dm1", Committee: []string{"dm1"},
+		Key: make([]byte, 32), Fee: 100, Limit: 64, OpenUntil: 41, Opening: workloadReceipt{DebitUntil: 43}}
+	if err := p.save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("read_only", func(t *testing.T) {
+		reads := 0
+		relay := newRelayClient("http://relay.invalid", "", nil)
+		relay.http.Transport = fixtureTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reads++
+			http.NotFound(w, r)
+		}))
+		g.jobs = &networkJobs{cfg: g.cfg, chain: g.payer, relay: relay, logf: t.Logf}
+		for _, tc := range []struct {
+			header    string
+			wantReads int
+		}{{"1", 0}, {"", 1}} {
+			reads = 0
+			req := httptest.NewRequest(http.MethodPost, "/internal/workload/reconcile", nil)
+			req.Header.Set("Authorization", "Bearer "+g.cfg.apiKey)
+			req.Header.Set("X-Dendra-Journal", generation)
+			req.Header.Set("X-Dendra-Job", deliveryID)
+			if tc.header != "" {
+				req.Header.Set("X-Dendra-Read-Only", tc.header)
+			}
+			out := httptest.NewRecorder()
+			g.ServeHTTP(out, req)
+			if out.Code != http.StatusAccepted || reads != tc.wantReads {
+				t.Fatalf("read-only header %q: HTTP %d, relay reads=%d, want %d", tc.header, out.Code, reads, tc.wantReads)
+			}
+		}
+	})
+	t.Run("debit_window", func(t *testing.T) {
+		for _, head := range []int64{p.OpenUntil, p.Opening.DebitUntil, p.Opening.DebitUntil + 1} {
+			want := head > p.Opening.DebitUntil
+			done, err := quiescent(root, deliveryID, head)
+			if err != nil || done != want {
+				t.Fatalf("height %d: pending journal quiescent=%v, want %v, error=%v", head, done, want, err)
+			}
+			if err := checkPriorReceipts(root, "", head); (err == nil) != want {
+				t.Fatalf("height %d: prior journal release=%v, want %v", head, err, want)
+			}
+		}
+	})
 }

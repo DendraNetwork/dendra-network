@@ -92,81 +92,52 @@ func TestUnservedClassIsRecordedWithoutPayment(t *testing.T) {
 	}
 }
 
-// A class whose every opening is refused (its fee above the gas reserve, no miner staked enough) never earns a turn:
-// its refusals must still count as attempts, or it stays a new class that wins every draw and starves the others.
 func TestRefusedOpeningsRotateToOtherClasses(t *testing.T) {
-	models := []candidate{
-		{ID: "stuck", Class: "text-24gb", Kind: "text", Fee: 2, Miners: []string{"1", "2", "3", "4"}},
-		{ID: "small", Class: "text-12gb", Kind: "text", Fee: 2, Miners: []string{"5", "6", "7", "8"}},
-		{ID: "large", Class: "text-32gb", Kind: "text", Fee: 2, Miners: []string{"9", "10", "11", "12"}},
-	}
-	s := state{Day: "2026-12-03", Use: map[string]usage{}}
-	picked := map[string]int{}
-	for i := 0; i < 30; i++ {
-		m, _ := choose(models, s.Use, 1000, 0, s.Day)
-		if m == nil {
-			t.Fatalf("no class chosen at draw %d: %v", i, picked)
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	models, online := fleet(map[string][2]int{"text-12gb": {1, 1}, "text-24gb": {1, 1}, "text-8gb": {1, 1}})
+	weights := keepOnline(models, online)
+	s := state{Day: now.Format(time.DateOnly), Use: map[string]usage{}}
+	s.creditPayment(s.Day, "text-8gb")
+	for _, want := range []string{"text-12gb", "text-24gb", "text-8gb"} {
+		m, _ := choose(models, weights, &s, 2, now)
+		if m == nil || m.Class != want {
+			t.Fatalf("got %v, want %s", m, want)
 		}
-		picked[m.ID]++
-		// The admission holds the fee and the quota, as step does before dispatch.
-		u := s.Use[m.ID]
-		u.Reserved += m.Fee
-		s.Use[m.ID] = u
-		s.Active = &workloadobs.Job{BudgetDay: s.Day, Model: m.ID, JobID: fmt.Sprintf("w%d", i)}
-		s.Pending, s.QuotaHeld, s.Reservation = s.Active.JobID, true, m.Fee
-		if m.ID == "stuck" {
-			s.finishSlot(0, true)
-		} else {
-			s.countQuestion()
-			s.finishSlot(m.Fee, false)
+		if m.Class == "text-8gb" {
+			break
 		}
+		s.Active = &workloadobs.Job{BudgetDay: s.Day, Model: m.ID, Class: m.Class, JobID: m.ID}
+		s.Pending, s.QuotaHeld = s.Active.JobID, true
+		s.finishSlot(0, true)
+		s.coolModel(m.ID, now)
 	}
-	if picked["small"] == 0 || picked["large"] == 0 || picked["stuck"] > 12 {
-		t.Fatalf("a class refused at every opening starved the others: %v", picked)
-	}
-	if s.Use["stuck"].Turns != 0 || s.Questions != picked["small"]+picked["large"] {
-		t.Fatalf("a refused opening was counted as a question: %+v questions=%d", s.Use["stuck"], s.Questions)
+	m, shares := choose(models, weights, &s, 2, now.Add(refusalCooldown))
+	if m == nil || m.Class != "text-12gb" || shares["text-12gb"].Opened != 0 || shares["text-12gb"].Paid != 0 {
+		t.Fatalf("refusal used part of the opening limit or the class's turn: %v %+v", m, shares["text-12gb"])
 	}
 }
 
 func TestAllocationAndImageDryRun(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	models := []candidate{
 		{ID: "a", Class: "text-8gb", Kind: "text", Fee: 2, Miners: []string{"1", "2", "3", "4", "5"}},
 		{ID: "b", Class: "text-8gb", Kind: "text", Fee: 2, Miners: []string{"1", "2"}},
 		{ID: "c", Class: "text-12gb", Kind: "text", Fee: 2, Miners: []string{"3"}},
-		{ID: "new", Class: "text-16gb", Kind: "text", Fee: 2, Miners: []string{"5"}},
 		{ID: "picture", Class: "image-8gb", Kind: "image", Fee: 1, Miners: []string{"1"}, Reason: "no gateway adapter for this work kind"},
 	}
-	used := map[string]usage{}
-	for i := 0; i < 60; i++ {
-		m, shares := choose(models, used, 60, 0, "2026-12-01")
-		if shares["text-8gb"].Weight != 4 || shares["text-12gb"].Limit != 11 || shares["image-8gb"] != nil {
-			t.Fatalf("unbounded allocation: %+v", shares)
-		}
-		if m == nil {
-			break
-		}
-		if m.Kind != "text" {
-			t.Fatal("image reached a payment adapter")
-		}
-		u := used[m.ID]
-		u.Turns++
-		u.Reserved += m.Fee
-		used[m.ID] = u
-		if i == 2 && (used["c"].Turns != 1 || used["new"].Turns != 1) {
-			t.Fatalf("daily minimum missed: %v", used)
+	online := map[string]bool{"1": true, "2": true, "3": true, "4": true, "5": true}
+	w := workload{cfg: config{dayBudget: 60, total: 60}}
+	s := state{Day: now.Format(time.DateOnly), DayBudget: w.cfg.dayBudget, DaySpent: 20, Spent: 20, Use: map[string]usage{"c": {Turns: 10, Reserved: 20}}}
+	weights := keepOnline(models, online)
+	for i := range models {
+		if models[i].Reason == "" {
+			models[i].Reason = w.fundsAvailable(&s, 60, models[i].Fee)
 		}
 	}
-	if used["a"].Turns == 0 || used["b"].Turns == 0 || used["c"].Reserved > 11 {
-		t.Fatalf("model rotation or bound: %v", used)
-	}
-	_, small := choose(models, nil, 3, 0, "2026-12-01")
-	var sum int64
-	for _, a := range small {
-		sum += a.Limit
-	}
-	if sum > 3 {
-		t.Fatal("overallocated a small budget", sum)
+	s.creditPayment(s.Day, "text-8gb")
+	m, shares := choose(models, weights, &s, 168, now)
+	if m == nil || m.ID != "c" || shares["text-8gb"].Weight != 5 || shares["image-8gb"] != nil {
+		t.Fatalf("a class share limited an affordable job, or the inventory was wrong: %v %+v", m, shares)
 	}
 }
 
@@ -181,8 +152,13 @@ func TestRefusalAndRestart(t *testing.T) {
 		t.Fatalf("lost certified refusal: %+v %v", j, err)
 	}
 	restored := restartDriver(w)
+	if sent, err := restored.step(context.Background()); err != nil || sent || g.calls.Load() != 1 {
+		t.Fatal("restart lost the cooldown", sent, err)
+	}
+	at := w.now().Add(refusalCooldown)
+	restored.now = func() time.Time { return at }
 	if sent, err := restored.step(context.Background()); err != nil || sent || g.calls.Load() != 2 {
-		t.Fatal("certified refusal blocked the next attempt", sent, err)
+		t.Fatal("cooldown blocked a retry after it expired", sent, err)
 	}
 	s, err := loadState(filepath.Join(dir, "state.json"))
 	if err != nil || s.Ack == j.JobID || s.Pending != "" {
@@ -360,6 +336,7 @@ func TestPrivateStoreFailureStopsBeforeDispatch(t *testing.T) {
 
 func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 	w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
+	useVariedFixtures(w)
 	path := filepath.Join(dir, "state.json")
 	var reserved []byte
 	handler := g.srv.handler
@@ -373,9 +350,7 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 		}
 		handler.ServeHTTP(rw, r)
 	})
-	if sent, err := w.step(context.Background()); !sent || err != nil {
-		t.Fatal(sent, err)
-	}
+	question := dispatchQuestion(t, w, g, 1, 3)
 	// Reproduce a crash after dispatch and before either local copy of the reply.
 	if err := os.WriteFile(path, reserved, 0600); err != nil {
 		t.Fatal(err)
@@ -390,6 +365,8 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 	}
 	id := s.Pending
 	restored := restartDriver(w)
+	restored.now = func() time.Time { return w.now().Add(time.Hour) }
+	restored.prompts = []prompt{{ID: "changed", Family: "short", Prompt: "New corpus", Expect: "new"}}
 	network := w.http.Transport
 	restored.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/internal/workload/reconcile" {
@@ -406,6 +383,9 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 		t.Fatal("restart repeated a paid request", sent, err)
 	}
 	s, _ = loadState(path)
+	if s.Active == nil || s.Active.Prompt != question {
+		t.Fatal("recovery changed the recorded question")
+	}
 	if s.Pending != id || s.Active.Match == nil || !*s.Active.Match || *s.Active.TokensPerSecond != 12.5 || *s.Active.Retries != 1 || s.Active.RecoveryReads != 1 {
 		t.Fatalf("lost recovered measures: %+v", s.Active)
 	}
@@ -572,7 +552,7 @@ func TestPrivatePostgresJobAndLateVerdict(t *testing.T) {
 func TestExpiredOpeningWaitsForFinalizedBlock(t *testing.T) {
 	for name, broadcast := range map[string]string{"unknown": `"unidentified_broadcast":true`, "known_hash": `"debit_hashes":["` + strings.Repeat("B", 64) + `"]`} {
 		t.Run(name, func(t *testing.T) {
-			w, g, _ := stepSetup(t, "10000", `{"error":{"code":"no_result"},"workload":{"opening_unknown":true,`+broadcast+`,"open_until_height":41,"message":"receipt timed out"}}`, 502)
+			w, g, dir := stepSetup(t, "10000", `{"error":{"code":"no_result"},"workload":{"opening_unknown":true,`+broadcast+`,"open_until_height":41,"message":"receipt timed out"}}`, 502)
 			network := w.http.Transport
 			head := 41
 			w.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -591,8 +571,17 @@ func TestExpiredOpeningWaitsForFinalizedBlock(t *testing.T) {
 				t.Fatal("released an opening at its last valid height", sent, err)
 			}
 			head++
+			if sent, err := w.step(ctx); sent || err != nil || g.calls.Load() != 1 {
+				t.Fatal("retried the expired opening during its cooldown", sent, err)
+			}
+			checkpoint, err := loadState(filepath.Join(dir, "state.json"))
+			if err != nil || checkpoint.Pending != "" || checkpoint.Reservation != 0 {
+				t.Fatal("expired opening still holds a reservation", checkpoint.Pending, err)
+			}
+			at := w.now().Add(refusalCooldown)
+			w.now = func() time.Time { return at }
 			if sent, err := w.step(ctx); !sent || err != nil || g.calls.Load() != 2 {
-				t.Fatal("expired opening did not release its unused reserve", sent, err)
+				t.Fatal("could not retry after the cooldown", sent, err)
 			}
 		})
 	}

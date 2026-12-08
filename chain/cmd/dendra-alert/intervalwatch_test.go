@@ -109,7 +109,7 @@ func TestIntervalAtAPlannedStop(t *testing.T) {
 	f.healthy()
 	f.intervalOn(map[string]string{setPlanHeight: "10001"})
 	f.rpc = func() (int, string) { return 500, "" }
-	view := chainView{read: true, height: 10000, movedAt: f.clock.Add(-time.Hour).Unix()}
+	view := chainView{read: true, height: 10001, movedAt: f.clock.Add(-time.Hour).Unix()}
 	r := f.app.checkInterval(context.Background(), view)
 	if r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "planned stop") || !strings.Contains(r.Note, "not measured") {
 		t.Errorf("a node that exited at the planned stop: %+v", r)

@@ -74,7 +74,7 @@ func storeJournalJSON(dir, name string, value any) error {
 // A crash before rename can leave a private key or an answer in a temporary
 // file. The same journal lock excludes a writer while acknowledging a job.
 func acknowledgeWorkload(dir string) error {
-	if err := storeReply(dir, workloadReply{410, json.RawMessage(`{"status":"acknowledged"}`)}); err != nil {
+	if err := storeReply(dir, workloadReply{410, json.RawMessage(`{"status":"acknowledged","closed":true}`)}); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)
@@ -163,7 +163,7 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 		failure()
 		return
 	}
-	if r.URL.Path == "/internal/workload/declare" {
+	if r.URL.Path == "/internal/workload/declare" || r.URL.Path == "/internal/workload/settle" && r.Header.Get("X-Dendra-Legacy-Cutoff") != "" {
 		if _, err := os.Stat(dir); err != nil {
 			gate.Close()
 			g.writeJSON(w, http.StatusAccepted, map[string]string{"status": "opening receipt unavailable"})
@@ -231,7 +231,15 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 				failure()
 				return
 			}
-			reply, err := g.retrySettlement(dir, id, prior.workloadReply, until)
+			var reply workloadReply
+			switch {
+			case r.Header.Get("X-Dendra-Legacy-Cutoff") != "":
+				reply, err = g.settleAcknowledged(r, dir, id, prior, until)
+			case prior.Pending != nil:
+				reply, err = g.resumeWorkload(r, dir, id, prior.Pending, until)
+			default:
+				reply, err = g.retrySettlement(dir, id, prior.workloadReply, until)
+			}
 			if errors.Is(err, errJournalMiner) {
 				g.payer.logf("job %s: %s", id, err)
 				g.writeJSON(w, 422, map[string]string{"error": err.Error()})
@@ -245,7 +253,11 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if prior.Pending != nil {
-			reply, err := g.resumeWorkload(r, dir, id, prior.Pending)
+			if r.Header.Get("X-Dendra-Read-Only") == "1" {
+				g.writeJSON(w, http.StatusAccepted, waitingReply().Body)
+				return
+			}
+			reply, err := g.resumeWorkload(r, dir, id, prior.Pending, 0)
 			if err != nil {
 				failure()
 				return

@@ -54,6 +54,21 @@ const (
 	reasonEmptyAttribution = "EMPTY_ATTRIBUTION"
 )
 
+// whyHeld is the word of a replayed write whose bytes the relay already holds.
+const whyHeld = "held"
+
+// heldReplayKinds are the kinds whose exact replay is answered as done while the relay holds the
+// same bytes. A miner signs them at height 0, so a restart or a lost answer sends the same message
+// again, and installed kits retry a 401 without end. req (money) and the attestation kinds keep
+// the refusal.
+var heldReplayKinds = map[string]bool{"pub": true, "res": true, "reveal": true}
+
+// forgetKinds are the kinds whose digest is forgotten when the store could not take the deposit
+// (503, 507): nothing was written, and the miner sends the same message again. Both are write-once,
+// so the message can only fill a key that is free. A replaceable kind is not listed: an old pub
+// could come back over a newer one. Nor is req (money).
+var forgetKinds = map[string]bool{"res": true, "reveal": true}
+
 // The policy classes of the routes.
 const (
 	policyOpen          = "open"
@@ -484,10 +499,11 @@ func (s *relay) addRefusal(reason string) {
 
 // verifyWriteRequest is the guard of a signed write: the four stages plus the counters and the
 // refusal words the route layer adds. The address, when it answers one, is the one the chain names
-// for this deposit key.
-func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byte) (string, string) {
+// for this deposit key. The digest, when it answers one, is the one this very request recorded in
+// the replay guard.
+func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byte) (string, string, []byte) {
 	if s.cfg.signMode == "off" && kind != "admission" {
-		return "", "off"
+		return "", "off", nil
 	}
 	var missing []string
 	for _, h := range signedHeaders {
@@ -499,7 +515,7 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 		s.bumpSign(func(st *signStatSet) { st.unsigned++ })
 		// Named, rather than "invalid signature": an operator whose client is only too old reads
 		// which field is absent instead of searching through its key material.
-		return "", "unsigned (missing: " + strings.Join(missing, ", ") + ")"
+		return "", "unsigned (missing: " + strings.Join(missing, ", ") + ")", nil
 	}
 	pub, errPub := b64Strict(r.Header.Get(headerPubkey))
 	sig, errSig := b64Strict(r.Header.Get(headerSig))
@@ -510,9 +526,9 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 	if errPub != nil || errSig != nil || errHeight != nil {
 		s.bumpSign(func(st *signStatSet) { st.signedKO++ })
 		if errPub != nil || errSig != nil {
-			return "", "malformed (Error)"
+			return "", "malformed (Error)", nil
 		}
-		return "", "malformed (ValueError)"
+		return "", "malformed (ValueError)", nil
 	}
 	verif := carrierVerifier(acct, seq, domainChainID)
 
@@ -529,7 +545,7 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			targetRepr = "None"
 		}
 		return "", fmt.Sprintf("%s (the key files this deposit under %s, the header announces %s)",
-			reasonKeyMismatch, targetRepr, pyRepr(miner, 0))
+			reasonKeyMismatch, targetRepr, pyRepr(miner, 0)), nil
 	}
 
 	s.refreshRegistry(false)
@@ -574,13 +590,20 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			// past a comparison with none.
 			s.bumpSign(func(st *signStatSet) { st.unattributed++ })
 			s.addRefusal(reasonEmptyAttribution)
-			return "", fmt.Sprintf("%s (accepted with no address for role %s)", reasonEmptyAttribution, pyRepr(res.role, 0))
+			return "", fmt.Sprintf("%s (accepted with no address for role %s)", reasonEmptyAttribution, pyRepr(res.role, 0)), nil
 		}
 		s.bumpSign(func(st *signStatSet) { st.attributed++ })
 		if kind == "admission" {
-			return address, res.detail
+			return address, res.detail, nil
 		}
-		return address, "signed"
+		return address, "signed", res.digest
+	}
+	if res.reason == reasonReplay && heldReplayKinds[kind] && s.holds(kind, key, body) {
+		// The guard is the last stage, so this write is signed, attributed and above the kit floor.
+		if address := res.attributedTo(); address != "" {
+			s.bumpSign(func(st *signStatSet) { st.signedOK++; st.attributed++ })
+			return address, whyHeld, nil
+		}
 	}
 	s.addRefusal(res.reason)
 	switch res.reason {
@@ -610,7 +633,7 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 		// The reference truncates by characters, so a multi-byte detail cuts at the same place.
 		detail = string(runes[:120])
 	}
-	return "", fmt.Sprintf("%s (%s)", res.reason, detail)
+	return "", fmt.Sprintf("%s (%s)", res.reason, detail), nil
 }
 
 // put is a deposit: disk first, then RAM. If the disk write fails, nothing lands in RAM and the
@@ -740,6 +763,15 @@ func (s *relay) startupAlarmLines() []string {
 	return lines
 }
 
+// holds says whether the relay holds exactly these bytes under this key. An absent key holds
+// nothing, not even an empty body.
+func (s *relay) holds(kind, key string, data []byte) bool {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	stored, ok := s.store.kinds[kind].get(key)
+	return ok && string(stored) == string(data)
+}
+
 // get reads one deposit from the hot cache.
 func (s *relay) get(kind, key string) []byte {
 	s.store.mu.Lock()
@@ -862,7 +894,7 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		return
 	}
 	if parts[0] == "admission" {
-		writer, why := s.verifyWriteRequest(r, parts[0], parts[1], data)
+		writer, why, _ := s.verifyWriteRequest(r, parts[0], parts[1], data)
 		fmt.Printf("[relay] binary admission mode=%s miner=%.128q proof=%.256q\n", s.cfg.binary.mode, parts[1], why)
 		if writer == "" {
 			s.send(w, http.StatusForbidden, mustJSON(map[string]string{"error": why}))
@@ -875,7 +907,12 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		s.send(w, http.StatusNotFound, []byte(`{"error":"route"}`))
 		return
 	}
-	writer, sigWhy := s.verifyWriteRequest(r, parts[0], parts[1], data)
+	writer, sigWhy, digest := s.verifyWriteRequest(r, parts[0], parts[1], data)
+	if writer != "" && sigWhy == whyHeld {
+		// Nothing is written: the age of what is held does not restart.
+		s.send(w, http.StatusOK, []byte(`{"ok":true,"held":true}`))
+		return
+	}
 	if pol == policySignedOrToken {
 		// An attributed write is stronger than the shared token, so it stands alone: a signature
 		// only proves that someone holds a private key, and what names a writer is the registry
@@ -932,6 +969,9 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 	if err := s.put(parts[0], parts[1], data); err != nil {
 		var conflict conflictErr
 		var full storeFullErr
+		if digest != nil && forgetKinds[parts[0]] && !asErr(err, &conflict) {
+			s.antireplay.forget(digest)
+		}
 		switch {
 		case asErr(err, &conflict):
 			// 409: the key already holds a sealed artifact and this deposit carries different

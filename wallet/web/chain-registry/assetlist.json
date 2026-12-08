@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cosmos/chain-registry/master/assetlist.schema.json",
+  "chain_name": "dendra",
+  "assets": [
+    {
+      "base": "udndr",
+      "name": "Dendra",
+      "display": "dndr",
+      "symbol": "DNDR",
+      "denom_units": [
+        {
+          "denom": "udndr",
+          "exponent": 0
+        },
+        {
+          "denom": "dndr",
+          "exponent": 6
+        }
+      ]
+    }
+  ]
+}

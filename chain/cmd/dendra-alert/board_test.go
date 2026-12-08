@@ -377,7 +377,7 @@ func TestBoardFieldsFromSources(t *testing.T) {
 		{"Nodes", "29 live, 26 proven", true},
 		{"GPUs proven", "26, 340 GiB VRAM", true},
 		{"Judges", "15 active, declared", true},
-		{"On chain", "75 registered, 27 present", true},
+		{"Active miners", "27", true},
 		{"Kits proven", "kit 3: 25, kit 0: 1", true},
 		{"Jobs", "17,083 total, 16,378 settled", true},
 		{"Audits", "3,304 opened, 65 by a jury, 156 in progress", true},
@@ -480,7 +480,7 @@ func TestBoardUnreadableAndUnmeasured(t *testing.T) {
 	}
 	e = step()
 	for name, want := range map[string]string{
-		"On chain": "? (not measured)", "Kits proven": "none", "Nodes": "3 live, 0 proven", "Judges": "0 active, declared",
+		"Active miners": "?", "Kits proven": "none", "Nodes": "3 live, 0 proven", "Judges": "0 active, declared",
 	} {
 		if got := fieldValue(t, e, name); got != want {
 			t.Errorf("%s: want %q, got %q", name, want, got)

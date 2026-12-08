@@ -30,13 +30,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 //go:embed ui/*
 var assets embed.FS
-var dashboard = template.Must(template.New("index.html").Funcs(template.FuncMap{"services": func() []string { return []string{"miner", "node", "ollama", "ollama-cpu"} }, "verbs": func() []string { return []string{"Start", "Stop", "Restart"} }}).ParseFS(assets, "ui/index.html"))
+var dashboard = template.Must(template.New("index.html").Funcs(template.FuncMap{"services": func() []string { return []string{"miner", "node", "ollama", "ollama-cpu"} }}).ParseFS(assets, "ui/index.html"))
 
 type budget struct {
 	mu     sync.Mutex
@@ -65,6 +66,9 @@ type server struct {
 	reads, posts, stops, logins      budget
 	rejected                         budget
 	workers                          chan struct{}
+	alertMu                          sync.Mutex
+	alertFailed                      atomic.Bool
+	alertNext                        int
 }
 
 func random() string { var b [32]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
@@ -176,6 +180,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 	defer cancel()
 	p := s.install.view(ctx, slot, view, svc, q.Get("height"), q.Get("job"))
+	if view == "status" {
+		p.AlertsOn = s.alertURL() != ""
+		p.AlertFailed = p.AlertsOn && s.alertFailed.Load()
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = dashboard.Execute(w, p)
 }
@@ -184,6 +192,7 @@ type request struct {
 	Token, Verb, CID, Name string
 	Slot                   *int
 	Confirm                bool
+	AlertURL               *string
 }
 
 func (s *server) post(w http.ResponseWriter, r *http.Request) {
@@ -236,19 +245,30 @@ func (s *server) post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := &s.posts
-	if input.Verb == "stop" {
+	if stopAction(input.Verb) {
 		limit = &s.stops
 	}
 	if !limit.allow(12, time.Minute) {
 		http.Error(w, "Try again shortly.", http.StatusTooManyRequests)
 		return
 	}
-	if input.Slot == nil {
-		http.Error(w, "Select a slot.", 400)
+	var result string
+	if input.Verb == "set-alerts" {
+		result, err = s.setAlerts(input.AlertURL)
+	} else {
+		if input.Slot == nil {
+			http.Error(w, "Select a slot.", 400)
+			return
+		}
+		result, err = s.install.act(context.WithoutCancel(r.Context()), *input.Slot, input.CID, input.Name, input.Verb)
+	}
+	if err != nil {
+		http.Error(w, sentence(err), http.StatusConflict)
 		return
 	}
-	if err = s.install.act(context.WithoutCancel(r.Context()), *input.Slot, input.CID, input.Name, input.Verb); err != nil {
-		http.Error(w, sentence(err), http.StatusConflict)
+	if result != "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		fmt.Fprintln(w, result)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -385,6 +405,7 @@ func Serve(root, listen string) error {
 	managed := e == nil && os.SameFile(running, installed)
 	done := make(chan struct{})
 	defer close(done)
+	go s.watchAlerts(done)
 	go func() {
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()

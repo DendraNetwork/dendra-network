@@ -12,6 +12,10 @@ import (
 // letting the collector finalize it, would release the lock.
 var heldQuotaFiles []*os.File
 
+func openFreeKeySeal(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
+
 // holdQuotaFile takes an exclusive lock on <quota file>.lock, so that a second gateway on the
 // same ledger refuses to start instead of spending the same budget twice. The lock is on a file
 // of its own because the quota file itself is replaced by a rename at every save.

@@ -34,10 +34,11 @@ const (
 // chainClient holds what every chain read and every transaction shares: the configuration, a
 // log sink, the cached chain id, the cached params and the HTTP client of the REST reads.
 type chainClient struct {
-	historyReader workloadbudget.Reader
-	cfg           *config
-	logf          func(string, ...any)
-	stopping      context.Context // Set before serving requests.
+	historyReader     workloadbudget.Reader
+	auditRefundReader workloadbudget.AuditRefundReader // Serialized by the private signer budget lock.
+	cfg               *config
+	logf              func(string, ...any)
+	stopping          context.Context // Set before serving requests.
 
 	http *http.Client
 

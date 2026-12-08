@@ -7,6 +7,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"math/big"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -558,9 +559,10 @@ func errTypeName(err error) string {
 // outcome is what runDendra hands the response builder: the answer text, the failure marker
 // when the job failed, and the client result a success reads its metadata from.
 type outcome struct {
-	fail    *failureMark
-	res     *jobResult
-	errName string
+	tryNextFreeModel bool
+	fail             *failureMark
+	res              *jobResult
+	errName          string
 }
 
 type failureMark struct {
@@ -662,51 +664,86 @@ func (n *networkJobs) registryEnforced() (bool, error)         { return n.chain.
 func (n *networkJobs) workModelInfo() ([]modelInfo, error)     { return n.chain.workModelInfo() }
 func (n *networkJobs) balanceUdndr(addr string) (int64, error) { return n.chain.balanceUdndr(addr) }
 
-// freePrice is the escrow of a free question on the model, or the refusal of the model. Under an
-// enforced registry the price is the registry's (pricing.go::questionFee); without a registry (a
-// development chain) it is the per-token formula of quickMetered.
-func (g *gateway) freePrice(engine pricedRunner, model string, inTok, outAllow int64) (int64, *failureMark, string) {
+type freeModelPrice struct {
+	model string
+	fee   int64
+}
+
+// freePrices quotes one named model, or orders the advertised free models by the wait to expect from
+// them (free_speed.go), then by this question's fee. A model freeAutoFeeRatio times dearer than the
+// cheapest one is left out.
+func (g *gateway) freePrices(engine pricedRunner, model string, inTok, outAllow int64) ([]freeModelPrice, *failureMark, string) {
+	unavailable := &failureMark{http: 503, code: "models_unavailable"}
+	unavailableMsg := "[Dendra] the models of this chain could not be read (please retry)."
 	enforced, err := engine.registryEnforced()
 	if err != nil {
-		return 0, &failureMark{http: 503, code: "models_unavailable"}, "[Dendra] the models of this chain could not be read (please retry)."
+		return nil, unavailable, unavailableMsg
 	}
-	var fee int64
-	if enforced {
-		infos, err := engine.workModelInfo()
-		if model == "" || model == modelID {
-			msg := needModelMessage
-			if err == nil {
-				msg += acceptedSuffix(infoIDs(infos))
+	auto := model == "" || model == "auto"
+	refused := &failureMark{http: 400, code: "model_not_accepted"}
+	notFree := &failureMark{http: 400, code: "model_not_free"}
+	notFreeMsg := "[Free tier] the free tier cannot pay the price of this question on the model. Choose another model."
+	if !enforced {
+		if !auto && model != modelID {
+			return nil, refused, "[Dendra] choose auto or " + modelID + "."
+		}
+		fee, ok := g.legacyFreeFee(inTok, outAllow)
+		if !ok || fee <= 0 || fee > g.cfg.freeMaxFee {
+			return nil, notFree, notFreeMsg
+		}
+		return []freeModelPrice{{modelID, fee}}, nil, ""
+	}
+	infos, err := engine.workModelInfo()
+	if err != nil {
+		return nil, unavailable, unavailableMsg
+	}
+	var prices []freeModelPrice
+	for _, info := range infos {
+		if info.id == "" || info.id == modelID || (!auto && info.id != model) {
+			continue
+		}
+		fee, ok := questionFee(inTok, outAllow, info)
+		if !ok || fee <= 0 || fee > g.cfg.freeMaxFee {
+			if !auto {
+				return nil, notFree, notFreeMsg
 			}
-			return 0, &failureMark{http: 400, code: "model_not_accepted"}, "[Dendra] " + msg
+			continue
 		}
-		if err != nil {
-			return 0, &failureMark{http: 503, code: "models_unavailable"}, "[Dendra] the models of this chain could not be read (please retry)."
-		}
-		var found *modelInfo
-		for i := range infos {
-			if infos[i].id == model {
-				found = &infos[i]
+		if auto {
+			maxFee, ok := g.freeModelMaxFee(info)
+			if !ok || maxFee > g.cfg.freeMaxFee {
+				continue
 			}
 		}
-		if found == nil {
-			return 0, &failureMark{http: 400, code: "model_not_accepted"}, "[Dendra] " + notAcceptedMessage(model, infoIDs(infos))
-		}
-		var ok bool
-		if fee, ok = questionFee(inTok, outAllow, *found); !ok {
-			return 0, &failureMark{http: 400, code: "model_not_free"}, "[Free tier] this model has no price the free tier can pay: choose another model."
-		}
-	} else {
-		var ok bool
-		if fee, ok = g.legacyFreeFee(inTok, outAllow); !ok {
-			return 0, &failureMark{http: 400, code: "model_not_free"}, "[Free tier] the price of this question cannot be computed."
-		}
+		prices = append(prices, freeModelPrice{info.id, fee})
 	}
-	if fee <= 0 || fee > g.cfg.freeMaxFee {
-		return 0, &failureMark{http: 400, code: "model_not_free"},
-			"[Free tier] a question on this model costs more than the free tier pays for one: choose another model."
+	if len(prices) == 0 {
+		if !auto {
+			return nil, refused, "[Dendra] the requested model is not accepted. Choose " + strings.Join(append([]string{"auto"}, infoIDs(infos)...), ", ") + "."
+		}
+		return nil, &failureMark{http: 503, code: "no_model"}, "[Free tier] no model is free right now."
 	}
-	return fee, nil, ""
+	if auto { // a faster model is worth paying for, up to a point
+		cheapest := prices[0].fee
+		for _, price := range prices {
+			cheapest = min(cheapest, price.fee)
+		}
+		prices = slices.DeleteFunc(prices, func(p freeModelPrice) bool { return p.fee/freeAutoFeeRatio >= cheapest })
+	}
+	wait := map[string]float64{}
+	for _, price := range prices {
+		wait[price.model] = g.speed.estimate(price.model)
+	}
+	sort.Slice(prices, func(i, j int) bool {
+		if a, b := wait[prices[i].model], wait[prices[j].model]; a != b {
+			return a < b
+		}
+		if prices[i].fee == prices[j].fee {
+			return prices[i].model < prices[j].model
+		}
+		return prices[i].fee < prices[j].fee
+	})
+	return prices, nil, ""
 }
 
 func (g *gateway) legacyFreeFee(inTok, outAllow int64) (int64, bool) {
@@ -729,40 +766,53 @@ func infoIDs(infos []modelInfo) []string {
 	return ids
 }
 
-// runFree serves one free question on the budget: priced from the registry, admitted by the
-// ledger before anything is broadcast, run with a meter, and settled in the ledger on what the
-// broadcasts proved (ledger.go::questionSpend). bucket is the client's address bucket, tokenID
-// the trial token's id: the paid tokens are debited from both.
-func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, outAllow int64) (string, outcome) {
+// runFree tries another model only after the meter proves the opening made no escrow.
+func (g *gateway) runFree(msgs []chatMessage, model, bucket, credential string, outAllow int64) (string, outcome) {
 	engine, ok := g.jobs.(pricedRunner)
 	if !ok || g.gwAddr == "" {
 		return "[Free tier] the free tier is not available now.", outcome{fail: &failureMark{http: 503, code: "free_budget_empty"}}
 	}
 	prompt := messagesToPrompt(msgs)
 	inTok := promptTokens(prompt)
-	fee, fail, msg := g.freePrice(engine, model, inTok, outAllow)
+	prices, fail, msg := g.freePrices(engine, model, inTok, outAllow)
 	if fail != nil {
 		return msg, outcome{fail: fail}
 	}
+	ask := questionAsk{
+		id:      "q" + randHex(8),
+		buckets: []string{"ip:" + bucket, credential},
+		tokens:  inTok + outAllow,
+	}
+	var answer string
+	var out outcome
+	for _, price := range prices {
+		answer, out = g.runFreeModel(engine, prompt, outAllow, price, &ask)
+		if !out.tryNextFreeModel {
+			break
+		}
+	}
+	return answer, out
+}
+
+func (g *gateway) runFreeModel(engine pricedRunner, prompt string, outAllow int64, price freeModelPrice, ask *questionAsk) (string, outcome) {
+	fee := price.fee
 	reservation, ok := g.freeReservation(fee)
 	if !ok {
 		return "[Free tier] the price of this question cannot be computed.", outcome{fail: &failureMark{http: 400, code: "model_not_free"}}
 	}
-	ask := questionAsk{
-		id:      "q" + randHex(8),
-		buckets: []string{"ip:" + bucket, "tok:" + tokenID},
-		tokens:  inTok + outAllow,
-		udndr:   reservation,
-	}
+	ask.udndr = reservation
 	lim := freeLimits{maxInflight: g.cfg.freeMaxInflight, maxInflightIP: g.cfg.freeMaxInflightIP}
-	if fail, msg := g.quota.admit(ask, lim, func() (int64, error) { return engine.balanceUdndr(g.gwAddr) }); fail != nil {
+	if fail, msg := g.quota.admit(*ask, lim, func() (int64, error) { return engine.balanceUdndr(g.gwAddr) }); fail != nil {
 		return msg, outcome{fail: fail}
 	}
 	meter := &txMeter{}
-	r, err := engine.quickPriced(prompt, fee, outAllow, g.cfg.subsidyClient, model, g.cfg.timeout, meter)
+	asked := time.Now()
+	r, err := engine.quickPriced(prompt, fee, outAllow, g.cfg.subsidyClient, price.model, g.cfg.timeout, meter)
+	waited := time.Since(asked)
 	recs := meter.records()
 	spent, paid := questionSpend(recs, fee, g.cfg.gasReserve, ask.udndr)
-	g.quota.release(ask, spent, !paid)
+	g.quota.release(*ask, spent, !paid)
+	ask.tokensCharged = ask.tokensCharged || paid
 	if spent > 0 {
 		g.status.mu.Lock()
 		g.status.at = time.Time{}
@@ -792,7 +842,15 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, out
 				outcome{fail: &failureMark{http: 400, code: "model_not_accepted"}, errName: errTypeName(err)}
 		}
 		if refused := openingRefusal(err); refused != nil {
-			return "[Dendra] " + refused.message, outcome{fail: &failureMark{http: 502, code: refused.code}}
+			tryNext := false
+			if (refused.code == "no_covering_miner" || refused.code == "work_pool_unavailable") &&
+				len(recs) == 1 && recs[0].sub == "open-job" {
+				switch recs[0].class {
+				case txNotSent, txCheckRefused, txIncludedFailed:
+					tryNext = true
+				}
+			}
+			return "[Dendra] " + refused.message, outcome{fail: &failureMark{http: 502, code: refused.code}, tryNextFreeModel: tryNext}
 		}
 		return "[Dendra] the network could not process the request (please retry).",
 			outcome{fail: &failureMark{http: 502, code: "upstream_error"}, errName: errTypeName(err)}
@@ -805,9 +863,11 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, tokenID string, out
 			outcome{fail: &failureMark{http: 502, code: "no_result"}, res: r}
 	}
 	if r.Answer == nil || *r.Answer == "" {
+		g.speed.observe(price.model, max(waited, time.Duration(g.cfg.timeout)*time.Second))
 		return "[Dendra] no committee response within the deadline (please retry).",
 			outcome{fail: &failureMark{http: 504, code: "no_committee_response"}, res: r}
 	}
+	g.speed.observe(price.model, waited)
 	return *r.Answer, outcome{res: r}
 }
 

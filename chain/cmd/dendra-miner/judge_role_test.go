@@ -29,8 +29,10 @@ func (p *seatProbe) options(gate *roleGate, auto bool) judgeTaskOptions {
 	return judgeTaskOptions{gate: gate, auto: auto, registered: func() bool { return true },
 		open: func(role bool) judgeParts {
 			p.opened.Add(1)
-			p.openedRole.Store(role)
-			parts := judgeParts{start: func(time.Time) { p.starts.Add(1) }, pass: func(time.Time, bool) { p.passes.Add(1) }}
+			parts := judgeParts{start: func(time.Time) { p.starts.Add(1) }, pass: func(_ time.Time, _, roleOn bool) {
+				p.openedRole.Store(roleOn)
+				p.passes.Add(1)
+			}}
 			if role {
 				parts.watch = func(ctx context.Context, beat func()) error { p.watches.Add(1); <-ctx.Done(); return nil }
 			}
@@ -135,6 +137,40 @@ func TestOnRoleRunsTheSeatTheGuardAndTheJudge(t *testing.T) {
 	}
 }
 
+func TestAutomaticRoleRespondsToNewReadings(t *testing.T) {
+	var reading atomic.Value
+	reading.Store(judgerole.Off)
+	gate := newRoleGate()
+	probe := &seatProbe{}
+	role := &judgeRoleTask{
+		gate: gate, every: 10 * time.Millisecond,
+		read:    func() judgerole.Result { return judgerole.Result{Role: reading.Load().(judgerole.Role)} },
+		record:  func(judgerole.Role) error { return nil },
+		publish: func(judgerole.Role, string) {},
+		log:     func(string) {},
+	}
+	tasks := append(judgeTasks(probe.options(gate, true)), supervise.Task{Name: "judge-role", Run: role.run})
+	stop := runTasks(t, tasks)
+	defer stop()
+	eventually(t, "the initial off role", func() bool { return gate.current() == judgerole.Off })
+	reading.Store(judgerole.On)
+	eventually(t, "the judge started after a new hardware reading", func() bool { return probe.judges.Load() == 1 })
+	reading.Store(judgerole.Unread)
+	time.Sleep(50 * time.Millisecond)
+	if gate.current() != judgerole.On {
+		t.Fatal("an unread probe changed a running judge's role")
+	}
+	reading.Store(judgerole.Off)
+	eventually(t, "the role withdrew and the seat observed it", func() bool {
+		return gate.current() == judgerole.Off && !probe.openedRole.Load()
+	})
+	reading.Store(judgerole.On)
+	eventually(t, "the recovered role is on again", func() bool { return gate.current() == judgerole.On })
+	if probe.judges.Load() != 1 {
+		t.Fatalf("the judge worker was restarted while it could still hold juries: %d starts", probe.judges.Load())
+	}
+}
+
 // A role already decided (judge=on or judge=off) has the tasks it owns and no others, as before judge=auto existed.
 func TestExplicitRolesKeepTheirTasks(t *testing.T) {
 	for role, want := range map[judgerole.Role]int{judgerole.On: 3, judgerole.Off: 1} {
@@ -154,7 +190,7 @@ func TestExplicitRolesKeepTheirTasks(t *testing.T) {
 	}
 }
 
-func TestRoleGateDecidesOnceAndOnlyOnOrOff(t *testing.T) {
+func TestRoleGateDecidesOnlyOnOrOff(t *testing.T) {
 	g := newRoleGate()
 	g.decide(judgerole.Unread)
 	g.decide("maybe")
@@ -163,12 +199,12 @@ func TestRoleGateDecidesOnceAndOnlyOnOrOff(t *testing.T) {
 	}
 	g.decide(judgerole.Off)
 	g.decide(judgerole.On)
-	if g.current() != judgerole.Off {
-		t.Fatalf("a decided role changed to %s", g.current())
+	if g.current() != judgerole.On {
+		t.Fatalf("a new reading left the role %s", g.current())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if role, ok := g.wait(ctx); !ok || role != judgerole.Off {
+	if role, ok := g.wait(ctx); !ok || role != judgerole.On {
 		t.Fatalf("wait on a decided role: %s %v", role, ok)
 	}
 	if _, ok := newRoleGate().wait(ctx); ok {
@@ -176,10 +212,8 @@ func TestRoleGateDecidesOnceAndOnlyOnOrOff(t *testing.T) {
 	}
 }
 
-// The role is read at the start, then again every period while it is unread; the role read on or off is recorded,
-// published and decided, and after that the task reads nothing more. The state document's judge block holds the
-// reason of an unread role until a reading decides it.
-func TestUnreadRoleIsReadAgainUntilDecided(t *testing.T) {
+// An unread role reports its reason. Stable readings need only one record and publication.
+func TestRoleReadsContinueWithoutRewritingStableState(t *testing.T) {
 	var reads, records atomic.Int32
 	var mu sync.Mutex
 	var published []map[string]any
@@ -213,10 +247,7 @@ func TestUnreadRoleIsReadAgainUntilDecided(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- task.run(ctx, func() {}) }()
 	eventually(t, "the role decided", func() bool { return gate.current() == judgerole.On })
-	time.Sleep(100 * time.Millisecond) // several periods: a decided role is read no more
-	if reads.Load() != 3 {
-		t.Fatalf("the role was read %d times, 3 expected", reads.Load())
-	}
+	eventually(t, "a further read after the decision", func() bool { return reads.Load() > 3 })
 	mu.Lock()
 	if len(recorded) != 1 || recorded[0] != judgerole.On || len(published) != 3 {
 		t.Fatalf("recorded %v, published %d times", recorded, len(published))
@@ -244,20 +275,18 @@ func TestUnreadRoleIsReadAgainUntilDecided(t *testing.T) {
 		t.Fatalf("a task with no work returned (%v): it waits for its context", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	// Restarted by the supervisor after a decided role: it reads nothing and waits again.
+	// A supervisor restart continues the same readings.
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	ctx2, cancel2 := context.WithCancel(context.Background())
+	priorReads := reads.Load()
 	again := make(chan error, 1)
 	go func() { again <- task.run(ctx2, func() {}) }()
-	time.Sleep(50 * time.Millisecond)
+	eventually(t, "a read after restart", func() bool { return reads.Load() > priorReads })
 	cancel2()
 	<-again
-	if reads.Load() != 3 {
-		t.Fatalf("a restarted task read the role again: %d reads", reads.Load())
-	}
 }
 
 // A role that cannot be recorded stays unread: the next start reads the record, and must find what this one acted

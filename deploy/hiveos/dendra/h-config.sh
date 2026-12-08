@@ -14,6 +14,7 @@
 #                         OWNER_SIGNS=1     the flight sheet wallet owns the miner and signs offline.
 #                                           The default is machine registration (OWNER_SIGNS=0).
 #                         MODEL=<id>        accepted from older flight sheets. The card policy selects the model.
+#                         GPUS=all          install one miner slot per NVIDIA card.
 #                       The owner address is printed below and by h-run.sh before anything starts: check it
 #                       before YES=1.
 # A key outside the allow-list is ignored, and named. A value outside its allowed set, and any value that
@@ -46,7 +47,7 @@ sys.exit(1 if why else 0)' "$1" "$2" 2>/dev/null
 }
 
 _dendra_hive_config(){
-  local here conf tmp wallet url line k v why rc shown body back refused="" ignored="" seen=" " yes=0 external="" wan="" role="" light=0 owner_signs=0 model="" policy ram seat
+  local here conf tmp wallet url line k v why rc shown body back refused="" ignored="" seen=" " yes=0 external="" wan="" role=auto light=0 owner_signs=0 model="" gpus="" policy
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
   conf="${DENDRA_HIVE_CONF:-${CUSTOM_CONFIG_FILENAME:-$here/dendra.conf}}"
   wallet="${CUSTOM_TEMPLATE:-}"
@@ -118,7 +119,7 @@ _dendra_hive_config(){
 "; continue ;;
     esac
     case "$k" in
-      YES|ROLE|LIGHT|OWNER_SIGNS|MODEL|WAN_PORT|EXTERNAL_ADDRESS) : ;;
+      YES|ROLE|LIGHT|OWNER_SIGNS|MODEL|GPUS|WAN_PORT|EXTERNAL_ADDRESS) : ;;
       *) ignored="${ignored:+$ignored,}$k"; continue ;;
     esac
     case "$seen" in *" $k "*) refused="${refused}$k is given twice in the Extra config
@@ -140,7 +141,10 @@ _dendra_hive_config(){
       OWNER_SIGNS=0|OWNER_SIGNS=1) owner_signs="$v" ;;
       OWNER_SIGNS=*) refused="${refused}OWNER_SIGNS takes 1 or 0
 " ;;
-      MODEL=auto) refused="${refused}MODEL auto is refused: the Go miner needs the served model named
+      GPUS=all) gpus="$v" ;;
+      GPUS=*) refused="${refused}GPUS takes all or is left unset
+" ;;
+      MODEL=auto) refused="${refused}Remove MODEL=auto to use the card policy
 " ;;
       MODEL=*) if [[ $v =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]]; then model="$v"
                else refused="${refused}MODEL takes one model id (letters, digits and . _ : / -), not $v
@@ -170,22 +174,13 @@ _dendra_hive_config(){
       refused="${refused}the NVIDIA cards could not be matched to a model. Check their memory with nvidia-smi.
 "
     fi
-    if [ -z "$role" ]; then
-      if ram="$(kit_ram_mb)"; then
-        seat="$(kit_judge_seat "$ram")"
-        if [ "$seat" = on ]; then role=judge; else role=miner; fi
-      else
-        refused="${refused}system memory could not be read. Set ROLE=judge or ROLE=miner in the flight sheet.
-"
-      fi
-    fi
   fi
-  [ -n "$ignored" ] && printf '[dendra] Extra config ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, WAN_PORT, EXTERNAL_ADDRESS): %s\n' "$ignored"
+  [ -n "$ignored" ] && printf '[dendra] Extra config ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS): %s\n' "$ignored"
   # The file is built in memory, written once, and read back before it is reported as written. A write that
   # fails -- a full disk, a read-only directory -- leaves no usable configuration behind: never the previous
   # one, whose YES=1 h-run.sh would apply to a flight sheet that may no longer say so, and never an empty one
   # announced as written.
-  body="$(printf '# Written by h-config.sh from the flight sheet. Read by h-run.sh, never sourced.\nWALLET=%s\nCONFIG_URL=%s\nYES=%s\nROLE=%s\nLIGHT=%s\nOWNER_SIGNS=%s\nMODEL=%s\nWAN_PORT=%s\nEXTERNAL_ADDRESS=%s\nIGNORED=%s\n' "$wallet" "$url" "$yes" "$role" "$light" "$owner_signs" "$model" "$wan" "$external" "$ignored"
+  body="$(printf '# Written by h-config.sh from the flight sheet. Read by h-run.sh, never sourced.\nWALLET=%s\nCONFIG_URL=%s\nYES=%s\nROLE=%s\nLIGHT=%s\nOWNER_SIGNS=%s\nMODEL=%s\nGPUS=%s\nWAN_PORT=%s\nEXTERNAL_ADDRESS=%s\nIGNORED=%s\n' "$wallet" "$url" "$yes" "$role" "$light" "$owner_signs" "$model" "$gpus" "$wan" "$external" "$ignored"
           printf '%s' "$refused" | while IFS= read -r line; do [ -n "$line" ] && printf 'REFUSED=%s\n' "$line"; done
           printf 'x')"
   body="${body%x}"
@@ -218,15 +213,15 @@ _dendra_hive_config(){
       printf '[dendra] this address receives the miner'"'"'s pay once its stake is held; the rig'"'"'s own key registers it: check %s before YES=1.\n' "$wallet"
     fi
   fi
-  _dendra_hive_keys "$here" "$owner_signs"
+  _dendra_hive_keys "$here" "$owner_signs" "$gpus"
   return 0
 }
 
-# _dendra_hive_keys <package dir> <owner signs> -- show the backup path when the flight sheet is applied.
+# _dendra_hive_keys <package dir> <owner signs> <gpu mode> -- show the backup paths when the flight sheet is applied.
 # A reflash erases the rig's key and passphrase. The package carries the restore tool and a copy of the
 # archive kept off the rig can restore both. Resolve the configuration home as backup-keys.sh does.
-_dendra_hive_keys(){
-  local cfgh bdir kt last pend
+_dendra_hive_keys()(
+  local cfgh kt pend
   if [ -n "${XDG_CONFIG_HOME:-}" ]; then cfgh="$XDG_CONFIG_HOME/dendra"
   elif [ "${EUID:-}" = 0 ]; then cfgh="$(getent passwd 0 2>/dev/null | cut -d: -f6)"; case "$cfgh" in /*) cfgh="$cfgh/.config/dendra" ;; *) cfgh="" ;; esac
   elif [ -n "${HOME:-}" ]; then cfgh="$HOME/.config/dendra"
@@ -235,7 +230,7 @@ _dendra_hive_keys(){
   if [ "$2" = 1 ]; then
     echo "[dendra] keys: the wallet owns the miner. Back up the rig's operator key so it can keep operating the same miner after a reflash."
   else
-    echo "[dendra] keys: the miner identity is its key: same key, same address, same identity. A lost key is a lost identity: its stake, and the season points it would go on earning."
+    echo "[dendra] keys: the rig registers with its own key. Back it up to keep control of the miner and its stake after a reflash."
   fi
   if [ ! -r "$kt" ]; then
     echo "[dendra] keys: this package does not carry lib/backup-keys.sh: take deploy/shared/backup-keys.sh from the source of the release this package names (DENDRA_REF in h-manifest.conf) to back the keys up or restore them."
@@ -245,15 +240,10 @@ _dendra_hive_keys(){
     echo "[dendra] keys: the home of this account cannot be read (HOME, or getent passwd 0 for root): where the backups are is unknown."
     return 0
   fi
-  bdir="${DENDRA_BACKUP_DIR:-$cfgh/backups}"
   pend="$cfgh/restore-pending"
-  last="$(ls -1t "$bdir"/dendra-keys-*.dkb 2>/dev/null | head -n 1)"
-  if [ -n "$last" ]; then
-    echo "[dendra] keys: latest encrypted backup on this rig: $last"
-  else
-    echo "[dendra] keys: no backup in $bdir yet. Once the miner runs, make one: bash $kt backup --network mainnet"
+  if . "$1/lib/hive-slots.sh"; then
+    hive_backup_hint "$kt" "${DENDRA_BACKUP_DIR:-$cfgh/backups}" "$3"
   fi
-  echo "[dendra] keys: a reflash rewrites the system drive, $bdir and the keys included: keep a copy of the archive off the rig. After a reflash, restore it before YES=1: bash $kt restore <archive> --network mainnet"
   # The HOME of the account as well, when it is another directory: h-run.sh refuses on either.
   for pend in "$pend" "${HOME:-}/.config/dendra/restore-pending"; do
     case "$pend" in /*) : ;; *) continue ;; esac
@@ -262,7 +252,7 @@ _dendra_hive_keys(){
       break
     fi
   done
-}
+)
 
 _dendra_hive_config
 _dendra_hc_rc=$?

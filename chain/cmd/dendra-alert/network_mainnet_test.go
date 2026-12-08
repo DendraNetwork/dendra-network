@@ -33,11 +33,11 @@ func merge(maps ...map[string]string) map[string]string {
 	return out
 }
 
-// mainnetEnv points the mainnet at the fake: the three addresses the mainnet has, and none for the capacity
-// registry and the programme, which it does not have.
+// mainnetEnv points the mainnet at the fake, with no season programme.
 func (f *netFake) mainnetEnv(extra map[string]string) func(string) string {
 	m := merge(map[string]string{
 		setNetwork: "mainnet", setNetRPC: f.srv.URL + "/rpc", setNetREST: f.srv.URL + "/rest", setNetInfo: f.srv.URL + "/network-info.txt",
+		setNetCapacity: f.srv.URL + "/capacity",
 	}, extra)
 	return func(k string) string { return m[k] }
 }
@@ -86,6 +86,7 @@ func TestNetworkSettingDefaultsPerNetwork(t *testing.T) {
 	want := netConfig{
 		network: "mainnet", rpc: "https://api.dendranetwork.com/rpc", rest: "https://api.dendranetwork.com/rest",
 		info: "https://api.dendranetwork.com/network-info.txt", window: 1000, readS: 20, stallS: 60,
+		capacity: "https://api.dendranetwork.com/hw-report/totals",
 	}
 	if main != want {
 		t.Errorf("mainnet defaults\n got %+v\nwant %+v", main, want)
@@ -122,22 +123,22 @@ func TestNetworkExplicitAddressWinsOnMainnet(t *testing.T) {
 	}
 }
 
-func TestNetworkMainnetCapacityAndProgrammeDoNotApply(t *testing.T) {
+func TestNetworkMainnetReadsCapacityWithoutProgramme(t *testing.T) {
 	f := newNetFake(t)
 	out, code := f.runWith(f.mainnetEnv(nil))
 	if code != 0 {
 		t.Errorf("a mainnet read in full must exit 0, got %d:\n%s", code, out)
 	}
-	for _, name := range []string{"on chain   ", "nodes      ", "kits       ", "judges     ", "season     ", "ungraded   "} {
+	for _, name := range []string{"season     ", "ungraded   "} {
 		contains(t, name, out, name+" not applicable on this network\n")
 	}
 	if strings.Contains(out, "?") || strings.Contains(out, "unreadable") || strings.Contains(out, "defect") {
 		t.Errorf("a line that does not apply must show no question mark, no unreadable line and no defect:\n%s", out)
 	}
-	if f.called("/capacity") || f.called("/final-season") {
-		t.Errorf("a source the network does not have was requested: %v", f.calls)
+	if !f.called("/capacity") || f.called("/final-season") {
+		t.Errorf("expected capacity and no season programme: %v", f.calls)
 	}
-	// The sources the mainnet has are read as before.
+	contains(t, "active miners", out, "active miners 68\n")
 	contains(t, "height", out, "height      480,000, block of")
 	contains(t, "epoch", out, "epoch       15\n")
 	contains(t, "seed", out, "seed        decentralized, latest seed")
@@ -469,7 +470,7 @@ func TestDashboardShowsDefectsAndMainnetNotApplicable(t *testing.T) {
 			t.Errorf("line %q is unknown on a network where every source answered: %q", l.Name, l.Value)
 		}
 	}
-	// A healthy mainnet is complete although two sources do not apply.
+	// A healthy mainnet is complete without a season programme.
 	f2 := newNetFake(t)
 	nc2, _ := loadNetConfig(f2.mainnetEnv(nil))
 	a2 := newApp(nc2.appConfig(), &bytes.Buffer{})

@@ -271,6 +271,13 @@ install_miner_app
 	if !strings.Contains(unit, "ExecStart="+root+"/app/dendra-miner app --installation "+root) {
 		t.Fatal(unit)
 	}
+	trigger, _ := readSmall(filepath.Join(units, "dendra-miner-judge.path"))
+	worker, _ := readSmall(filepath.Join(units, "dendra-miner-judge.service"))
+	if !strings.Contains(trigger, "PathExists="+root+"/app/judge-request.json") ||
+		!strings.Contains(worker, "ExecStart="+root+"/app/dendra-miner app --installation "+root+" --judge-worker") ||
+		strings.Contains(worker, "PartOf=") || strings.Contains(worker, "BindsTo=") || strings.Contains(unit, "KillMode=process") {
+		t.Fatalf("the judge worker is not independent of app restarts: %q, %q", trigger, worker)
+	}
 }
 
 func TestAppScheduleCoexistence(t *testing.T) {
@@ -283,14 +290,17 @@ if [ "$1" = -l ];then cat "$HOME/tab";else cp "$1" "$HOME/tab";fi
 	}
 	prior := "13 8 * * * /bin/example"
 	put(t, dir, "tab", prior+"\n")
-	for _, mode := range []string{"install", "install", "remove"} {
+	for _, mode := range []string{"install", "install", "remove", "judge", "judge", "remove"} {
 		c := exec.Command("bash", "-c", `source ../../../../../deploy/mainnet-miner/app-cron.sh; app_cron_entry "$HOME" "$1"`, "_", mode)
 		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "HOME="+dir)
 		if b, err := c.CombinedOutput(); err != nil {
 			t.Fatal(err, string(b))
 		}
 		tab, _ := readSmall(filepath.Join(dir, "tab"))
-		if !strings.Contains(tab, prior) || (mode == "install" && strings.Count(tab, "# dendra-miner-app") != 1) || (mode == "remove" && tab != prior) {
+		if !strings.Contains(tab, prior) ||
+			(mode == "install" && (strings.Count(tab, "# dendra-miner-app") != 1 || strings.Count(tab, " --judge-worker ") != 1)) ||
+			(mode == "judge" && (strings.Contains(tab, "# dendra-miner-app") || strings.Count(tab, " --judge-worker ") != 1)) ||
+			(mode == "remove" && tab != prior) {
 			t.Fatal(tab)
 		}
 	}

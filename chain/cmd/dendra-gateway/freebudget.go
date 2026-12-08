@@ -11,8 +11,7 @@ import (
 	"time"
 )
 
-// The free budget's configuration, its start-up guards and its three public routes:
-// GET /v1/free/challenge, POST /v1/free/token and GET /v1/free/status.
+// The free budget's configuration, startup guards and credential routes.
 
 // loadFreeBudget reads the free budget's variables. DENDRA_FREE_UDNDR_DAY arms it; the two caps
 // on money have no default, and a value that is set and unreadable is a refusal.
@@ -46,6 +45,23 @@ func loadFreeBudget(c *config, env func(string) string) error {
 	}
 	if c.trialPerNet48, err = envInt(env, "DENDRA_FREE_TOKENS_NET48", 100); err != nil {
 		return err
+	}
+	if c.freeBudget {
+		for _, cap := range []struct {
+			name  string
+			value *int64
+		}{{"DENDRA_FREE_KEYS_IP", &c.keysPerBucket}, {"DENDRA_FREE_KEYS_NET48", &c.keysPerNet48}} {
+			if strings.TrimSpace(env(cap.name)) == "" {
+				continue
+			}
+			*cap.value, err = envInt(env, cap.name, 0)
+			if err != nil {
+				return err
+			}
+			if *cap.value < 1 {
+				return fmt.Errorf("%s must be a positive whole number", cap.name)
+			}
+		}
 	}
 	// docs/ECONOMIE-MAINNET.md section 10: 100 000 tokens a day per account on the free chat.
 	if c.freeBudget && strings.TrimSpace(env("DENDRA_FREE_TOK_IP")) == "" {
@@ -120,6 +136,8 @@ func checkFreeBudget(c *config) string {
 		return "a public free tier needs DENDRA_FREE_POW_BITS of 16 or more."
 	case c.trialPerBucket < 1 || c.trialPerNet48 < c.trialPerBucket:
 		return "DENDRA_FREE_TOKENS_IP must be at least 1 and DENDRA_FREE_TOKENS_NET48 at least DENDRA_FREE_TOKENS_IP."
+	case c.keysPerBucket < 0 || c.keysPerNet48 < 0:
+		return "DENDRA_FREE_KEYS_IP and DENDRA_FREE_KEYS_NET48 must be positive when set."
 	}
 	return ""
 }
@@ -194,6 +212,10 @@ func trialToken(r *http.Request) string {
 
 // freeError writes one refusal of the free routes in the gateway's error shape.
 func (g *gateway) freeError(w http.ResponseWriter, status int, code, msg string) {
+	g.writeJSON(w, status, map[string]any{"error": freeErrorDetails(status, code, msg)})
+}
+
+func freeErrorDetails(status int, code, msg string) map[string]any {
 	typ := "invalid_request_error"
 	switch status {
 	case 429:
@@ -203,10 +225,10 @@ func (g *gateway) freeError(w http.ResponseWriter, status int, code, msg string)
 	case 401:
 		typ = "authentication_error"
 	}
-	g.writeJSON(w, status, map[string]any{"error": map[string]any{"message": msg, "type": typ, "code": code, "param": nil}})
+	return map[string]any{"message": msg, "type": typ, "code": code, "param": nil}
 }
 
-// handleFree serves the three public routes of the free budget; false when p is none of them.
+// handleFree reports whether it served a route of the free budget.
 func (g *gateway) handleFree(w http.ResponseWriter, r *http.Request, p string) bool {
 	if !g.cfg.freeBudget {
 		return false
@@ -225,8 +247,8 @@ func (g *gateway) handleFree(w http.ResponseWriter, r *http.Request, p string) b
 		g.writeJSON(w, 200, map[string]any{"challenge": ch, "bits": g.trial.bits, "algorithm": "sha256-leading-zero-bits",
 			"expires_in": int(challengeTTL / time.Second)})
 		return true
-	case r.Method == "POST" && p == "/v1/free/token":
-		g.handleTrialToken(w, r)
+	case r.Method == "POST" && (p == "/v1/free/token" || p == "/v1/free/key"):
+		g.handleFreeCredential(w, r, p == "/v1/free/key")
 		return true
 	case r.Method == "GET" && p == "/v1/free/status":
 		g.writeJSON(w, 200, g.freeStatus())
@@ -235,7 +257,16 @@ func (g *gateway) handleFree(w http.ResponseWriter, r *http.Request, p string) b
 	return false
 }
 
-func (g *gateway) handleTrialToken(w http.ResponseWriter, r *http.Request) {
+func (g *gateway) handleFreeCredential(w http.ResponseWriter, r *http.Request, longKey bool) {
+	var seal []byte
+	if longKey {
+		var err error
+		seal, err = readFreeKeySeal(g.freeKeySeal)
+		if err != nil || g.cfg.keysPerBucket < 1 || g.cfg.keysPerNet48 < 1 {
+			g.freeError(w, 503, "free_key_unavailable", "[Free tier] free API keys are unavailable right now.")
+			return
+		}
+	}
 	if g.trial == nil {
 		g.freeError(w, 503, "free_budget_empty", "[Free tier] the free tier is not available now.")
 		return
@@ -262,15 +293,24 @@ func (g *gateway) handleTrialToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bucket, net48 := addressBucket(g.clientIP(r))
-	keys, caps := []string{"b:" + g.quota.privateKey(bucket)}, []int64{g.cfg.trialPerBucket}
+	bucketPrefix, networkPrefix := "b:", "n:"
+	bucketCap, networkCap := g.cfg.trialPerBucket, g.cfg.trialPerNet48
+	exhausted, exhaustMessage := "trial_tokens_exhausted",
+		"[Free tier] this address has asked for all its trial tokens of the day; they reopen at 00:00 UTC."
+	if longKey {
+		bucketPrefix, networkPrefix = "kb:", "kn:"
+		bucketCap, networkCap = g.cfg.keysPerBucket, g.cfg.keysPerNet48
+		exhausted, exhaustMessage = "free_keys_exhausted",
+			"[Free tier] this address has asked for all its free API keys of the day. The limit resets at 00:00 UTC."
+	}
+	keys, caps := []string{bucketPrefix + g.quota.privateKey(bucket)}, []int64{bucketCap}
 	if net48 != "" {
-		keys, caps = append(keys, "n:"+g.quota.privateKey(net48)), append(caps, g.cfg.trialPerNet48)
+		keys, caps = append(keys, networkPrefix+g.quota.privateKey(net48)), append(caps, networkCap)
 	}
 	// An address at the end of its tokens spends no challenge: otherwise its refused proofs
 	// would fill the set of spent challenges for everyone (security review S1).
 	if !g.quota.canIssue(keys, caps) {
-		g.freeError(w, 429, "trial_tokens_exhausted",
-			"[Free tier] this address has asked for all its trial tokens of the day; they reopen at 00:00 UTC.")
+		g.freeError(w, 429, exhausted, exhaustMessage)
 		return
 	}
 	if err := g.trial.redeem(*req.Challenge, *req.Nonce); err != nil {
@@ -287,8 +327,16 @@ func (g *gateway) handleTrialToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !g.quota.issue(keys, caps) {
-		g.freeError(w, 429, "trial_tokens_exhausted",
-			"[Free tier] this address has asked for all its trial tokens of the day; they reopen at 00:00 UTC.")
+		g.freeError(w, 429, exhausted, exhaustMessage)
+		return
+	}
+	if longKey {
+		key, exp, err := mintFreeKey(seal, g.trial.now())
+		if err != nil {
+			g.freeError(w, 503, "free_key_unavailable", "[Free tier] no free API key can be sealed now (please retry).")
+			return
+		}
+		g.writeJSON(w, 200, map[string]any{"key": key, "expires_at": exp.Format(time.RFC3339)})
 		return
 	}
 	tok, exp, err := g.trial.token()
@@ -446,4 +494,10 @@ func (g *gateway) freeStatus() map[string]any {
 		"reopens_at": reopensAt.Format(time.RFC3339),
 		"budget_low": low,
 	}
+}
+
+// freeOpeningUnproven says that a free opening may have made its escrow: unlike a refusal at CheckTx,
+// it is never sent again, since a later refusal would prove nothing about this one.
+func (c *chainClient) freeOpeningUnproven(sub string, doc *txDoc) bool {
+	return c.cfg.freeBudget && sub == "open-job" && (doc == nil || doc.code == nil || *doc.code == 0 || doc.height != 0)
 }

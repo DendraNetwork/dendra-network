@@ -71,10 +71,10 @@ kit_ram_mb(){
   printf '%s\n' "$((10#$kb / 1024))"
 }
 
-# Reserve enough RAM for the judge and the node together.
+# The installer budgets the judge first, then decides whether the node fits.
 kit_judge_seat(){
   local ram="$1" floor="${2:-26000}"
-  if [ "$ram" -ge "$((29 * 1024))" ] && [ "$ram" -ge "$floor" ]; then
+  if [ "$ram" -ge "$floor" ]; then
     printf 'on\n'
   else
     printf 'off\n'
@@ -92,15 +92,33 @@ kit_judge_cpus(){
     /^$/ {if (have_package && have_core) seen[package_id,core] = 1; have_package = have_core = 0}
     END {if (have_package && have_core) seen[package_id,core] = 1; print length(seen)}' "$proc/cpuinfo" 2>/dev/null)" || cores=0
   if [ "$cores" -eq 0 ]; then
-    local cpu package_id core
-    local -A pairs=()
+    local cpu package_id core siblings online all_pairs=1 all_siblings=1
+    local -A pairs=() sibling_groups=()
     for cpu in "$sys"/devices/system/cpu/cpu[0-9]*; do
-      if [ -e "$cpu/online" ] && [ "$(cat "$cpu/online")" != 1 ]; then continue; fi
-      read -r package_id < "$cpu/topology/physical_package_id" && read -r core < "$cpu/topology/core_id" || return 1
-      [[ $package_id =~ ^[0-9]+$ && $core =~ ^[0-9]+$ ]] || return 1
-      pairs["$package_id:$core"]=1
+      if [ -e "$cpu/online" ]; then
+        read -r online < "$cpu/online" || return 1
+        case "$online" in 0) continue ;; 1) ;; *) return 1 ;; esac
+      fi
+      if read -r package_id 2>/dev/null < "$cpu/topology/physical_package_id" &&
+         read -r core 2>/dev/null < "$cpu/topology/core_id" &&
+         [[ $package_id =~ ^[0-9]+$ && $core =~ ^[0-9]+$ ]]; then
+        pairs["$package_id:$core"]=1
+      else
+        all_pairs=0
+      fi
+      # Use one form of topology for the whole count, so a partially exposed
+      # package cannot be counted once by id and again by its sibling list.
+      if { read -r siblings 2>/dev/null < "$cpu/topology/core_cpus_list" ||
+           read -r siblings 2>/dev/null < "$cpu/topology/thread_siblings_list"; } &&
+         [[ $siblings =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ && $siblings == *[,-]* ]]; then
+        sibling_groups["$siblings"]=1
+      else
+        all_siblings=0
+      fi
     done
-    cores=${#pairs[@]}
+    if [ "$all_pairs" = 1 ]; then cores=${#pairs[@]}
+    elif [ "$all_siblings" = 1 ]; then cores=${#sibling_groups[@]}
+    else return 1; fi
   fi
   [ "$cores" -gt 0 ] || return 1
   local quota=$((cores * pct / 100))

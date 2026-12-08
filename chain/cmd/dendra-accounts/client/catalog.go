@@ -10,7 +10,36 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
+
+// Reference output speeds in tokens per second. The host build reads this table for its escrow ceiling.
+var workloadReferenceTPS = map[string]int64{
+	"text-8gb":  28,
+	"text-12gb": 14,
+	"text-24gb": 32,
+	"text-32gb": 6,
+	"text-48gb": 21,
+}
+
+func (c config) escrow(m candidate, input, limit int64) (int64, bool) {
+	fee, ok := workloadbudget.QuestionFee(input, limit, m.Floor, m.priceIn, m.priceOut)
+	if !ok {
+		return 0, false
+	}
+	if speed := workloadReferenceTPS[m.Class]; speed > 0 {
+		numerator := new(big.Int).Mul(big.NewInt(speed*86400*c.targetPercent), big.NewInt(m.priceOut))
+		divisor := 100 * 1_000_000 * c.jobsPerMiner
+		numerator.Add(numerator, big.NewInt(divisor-1))
+		target := numerator.Quo(numerator, big.NewInt(divisor))
+		if !target.IsInt64() {
+			return 0, false
+		}
+		fee = max(fee, target.Int64())
+	}
+	return fee, fee <= c.fee
+}
 
 type candidate struct {
 	priceIn, priceOut int64
@@ -139,94 +168,83 @@ func (w *workload) catalog(ctx context.Context) ([]candidate, int64, error) {
 type usage struct {
 	Reserved int64 `json:"reserved_udndr"`
 	Turns    int   `json:"turns"`
-	// Openings refused (by the gateway before broadcast, or failed or expired on chain, gas paid or not): not
-	// questions, but attempts, so a model refused at every opening still
-	// takes its turn in the rotation instead of staying a new class that wins every draw.
-	Refused int `json:"refused,omitempty"`
+	Refused  int   `json:"refused,omitempty"`
 }
 
-func (u usage) attempts() int { return u.Turns + u.Refused }
+const refusalCooldown = time.Minute
 
 type allocation struct {
-	Limit   int64 `json:"limit_udndr"`
-	Weight  int   `json:"weight"`
-	Turns   int   `json:"attempts"`
-	Charged int64 `json:"charged_udndr"`
+	Weight   int `json:"weight"`
+	Opened   int `json:"opened"`
+	Paid     int `json:"paid"`
+	InFlight int `json:"in_flight"`
+	active   int
+	Charged  int64 `json:"charged_udndr"`
 }
 
-// Reserve one affordable job per class first. Split the rest by distinct serving
-// miners with weights capped at four. Within a class, visit its least tried model.
-func choose(models []candidate, used map[string]usage, budget, gas int64, day string) (*candidate, map[string]*allocation) {
-	shares := map[string]*allocation{}
-	members := map[string]map[string]bool{}
+// choose gives the next available worker to the least served class per online miner.
+// A dispatch that could still open a job holds a place under the daily opening limit.
+func choose(models []candidate, weights map[string]int, s *state, jobsPerMiner int64, now time.Time) (*candidate, map[string]*allocation) {
+	shares := make(map[string]*allocation, len(weights))
+	for class, weight := range weights {
+		a := &allocation{Weight: weight}
+		if s.PaidDay == s.Day {
+			a.Paid = s.Paid[class]
+		}
+		shares[class] = a
+	}
+	currentClass := make(map[string]string, len(models))
 	for _, m := range models {
-		if m.Reason != "" || m.Fee > budget-gas {
+		currentClass[m.ID] = m.Class
+	}
+	for id, u := range s.Use {
+		class := s.Rotation[id].Class
+		if class == "" {
+			class = currentClass[id] // Older checkpoints only recorded the model.
+		}
+		if a := shares[class]; a != nil {
+			a.Opened += u.Turns
+			a.Charged += u.Reserved
+		}
+	}
+	for _, slot := range s.Slots {
+		if slot.Pending == "" || slot.Active == nil {
 			continue
 		}
-		a := shares[m.Class]
-		if a == nil {
-			a = &allocation{}
-			shares[m.Class] = a
-			members[m.Class] = map[string]bool{}
-		}
-		if a.Limit == 0 || m.Fee+gas < a.Limit {
-			a.Limit = m.Fee + gas
-		}
-		for _, id := range m.Miners {
-			members[m.Class][id] = true
+		if a := shares[slot.Active.Class]; a != nil {
+			a.InFlight++
+			a.active++
+			if slot.QuotaHeld && admissionDay(slot.Active) == s.Day {
+				a.Opened++
+			}
 		}
 	}
-	left := budget
-	classes := make([]string, 0, len(shares))
-	for class := range shares {
-		classes = append(classes, class)
-	}
-	sort.Strings(classes)
-	date, _ := time.Parse(time.DateOnly, day)
-	weights := 0
-	for i := range classes {
-		class := classes[(i+date.YearDay())%len(classes)]
-		a := shares[class]
-		if a.Limit > left {
-			a.Limit = 0
-			continue
-		}
-		left -= a.Limit
-		a.Weight = min(4, len(members[class]))
-		weights += a.Weight
-	}
-	for _, a := range shares {
-		if a.Weight == 0 {
-			continue
-		}
-		n := new(big.Int).Mul(big.NewInt(left), big.NewInt(int64(a.Weight)))
-		a.Limit += n.Quo(n, big.NewInt(int64(weights))).Int64()
-	}
-	for _, m := range models {
-		if a := shares[m.Class]; a != nil {
-			a.Turns += used[m.ID].attempts()
-			a.Charged += used[m.ID].Reserved
-		}
+	for class, a := range shares {
+		a.InFlight += s.detachedLoad[class]
 	}
 	var best *candidate
 	for i := range models {
 		m := &models[i]
 		a := shares[m.Class]
-		if a == nil || m.Reason != "" || a.Charged > a.Limit || m.Fee+gas > a.Limit-a.Charged {
+		if m.Reason != "" || len(m.Miners) == 0 || a == nil ||
+			int64(a.Opened) >= 2*jobsPerMiner*int64(a.Weight) {
 			continue
+		}
+		// A slow class must not take the workers of the others, nor a fast one more than its target.
+		if a.active >= a.Weight || a.InFlight >= 2*a.Weight || int64(a.Paid+a.InFlight) >= jobsPerMiner*int64(a.Weight) {
+			continue
+		}
+		if at := s.Rotation[m.ID].RefusedAt; at != 0 {
+			since := now.Sub(time.UnixMilli(at))
+			if since >= 0 && since < refusalCooldown {
+				continue
+			}
 		}
 		if best != nil {
 			b := shares[best.Class]
-			// Give a new class its first turn, then rotate in proportion to the bounded weights.
-			if a.Turns != 0 && b.Turns == 0 {
+			lhs, rhs := int64(a.Paid+a.InFlight)*int64(b.Weight), int64(b.Paid+b.InFlight)*int64(a.Weight)
+			if lhs > rhs || lhs == rhs && s.Use[m.ID].Turns >= s.Use[best.ID].Turns {
 				continue
-			}
-			if (a.Turns == 0) == (b.Turns == 0) {
-				// Use reserved amounts for budget limits and attempt counts to rotate past refusals.
-				lhs, rhs := a.Turns*b.Weight, b.Turns*a.Weight
-				if lhs > rhs || lhs == rhs && used[m.ID].attempts() >= used[best.ID].attempts() {
-					continue
-				}
 			}
 		}
 		best = m

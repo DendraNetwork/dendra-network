@@ -203,7 +203,6 @@ type dashKit struct {
 type dashCapacity struct {
 	LiveNodes    dashFig    `json:"live_nodes"`
 	ProvenNodes  dashFig    `json:"proven_nodes"`
-	Registered   dashFig    `json:"registered"`
 	Present      dashFig    `json:"present"`
 	JudgesActive dashFig    `json:"judges_active"`
 	Kits         *[]dashKit `json:"kits"` // null while unknown; [] when no node is proven
@@ -282,7 +281,7 @@ func dashView(n networkState) dashNetwork {
 
 	k := n.Capacity
 	out.Capacity = dashCapacity{LiveNodes: figView(k.LiveNodes), ProvenNodes: figView(k.ProvenNodes),
-		Registered: figView(k.Registered), Present: figView(k.Present), JudgesActive: figView(k.JudgesActive)}
+		Present: figView(k.Present), JudgesActive: figView(k.JudgesActive)}
 	if k.KitsKnown {
 		kits := []dashKit{}
 		for _, kc := range k.Kits {
@@ -413,7 +412,7 @@ const dashPage = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Dendra testnet</title>
+<title>Dendra network</title>
 <style>
 :root { color-scheme: light dark; --bg: #f6f5f1; --fg: #1d2420; --muted: #5d6862; --line: #d9d6cc; --card: #ffffff; --warn-bg: #fff1d6; --warn-fg: #6b4300; --warn-line: #d9a441; }
 @media (prefers-color-scheme: dark) { :root { --bg: #111715; --fg: #e4e9e5; --muted: #98a39c; --line: #2c3631; --card: #181f1c; --warn-bg: #3a2b0c; --warn-fg: #f1cf8a; --warn-line: #8a6a22; } }
@@ -424,10 +423,10 @@ h1 { margin: 0 0 4px; font-size: 22px; font-weight: 600; }
 .meta { margin: 0 0 16px; color: var(--muted); }
 .banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--warn-line); border-radius: 6px; background: var(--warn-bg); color: var(--warn-fg); }
 .banner[hidden] { display: none; }
-table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+table { width: 100%; table-layout: fixed; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
 th, td { padding: 8px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 tr:last-child th, tr:last-child td { border-bottom: 0; }
-th { width: 8.5em; font-weight: 600; color: var(--muted); white-space: nowrap; }
+th { width: min(8.5em, 38%); font-weight: 600; color: var(--muted); overflow-wrap: anywhere; }
 td { font-family: ui-monospace, monospace; font-size: 14px; overflow-wrap: anywhere; }
 tr.unk td { border-left: 4px solid var(--warn-line); }
 .badge { display: inline-block; margin-right: 8px; padding: 0 6px; border: 1px solid var(--warn-line); border-radius: 4px; background: var(--warn-bg); color: var(--warn-fg); font: 600 12px/18px system-ui, sans-serif; }
@@ -438,7 +437,7 @@ ul.fail { margin: 0; padding-left: 20px; }
 </head>
 <body>
 <main>
-<h1>Dendra testnet</h1>
+<h1>Dendra network</h1>
 <p class="meta" id="meta">Reading...</p>
 <p class="banner" id="banner" hidden></p>
 <table><tbody id="rows"></tbody></table>
