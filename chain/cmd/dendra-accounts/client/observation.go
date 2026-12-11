@@ -178,10 +178,7 @@ func (w *workload) decodeReply(j *workloadobs.Job, resp *http.Response) *int64 {
 	}
 	n := utf8.RuneCountInString(*j.Answer)
 	j.AnswerChars = &n
-	match := strings.EqualFold(strings.TrimSpace(*j.Answer), j.Expect)
-	if j.Family == "strict" {
-		match = *j.Answer == j.Expect
-	}
+	match := answerGiven(*j.Answer)
 	j.Match = &match
 	return doc.Dendra.Cost
 }

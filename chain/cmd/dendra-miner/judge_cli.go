@@ -15,6 +15,9 @@ import (
 )
 
 func judgeCLI(args []string) int {
+	if code, refused := rootRefusal("judge"); refused {
+		return code
+	}
 	flags := flag.NewFlagSet("dendra-miner judge", flag.ContinueOnError)
 	id := flags.String("id", "", "registered miner acting as a juror")
 	relay := flags.String("relay", "", "relay URL")

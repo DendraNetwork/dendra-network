@@ -215,7 +215,7 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		if err != nil {
 			return nil, fmt.Errorf("the anchored key of %s is not hex: %w", mid, err)
 		}
-		sub, key, err := sealPrompt(jid, pub, prompt)
+		sub, key, err := sealPromptPadded(jid, pub, prompt, n.cfg.sealPad)
 		if err != nil {
 			return nil, err
 		}

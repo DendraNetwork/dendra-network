@@ -2,9 +2,12 @@ package judgeseat
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +133,76 @@ func TestDeclarationRequiresReadableRelay(t *testing.T) {
 	ready = ReadyNo
 	if turn(2, true) != "false" || strings.Join(n.sends, ",") != "true,false" {
 		t.Fatalf("drain sends %v", n.sends)
+	}
+}
+
+// A relay that cannot be read holds every declaration, whatever the reading of its route: the seat reads the relay
+// itself, over HTTP (RelayReady), not through a stub. The two cases are a first declaration (the chain holds none)
+// and the return of an excluded judge (the chain holds one the draws no longer pick).
+func TestRelayOutageOnTheWireHoldsEveryDeclaration(t *testing.T) {
+	const (
+		unavailable = iota
+		refused
+		garbage
+		statusPage
+		served
+	)
+	for _, start := range []struct {
+		name     string
+		declared uint64
+	}{{"first declaration", 0}, {"excluded judge returns", 100}} {
+		t.Run(start.name, func(t *testing.T) {
+			var mode, probes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/reveal/judge-readiness" {
+					t.Errorf("the seat read %s, not the reveal route", r.URL.Path)
+				}
+				probes.Add(1)
+				switch mode.Load() {
+				case unavailable:
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":"unavailable"}`))
+				case refused:
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+				case garbage:
+					_, _ = w.Write([]byte("not JSON"))
+				case statusPage:
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":"not found"}`))
+				}
+			}))
+			defer srv.Close()
+			n := &recoveryNode{declared: start.declared}
+			s := Seat{ID: "juror", Chain: n, CLI: &presence.KitCLI{Run: n.Run},
+				Relay: func() (Ready, string) { return RelayReady(srv.URL) },
+				Ready: func() (Ready, string) { return ReadyYes, "the judge answers" }}
+			now := time.Unix(100, 0)
+			turn := func() string {
+				now = now.Add(TurnEvery)
+				return s.Turn(now, presence.EpochApplied, true, false, true)
+			}
+			for _, outage := range []struct {
+				mode int32
+				name string
+			}{{unavailable, "HTTP 503"}, {refused, "HTTP 403"}, {garbage, "an answer that is not JSON"},
+				{statusPage, "a status page on an unknown route"}} {
+				mode.Store(outage.mode)
+				before := probes.Load()
+				if got := turn(); got != "" || len(n.sends) != 0 {
+					t.Fatalf("%s: declared (%q, sends %v) over a relay that cannot be read", outage.name, got, n.sends)
+				}
+				if probes.Load() == before {
+					t.Fatalf("%s: the relay was not read this turn", outage.name)
+				}
+			}
+			mode.Store(served)
+			if got := turn(); got != "true" || strings.Join(n.sends, ",") != "true" {
+				t.Fatalf("the relay reads again and nothing was declared: %q, sends %v", got, n.sends)
+			}
+		})
 	}
 }
 

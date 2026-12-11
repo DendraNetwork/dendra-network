@@ -11,6 +11,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
@@ -143,6 +144,8 @@ type Worker struct {
 	StatePath string
 	// Publish receives the status block after every round (the "reveal" block of `dendra-miner status --json`).
 	Publish func(map[string]any)
+	// Jobs is the job listing this worker shares with the judge of the same process (run_verb.go); nil walks alone.
+	Jobs *jobwalk.Shared
 
 	done     map[string]bool
 	noted    map[string]string
@@ -657,9 +660,9 @@ func (w *Worker) Pass(now time.Time) {
 			w.anchorDue(e, now)
 		}
 	}
-	rows := ListJobs(w.Chain)
-	if rows == nil {
-		w.logf("%s list-job unreadable - round skipped (not measured, not 'nothing to do')", w.ID)
+	rows, err := ListJobs(w.Chain, w.Jobs)
+	if err != nil {
+		w.logf("%s list-job unreadable - round skipped (not measured, not 'nothing to do'): %v", w.ID, err)
 		w.finish(hok, "list-job unreadable: the disputed jobs were not read this round")
 		return
 	}

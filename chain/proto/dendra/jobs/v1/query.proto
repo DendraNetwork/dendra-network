@@ -10,6 +10,7 @@ import "dendra/jobs/v1/job.proto";
 import "dendra/jobs/v1/miner.proto";
 import "dendra/jobs/v1/params.proto";
 import "dendra/jobs/v1/pools.proto";
+import "dendra/jobs/v1/verdict.proto";
 import "gogoproto/gogo.proto";
 import "google/api/annotations.proto";
 
@@ -166,6 +167,52 @@ service Query {
   rpc RequiredStake(QueryRequiredStakeRequest) returns (QueryRequiredStakeResponse) {
     option (google.api.http).get = "/dendra/jobs/v1/required_stake";
   }
+
+  // JudgeSeats lists the seats one miner holds on the juries anchored now, each with the clock of its jury:
+  // the anchoring height, the round, the last block of its commit phase and of its reveal phase, the rounds it
+  // may run, and whether this seat's seal and reveal are on chain. A judge reads it instead of walking the
+  // whole job list, and instead of the block results of the anchoring and round blocks, which the public
+  // RPC refuses.
+  //
+  // No store indexes the seats by miner, so the answer walks the anchored juries (`AuditCommittee`). That
+  // store holds the juries in progress, not the history: a conclusion purges its jury
+  // (keeper/miner_vitality.go::clearAuditCommittee). One call reads at most
+  // keeper/query_judge_seats.go::judgeSeatsScanLimit anchors; when more remain, `next_key` names where the
+  // next call resumes. A query, read only: it writes nothing and changes no result of the chain.
+  rpc JudgeSeats(QueryJudgeSeatsRequest) returns (QueryJudgeSeatsResponse) {
+    option (google.api.http).get = "/dendra/jobs/v1/judge_seats/{miner_id}";
+  }
+}
+
+// QueryJudgeSeatsRequest names the miner, and where a walk cut by its bound resumes.
+message QueryJudgeSeatsRequest {
+  string miner_id = 1;
+  // The `next_key` of the previous answer; empty for the first call.
+  string start_after = 2;
+}
+
+// JudgeSeat is one seat of the miner on one anchored jury. A jury in the open has no clock: `sealed_jury`
+// is false and the clock fields read 0.
+message JudgeSeat {
+  string   job_id          = 1;
+  JuryKind jury            = 2;  // the audit jury, or the re-adjudication jury
+  uint64   anchored_height = 3;  // `CommitteeSince` of the jury; 0 when absent
+  bool     sealed_jury     = 4;  // the jury votes by seal and reveal (it has a round entry)
+  uint64   round           = 5;  // the round in progress, from 1
+  int64    commit_end      = 6;  // last block of the commit phase of this round
+  int64    reveal_end      = 7;  // last block of the reveal phase of this round
+  uint64   max_rounds      = 8;  // rounds the jury may run, fixed at its anchor
+  uint64   commit_blocks   = 9;  // length of each commit phase, fixed at its anchor
+  uint64   reveal_blocks   = 10; // length of each reveal phase, fixed at its anchor
+  bool     seal_posted     = 11; // this seat's seal is on chain
+  bool     reveal_posted   = 12; // this seat's reveal is on chain
+}
+
+// QueryJudgeSeatsResponse lists the miner's seats in the order of the anchor keys, at the height it read.
+message QueryJudgeSeatsResponse {
+  repeated JudgeSeat seats    = 1 [(gogoproto.nullable) = false];
+  int64              height   = 2; // the block height the answer reads
+  string             next_key = 3; // pass it as start_after to read on; empty when the walk reached the end
 }
 
 // StakeRole is what an identity does, for the stake it must hold (Query/RequiredStake).

@@ -25,7 +25,7 @@ const NodeCheckEvery = time.Minute
 // but a remote request.
 const NodeMaxLag = 2 * time.Minute
 
-// NodeStatusTimeout bounds one reading of this machine's node.
+// NodeStatusTimeout bounds one status reading of this machine's node; a query sent to it gets Timeout (runner.go).
 const NodeStatusTimeout = 3 * time.Second
 
 // nodeStatusBound bounds the status document of this machine's node.

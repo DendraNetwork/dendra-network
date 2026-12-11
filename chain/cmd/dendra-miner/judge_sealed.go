@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
 )
 
@@ -197,6 +199,9 @@ const (
 	sealedReveal
 	sealedDone
 	sealedExpired
+	// sealedWithheld: an invalid vote an earlier release sealed, not opened while the divergence guard is not armed
+	// (sealedStepOne).
+	sealedWithheld
 )
 
 // sealedNext decides what one seat does now, `latest` being the last committed height. A transaction is
@@ -248,6 +253,18 @@ func voteName(v int32) string {
 	return "invalid"
 }
 
+// revealedName is how a revealed vote is logged and counted (judgeLedger.anchored): the verdicts as a jury in the open
+// writes them, 1 and 0, and an abstention of either kind as what it is, never as an invalid verdict.
+func revealedName(v int32) string {
+	switch v {
+	case sealbox.VoteValid:
+		return "1"
+	case sealbox.VoteInvalid:
+		return "0"
+	}
+	return "abstain"
+}
+
 func sealedVote(v judgeTruth) (int32, bool) {
 	switch v {
 	case judgeTrue:
@@ -278,11 +295,27 @@ type sealedClockCache struct {
 	clock    juryClock
 }
 
+// sealedBox opens the records of this judge's seats. While the divergence guard is not armed, the first opening of a
+// process forgets the votes against the answer (invalid, ABSTAIN_ANSWER) that an earlier release wrote for this judge
+// and never saw sealed, so that their seats are judged again. If such a seal had landed all the same, the seat's next
+// seal and its reveal are refused at the simulation, at no cost, and the vote is never opened.
 func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
 	if w.sealed.box == nil {
 		b, err := sealbox.Open(filepath.Join(w.dir, "sealed-verdicts"))
 		if err != nil {
 			return nil, err
+		}
+		if !w.config.divergenceArmed {
+			n, err := b.Forget(func(r sealbox.Record) bool {
+				return r.Seat.ChainID == w.chain.ChainID && r.Seat.MinerID == w.chain.ID &&
+					(r.Vote == sealbox.VoteInvalid || r.Vote == sealbox.VoteAbstainAnswer) && r.Confirmed == 0 && !r.Revealed
+			})
+			if err != nil {
+				return nil, err
+			}
+			if n > 0 {
+				fmt.Printf("[judge] %s: %d vote(s) against the answer written by an earlier release and not sealed yet are dropped, and judged again\n", w.chain.ID, n)
+			}
 		}
 		w.sealed.box = b
 		w.sealed.clocks = map[sealbox.Seat]sealedClockCache{}
@@ -325,10 +358,25 @@ func (c *chain) latestHeight() (int64, error) {
 	return c.LiveHeight()
 }
 
+// blockResultsRefused is a node's refusal of the block_results method itself: the public gate answers 403 with the
+// JSON-RPC error -32601 "method not allowed: block_results" (dendra/ops/hote/mainnet-host/rpc-gate/rpcgate.go), and
+// a node without the route answers -32601 "Method not found".
+var blockResultsRefused = regexp.MustCompile(`(?i)method not allowed|method not found|RPC error -32601|Status: 403`)
+
 func (c *chain) blockEvents(h int64) ([]blockEvent, error) {
 	// The command prints through the client's output format (server/cmt_cmds.go::QueryBlockResultsCmd, PrintRaw):
 	// YAML unless JSON is asked for.
-	d, err := c.read("query", "block-results", strconv.FormatInt(h, 10), "--output", "json")
+	out, stderr, err := command("", append([]string{"query", "block-results", strconv.FormatInt(h, 10), "--output", "json"}, c.nodeFlags()...)...)
+	if err != nil {
+		cause := chaincli.Cause(err, stderr)
+		if blockResultsRefused.MatchString(stderr) {
+			return nil, fmt.Errorf("the node in use refuses block_results (method not allowed), so the jury clock at height %d "+
+				"cannot be read and no seal, reveal or sealed abstention can go out; a sealed jury needs a node that serves "+
+				"block_results, such as this machine's own synced node (%s)", h, cause)
+		}
+		return nil, fmt.Errorf("block_results at height %d unreadable: %s", h, cause)
+	}
+	d, err := parse([]byte(out))
 	if err != nil {
 		return nil, err
 	}
@@ -426,8 +474,20 @@ func sealedClip(s string, n int) string {
 	return s
 }
 
-// sealedStepOne moves one seat one step: a seal, a reveal, or nothing.
+// sealedStepOne moves one seat one step: a seal, a reveal, or nothing. Every seal and every reveal of this judge
+// leaves from here. A record that holds an invalid vote moves only with the divergence guard armed: unarmed, the seal
+// an earlier release left on the chain stays closed. That seat then counts as unanswered for this juror
+// (x/jobs/keeper/judge.go::seatAnswered), a bounded cost, where the reveal could take the primary's stake for good. An
+// ABSTAIN_ANSWER already sealed is revealed: it can only take the half pay of one job, and the unanswered seat is certain.
 func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
+	if r.Vote == sealbox.VoteInvalid && !w.config.divergenceArmed {
+		if w.sealed.said[r.Seat] != sealedWithheld {
+			w.sealed.said[r.Seat] = sealedWithheld
+			fmt.Printf("[judge] %s %s jury of %s: the invalid vote an earlier release sealed is not revealed: %s\n",
+				w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, judgeReason("divergence-held"))
+		}
+		return nil
+	}
 	latest, err := w.chain.latestHeight()
 	if err != nil {
 		return err
@@ -476,10 +536,7 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 				if err := w.sealed.box.MarkRevealed(r); err != nil {
 					return err
 				}
-				v := "0"
-				if r.Vote == sealbox.VoteValid {
-					v = "1"
-				}
+				v := revealedName(r.Vote)
 				w.ledger.anchored[v]++
 				w.ledger.changed = true
 				fmt.Printf("[judge] %s: verdict=%s revealed, round %d (%s)\n", tag, v, n, status)
@@ -661,16 +718,17 @@ func sealedAbstainDue(c juryClock, latest int64) bool {
 
 // judgeAbstainVote is the vote of an abstention stage. ABSTAIN_ANSWER says the answer itself prevents judging and
 // blocks the primary's pay at the unwind (x/jobs/keeper/judge_pay.go::unwoundHonestDue), so it is kept to the one
-// stage whose cause is the answer's own text for certain, and only once that text is bound to the primary's
-// commitment by its answer digest (bound, judge.go::judgePrompt match-bound; before, a cosine of 0.98 on the anchor
-// leaves room for an edited answer): coherence-partial, a segment of word salad in an answer that reads coherent as a
-// whole, the reading the chain already trusts for an invalid vote. Everything else is `ABSTAIN`: the screen of a listed
-// form (it reads the client's question too, and an honest answer may quote an instruction), relevance and a held
-// divergence (the judge's model and the client's question weigh in them), an absent or unusable reveal (the relay may
-// lose or forge one), a commitment that does not open (a rotated key gives another salt), a cap the relay serves, the
-// judge's engine, memory or model, an ambiguous question, and any stage this list does not know.
-func judgeAbstainVote(stage string, bound bool) int32 {
-	if stage == "coherence-partial" && bound {
+// stage whose cause is the answer's own text, and only once that text is bound to the primary's commitment by its
+// answer digest (bound, judge.go::judgePrompt match-bound; before, a cosine of 0.98 on the anchor leaves room for an
+// edited answer): coherence-partial, a segment of word salad in an answer that reads coherent as a whole. That segment
+// is read without the question, where an exact answer can look like noise, so it takes the divergence guard (armed) as
+// the same reading of the whole answer does (coherence-held). Everything else is `ABSTAIN`: the screen of a listed form (it reads the client's question too, and an honest
+// answer may quote an instruction), relevance and a held invalid vote (divergence-held, coherence-held: the judge's
+// model weighs in them), an absent or unusable reveal (the relay may lose or forge one), a commitment that does not
+// open (a rotated key gives another salt), a cap the relay serves, the judge's engine, memory or model, an ambiguous
+// question, and any stage this list does not know.
+func judgeAbstainVote(stage string, bound, armed bool) int32 {
+	if armed && stage == "coherence-partial" && bound {
 		return sealbox.VoteAbstainAnswer
 	}
 	return sealbox.VoteAbstain
@@ -686,7 +744,7 @@ func (w *judgeWorker) noteAbstention(o judgeObservation, stage string, final boo
 		}
 		return
 	}
-	a.abstainPending, a.abstainFinal, a.abstainVote = true, true, judgeAbstainVote(stage, a.answerBound)
+	a.abstainPending, a.abstainFinal, a.abstainVote = true, true, judgeAbstainVote(stage, a.answerBound, w.config.divergenceArmed)
 	if _, pending, err := w.sendSealedVote(o, a.abstainVote, nil); err == nil && !pending {
 		a.abstainPending = false
 	}
@@ -744,7 +802,8 @@ func (w *judgeWorker) sealedHeld(o judgeObservation) bool {
 // sealHeldVote seals at once, on the placed seats of a job that hold no record yet, the verdict this judge has
 // already fixed on another jury of the job (judgeWorker.watchSeats calls it when a seat is placed): the same judge,
 // job and answer give the same verdict, and the new jury's commit phase may end before the pass that would judge the
-// job again. An abstention is not carried over, since a later attempt may find a verdict.
+// job again. An abstention is not carried over, since a later attempt may find a verdict; nor is an invalid vote while
+// the divergence guard is not armed.
 func (w *judgeWorker) sealHeldVote(o judgeObservation) {
 	box, err := w.sealedBox()
 	if err != nil {
@@ -766,7 +825,7 @@ func (w *judgeWorker) sealHeldVote(o judgeObservation) {
 			return
 		case r == nil:
 			bare = true
-		case r.Vote == sealbox.VoteValid || r.Vote == sealbox.VoteInvalid:
+		case r.Vote == sealbox.VoteValid || (r.Vote == sealbox.VoteInvalid && w.config.divergenceArmed):
 			vote = r.Vote
 		}
 	}

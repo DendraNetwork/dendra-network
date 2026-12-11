@@ -346,6 +346,10 @@ func Parse(path string, data []byte) (*Settings, error) {
 			s.AppListen = v
 		}
 	}
+	// The installed CPU judge has one engine and never takes work jobs.
+	if s.Network == "mainnet" && os.Getenv("DENDRA_CPU_JUDGE") == "1" && s.Judge == "on" && s.Engine == "http://ollama-cpu:11434" && s.Engine == s.JudgeEngine {
+		s.Models = []string{judgerole.DefaultModel}
+	}
 	if s.Engine == s.JudgeEngine && !s.CPUJudgeOnly() {
 		return nil, &Error{File: path, Key: "judge_engine", Line: lines["judge_engine"], Why: "the judge needs its own engine, not the miner's"}
 	}

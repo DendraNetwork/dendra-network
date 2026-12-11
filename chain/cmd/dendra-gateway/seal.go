@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+
+	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 )
 
 // Sealing of a request for one miner, and the opening of the miner's answer.
@@ -60,6 +62,15 @@ func aesGCM(key []byte) (cipher.AEAD, error) {
 
 // sealPrompt seals the prompt to one miner and returns the submission and the session key.
 func sealPrompt(jobID string, minerPub []byte, prompt string) (*sealedSubmission, []byte, error) {
+	return sealPromptPadded(jobID, minerPub, prompt, false)
+}
+
+// sealPromptPadded is sealPrompt with the option of padding the plaintext to the fixed ladder of
+// sizes (pseudonym.Pad) first, so the ciphertext length names a step and not the prompt length.
+// A miner must strip the frame (pseudonym.Unpad) before it reads the prompt: a miner that does
+// not, refuses the padded text as invalid UTF-8. The option is therefore off unless the operator
+// sets DENDRA_SEAL_PAD=1 for a committee of miners known to strip.
+func sealPromptPadded(jobID string, minerPub []byte, prompt string, pad bool) (*sealedSubmission, []byte, error) {
 	if len(minerPub) != 32 {
 		return nil, nil, fmt.Errorf("miner public key of %d bytes, 32 expected", len(minerPub))
 	}
@@ -85,7 +96,13 @@ func sealPrompt(jobID string, minerPub []byte, prompt string) (*sealedSubmission
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, nil, err
 	}
-	ct := aead.Seal(nil, nonce, []byte(prompt), []byte(jobID))
+	plain := []byte(prompt)
+	if pad {
+		if plain, err = pseudonym.Pad(plain); err != nil {
+			return nil, nil, err
+		}
+	}
+	ct := aead.Seal(nil, nonce, plain, []byte(jobID))
 	digest := sha256.Sum256(append(append([]byte{}, nonce...), ct...))
 	return &sealedSubmission{
 		clientEphPK:  eph.PublicKey().Bytes(),
@@ -101,6 +118,12 @@ func openResult(jobID string, key []byte, s sealed) (string, error) {
 		return "", err
 	}
 	pt, err := aead.Open(nil, s.nonce, s.ct, []byte(jobID))
+	if err != nil {
+		return "", err
+	}
+	// An answer the miner padded (the same frame as the prompt's) is stripped; an unpadded answer,
+	// which is every answer of a miner that does not pad yet, comes back as it is.
+	pt, err = pseudonym.Unpad(pt)
 	if err != nil {
 		return "", err
 	}

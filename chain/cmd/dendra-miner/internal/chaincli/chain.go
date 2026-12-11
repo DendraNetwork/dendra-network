@@ -85,6 +85,9 @@ var Messages = map[string]bool{
 	"create-miner": true, "update-miner": true, "rotate-miner-keys": true, "delete-miner": true,
 	"declare-judge": true, "create-commit": true, "prove-availability": true, "adjudicate-dispute": true,
 	"claim-subsidy": true, "set-served-models": true, "add-stake": true,
+	// unbond-stake is signed by the `stake` verb alone, for the creator of the miner, on the operator's request from the
+	// app (stake_cli_test.go::TestStakeMessagesAreTheStakeVerbsOnly): no task of the daemon withdraws a stake.
+	"unbond-stake": true,
 }
 
 // WorkMessages are the messages the chain exempts from fees within a quota (R153,

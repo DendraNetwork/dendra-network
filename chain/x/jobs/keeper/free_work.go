@@ -33,9 +33,9 @@ import (
 //     consume the quota for nothing at every block. The exemption does not repeat the handler's other checks
 //     (operator, payout address, VRF key), and it does not check that a commit, seal or reveal names a
 //     live job or a seat: such a message is exempt, fails in its handler and keeps the quota it consumed,
-//     within the per-miner and per-block caps. A judge declaration pays too when the miner carries missed
-//     draws: the declaration resets them (judge.go::declareJudge, the way back of an excluded judge), and
-//     free, it would let a judge that never votes wipe its count for nothing;
+//     within the per-miner and per-block caps. A judge declaration pays too when the miner carries missed draws:
+//     the declaration resets them (judge.go::declareJudge), and free it would let a judge that never votes wipe its
+//     count for nothing, but for one per emission epoch under the judge rules (judge_rules.go::freeRedeclaration);
 //  3. the per-miner and per-block quotas of this height are not exceeded.
 //
 // The caller checks that the fee is zero: a transaction that pays never consumes the quota. Beyond the
@@ -158,9 +158,9 @@ func (k Keeper) freeWorkMiner(ctx context.Context, p types.Params, msg sdk.Msg, 
 	case *types.MsgSetServedModels:
 		return operated(m.Creator, m.MinerId)
 	case *types.MsgDeclareJudge:
-		if missed, err := k.MinerMissedDraws.Get(ctx, m.MinerId); err == nil && missed > 0 {
-			return "", false, nil
-		} else if err != nil && !errors.Is(err, collections.ErrNotFound) {
+		// A declaration that finds missed draws pays, but for the bounded way back of the judge rules
+		// (declarationPays).
+		if pays, err := k.declarationPays(ctx, p, m); err != nil || pays {
 			return "", false, err
 		}
 		return operated(m.Creator, m.MinerId)
@@ -194,6 +194,22 @@ func (k Keeper) freeWorkMiner(ctx context.Context, p types.Params, msg sdk.Msg, 
 		return m.MinerId, true, nil
 	}
 	return "", false, nil
+}
+
+// declarationPays says whether the judge declaration `m` pays the ordinary fee: when its miner carries missed
+// draws, which the declaration resets (judge.go::declareJudge), unless the judge rules make it the free way back
+// of a judge the draws skip (judge_rules.go::freeRedeclaration). The count is read first and alone, as on epoch 16,
+// so that with the rules off the declaration reads what it read then. A count that cannot be read is an error.
+func (k Keeper) declarationPays(ctx context.Context, p types.Params, m *types.MsgDeclareJudge) (bool, error) {
+	missed, err := k.MinerMissedDraws.Get(ctx, m.MinerId)
+	if errors.Is(err, collections.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil || missed == 0 {
+		return false, err
+	}
+	free, err := k.freeRedeclaration(ctx, p, m)
+	return !free, err
 }
 
 func (k Keeper) freeUseAt(ctx context.Context, minerId string, h uint64) (uint64, error) {

@@ -671,15 +671,8 @@ fi
 _img_ref="$(dc config --images node 2>/dev/null | head -1 | tr -d '\r')"
 [ -n "$_img_ref" ] || die "the image a recreate of the node would start could not be resolved ('docker compose config --images node' answered nothing); refusing to let a recreate resolve it on its own."
 _img_run="$(docker inspect "$(dc ps -q node 2>/dev/null | head -1)" --format '{{.Image}}' 2>/dev/null || true)"
+[ "$_img_ref" != dendra/node:latest ] || die "the legacy node tag is unsupported. Pin DENDRA_NODE_IMAGE to a digest or image ID."
 _img_tag="$(docker image inspect "$_img_ref" --format '{{.Id}}' 2>/dev/null || true)"
-if [ "$_img_ref" = dendra.invalid/node:latest ] && [ -z "$_img_tag" ]; then
-  _legacy_img="$(docker image inspect dendra/node:latest --format '{{.Id}}' 2>/dev/null || true)"
-  if [ -n "$_legacy_img" ] && [ "$_legacy_img" = "$_img_run" ] &&
-     docker tag "$_legacy_img" "$_img_ref"; then
-    _img_tag="$_legacy_img"
-    say "  Existing local node image is also tagged $_img_ref"
-  fi
-fi
 if [ -n "$_img_run" ] && [ -n "$_img_tag" ] && [ "$_img_run" != "$_img_tag" ]; then
   die "the image moved under this node: it runs ${_img_run%%:*}...${_img_run: -12}, while $_img_ref now points at ${_img_tag%%:*}...${_img_tag: -12}.
    Recreating here would restart consensus on a different binary and can fork this node off the chain.

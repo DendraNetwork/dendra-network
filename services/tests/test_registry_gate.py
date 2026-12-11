@@ -15,12 +15,13 @@ What is pinned:
   * The marker names the judge in force with the registry's weights and configuration.
 """
 import ast
-import os
 import re
 import sys
 from pathlib import Path
 
 import pytest
+
+from checkout import repo_root
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,7 +31,7 @@ import registry_fixtures as fx  # noqa: E402
 
 # The Go sources are read from the tree under test (DENDRA_REPO, set by the battery's clean copy), else from the
 # tree this file sits in.
-REPO = Path(os.environ.get("DENDRA_REPO") or Path(__file__).resolve().parents[3])
+REPO = repo_root()
 CHAIN = REPO / "chain"
 GO_MODEL = CHAIN / "x/modelregistry/types/model.go"
 GO_TEST = CHAIN / "x/modelregistry/types/g8_model_test.go"

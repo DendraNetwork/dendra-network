@@ -237,9 +237,8 @@ func clip(s string, n int) string {
 // and differ or when neither is known. There is no default, because the only plausible
 // default is the name of the previous chain, and that is exactly the wrong one.
 // A declaration can be used during an outage. Only a node-confirmed ID can be cached.
-func resolveChainID(cfg *config) (id string, confirmed bool, err error) {
+func resolveChainID(cfg *config, served string) (id string, confirmed bool, err error) {
 	declared := strings.TrimSpace(cfg.chainIDEnv)
-	served := networkFromStatus(cfg)
 	if served != "" {
 		if declared != "" && served != declared {
 			return "", false, fmt.Errorf("DENDRA_CHAIN_ID is %q but the node serves %q: this process would sign for one "+
@@ -251,8 +250,34 @@ func resolveChainID(cfg *config) (id string, confirmed bool, err error) {
 	if declared != "" {
 		return declared, false, nil
 	}
-	return "", false, errors.New("the chain id is unknown: DENDRA_CHAIN_ID is not set and the node did not answer `dendrad status`. " +
+	return "", false, errors.New("the chain id is unknown: DENDRA_CHAIN_ID is not set and the node did not answer its status. " +
 		"Set DENDRA_CHAIN_ID (the network file carries it) or point DENDRA_NODE at a running node.")
+}
+
+// servedNetwork is the network the node says it serves, "" when it did not answer: the CometBFT
+// RPC status over the kept-alive connection, or `dendrad status` when DENDRA_CHAIN_READ=cli.
+func (c *chainClient) servedNetwork() string {
+	if !c.useREST() {
+		return networkFromStatus(c.cfg)
+	}
+	doc := c.rpcJSON("/status", 20)
+	result, _ := doc["result"].(map[string]any)
+	return networkOfStatus(result)
+}
+
+// networkOfStatus reads the network out of a decoded status: its node_info (NodeInfo on the CLI
+// of some builds) holds a non-blank text `network`.
+func networkOfStatus(doc map[string]any) string {
+	for _, key := range []string{"node_info", "NodeInfo"} {
+		info, ok := doc[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if net, ok := info["network"].(string); ok && strings.TrimSpace(net) != "" {
+			return strings.TrimSpace(net)
+		}
+	}
+	return ""
 }
 
 // networkFromStatus reads the network field of `dendrad status`: whole text first, then every
@@ -275,14 +300,8 @@ func networkFromStatus(cfg *config) string {
 		if err := json.Unmarshal([]byte(cand), &doc); err != nil {
 			continue
 		}
-		for _, key := range []string{"node_info", "NodeInfo"} {
-			info, ok := doc[key].(map[string]any)
-			if !ok {
-				continue
-			}
-			if net, ok := info["network"].(string); ok && strings.TrimSpace(net) != "" {
-				return strings.TrimSpace(net)
-			}
+		if net := networkOfStatus(doc); net != "" {
+			return net
 		}
 	}
 	return ""
@@ -599,7 +618,13 @@ func (c *chainClient) txVerdict(out string, timeout int) (txRecord, string) {
 	h := strings.ToUpper(d.txhash)
 	argv := append([]string{"dendrad", "query", "tx", d.txhash, "--output", "json"}, nodeFlags(c.cfg)...)
 	for i := 0; i < timeout; i++ {
-		text, err := runCommand(argv, 120)
+		var text string
+		var err error
+		if c.useREST() {
+			text, err = c.restTxResponse(d.txhash)
+		} else {
+			text, err = runCommand(argv, 120)
+		}
 		if err != nil {
 			time.Sleep(2 * time.Second)
 			continue
@@ -622,6 +647,23 @@ func (c *chainClient) txVerdict(out string, timeout int) (txRecord, string) {
 	}
 	return txRecord{class: txUnknown, fee: -1, hash: d.txhash},
 		fmt.Sprintf("tx %s... never included (timeout %ds)", d.txhash[:12], timeout*2)
+}
+
+// restTxResponse reads the transaction the node included under hash, as the text of its
+// response: the `tx_response` of the REST answer is what `dendrad query tx --output json` prints.
+// A transaction not found yet answers a status other than 200, an error here, as on the CLI.
+func (c *chainClient) restTxResponse(hash string) (string, error) {
+	body, ok := c.restBody("/cosmos/tx/v1beta1/txs/"+hash, 120)
+	if !ok {
+		return "", errors.New("the transaction could not be read")
+	}
+	var doc struct {
+		TxResponse json.RawMessage `json:"tx_response"`
+	}
+	if json.Unmarshal(body, &doc) != nil || len(doc.TxResponse) == 0 || string(doc.TxResponse) == "null" {
+		return "", errors.New("the answer holds no transaction response")
+	}
+	return string(doc.TxResponse), nil
 }
 
 // txFeeUdndr reads the fee an included transaction paid: the sum of tx.auth_info.fee.amount,
@@ -738,14 +780,19 @@ func failedRunRecord(sub, out string, err error) txRecord {
 // from the text of a get-commit query. The marker is searched in the output, as the
 // prototype does: the command is judged by its return code and its text together.
 func (c *chainClient) commitAnchored(key string) bool {
-	argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-commit", []string{key}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
-	text, err := runCommand(argv, 120)
-	if err != nil {
-		return false
-	}
 	var doc map[string]any
-	if json.Unmarshal([]byte(text), &doc) != nil {
-		return false
+	if c.useREST() {
+		segment, ok := restSegment(key)
+		if !ok {
+			return false
+		}
+		doc = c.restJSON(jobsPath+"commit/"+segment, 120)
+	} else {
+		argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-commit", []string{key}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
+		text, err := runCommand(argv, 120)
+		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+			return false
+		}
 	}
 	rec, ok := doc["commit"].(map[string]any)
 	if !ok {
@@ -867,6 +914,39 @@ func (c *chainClient) warnSettleFailure(jid, why string) {
 	}
 }
 
+// membersOf reads the `members` of an assigned-committee answer: a list of texts, nil when the
+// field is absent, not a list, or holds anything but texts. A member that is not a text names no
+// miner, so the whole committee is unreadable.
+func membersOf(doc map[string]any) []string {
+	list, ok := doc["members"].([]any)
+	if !ok {
+		return nil
+	}
+	members := make([]string, 0, len(list))
+	for _, item := range list {
+		member, ok := item.(string)
+		if !ok {
+			return nil
+		}
+		members = append(members, member)
+	}
+	return members
+}
+
+// restCommittee reads the committee over REST. The route refuses while the job's seed is not
+// revealed, which is a failed read here (no members), as it is on the CLI.
+func (c *chainClient) restCommittee(jid string) ([]string, error) {
+	segment, ok := restSegment(jid)
+	if !ok {
+		return nil, errors.New("the job id is not usable in a REST path")
+	}
+	doc := c.restJSON(jobsPath+"assigned_committee/"+segment, 20)
+	if doc == nil {
+		return nil, errors.New("the committee could not be read")
+	}
+	return membersOf(doc), nil
+}
+
 // assignedCommittee reads the committee the chain drew for this job, polling until the seed
 // is revealed: the query refuses while it is not, and its polling replaces any wait on the
 // beacon. There is never a silent local redraw: a local draw that diverged would send the
@@ -877,14 +957,16 @@ func (c *chainClient) assignedCommittee(jid string, k int, timeoutS int, poll ti
 		append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
 	last := ""
 	for {
-		text, err := runCommand(argv, 60)
-		members := []string{}
-		if err == nil && strings.TrimSpace(text) != "" {
-			var doc struct {
-				Members []string `json:"members"`
-			}
-			if json.Unmarshal([]byte(text), &doc) == nil {
-				members = doc.Members
+		text, members, err := "", []string{}, error(nil)
+		if c.useREST() {
+			members, err = c.restCommittee(jid)
+		} else {
+			text, err = runCommand(argv, 60)
+			if err == nil && strings.TrimSpace(text) != "" {
+				var doc map[string]any
+				if json.Unmarshal([]byte(text), &doc) == nil {
+					members = membersOf(doc)
+				}
 			}
 		}
 		if len(members) > 0 {
@@ -917,18 +999,24 @@ func (c *chainClient) assignedCommittee(jid string, k int, timeoutS int, poll ti
 // revealed. Both seed formats are accepted: the historical height:index form and the
 // 64-character hex VRF output. A "" here is a stop for the caller, never a default.
 func (c *chainClient) getBeacon(jid string) string {
-	argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-beacon", []string{jid}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
-	text, err := runCommand(argv, 120)
-	if err != nil {
+	var doc map[string]any
+	if c.useREST() {
+		segment, ok := restSegment(jid)
+		if !ok {
+			return ""
+		}
+		doc = c.restJSON(jobsPath+"beacon/"+segment, 120)
+	} else {
+		argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-beacon", []string{jid}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
+		text, err := runCommand(argv, 120)
+		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+			return ""
+		}
+	}
+	beacon, _ := doc["beacon"].(map[string]any)
+	seed, _ := beacon["seed"].(string)
+	if !reSeed.MatchString(seed) {
 		return ""
 	}
-	var doc struct {
-		Beacon struct {
-			Seed string `json:"seed"`
-		} `json:"beacon"`
-	}
-	if json.Unmarshal([]byte(text), &doc) != nil || !reSeed.MatchString(doc.Beacon.Seed) {
-		return ""
-	}
-	return doc.Beacon.Seed
+	return seed
 }

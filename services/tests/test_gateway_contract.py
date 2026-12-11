@@ -10,9 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from checkout import repo_root
 
 ROOT = Path(os.environ.get("DENDRA_MODEA_DIR") or Path(__file__).resolve().parents[1])
-REPO = Path(os.environ.get("DENDRA_REPO") or ROOT.parents[1])
+REPO = repo_root()
 ANSWER = "A complete sentence. More text that ends mid-word\n  caf\u00e9\t\n"
 MESSAGES = [{"role": "user", "content": "hello"}]
 
@@ -315,7 +316,8 @@ def test_a_refused_model_is_answered_400_and_hands_the_quota_back(gateway, monke
 
 def test_api_documentation_matches_served_contract(gateway):
     _, _, meta = post(gateway, True, max_tokens=100, temperature=0.5)
-    guides = sorted((REPO / "docs").glob("QUICKSTART-*.md"))
+    docs = REPO / "docs"
+    guides = [*docs.glob("QUICKSTART-*.md"), *docs.glob("*-QUICKSTART.md")]
     assert len(guides) == 1
     doc = guides[0].read_text(encoding="utf-8")
     for field in ("served_as", "output_ceiling", "ignored_params", "max_tokens_clamped",

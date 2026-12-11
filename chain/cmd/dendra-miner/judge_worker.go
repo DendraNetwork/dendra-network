@@ -12,6 +12,7 @@ import (
 	"time"
 
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
@@ -71,7 +72,12 @@ type judgeWorker struct {
 	ledger                                    judgeLedger
 	audits                                    map[string]*judgeAudit
 	sealed                                    sealedState
-	serving                                   judgeServing // the serve gate's verdicts (serve_gate.go)
+	serving                                   judgeServing    // the serve gate's verdicts (serve_gate.go)
+	walks                                     *jobwalk.Shared // the job listing shared with the reveal worker; nil walks alone
+	// JudgeSeats (judge_chain.go::judgeWorker.listJobs): not asked before seatsOff, after it answered that it is not
+	// known; seatsCause is the last cause printed for not using it, "" once it answers.
+	seatsOff   time.Time
+	seatsCause string
 }
 
 type judgeUsageError string
@@ -145,7 +151,9 @@ func judgeAmbiguityVoteSetting() (bool, error) {
 }
 
 // judgeConfigFromEnv reads the decision switches of judge_worker.py from the environment. The divergence guard
-// (A12) is lifted only by the exact value 1: absent, empty or any other value keeps a divergence held.
+// (A12) is armed only by the exact value 1: absent, empty or any other value holds every invalid vote of this judge,
+// from whatever stage or policy (judgeDivergence, missing, send) and from whatever an earlier release left
+// (sealedBox, sealedStepOne, sealHeldVote, redoFromAuditOnChain).
 func judgeConfigFromEnv() judgeConfig {
 	cfg := defaultJudgeConfig()
 	cfg.twoStage = env("DENDRA_TWOSTAGE", "1") != "0"
@@ -222,7 +230,7 @@ type judgeObservation struct {
 
 func (w *judgeWorker) pass() error {
 	serves := w.judgeServes()
-	jobs, err := w.chain.judgeJobs()
+	jobs, err := w.listJobs()
 	if err != nil {
 		if dErr := w.sealedKeep(); dErr != nil {
 			return errors.Join(err, dErr)
@@ -438,7 +446,8 @@ func (w *judgeWorker) already(id string, a *judgeAudit) bool {
 // audit verdict on the same job is already on the chain and no vote is held in memory: an audit verdict posted
 // before the redo seat was placed, or before a restart. It posts the vote of that audit verdict, read on the chain,
 // as a sealed redo jury seals the same vote as the audit (judge_sealed.go::sendSealedVote); until the redo verdict
-// is on the chain the job stays open. An audit verdict that reads as neither "0" nor "1" posts nothing.
+// is on the chain the job stays open. An audit verdict that reads as neither "0" nor "1" posts nothing. Neither does a
+// "0" while the divergence guard is not armed (an earlier release posted it): the redo seat then gives no verdict.
 func (w *judgeWorker) redoFromAuditOnChain(o judgeObservation) {
 	if !o.audit.onRedo || !o.audit.redoVotes || o.audit.redoVector {
 		return
@@ -447,6 +456,10 @@ func (w *judgeWorker) redoFromAuditOnChain(o judgeObservation) {
 	vote := judgeUnknown
 	switch text(obj(d["commit"])["result_commit"]) {
 	case "0":
+		if !w.config.divergenceArmed {
+			fmt.Printf("[judge] %s redo jury of %s: the invalid audit verdict is not repeated: %s\n", w.chain.ID, o.id, judgeReason("divergence-held"))
+			return
+		}
 		vote = judgeFalse
 	case "1":
 		vote = judgeTrue
@@ -461,6 +474,12 @@ func (w *judgeWorker) redoFromAuditOnChain(o judgeObservation) {
 }
 
 func (w *judgeWorker) send(o judgeObservation, vote judgeTruth, missing bool) {
+	// The boundary of the divergence guard: unarmed, an invalid vote goes no further, whichever path brought it here.
+	if vote == judgeFalse && !w.config.divergenceArmed {
+		o.audit.vote = judgeUnknown
+		w.abstain(o, "divergence-held", judgeReason("divergence-held"), false)
+		return
+	}
 	// On a sealed jury the verdict is fixed on disk and sealed (judge_sealed.go); only an audit jury in the
 	// open still takes it by create-commit.
 	open, err := w.sendSealed(o, vote)
@@ -665,7 +684,8 @@ func judgeRetry(s string) bool {
 	}
 	// The stages of the hardening that a later attempt would only repeat are final for this process:
 	// instruction-in-data, coherence-partial, over-cap, sc-split, multiok-unmatched, answer-mismatch, answer-unbound,
-	// answer-hash-unread (the dendrad of this process does not change while it runs).
+	// answer-hash-unread (the dendrad of this process does not change while it runs). So are the two held invalid
+	// votes, coherence-held (the memo keeps that reading) and divergence-held.
 	return false
 }
 
@@ -687,6 +707,8 @@ func judgeReason(s string) string {
 		return "the answer does not address the question"
 	case "divergence-held":
 		return "the divergence guard held the invalid vote"
+	case "coherence-held":
+		return "the answer read without its question looks like word salad, and the divergence guard held the invalid vote"
 	case "sc-diverge", "sc-unstable", "multiok":
 		return "the answer could not be judged unambiguously"
 	case "gen-fail":
@@ -720,7 +742,9 @@ func (w *judgeWorker) missing(o judgeObservation, rollout bool, seen, missing ma
 		return
 	}
 	a.misses++
-	if env("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "1") != "0" {
+	// The two settings that turn an absent reveal into an invalid vote act only with the divergence guard armed.
+	armed := w.config.divergenceArmed
+	if !armed || env("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "1") != "0" {
 		if a.misses < w.options.grace {
 			return
 		}
@@ -734,7 +758,7 @@ func (w *judgeWorker) missing(o judgeObservation, rollout bool, seen, missing ma
 			return
 		}
 		a.next = o.now.Add(judgeBackoff(30*time.Second, 10*time.Minute, a.misses-w.options.grace))
-		if os.Getenv("DENDRA_JUDGE_TWOSTAGE_NOREVEAL") == "1" {
+		if armed && os.Getenv("DENDRA_JUDGE_TWOSTAGE_NOREVEAL") == "1" {
 			var delivered int
 			for primary, n := range seen {
 				if primary != o.primary {

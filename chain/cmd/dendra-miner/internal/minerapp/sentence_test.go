@@ -28,6 +28,10 @@ func TestSentenceCapitalizesAndCloses(t *testing.T) {
 	if got := sentence(errUnavailable); got != "The selected container could not be verified. Check Docker and the installed settings." {
 		t.Fatal(got)
 	}
+	// The stake refusal is a Go error string too: the Stake page reads it as this sentence.
+	if got := sentence(errStakeUnresolved); got != "The last stake change from this page has no answer yet: it may have been sent. Open the Stake page to read the stake again before you send another change." {
+		t.Fatal(got)
+	}
 }
 
 // The page and the action reply show the sentence, not the raw error string.

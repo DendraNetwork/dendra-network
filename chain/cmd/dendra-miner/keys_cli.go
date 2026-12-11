@@ -92,6 +92,9 @@ func addSecondTarget(flags map[string]string, pos []string) (string, string, boo
 }
 
 func keysCLI(args []string) int {
+	if code, refused := rootRefusal("keys"); refused {
+		return code
+	}
 	if len(args) == 0 {
 		return keysUsage()
 	}

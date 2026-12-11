@@ -245,7 +245,7 @@ func TestConfig(t *testing.T) {
 		"proxy of spaces":     {"DENDRA_ACCOUNTS_TRUSTED_PROXY": "  "},
 		"floor of zero":       {"DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR": "0"},
 		"floor not a number":  {"DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR": "1e6"},
-		"floor below one day": {"DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR": "25049"},
+		"floor below one day": {"DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR": "97694"},
 		"mnemonic in env":     {"DENDRA_ACCOUNTS_MNEMONIC": "abandon abandon"},
 		"private key in env":  {"DENDRA_ACCOUNTS_PRIVKEY": "00ff"},
 		"proxy not an ip":     {"DENDRA_ACCOUNTS_TRUSTED_PROXY": "10.0.0.0/8"},
@@ -256,7 +256,7 @@ func TestConfig(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, err := loadConfig(envOf(map[string]string{"DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR": "25050"})); err != nil {
+	if _, err := loadConfig(envOf(map[string]string{"DENDRA_ACCOUNTS_MIN_BALANCE_UDNDR": "97695"})); err != nil {
 		t.Errorf("a floor of exactly one day: %v", err)
 	}
 }

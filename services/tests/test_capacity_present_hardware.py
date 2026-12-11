@@ -89,10 +89,24 @@ def test_judges_are_the_active_cpu_ones_present(monkeypatch):
         rep = _report(mid)
         rep["judge_role"], rep["judge_backend"] = role, backend
         return rep
-    # fourteen real ones: one more of either wrong kind would cross the rounding
-    reports = [judge("a%d" % i) for i in range(14)] + [judge("b", role="off"), judge("c", backend="gpu"), judge("gone")]
+    # fifteen real ones, a whole step: one more of either wrong kind would cross the rounding up
+    reports = [judge("a%d" % i) for i in range(15)] + [judge("b", role="off"), judge("c", backend="gpu"), judge("gone")]
     b = _block(monkeypatch, reports, {r["_proven"] for r in reports} - {"gone"})
-    assert b["judges_cpu_active"] == 10
+    assert b["judges_cpu_active"] == 15
+
+
+# A judge present is never published as none: the count leaves in steps up, so one to four CPU judges read one step
+# (rounded down they read 0, and the explorer and the Discord counter said no CPU judge was online). The step is the
+# same width either way, so a reader comparing two blocks learns no more of one identity than before.
+def test_a_present_cpu_judge_is_never_rounded_away(monkeypatch):
+    def judge(mid):
+        rep = _report(mid)
+        rep["judge_role"], rep["judge_backend"] = "active", "cpu"
+        return rep
+    for n in range(0, 12):
+        reports = _crowd(cs.PRESENT_MIN_IDENTITIES) + [judge("j%d" % i) for i in range(n)]
+        got = _block(monkeypatch, reports)["judges_cpu_active"]
+        assert got % 5 == 0 and n <= got < n + 5, (n, got)
 
 
 def test_ram_and_cores_count_a_machine_once(monkeypatch):

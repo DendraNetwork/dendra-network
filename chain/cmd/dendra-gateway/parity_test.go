@@ -20,7 +20,7 @@ func TestAuditChainRecovers(t *testing.T) {
 		}
 	}
 	write("exit 1")
-	c := newChainClient(&config{}, t.Logf)
+	c := newChainClient(&config{chainRead: "cli"}, t.Logf)
 	if id, err := c.chainID(); id != "" || err == nil {
 		t.Fatal("expected an unreadable chain")
 	}
@@ -147,19 +147,19 @@ func TestAuditFailedStatusOutput(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	client := newChainClient(&config{}, t.Logf)
+	client := newChainClient(&config{chainRead: "cli"}, t.Logf)
 	writeStatus("stale", "1")
 	if id, err := client.chainID(); id != "" || err == nil {
 		t.Errorf("failed status supplied chain ID %q (%v)", id, err)
 	}
-	if id, _, err := resolveChainID(&config{chainIDEnv: "declared"}); err != nil || id != "declared" {
+	if id, _, err := resolveChainID(&config{chainIDEnv: "declared"}, networkFromStatus(&config{})); err != nil || id != "declared" {
 		t.Errorf("failed status overrode the declared chain: %q, %v", id, err)
 	}
 	writeStatus("recovered", "0")
 	if id, err := client.chainID(); id != "recovered" || err != nil {
 		t.Fatalf("recovered status returned %q, %v", id, err)
 	}
-	if _, _, err := resolveChainID(&config{chainIDEnv: "declared"}); err == nil {
+	if _, _, err := resolveChainID(&config{chainIDEnv: "declared"}, networkFromStatus(&config{})); err == nil {
 		t.Fatal("declared chain disagrees with a successful status")
 	}
 }
@@ -174,7 +174,7 @@ func TestAuditDeclaredChainRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c := newChainClient(&config{chainIDEnv: "expected"}, t.Logf)
+	c := newChainClient(&config{chainIDEnv: "expected", chainRead: "cli"}, t.Logf)
 	writeStatus("other", "1")
 	if id, err := c.chainID(); id != "expected" || err != nil {
 		t.Fatal("declaration unavailable during outage", id, err)

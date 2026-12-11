@@ -215,7 +215,7 @@ func (e *judgeEngine) count(answer string) (int, bool, error) {
 	payload := object{"model": e.reference.Model, "input": answer, "truncate": true}
 	if e.reference.NumCtx > 0 {
 		// The work model on the work engine, as generate loads it: the same context keeps one runner of it.
-		payload["options"] = object{"num_ctx": e.reference.NumCtx}
+		payload["options"] = workContextOptions(e.reference.Model, e.reference.NumCtx)
 	}
 	if e.shared {
 		keep, err := e.guardCall(e.reference.Model)
@@ -275,7 +275,7 @@ func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (st
 	payload := object{"model": e.reference.Model, "prompt": prompt, "stream": false,
 		"options": object{"temperature": temperature, "num_predict": n}}
 	if e.reference.NumCtx > 0 {
-		payload["options"].(object)["num_ctx"] = e.reference.NumCtx
+		setWorkContext(payload["options"].(object), e.reference.Model, e.reference.NumCtx)
 	}
 	if e.shared {
 		keep, err := e.guardCall(e.reference.Model)

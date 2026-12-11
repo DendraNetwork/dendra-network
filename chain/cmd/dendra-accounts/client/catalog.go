@@ -173,6 +173,19 @@ type usage struct {
 
 const refusalCooldown = time.Minute
 
+// paceWindow is how long a class takes to reach its target of the UTC day. The hours left after it catch up what
+// refusals and slow answers delayed.
+const paceWindow = 22 * time.Hour
+
+// paced is the part of a class's daily target open at now: two jobs per miner at midnight, then an even flow. A class
+// behind it is never held back.
+func paced(jobsPerMiner int64, miners int, now time.Time) int64 {
+	target := jobsPerMiner * int64(miners)
+	now = now.UTC()
+	since := now.Sub(now.Truncate(24 * time.Hour))
+	return min(target, 2*int64(miners)+target*int64(since/time.Second)/int64(paceWindow/time.Second))
+}
+
 type allocation struct {
 	Weight   int `json:"weight"`
 	Opened   int `json:"opened"`
@@ -230,8 +243,8 @@ func choose(models []candidate, weights map[string]int, s *state, jobsPerMiner i
 			int64(a.Opened) >= 2*jobsPerMiner*int64(a.Weight) {
 			continue
 		}
-		// A slow class must not take the workers of the others, nor a fast one more than its target.
-		if a.active >= a.Weight || a.InFlight >= 2*a.Weight || int64(a.Paid+a.InFlight) >= jobsPerMiner*int64(a.Weight) {
+		// A slow class must not take the workers of the others, nor a fast one more than its target, spread over the day.
+		if a.active >= a.Weight || a.InFlight >= 2*a.Weight || int64(a.Paid+a.InFlight) >= paced(jobsPerMiner, a.Weight, now) {
 			continue
 		}
 		if at := s.Rotation[m.ID].RefusedAt; at != 0 {

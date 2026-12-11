@@ -8,6 +8,11 @@
   <script defer src="/app.js"></script>
 </head>
 <body>
+{{define "unlock"}}<form id="unlock">
+      <label>App access token <input type="password" id="token" autocomplete="off" maxlength="64" required></label>
+      <button type="submit">Unlock</button>
+      <p>Read the current token on the rig with <code>~/.local/bin/dendra --token</code>.</p>
+    </form>{{end}}
 <main data-slot="{{.Slot}}" data-name="{{.Name}}" data-cid="{{.CID}}">
   <header><strong>Dendra</strong><span>Mainnet miner</span></header>
   <h1>{{if .Name}}{{.Name}}{{else}}Miner status{{end}}</h1>
@@ -23,6 +28,7 @@
   <nav aria-label="Miner views">
     <a href="/?view=status&amp;slot={{.Slot}}">Status</a>
     <a href="/?view=earnings&amp;slot={{.Slot}}">Earnings</a>
+    <a href="/?view=stake&amp;slot={{.Slot}}">Stake</a>
     <a href="/?view=logs&amp;slot={{.Slot}}">Logs</a>
     <a href="/?view=updates&amp;slot={{.Slot}}">Updates</a>
   </nav>
@@ -48,6 +54,12 @@
     <button>Read block</button>
   </form>
   {{end}}
+  {{if .Cards}}
+  <ul class="cards" aria-label="Miner summary">
+    {{range .Cards}}<li class="card {{.Level}}"><h2>{{.Title}}</h2><p class="word">{{.Word}}</p><p>{{.Text}}</p></li>
+    {{end}}
+  </ul>
+  {{end}}
   <div class="grid">
     {{range .Groups}}
     <section>
@@ -58,14 +70,34 @@
     </section>
     {{end}}
   </div>
+  {{if and (eq .View "stake") .Stake}}
+  <section id="stake-controls">
+    <h2>Change the stake</h2>
+    {{if .Stake.CanSign}}
+    {{template "unlock"}}
+    <p>
+      <label for="stake-amount">Amount in DNDR</label>
+      <input id="stake-amount" inputmode="decimal" autocomplete="off" maxlength="20" placeholder="0.0" disabled>
+    </p>
+    <div class="actions">
+      <button type="button" disabled data-stake="add" data-cap="{{.Stake.AddCap}}" data-cap-text="{{.Stake.AddText}}">Add stake</button>
+      <button type="button" disabled data-stake="withdraw" data-cap="{{.Stake.WithdrawCap}}" data-cap-text="{{.Stake.WithdrawText}}">Withdraw stake</button>
+    </div>
+    <ul>
+      <li>Add stake: up to {{if .Stake.AddText}}{{.Stake.AddText}}{{else}}nothing now{{end}}, the balance of this machine's key less the fees it keeps.</li>
+      <li>Withdraw stake: up to {{if .Stake.WithdrawText}}{{.Stake.WithdrawText}}{{else}}nothing now{{end}}. The stake drops at once; the chain pays the amount back to this machine's key after the withdrawal delay, and it stays at risk until then.</li>
+      <li>The miner shows its plan first and sends nothing until you type the amount back.</li>
+    </ul>
+    <p id="message" role="status" aria-live="polite"></p>
+    {{else}}
+    <p>{{.Stake.Reason}}</p>
+    {{end}}
+  </section>
+  {{end}}
   {{if eq .View "status"}}
   <section>
     <h2>Miner controls</h2>
-    <form id="unlock">
-      <label>App access token <input type="password" id="token" autocomplete="off" maxlength="64" required></label>
-      <button type="submit">Unlock</button>
-      <p>Read the current token on the rig with <code>~/.local/bin/dendra --token</code>.</p>
-    </form>
+    {{template "unlock"}}
     <div id="controls">
       {{if .GPUControls}}
       <button type="button" disabled data-verb="gpu-on">Start GPU mining</button>

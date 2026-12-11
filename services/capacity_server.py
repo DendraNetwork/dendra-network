@@ -928,8 +928,9 @@ def kit_filter_state() -> tuple:
 # morning. This block sums live signed reports from the identities present at the pinned block, including newcomers.
 # Summed from the coarsened row, like every total here, except the TFLOPS: only the exact name says what a card is
 # (gpu_tflops.py), so they are summed from it. Only totals leave, each rounded down to a step wider than one card or one
-# machine: the present set is public, so a reader can compare the block before and after an identity's first proof, and an
-# exact total would tie that identity to its hardware. Under PRESENT_MIN_IDENTITIES no total means anything else than
+# machine, the CPU judges up to theirs (`_count_up`), so that a judge present is never read as none: the present set
+# is public, so a reader can compare the block before and after an identity's first proof, and an exact total would
+# tie that identity to its hardware. Under PRESENT_MIN_IDENTITIES no total means anything else than
 # those few machines, so none is given. Reports are declared, a signature says who wrote one and not that it is true, so a
 # report's weight is bounded: one identity with a staked key must not be able to write the headline figure.
 TFLOPS_STEP = 200
@@ -954,6 +955,14 @@ def _note_unknown_card(name: str) -> None:
         return
     _TFLOPS_UNKNOWN.add(name)
     print("[capacity] a card outside the TFLOPS table: %s" % _re.sub(r"[^A-Za-z0-9 ._+()-]", "", name)[:80], flush=True)
+
+
+def _count_up(n: int) -> int:
+    """A count of present machines in steps of COUNT_STEP, up: 0 stays 0, one to five read 5. Rounded down, one to four
+    CPU judges read 0, and the explorer and the Discord counter said none was online. The step keeps its width, so a
+    reader comparing the blocks before and after an identity's first proof learns no more of it than before. The
+    figure reads as a bound: at most this many, and more than this many less one step."""
+    return -(-n // COUNT_STEP) * COUNT_STEP
 
 
 def present_hardware(store: dict, now: float, chain: dict, present=None) -> dict:
@@ -1007,7 +1016,7 @@ def present_hardware(store: dict, now: float, chain: dict, present=None) -> dict
     if present_count > 0 and identities < PRESENT_MIN_IDENTITIES:
         return {"measured": False}
     return {
-        "measured": True, "judges_cpu_active": judges - judges % 5,
+        "measured": True, "judges_cpu_active": _count_up(judges),
         "vram_total_mb": vram - vram % VRAM_STEP_MB, "ram_total_mb": ram - ram % RAM_STEP_MB,
         "cpu_cores_total": cores - cores % CORES_STEP,
         # A single missing rating makes the total unknown, even when the rounded count is zero.

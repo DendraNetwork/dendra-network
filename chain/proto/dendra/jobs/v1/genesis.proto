@@ -173,6 +173,9 @@ message GenesisState {
   // in, so the list is empty at an export unless that block had more than its cap; an imported entry is
   // judged by the first end blocker after the import, on the imported state.
   repeated string pending_declaration = 83;
+  // Judge rules (keeper/judge_rules.go): true when the exported chain applied them. The import arms them
+  // from its first block; false, or absent as in every epoch 16 genesis, leaves them off.
+  bool judge_rules_active = 86;
   // Epoch 16, the stake (fields 60 to 69).
   // The unbonding queue holds coins of the module that belong to a creator: losing it would be a
   // silent confiscation. `creation_height` does not survive a genesis (heights restart): the import

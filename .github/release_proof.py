@@ -83,6 +83,10 @@ class MissingBattery(ValueError):
     pass
 
 
+class UnusableBattery(ValueError):
+    """The recorded run cannot serve as proof. A fresh full run can replace it."""
+
+
 def skipped_benches(run, count):
     log = run / "merged.log"
     marker = "   \u26a0 SAUT\u00c9"
@@ -93,27 +97,37 @@ def skipped_benches(run, count):
     require(len(names) >= count and all(names), "the battery log does not name every skipped bench")
 
 
-def battery(repo, seal_path, base, *, preflight=False):
-    require(Path(seal_path).is_file(), "the mirror carries no seal")
-    seal = fields(line.split("=", 1) for line in Path(seal_path).read_text().splitlines() if "=" in line)
-    source = seal.get("source_commit", "")
-    require(re.fullmatch("[0-9a-f]{40}", source) and "warning" not in seal, "seal names no committed source")
+def run_source(run):
+    marker = run / "source-commit"
+    try:
+        identity = marker.read_text().strip()
+    except FileNotFoundError:
+        require(not marker.is_symlink(), f"cannot read battery run {run.name}")
+        return None
+    require(re.fullmatch("[0-9a-f]{40}", identity), f"cannot identify battery run {run.name}")
+    return identity
+
+
+def source_battery(repo, source, base, *, preflight=False):
+    require(re.fullmatch("[0-9a-f]{40}", source), "expected a committed source")
     obj = subprocess.run(["git", "-C", repo, "cat-file", "-t", source], capture_output=True, text=True)
     require(obj.returncode == 0 and obj.stdout.strip() == "commit", f"{source} is not a commit of {repo}")
-    runs = sorted((Path(base) / "runs").glob("*"), reverse=True)
+    try:
+        runs = sorted((Path(base) / "runs").iterdir(), reverse=True)
+    except FileNotFoundError:
+        runs = []
     if not runs:
         raise MissingBattery("no battery verdict under " + base)
     # Only to learn whether a battery ran on the exact commit: the loop below still refuses, newest first, every run
     # it has to pass that it cannot identify, so an old run from before the marker existed stops nothing it never reached.
-    if preflight and not any((run / "source-commit").is_file() and
-                             (run / "source-commit").read_text().strip() == source for run in runs):
+    if preflight and not any(run_source(run) == source for run in runs):
         raise MissingBattery(f"no battery verdict on the exact commit {source}")
     tree = subprocess.check_output(["git", "-C", repo, "rev-parse", source + "^{tree}"], text=True).strip()
     for run in runs:
         path = run / "verdict.txt"
-        marker = run / "source-commit"
-        identity = marker.read_text().strip() if marker.is_file() else ""
-        require(re.fullmatch("[0-9a-f]{40}", identity), f"cannot identify battery run {run.name}")
+        identity = run_source(run)
+        if identity is None:
+            raise UnusableBattery(f"cannot identify battery run {run.name} without its source-commit marker")
         if identity != source:
             continue
         try:
@@ -135,19 +149,28 @@ def battery(repo, seal_path, base, *, preflight=False):
             require(verdict["tree"] == tree, "wrong source tree")
             require(int(verdict["stages"]) == planned_stages(repo, source), "stage count differs from the source plan")
         except (ValueError, KeyError) as err:
-            raise ValueError(f"the newest battery verdict for {source} is not green ({err})") from err
-        content = seal.get("source_code_commit", "")
-        version = Path(seal_path).with_name("VERSION").read_text().splitlines()
-        require(re.fullmatch("[0-9a-f]{40}", content) and
-                [line for line in version if line.startswith("source_commit=")] == ["source_commit=" + content],
-                "source in VERSION differs from the generator's seal")
-        require([line for line in version if line.startswith("build_source_commit=")] == ["build_source_commit=" + source],
-                "build source in VERSION differs from the generator's seal")
-        ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", content, source],
-                                  capture_output=True)
-        require(ancestor.returncode == 0, "source in VERSION is outside the tested source history")
+            raise UnusableBattery(f"the newest battery verdict for {source} is not green ({err})") from err
         return verdict
     raise MissingBattery(f"no battery verdict on the exact commit {source}")
+
+
+def battery(repo, seal_path, base, *, preflight=False):
+    require(Path(seal_path).is_file(), "the mirror carries no seal")
+    seal = fields(line.split("=", 1) for line in Path(seal_path).read_text().splitlines() if "=" in line)
+    source = seal.get("source_commit", "")
+    require(re.fullmatch("[0-9a-f]{40}", source) and "warning" not in seal, "seal names no committed source")
+    verdict = source_battery(repo, source, base, preflight=preflight)
+    content = seal.get("source_code_commit", "")
+    version = Path(seal_path).with_name("VERSION").read_text().splitlines()
+    require(re.fullmatch("[0-9a-f]{40}", content) and
+            [line for line in version if line.startswith("source_commit=")] == ["source_commit=" + content],
+            "source in VERSION differs from the generator's seal")
+    require([line for line in version if line.startswith("build_source_commit=")] == ["build_source_commit=" + source],
+            "build source in VERSION differs from the generator's seal")
+    ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", content, source],
+                              capture_output=True)
+    require(ancestor.returncode == 0, "source in VERSION is outside the tested source history")
+    return verdict
 
 
 def validate(receipt, tag, mirror, latest):
@@ -268,11 +291,17 @@ def protected_tag(ruleset, tag):
 
 def main():
     mode, *args = sys.argv[1:]
-    if mode in ("battery", "battery-preflight"):
+    if mode in ("battery", "battery-preflight", "battery-source"):
         try:
-            result = battery(*args, preflight=mode == "battery-preflight")
+            check = source_battery if mode == "battery-source" else battery
+            result = check(*args, preflight=mode != "battery")
+        except UnusableBattery as error:
+            if mode != "battery-source":
+                raise
+            print(error)
+            sys.exit(4)
         except MissingBattery:
-            if mode != "battery-preflight":
+            if mode == "battery":
                 raise
             print("the battery is still to run")
             sys.exit(3)

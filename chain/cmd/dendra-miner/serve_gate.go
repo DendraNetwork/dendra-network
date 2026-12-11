@@ -88,6 +88,7 @@ func (s *serving) weights(read func() string) string {
 func (m *miner) serves() bool {
 	ok := m.serving.check(&m.chain.Chain, models.RoleWork, m.model, m.engine.Model, "miner")
 	m.engine.NumCtx = int(m.serving.verdict.ContextTokens)
+	confirmTuningContext(os.Stderr, m.engine.NumCtx)
 	return ok
 }
 

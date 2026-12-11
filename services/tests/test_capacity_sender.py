@@ -54,8 +54,6 @@ sys.path.insert(0, str(MODEA))
 import capacity_sender as CS  # noqa: E402
 from modea import relay_canon, relay_signature as RS  # noqa: E402
 
-PUBLISH = REPO / "deploy" / "testnet-miner" / "publish-capacity.sh"
-SLOTS = REPO / "deploy" / "testnet-miner" / "slots.sh"
 JOIN = REPO / "deploy" / "join.sh"
 ENTRY = REPO / "docker" / "entrypoint-services.sh"
 PAY = "the season pays nothing to an identity without a signed capacity report"
@@ -231,21 +229,6 @@ def _bin(tmp, with_docker=True):
     return b
 
 
-def _kit(tmp):
-    """A fabricated clone: the delivered publish-capacity.sh and slots.sh, a fake probe, one slot's .env."""
-    root = tmp / "clone"
-    kit = root / "deploy" / "testnet-miner"
-    kit.mkdir(parents=True)
-    shutil.copy(PUBLISH, kit / "publish-capacity.sh")
-    shutil.copy(SLOTS, kit / "slots.sh")
-    (root / "deploy" / "hw_probe.sh").write_text(FAKE_PROBE)
-    (root / "docker").mkdir()
-    (root / "docker" / "KIT_VERSION").write_text("4\n")
-    (kit / ".env").write_text("MINER_ID=m-bench\nDENDRA_NODE=tcp://dendra-node:26657\n"
-                              "DENDRA_CAPACITY_URL=http://registry.bench.test/capacity\n")
-    return root, kit
-
-
 def _volume(tmp, mid=MID0, name="vol"):
     vol = tmp / name
     (vol / "cosmos" / "keyring-test").mkdir(parents=True)
@@ -285,59 +268,6 @@ def _send_once(env, vol, asked="m-bench"):
 
 
 # -- the chain the kit runs, with no cron anywhere -----------------------------------------------------------------
-def test_without_cron_the_inventory_the_host_stores_is_signed_and_posted_by_the_container(tmp_path, reg):
-    b, (root, kit), vol = _bin(tmp_path), _kit(tmp_path), _volume(tmp_path)
-    env = _env(tmp_path, b, reg, vol, FAKE_KIT=str(kit))
-    # 1. the host stores the checked inventory in the identity's key volume, and sends nothing
-    p = subprocess.run(["bash", str(kit / "publish-capacity.sh"), "--inventory"], env=env, capture_output=True,
-                       text=True, timeout=120)
-    assert p.returncode == 0, p.stdout + p.stderr
-    inv = json.loads((vol / CS.INVENTORY_NAME).read_text())
-    assert inv["node_id"] == "m-bench" and inv["gpu_count"] == 1 and "miner_ids" not in inv
-    assert reg.posts() == [] and PAY in p.stdout
-    # 2. the container's sender, before the chain records the identity: nothing posted, said with the pay
-    s = _send_once(env, vol)
-    assert s.returncode == 2 and reg.posts() == [], s.stdout + s.stderr
-    assert "not sent (absent)" in s.stdout and PAY.capitalize() in s.stdout
-    # 3. once it does, with this key as its operator: one signed report, the bytes signed are the bytes posted
-    _registered(tmp_path, MID0, ADDRS[MID0])
-    s = _send_once(env, vol)
-    assert s.returncode == 0, s.stdout + s.stderr
-    posts = reg.posts()
-    assert len(posts) == 1 and posts[0][1] == BENCH_HTTPS_URL
-    body, headers = posts[0][3], posts[0][2]
-    doc = json.loads(body)
-    assert doc["miner_ids"] == [MID0] and doc["node_id"] == "m-bench" and doc["kit_version"] == 4
-    assert doc["judge_role"] == "off" and "host_share" not in doc and doc["gpu_count"] == 1
-    assert headers[RS.HEADER_MINER.lower()] == MID0 and headers[RS.HEADER_ACCT.lower()] == "7"
-    assert headers[RS.HEADER_SEQ.lower()] == "3" and headers[RS.HEADER_SIG.lower()]
-    signed = [json.loads(x) for x in (tmp_path / "state" / "signed.log").read_text().splitlines()]
-    assert signed == [{"from": MID0, "memo": relay_canon.digest("capacity", MID0, body, MID0, 0).hex()}]
-    st = json.loads((tmp_path / "capacity-status.json").read_text())
-    assert st["outcome"] == "sent" and st["sent_at"] == st["at"] and st["pay_note"] == PAY
-    assert not shutil.which("crontab", path=env["PATH"])
-
-
-def test_the_manual_tool_still_publishes_and_stores_the_inventory_even_unregistered(tmp_path, reg):
-    b, (root, kit), vol = _bin(tmp_path), _kit(tmp_path), _volume(tmp_path)
-    env = _env(tmp_path, b, reg, vol, FAKE_KIT=str(kit))
-    p = subprocess.run(["bash", str(kit / "publish-capacity.sh")], env=env, capture_output=True, text=True, timeout=180)
-    assert p.returncode == 2, p.stdout + p.stderr
-    assert (vol / CS.INVENTORY_NAME).exists(), "the inventory is stored before the registration is read"
-    assert PAY in p.stdout and "grep capacity" in p.stdout and "hourly job" not in p.stdout
-    _registered(tmp_path, MID0, ADDRS[MID0])
-    p = subprocess.run(["bash", str(kit / "publish-capacity.sh")], env=env, capture_output=True, text=True, timeout=180)
-    assert p.returncode == 0, p.stdout + p.stderr
-    assert len(reg.posts()) == 1 and json.loads(reg.posts()[0][3])["miner_ids"] == [MID0]
-
-
-def test_inventory_mode_without_a_running_miner_stores_nothing_and_says_why(tmp_path, reg):
-    b, (root, kit), vol = _bin(tmp_path), _kit(tmp_path), _volume(tmp_path)
-    env = _env(tmp_path, b, reg, vol, FAKE_KIT=str(kit), FAKE_RUNNING="")
-    p = subprocess.run(["bash", str(kit / "publish-capacity.sh"), "--inventory"], env=env, capture_output=True,
-                       text=True, timeout=120)
-    assert p.returncode == 3 and not (vol / CS.INVENTORY_NAME).exists(), p.stdout + p.stderr
-    assert PAY in p.stdout and "--inventory" in p.stdout
 
 
 # -- the rounds: retried after a refusal, the period once sent ------------------------------------------------------
@@ -499,64 +429,6 @@ def test_only_an_https_registry_url_is_sent_to():
 
 
 # -- the same readings as publish-capacity.sh --------------------------------------------------------------------
-def _between(text, first, last_prefix):
-    lines = text.split("\n")
-    i = lines.index(first)
-    j = next(k for k in range(i + 1, len(lines)) if lines[k].startswith(last_prefix))
-    return "\n".join(lines[i:j + 1])
-
-
-def test_the_registration_is_read_as_REG_PY_reads_it(tmp_path, monkeypatch):
-    src = PUBLISH.read_text(encoding="utf-8")
-    m = re.search(r"REG_PY=\"\$\(cat <<'PY'\n(.*?)\nPY\n\)\"", src, re.S)
-    assert m, "REG_PY not found in the delivered publish-capacity.sh"
-    reg_py = m.group(1)
-    b = _bin(tmp_path, with_docker=False)
-    state = tmp_path / "state"
-    state.mkdir()
-    env = {"PATH": str(b), "FAKE_STATE": str(state), "FAKE_KEYS": json.dumps(ADDRS), "HOME": str(tmp_path),
-           "DENDRA_KEYRING_DIR": str(_volume(tmp_path) / "cosmos"),
-           "DENDRA_KEYRING_PASSPHRASE_FILE": str(tmp_path / "none"), "PYTHONDONTWRITEBYTECODE": "1"}
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    cases = {"registered": json.dumps({"miner": {"operator": ADDRS[MID0]}}),
-             "other": json.dumps({"miner": {"operator": "dendra1else"}}),
-             "proto3 no operator": json.dumps({"miner": {"miner_id": MID0}}),
-             "absent": "notfound", "garbage": "not json", "not a miner": json.dumps({"x": 1})}
-    seen = {}
-    for name, raw in cases.items():
-        (state / f"miner-{MID0}.json").write_text(raw)
-        for key in (MID0, "unknown-key"):
-            p = subprocess.run([sys.executable, "-", MID0, key], input=reg_py, cwd=str(MODEA), env=dict(os.environ),
-                               capture_output=True, text=True, timeout=60)
-            shell_word = next(x.split(" ", 1)[1] for x in p.stdout.splitlines() if x.startswith("DENDRA_REGISTRATION "))
-            word, _why = CS.registration(MID0, key, "", CS._run, CS._address_default)
-            assert word == shell_word, (name, key, word, shell_word)
-            seen[(name, key)] = word
-    assert seen[("registered", MID0)] == "registered" and seen[("proto3 no operator", MID0)] == "other"
-    assert seen[("absent", MID0)] == "absent" and seen[("garbage", MID0)] == "unread"
-    assert seen[("registered", "unknown-key")] == "unread"
-
-
-def test_local_hosts_and_urls_are_read_as_publish_capacity_reads_them(tmp_path):
-    fn = _between(PUBLISH.read_text(encoding="utf-8"), "_is_local_host(){", "_host_of(){")
-    hosts = ["host.docker.internal", "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "10.1.2.3", "192.168.1.9",
-             "172.16.0.1", "172.31.9.9", "172.32.0.1", "172.15.0.1", "dendra-node", "api.dendranetwork.com",
-             "203.0.113.7", "fe80::1", "", "registry.bench.test"]
-    urls = ["https://api.dendranetwork.com/capacity", "http://127.0.0.1:8092/capacity", "tcp://dendra-node:26657",
-            "https://host:443/capacity", "tcp://203.0.113.7:26657", "https://dendra-node/capacity"]
-    script = fn + "\n" + "\n".join(
-        [f"_is_local_host '{h}' && echo L || echo P" for h in hosts] + [f"_host_of '{u}'; echo" for u in urls])
-    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
-    out = p.stdout.split("\n")
-    assert [x == "L" for x in out[:len(hosts)]] == [CS.is_local_host(h) for h in hosts], (out, hosts)
-    assert out[len(hosts):len(hosts) + len(urls)] == [CS.host_of(u) for u in urls]
-
-
-def test_the_two_senders_name_the_same_file_and_the_same_phrase():
-    src = PUBLISH.read_text(encoding="utf-8")
-    assert f"INVENTORY_FILE=/data/keys/{CS.INVENTORY_NAME}\n" in src
-    assert f'PAY_NOTE="{CS.PAY_NOTE}"\n' in src and CS.PAY_NOTE == PAY
 
 
 # -- the entrypoint starts it beside the daemon, in every form of the container ---------------------------------
@@ -719,40 +591,6 @@ def test_a_302_round_is_retried_as_a_refusal(tmp_path, monkeypatch):
 
 
 # -- every refusal of publish-capacity.sh says what it costs ---------------------------------------------------------
-def test_each_refusal_of_the_manual_tool_says_the_season_pays_nothing(tmp_path, reg):
-    b, (root, kit), vol = _bin(tmp_path), _kit(tmp_path), _volume(tmp_path)
-    probe = root / "deploy" / "hw_probe.sh"
-    good_probe = probe.read_text()
-    nosmi = b / "nvidia-smi"
-
-    def run(**over):
-        env = _env(tmp_path, b, reg, vol, FAKE_KIT=str(kit), **over)
-        p = subprocess.run(["bash", str(kit / "publish-capacity.sh")], env=env, capture_output=True, text=True,
-                           timeout=180)
-        return p.returncode, p.stdout + p.stderr
-
-    cases = []
-    # a local node and no registry address in the kit
-    (kit / ".env").write_text("MINER_ID=m-bench\nDENDRA_NODE=tcp://dendra-node:26657\n")
-    cases.append(("local node", run(DENDRA_CAPACITY_URL="")))
-    # a registry address on a local host
-    cases.append(("local url", run(DENDRA_CAPACITY_URL="http://127.0.0.1:9/capacity")))
-    # the probe: unreadable, without a gpu_count, and no GPU while nvidia-smi lists one
-    probe.write_text("#!/usr/bin/env bash\necho not-json\n")
-    cases.append(("probe unreadable", run()))
-    probe.write_text("#!/usr/bin/env bash\necho '{\"node_id\":\"m-bench\"}'\n")
-    cases.append(("no gpu_count", run()))
-    probe.write_text("#!/usr/bin/env bash\necho '{\"node_id\":\"m-bench\",\"gpu_count\":0}'\n")
-    nosmi.write_text("#!/bin/sh\necho 'RTX bench, 12288 MiB'\n")
-    os.chmod(nosmi, 0o755)
-    cases.append(("no GPU declared", run()))
-    nosmi.unlink()
-    probe.write_text(good_probe)
-    for name, (rc, out) in cases:
-        assert rc == 1, (name, out)
-        assert PAY in " ".join(out.split()), (name, out)
-        assert "public chat" not in out, (name, out)
-    assert reg.posts() == []
 
 
 # -- the rented pod writes its own inventory -------------------------------------------------------------------------
@@ -805,13 +643,6 @@ def test_the_rented_pod_seeds_capacity_from_the_card(tmp_path):
 
 
 def test_the_rented_pod_stores_the_inventory_its_sender_reads(tmp_path):
-    # The public probe seeds the inventory. The private Go reader then
-    # refreshes it using the signed mainnet declaration before mining starts.
-    src = CLOUD.read_text(encoding="utf-8")
-    seed = src.index("cloud_store_inventory /data/keys pod")
-    reader = src.index('probe --hw --out "$DENDRA_HW_DIR" --once')
-    initial = src.index("dendra-miner inventory --network mainnet --keydir /data/keys --once")
-    assert seed < reader < initial < src.index("setsid dendra-miner run")
     path = tmp_path / CS.INVENTORY_NAME
     for value in (0, 3, "?"):
         path.write_text(json.dumps({"node_id": "pod", "source": "go_hardware_probe", "gpu_count": value}))

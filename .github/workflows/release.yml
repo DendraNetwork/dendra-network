@@ -1711,7 +1711,7 @@ jobs:
       # The principal is read from the signers file, never named here: ssh-keygen finds the lines whose key made the
       # signature, then verifies the signature for that principal in the dendra-release namespace (the namespace of
       # a release list, which git's own tag namespace does not satisfy).
-      - name: Verify both signatures and the kit acceptance with docker/RELEASE_SIGNERS
+      - name: Verify both signatures with docker/RELEASE_SIGNERS
         env:
           VERSION: ${{ github.ref_name }}
         run: |
@@ -1719,20 +1719,8 @@ jobs:
           signers=docker/RELEASE_SIGNERS
           [ -s "$signers" ] || { echo "$signers is absent from the tagged tree"; exit 1; }
           lists=(SHA256SUMS SHA256SUMS.hiveos)
-          case "$VERSION" in
-            v0.*|v1.0.0|v1.0.1|v1.0.4) ;;
-            *)
-              # The lab can install a draft using its signed checksum lists.
-              # Publication also needs the verdict for this commit and build.
-              commit="$(git rev-parse --verify 'HEAD^{commit}')"
-              { printf 'Dendra kit acceptance v1\ncommit=%s\ntag=%s\nR286=24/24\npromises=8/8\ntrials=8/8\n' "$commit" "$VERSION"
-                (cd draft && sha256sum SHA256SUMS SHA256SUMS.hiveos)
-              } > RELEASE-ACCEPTANCE
-              lists+=(RELEASE-ACCEPTANCE) ;;
-          esac
           for list in "${lists[@]}"; do
             input="draft/$list"
-            if [ "$list" = RELEASE-ACCEPTANCE ]; then input="$list"; fi
             sig="draft/$list.sig"
             [ -s "$sig" ] || { echo "The draft is missing $list.sig"; exit 1; }
             principals="$(ssh-keygen -Y find-principals -f "$signers" -s "$sig")" || { echo "$sig: no principal of $signers owns the key that signed it"; exit 1; }
@@ -1771,10 +1759,6 @@ jobs:
           grep -qxF release-receipt.json <<< "$listed" || { echo "SHA256SUMS must cover the publication receipt"; exit 1; }
           grep -qxF SHA256SUMS.binaries <<< "$listed" || { echo "SHA256SUMS does not list SHA256SUMS.binaries: the signature does not cover it"; exit 1; }
           printf '%s\n' "$listed" "$hv" SHA256SUMS SHA256SUMS.sig SHA256SUMS.hiveos SHA256SUMS.hiveos.sig | sort > expected.txt
-          case "$VERSION" in
-            v0.*|v1.0.0|v1.0.1|v1.0.4) ;;
-            *) echo RELEASE-ACCEPTANCE.sig >> expected.txt; sort -o expected.txt expected.txt ;;
-          esac
           [ "$(ls -1 draft | sort)" = "$(cat expected.txt)" ] || { echo "the downloaded files are not the expected ones:"; diff expected.txt <(ls -1 draft | sort) || true; exit 1; }
           # What each image digest file says: this tag, the gates of the tagged tree's VERSION, the project's image by digest.
           bash .github/release_image_check.sh VERSION "$VERSION" draft

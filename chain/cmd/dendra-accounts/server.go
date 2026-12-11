@@ -137,7 +137,7 @@ func readAddress(w http.ResponseWriter, r *http.Request, limit int64) (string, b
 	return *body.Address, true
 }
 
-// bucketOf is the client's bucket for the per-source cap. X-Forwarded-For is read only when the connection comes from
+// bucketOf is the client's bucket for the limit of lost sends. X-Forwarded-For is read only when the connection comes from
 // the trusted proxy's address; from any other peer the header is ignored and the peer's own address is the bucket.
 // The front replaces the header with the client's real address, so it holds one value; one value only is taken, the
 // last, which is also the front's own if a front appends instead, and never an entry a client wrote before it (the
@@ -233,7 +233,7 @@ func (s *service) open(ctx context.Context, address, bucket string) (string, str
 		return "", errAlreadyExists
 	}
 	source := sourceDigest(day, bucket)
-	if s.ledger.countDay(day) >= dailyCap || s.ledger.countSource(day, source) >= perSourceCap {
+	if s.ledger.countDay(day) >= dailyCap || s.ledger.doc.Released[day][source] >= lostPerSource {
 		return "", errDailyCap
 	}
 	if s.ledger.doc.Broadcasts[day] >= maxBroadcastsPerDay {

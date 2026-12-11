@@ -18,6 +18,7 @@ import (
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
@@ -169,7 +170,24 @@ func writeCapacityInventory(dir, machine, model string, h *telemetry.Hardware) e
 	} else {
 		inventory["cards_state"] = "unavailable"
 	}
+	inventory["judge_backend"] = judgeBackend(h)
 	return writeTelemetryJSON(filepath.Join(dir, capacity.InventoryName), inventory)
+}
+
+// judgeBackend is deploy/hw_probe.sh's JUDGE_BACKEND: "cpu" when this machine passes the CPU judge's gate
+// (judgerole.ReadGate: the system RAM reaches the floor, the judge model is allowed), "none" otherwise, an unread
+// RAM included. The capacity registry counts a judge only when its role is active and this field says "cpu"
+// (services/capacity_server.py::present_hardware); the kit's inventory never carried it before, so no CPU
+// judge was counted on the explorer or by the Discord bot.
+func judgeBackend(h *telemetry.Hardware) string {
+	var ram *int64
+	if h != nil {
+		ram = h.RAM
+	}
+	if gate, _ := judgerole.ReadGate(ram, os.Getenv); gate == judgerole.GateTrue {
+		return "cpu"
+	}
+	return "none"
 }
 
 func operatorProof(c *chaincli.Chain, address, dir string) telemetry.OperatorProof {

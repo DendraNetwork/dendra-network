@@ -482,9 +482,8 @@
       <div class="card wcard span-2 hidden" id="openCard">
         <h3 class="wcard__title">Your account</h3>
         <p id="openText" aria-live="polite"></p>
-        <p class="hint hidden" id="openLimits">The service opens at most 50 new addresses a day in all, and 8 a day
-          for each internet connection; a day starts at 00:00 UTC. The 0.000001 DNDR it sends does not pay the fee
-          of a transfer: receive DNDR at this address before you send any.</p>
+        <p class="hint hidden" id="openLimits">The 0.000001 DNDR the service sends does not pay the fee of a
+          transfer: receive DNDR at this address before you send any.</p>
         <div class="row mt16">
           <button class="btn btn--primary hidden" type="button" id="openBtn">Open my account</button>
           <button class="btn btn--secondary hidden" type="button" id="openRetry">Read the account again</button>
@@ -836,7 +835,7 @@ const DEFAULT_NETWORK = "mainnet";
 // The refusals the account service documents, in the words the page shows.
 const OPEN_ERRORS = {
   already_exists: "This address already has an account on the chain.",
-  daily_cap: "The service has reached its limit: 50 new addresses a day in all, and 8 for each internet connection. Try again after 00:00 UTC.",
+  daily_cap: "The service has opened all its new addresses for today. Try again after 00:00 UTC.",
   bad_address: "The service refused this address as not valid.",
   unavailable: "The account service cannot send at the moment. Try again later.",
 };

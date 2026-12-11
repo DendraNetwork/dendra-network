@@ -1,7 +1,6 @@
 """Chain fields need a readable record; diagnostics cannot stand in for one."""
 import itertools
 import json
-import os
 import re
 import subprocess
 import sys
@@ -11,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-REPO = Path(os.environ.get("DENDRA_REPO") or Path(__file__).resolve().parents[3])
+from checkout import repo_root
+
+REPO = repo_root()
 import client as dc
 import cli
 import faucet as fd

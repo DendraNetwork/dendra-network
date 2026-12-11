@@ -105,13 +105,26 @@ func registryAt(t *testing.T, height int64, recs ...record) *fakeChain {
 	return &fakeChain{t: t, current: fmt.Sprintf(`{"height":"%d"}`, height), models: string(b), params: notEnforced}
 }
 
-// ladderIDs are the registry's text models of the benches, one per range of the hardware page, at the minimums
-// of the ladder of deploy/hw_probe.sh (the made-up ids stand for the models of the real registry).
+// ladderIDs are the registry's text models of the benches, one per range of the hardware page: the card class each
+// declares (min_mem_mb, as the genesis registry does: 8192, 12288, 24576, 32768 and 49152 MB for the five decided
+// models, a 16384 MB class for the made-up 12B model at Q8) and the size of its weights artifact, in bytes. The
+// sizes of the decided models are those of the pinned files (deploy/hw_probe.sh::MODEL_BUDGET); the 12B model at Q8
+// is a made-up size. The ids stand for the models of the real registry.
 var ladderIDs = []struct {
-	id    string
-	memMB uint64
+	id           string
+	classMB      uint64
+	weightsBytes uint64
 }{
-	{"m-e4b-q4", 6000}, {"m-12b-q4", 9200}, {"m-12b-q8", 11000}, {"m-27b-q4", 19500}, {"m-27b-q6", 26000}, {"m-27b-q8", 38000},
+	{"m-e4b-q4", 8192, 5302272352}, {"m-12b-q4", 12288, 7381382240}, {"m-12b-q8", 16384, 12700000000},
+	{"m-27b-q4", 24576, 16810714400}, {"m-27b-q6", 32768, 22430999840}, {"m-27b-q8", 49152, 29047084320},
+}
+
+// textW is a text model of the registry that also carries its weights artifact, so that its budget is its own.
+func textW(id string, classMB, weightsBytes uint64) record {
+	return with(text(id, classMB), "artifacts", []any{record{
+		"role": "ARTIFACT_ROLE_WEIGHTS", "path": id + ".gguf", "size_bytes": strconv.FormatUint(weightsBytes, 10),
+		"sha256": strings.Repeat("ab", 32), "merkle_root": strings.Repeat("cd", 32),
+	}})
 }
 
 // ladder is the catalog of the benches, read through the registry as the kit reads it.
@@ -254,7 +267,7 @@ func ladderChain(t *testing.T) *fakeChain {
 	t.Helper()
 	var recs []record
 	for _, m := range ladderIDs {
-		recs = append(recs, text(m.id, m.memMB))
+		recs = append(recs, textW(m.id, m.classMB, m.weightsBytes))
 	}
 	return registryAt(t, 100, recs...)
 }

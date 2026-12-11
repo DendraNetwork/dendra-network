@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -52,46 +53,19 @@ const (
 
 const defaultIntervalSeconds int64 = 600
 
-//go:embed prompts.json
-var promptsJSON []byte
-
-//go:embed network_questions.json
-var networkQuestionsJSON []byte
-
 //go:embed questions.go
 var questionRenderer []byte
 
+//go:embed answers.go
+var answerChecker []byte
+
 // A NUL between files makes their boundaries unambiguous in the corpus digest.
-var questionSets = [][]byte{promptsJSON, networkQuestionsJSON}
-var corpusVersion = fmt.Sprintf("%x", sha256.Sum256(bytes.Join([][]byte{promptsJSON, networkQuestionsJSON, questionRenderer}, []byte{0})))
+var corpusVersion = fmt.Sprintf("%x", sha256.Sum256(bytes.Join([][]byte{questionRenderer, answerChecker}, []byte{0})))
 
+// prompt is a form of request. Once rendered, its Prompt is the question sent.
 type prompt struct {
-	Family string `json:"family"`
-	ID     string `json:"id"`
-	Prompt string `json:"prompt"`
-	Expect string `json:"expect"`
-}
-
-func loadPrompts() ([]prompt, error) {
-	var ps []prompt
-	for _, data := range questionSets {
-		var rows []prompt
-		if err := json.Unmarshal(data, &rows); err != nil {
-			return nil, fmt.Errorf("invalid workload question set: %w", err)
-		}
-		ps = append(ps, rows...)
-	}
-	if len(ps) == 0 {
-		return nil, errors.New("the workload corpus holds no questions")
-	}
-	seen := map[string]bool{}
-	for _, p := range ps {
-		if p.Family == "" || p.ID == "" || p.Prompt == "" || p.Expect == "" || seen[p.ID] {
-			return nil, fmt.Errorf("workload question %q is incomplete or repeated", p.ID)
-		}
-		seen[p.ID] = true
-	}
-	return ps, nil
+	ID     string
+	Prompt string
 }
 
 type config struct {
@@ -271,6 +245,8 @@ type workload struct {
 	logf          func(string, ...any)
 	refundCursor  string
 	lastInventory string
+	lastCounts    map[string]int
+	speed         atomic.Pointer[map[string][]underLoad]
 	said          string
 	put           func(context.Context, *workloadobs.Job) error
 
@@ -351,19 +327,9 @@ func archivedJob(j *workloadobs.Job, reservedAt time.Time, reportedCost *int64) 
 	return line
 }
 
-// A seed and its selected question travel together through crash recovery.
+// A seed and its selected form travel together through crash recovery.
 func drawPrompt(ps []prompt, seed int64) prompt {
-	r := prng.New(prng.NewPCG(uint64(seed), 1))
-	var families []string
-	pool := map[string][]prompt{}
-	for _, p := range ps {
-		if _, seen := pool[p.Family]; !seen {
-			families = append(families, p.Family)
-		}
-		pool[p.Family] = append(pool[p.Family], p)
-	}
-	family := pool[families[r.IntN(len(families))]]
-	return family[r.IntN(len(family))]
+	return ps[prng.New(prng.NewPCG(uint64(seed), 1)).IntN(len(ps))]
 }
 
 type workAdapter interface {
@@ -545,7 +511,7 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 		if err != nil {
 			return false, err
 		}
-		res.Body.Close()
+		_ = res.Body.Close() // the status is already read; a close error changes nothing
 		if res.StatusCode != 200 {
 			return false, errors.New("private receipt cleanup needs reconciliation")
 		}
@@ -591,7 +557,7 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	if err != nil {
 		return stop("cannot verify active miners: " + err.Error())
 	}
-	weights := keepOnline(models, online)
+	weights := w.realCounts(keepOnline(models, online))
 	var summary []string
 	for _, m := range models {
 		reason := m.Reason
@@ -613,12 +579,6 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	jobID := "w" + hex.EncodeToString(entropy[8:])
 	limit := w.cfg.minTokens + prng.New(prng.NewPCG(uint64(seed), 2)).Int64N(w.cfg.maxTokens-w.cfg.minTokens+1)
 	questionTime := w.now()
-	var varied []prompt
-	for _, p := range w.prompts {
-		if questionTemplates[p.ID] != nil {
-			varied = append(varied, p)
-		}
-	}
 	questions := map[string]prompt{}
 	for i := range models {
 		if models[i].Reason == "" {
@@ -631,13 +591,12 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 					ps = kept
 				}
 			}
-			reference := drawPrompt(ps, seed)
-			p, err := selectQuestion(path, &s, reference, ps, varied, seed, m.Class, jobID, questionTime)
+			p, err := selectQuestion(path, &s, drawPrompt(ps, seed), ps, w.prompts, seed, m.Class, jobID, questionTime)
 			if err != nil {
 				return false, err
 			}
-			// Keep the original quote in both admission and dispatch.
-			input := workloadbudget.PromptTokens("User: " + reference.Prompt + "\nAssistant:")
+			// The quote is that of the question sent, the one the gateway prices; it is kept in both admission and dispatch.
+			input := workloadbudget.PromptTokens("User: " + p.Prompt + "\nAssistant:")
 			fee, ok := w.cfg.escrow(*m, input, limit)
 			if !ok {
 				m.Reason = "unavailable price or fee above escrow ceiling"
@@ -673,7 +632,7 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	s.Journal = generation
 	p := questions[m.ID]
 	j := &workloadobs.Job{BudgetDay: day, MaxTokens: limit, Time: w.now().UTC(), Corpus: corpusVersion, Journal: generation, JobID: jobID, Class: m.Class, Model: m.ID, Servers: len(m.Miners),
-		ID: p.ID, Family: p.Family, Seed: seed, Prompt: p.Prompt, Expect: p.Expect, PromptChars: utf8.RuneCountInString(p.Prompt), Fee: m.Fee, Stages: map[string]workloadobs.Stage{}}
+		ID: p.ID, Family: requestFamily, Seed: seed, Prompt: p.Prompt, PromptChars: utf8.RuneCountInString(p.Prompt), Fee: m.Fee, Stages: map[string]workloadobs.Stage{}}
 	if err = w.cfg.checkApproval(); err != nil {
 		return false, err
 	}
@@ -826,16 +785,11 @@ func main() {
 		logger.Printf("refusing to start: %v", err)
 		os.Exit(2)
 	}
-	ps, err := loadPrompts()
-	if err != nil {
-		logger.Printf("refusing to start: %v", err)
-		os.Exit(2)
-	}
 	if err := os.MkdirAll(cfg.dataDir, 0o700); err != nil {
 		logger.Printf("refusing to start: %v", err)
 		os.Exit(2)
 	}
-	w := &workload{cfg: cfg, prompts: ps, http: workloadHTTP(nil), now: time.Now, logf: logger.Printf}
+	w := &workload{cfg: cfg, prompts: requestForms, http: workloadHTTP(nil), now: time.Now, logf: logger.Printf}
 	scope := telemetry.Scope{Network: os.Getenv("DENDRA_TELEMETRY_NETWORK"), Genesis: os.Getenv("DENDRA_TELEMETRY_GENESIS")}
 	w.cfg.network = scope.Network
 	if !scope.Valid() {
@@ -911,6 +865,8 @@ func main() {
 		logger.Fatal(err)
 	}
 	go w.follow(db, scope, initial.head)
+	w.refreshSpeed(db, scope)
+	go w.followSpeed(db, scope)
 	workers := cfg.concurrency
 	for slot := range s.Slots {
 		workers = max(workers, slot+1)

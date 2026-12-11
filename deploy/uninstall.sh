@@ -974,10 +974,15 @@ KEYTOOL="$REPO/deploy/shared/backup-keys.sh"
 # archive it writes is all that stands before --delete-keys, so it is taken from the containers of this
 # clone's kits only, never from another project on the host, and nothing is pulled.
 _tar_image(){ # an image already present here that carries tar: never a pull during an uninstall
-  local i
+  local i ref
   for i in $({ printf '%s\n' "$NODE_CTRS"; printf '%s\n' "$CTRS" |
                awk -F'|' -v m1="$MINER_KIT" -v m2="$REPO_P/deploy/testnet-miner" '$2==m1 || $2==m2'; } | cut -d'|' -f5); do
-    docker inspect --format '{{.Config.Image}}' "$i" 2>/dev/null
+    ref="$(docker inspect --format '{{.Config.Image}}' "$i" 2>/dev/null)" || continue
+    if [ "$ref" = dendra/node:latest ]; then
+      ref="$(docker inspect --format '{{.Image}}' "$i" 2>/dev/null)" || continue
+      [[ "$ref" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+    fi
+    printf '%s\n' "$ref"
   done | sort -u | while read -r i; do [ -n "$i" ] && docker image inspect "$i" >/dev/null 2>&1 && { echo "$i"; break; }; done
 }
 # _slot_secrets <keys volume> -> the keyring passphrase directory of that volume's slot: the absolute
@@ -995,7 +1000,7 @@ if [ "$BACKUP_NEEDED" = 1 ]; then
   TARIMG="$(_tar_image)"
   if [ -z "$TARIMG" ]; then
     # Then the images the kit's compose files name -- still the kit's, never a stranger's.
-    for i in dendra/miner:latest dendra.invalid/node:latest dendra/node:latest ollama/ollama:latest; do
+    for i in dendra/miner:latest dendra.invalid/node:latest ollama/ollama:latest; do
       docker image inspect "$i" >/dev/null 2>&1 && { TARIMG="$i"; break; }
     done
   fi

@@ -40,7 +40,8 @@ func registryChain(node string) (models.Chain, error) {
 // fitCLI is the choice of G128 on this machine. `fit` reads the cards (nvidia-smi, as the hardware reading
 // does) and the chain's model registry (through the node of --node, else DENDRA_NODE, else the chain CLI's
 // own), and names the model the kit serves by default: the largest text model of the registry, in force and
-// declarable now, whose min_mem_mb fits the memory the card may use, with the settings its compute
+// declarable now, whose budget (fit.Entry.NeedMB: its weights, the embedder, the engine's overhead and its KV cache at the
+// pinned context; its min_mem_mb when the record has no weights artifact) fits the memory the card reports free, with the settings its compute
 // configuration pins (context_tokens, parallel_slots). `--model <id>` takes another model of the registry. It
 // signs nothing and writes nothing. `--catalog <file>` reads a JSON list of {id, min_mem_mb} instead of the
 // registry, for the benches that run off the chain; its entries pin no settings, so the pick starts from the
@@ -161,14 +162,14 @@ func fitMain(d fitDeps, args []string) int {
 		return exitRefused
 	}
 	if *asJSON {
-		doc := map[string]any{"model": ch.Entry.ID, "min_mem_mb": ch.Entry.MinMemMB, "operator": ch.Operator,
+		doc := map[string]any{"model": ch.Entry.ID, "min_mem_mb": ch.Entry.MinMemMB, "need_mb": ch.Entry.NeedMB(), "operator": ch.Operator,
 			"fits": ch.Fits, "usable_mb": ch.UsableMB, "card": ch.Card.Name, "card_total_mb": ch.Card.TotalMB,
 			"card_used_mb": ch.Card.UsedMB, "env": ch.Settings.Env(), "settings_from": settingsFrom(ch)}
 		b, _ := json.Marshal(doc)
 		fmt.Fprintln(d.stdout, string(b))
 	} else {
 		fmt.Fprintf(d.stdout, "model %s (needs %d MB) on %s: %d MB of %d MB usable, %d MB in use elsewhere\n",
-			ch.Entry.ID, ch.Entry.MinMemMB, ch.Card.Name, ch.UsableMB, ch.Card.TotalMB, ch.Card.UsedMB)
+			ch.Entry.ID, ch.Entry.NeedMB(), ch.Card.Name, ch.UsableMB, ch.Card.TotalMB, ch.Card.UsedMB)
 		for _, e := range ch.Settings.Env() {
 			fmt.Fprintln(d.stdout, "setting", e)
 		}
@@ -186,10 +187,10 @@ func fitMain(d fitDeps, args []string) int {
 		return exitUnproven
 	}
 	if !ch.Fits {
-		fmt.Fprintf(d.stderr, "[!] %s does not fit: short by %d MB, the engine would fail to load it or spill it to the CPU\n", ch.Entry.ID, ch.ShortMB)
+		fmt.Fprintf(d.stderr, "[!] %s does not fit: short by %d MB (it needs %d MB free, on a card of at least %d MB), the engine would fail to load it or spill it to the CPU\n", ch.Entry.ID, ch.ShortMB, ch.Entry.NeedMB(), ch.Entry.ClassMB())
 		return exitFailed
 	}
-	if !ch.Operator && ch.EmptyEntry != nil && ch.EmptyEntry.MinMemMB > ch.Entry.MinMemMB {
+	if !ch.Operator && ch.EmptyEntry != nil && ch.EmptyEntry.NeedMB() > ch.Entry.NeedMB() {
 		if display[ch.Card.Fingerprint] {
 			fmt.Fprintf(d.stderr, "[i] this card drives a display: %d MB of it are in use, which costs the pick %s (with nothing else on it: %s); to serve the larger model, %s and run fit again\n", ch.Card.UsedMB, ch.Entry.ID, ch.EmptyEntry.ID, moveDisplay)
 		} else {

@@ -20,6 +20,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 )
 
 // The serve gate (G8). Once the registry is enforced, a commit names model_id, weights_hash and config_hash, and
@@ -81,10 +82,12 @@ type Machine struct {
 
 // Verdict is the gate's answer for one model on one role.
 type Verdict struct {
-	Model string `json:"model"`
-	Role  Role   `json:"role"`
-	Serve bool   `json:"serve"`
-	Armed bool   `json:"armed"`
+	CardNotice string `json:"card_notice,omitempty"`
+	CardReason string `json:"card_reason,omitempty"`
+	Model      string `json:"model"`
+	Role       Role   `json:"role"`
+	Serve      bool   `json:"serve"`
+	Armed      bool   `json:"armed"`
 	// WeightsHash is the digest of the blob the engine serves, "" when it was not read or differs.
 	WeightsHash string `json:"weights_hash,omitempty"`
 	// ConfigHash is the digest of the configuration this machine runs, "" when a part of it is unknown or differs.
@@ -102,19 +105,28 @@ type Verdict struct {
 // Why is the line for the operator: "" for a model served with every check passed.
 func (v Verdict) Why() string {
 	switch {
+	case v.CardReason != "":
+		return v.CardReason
 	case !v.Serve:
 		return fmt.Sprintf("%s (%s model) is not served: %s", v.Model, v.Role, strings.Join(v.Refusals, "; "))
 	case len(v.Warnings) > 0:
 		return fmt.Sprintf("%s (%s model) is served without the registry's checks, which the chain does not enforce yet: %s",
 			v.Model, v.Role, strings.Join(v.Warnings, "; "))
 	}
-	return ""
+	return v.CardNotice
 }
 
 // Gate checks the models of one process; its verdicts and its measures of the weights files are shared by every
 // caller (the daemon, the declaration, the judge and the reveal of one `run`).
 type Gate struct {
-	Work, Judge Machine
+	cardDir, slot, initializer, repairDir string
+	cardPaused                            bool
+	placementMu                           sync.Mutex
+	// DeferredPlacement completes the startup GPU check if the card was unread at startup.
+	DeferredPlacement func() bool
+	retryPlacement    time.Time
+	placementRunning  bool
+	Work, Judge       Machine
 	// StateDir keeps the measures of the weights files across restarts ("" keeps them in memory only).
 	StateDir string
 	// Version reads an engine's name and version ("ollama-<version>"); Weights reads the blob it serves for a
@@ -159,8 +171,21 @@ func GateFromEnv(get func(string) string) *Gate {
 		judge = Machine{Endpoint: ep, ModelsDir: get(JudgeModelsDirEnv), Slots: get(JudgeSlotsEnv), KVCache: get(JudgeKVCacheEnv),
 			SlotsVar: JudgeSlotsEnv, KVCacheVar: JudgeKVCacheEnv, ModelsDirVar: JudgeModelsDirEnv}
 	}
-	return &Gate{Work: work, Judge: judge, StateDir: filepath.Dir(status.DefaultPath)}
+	g := &Gate{Work: work, Judge: judge, StateDir: filepath.Dir(status.DefaultPath)}
+	if get("DENDRA_CHAIN_ID") == "dendra" {
+		g.cardDir = workmodel.Directory
+		g.slot = get("DENDRA_GPU_UUID")
+		g.cardPaused = get("DENDRA_CARD_PAUSED") == "1"
+		g.initializer = get("DENDRA_INIT_MODEL")
+		// Only a directory validated as a plain installer argument reaches the command in status.
+		if m := hostSettings.FindStringSubmatch(get("DENDRA_HOST_SETTINGS")); m != nil {
+			g.repairDir = m[1]
+		}
+	}
+	return g
 }
+
+var hostSettings = regexp.MustCompile(`^(/[A-Za-z0-9._/-]+)/dendra(/gpu/[0-9]+)?/dendra-miner[.]conf$`)
 
 func (g *Gate) now() time.Time {
 	if g.Now != nil {
@@ -196,17 +221,86 @@ func ReadArmed(c Chain) bool {
 	return true
 }
 
+func (g *Gate) WorkReport(id string) (string, string) {
+	p := workmodel.Read(g.cardDir, g.slot, g.now())
+	if g.cardPaused || p.State == "unread" {
+		return "", "unread"
+	}
+	if p.Model != id || p.Model != g.initializer || p.Model == "" {
+		return p.Model, "different"
+	}
+	return p.Model, "decided"
+}
+
+// A delayed placement check may wait for the engine. A judge that asks about
+// its reference model must remain free to judge while that check runs.
+func (g *Gate) placementReady() bool {
+	g.placementMu.Lock()
+	defer g.placementMu.Unlock()
+	check := g.DeferredPlacement
+	if check == nil {
+		return true
+	}
+	if !g.placementRunning && !g.now().Before(g.retryPlacement) {
+		g.placementRunning = true
+		go func() {
+			ready := check()
+			g.placementMu.Lock()
+			defer g.placementMu.Unlock()
+			g.placementRunning = false
+			if ready {
+				g.DeferredPlacement = nil
+			} else {
+				g.retryPlacement = g.now().Add(RetryEvery)
+			}
+		}()
+	}
+	return false
+}
+
+// CardVerdict is the hardware part of the serve gate, including the model handed to model-init.
+func (g *Gate) CardVerdict(role Role, id, engineModel string) Verdict {
+	v := Verdict{Role: role, Model: id, Serve: true}
+	if role == RoleWork && g.cardDir != "" {
+		policy := workmodel.Read(g.cardDir, g.slot, g.now())
+		v.CardReason = policy.Refusal(id, g.initializer)
+		if g.cardPaused {
+			v.CardReason = "Work is paused until the bound card returns."
+		}
+		if v.CardReason == "" && engineModel != id {
+			v.CardReason = policy.Refusal(engineModel, g.initializer)
+		}
+		v.CardNotice = policy.Notice()
+		if v.CardReason == "" && !g.placementReady() {
+			v.CardReason = "The work engine has not confirmed GPU placement, so check the NVIDIA driver and run bash deploy/mainnet-miner/kit_update.sh."
+		}
+		if v.CardReason != "" {
+			if g.repairDir != "" {
+				v.CardReason = strings.Replace(v.CardReason, "kit_update.sh", "kit_update.sh --dir "+g.repairDir, 1)
+			}
+			v.Serve = false
+			v.Refusals = []string{v.CardReason}
+		}
+	}
+	return v
+}
+
 // Verdict is the verdict on model id for role, engineModel being the name the engine serves it under; it reads
 // the registry and enforce_model_registry, and is kept for RecheckEvery. A registry that cannot be read keeps the
 // last verdict, or when there is none refuses the model if enforce_model_registry is (or may be) set and serves it
 // with a warning otherwise, and is read again after RetryEvery.
 func (g *Gate) Verdict(c Chain, role Role, id, engineModel string) Verdict {
+	card := g.CardVerdict(role, id, engineModel)
+	if !card.Serve {
+		return card
+	}
 	key := string(role) + "\x00" + id + "\x00" + engineModel
 	now := g.now()
 	g.mu.Lock()
 	last, ok := g.last[key]
 	g.mu.Unlock()
 	if ok && now.Before(last.next) {
+		last.CardNotice = card.CardNotice
 		return last
 	}
 	v := g.read(c, role, id, engineModel, last, ok, now)
@@ -215,6 +309,7 @@ func (g *Gate) Verdict(c Chain, role Role, id, engineModel string) Verdict {
 	if g.last == nil {
 		g.last = map[string]Verdict{}
 	}
+	v.CardNotice = card.CardNotice
 	g.last[key] = v
 	return v
 }
@@ -247,7 +342,13 @@ func (g *Gate) read(c Chain, role Role, id, engineModel string, last Verdict, ha
 
 // CheckIn is the verdict on model id for role in a registry already read, armed or not.
 func (g *Gate) CheckIn(reg Registry, armed bool, role Role, id, engineModel string) Verdict {
-	return g.check(reg, armed, role, id, engineModel)
+	card := g.CardVerdict(role, id, engineModel)
+	if !card.Serve {
+		return card
+	}
+	v := g.check(reg, armed, role, id, engineModel)
+	v.CardNotice = card.CardNotice
+	return v
 }
 
 func (g *Gate) check(reg Registry, armed bool, role Role, id, engineModel string) Verdict {

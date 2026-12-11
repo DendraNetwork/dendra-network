@@ -30,6 +30,10 @@ import (
 // Timeout bounds one CLI call (chain.go::command, 60 s, unchanged).
 const Timeout = 60 * time.Second
 
+// StakeSendBudget bounds one whole stake send of the miner verb: its readings, the broadcast with its retries and the
+// wait for the block. The verb answers when it runs out; the app that runs the verb waits for longer.
+const StakeSendBudget = 120 * time.Second
+
 // WaitDelay bounds how long a killed child may keep its output pipes open.
 const WaitDelay = 5 * time.Second
 
@@ -101,7 +105,14 @@ func command(input string, checkSync bool, args ...string) (string, string, erro
 	if slices.Equal(args, routed) || len(args) == 0 || (args[0] != "query" && args[0] != "status") {
 		return r.Run(input, routed...)
 	}
-	out, stderr, err := r.run(input, NodeStatusTimeout, routed...)
+	// A status reading is a probe and stays short. A query gets the time of any call: a page of 500 jobs from this
+	// machine's node, on a CPU the judge's model keeps busy, takes more than the probe's bound, and a query cut short
+	// moved the whole process to the network's node (audit of the judges, kit.md section 0.4).
+	timeout := Timeout
+	if args[0] == "status" {
+		timeout = NodeStatusTimeout
+	}
+	out, stderr, err := r.run(input, timeout, routed...)
 	if err == nil && checkSync {
 		if why := LocalReady([]byte(out), n.ChainID, n.now(), NodeMaxLag); why != "" {
 			err = errors.New(why)
@@ -120,6 +131,43 @@ func command(input string, checkSync bool, args ...string) (string, string, erro
 
 // ErrOutputBound is the answer of a child that printed more than MaxOutput on one stream.
 var ErrOutputBound = errors.New("dendrad output exceeds its bound")
+
+// causeBound bounds the cause of a failed call that goes into a log line.
+const causeBound = 300
+
+// Cause says why one call failed, for a log line: the exit code or the run error, then the last line the child
+// wrote on stderr, bounded to causeBound characters and stripped of control characters.
+func Cause(err error, stderr string) string {
+	var exit *exec.ExitError
+	head := "no error"
+	switch {
+	case errors.As(err, &exit):
+		head = fmt.Sprintf("rc=%d", exit.ExitCode())
+	case errors.Is(err, context.DeadlineExceeded):
+		head = "no answer within the call's time bound"
+	case err != nil:
+		head = err.Error()
+	}
+	last := ""
+	for _, line := range strings.Split(stderr, "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			last = s
+		}
+	}
+	if last == "" {
+		return head
+	}
+	last = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, last)
+	if r := []rune(last); len(r) > causeBound {
+		last = string(r[:causeBound]) + "..."
+	}
+	return head + ": " + last
+}
 
 type bounded struct {
 	buf  bytes.Buffer

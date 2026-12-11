@@ -135,7 +135,7 @@ func (c *Client) Open(ctx context.Context, addr string) Result {
 	case DailyCap:
 		at := NextUTCDay(now)
 		left := at.Sub(now).Round(time.Minute)
-		return Result{State: DailyCap, RetryAt: at, Line: fmt.Sprintf("the account service has opened all its accounts for today (a daily limit for the whole network): this machine asks again at 00:00 UTC, in %dh%02dm, with nothing to do on your side", int(left.Hours()), int(left.Minutes())%60)}
+		return Result{State: DailyCap, RetryAt: at, Line: fmt.Sprintf("This connection or the network reached its daily limit. This machine asks again at 00:00 UTC, in %dh%02dm", int(left.Hours()), int(left.Minutes())%60)}
 	case BadAddress:
 		return Result{State: BadAddress, Line: "the account service refused this machine's address " + addr + ": no account is opened for it, and the miner does not register"}
 	default:

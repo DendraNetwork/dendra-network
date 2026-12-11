@@ -19,6 +19,28 @@ import (
 
 type declarationTransport func(*http.Request) (*http.Response, error)
 
+// verdictTxPath is the REST route of the one transaction the fake dendrad broadcasts.
+var verdictTxPath = "/cosmos/tx/v1beta1/txs/" + strings.Repeat("A", 64)
+
+// writeVerdictTx answers that route with what the fake dendrad's `query tx` prints for the same
+// GW_TX mode (ledger_test.go::verdictScript), in the shape of the REST answer.
+func writeVerdictTx(out http.ResponseWriter) {
+	hash := strings.Repeat("A", 64)
+	response := ""
+	switch os.Getenv("GW_TX") {
+	case "ok":
+		response = `{"txhash":"` + hash + `","height":"9","code":0,"tx":{"auth_info":{"fee":{"amount":[{"denom":"udndr","amount":"612"}]}}}}`
+	case "nofee":
+		response = `{"txhash":"` + hash + `","height":"9","code":0,"tx":{"auth_info":{}}}`
+	case "failed":
+		response = `{"txhash":"` + hash + `","height":"9","code":7,"raw_log":"job exists","tx":{"auth_info":{"fee":{"amount":[{"denom":"udndr","amount":"555"}]}}}}`
+	default:
+		out.WriteHeader(http.StatusNotFound)
+		return
+	}
+	fmt.Fprint(out, `{"tx":{},"tx_response":`+response+`}`)
+}
+
 func (f declarationTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func declarationCLI(t *testing.T) {
@@ -70,6 +92,8 @@ func TestPublicDeclarationUsesOwnKeyAndReserve(t *testing.T) {
 				switch r.URL.Path {
 				case bankBalances + address + "/by_denom":
 					fmt.Fprint(out, `{"balance":{"denom":"udndr","amount":"2000"}}`)
+				case verdictTxPath:
+					writeVerdictTx(out)
 				case "/cosmos/base/tendermint/v1beta1/blocks/latest":
 					fmt.Fprintf(out, `{"block":{"header":{"height":"%d"}}}`, height)
 				case jobsPath + "params":
@@ -276,6 +300,8 @@ func setupPrivateDeclaration(t *testing.T) (*gateway, *signerIndex, string, func
 				base64.StdEncoding.EncodeToString(key), base64.StdEncoding.EncodeToString(anchor[:]))
 		case jobsPath + "commit":
 			fmt.Fprint(out, `{"commit":[],"pagination":{}}`)
+		case verdictTxPath:
+			writeVerdictTx(out)
 		default:
 			indexHandler.ServeHTTP(out, req)
 		}

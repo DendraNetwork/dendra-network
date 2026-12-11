@@ -115,3 +115,13 @@ func TestNetworkFile(t *testing.T) {
 		t.Fatal("accepted a path as network name")
 	}
 }
+
+func TestCPUJudgeIgnoresWorkModel(t *testing.T) {
+	t.Setenv("DENDRA_CPU_JUDGE", "1")
+	const settings = "judge=on\nengine=http://ollama-cpu:11434\njudge_engine=http://ollama-cpu:11434\nmodels=text-48gb\n"
+	s, err := Parse("miner.conf", []byte("network=mainnet\n"+settings))
+	if err != nil || !s.CPUJudgeOnly() {
+		t.Fatalf("installed CPU judge: %v %v", s, err)
+	}
+	refusal(t, "network=testnet\n"+settings, "judge_engine")
+}

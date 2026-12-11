@@ -45,20 +45,9 @@ func setTestQuestionSecret(t *testing.T, path string, key byte) {
 	}
 }
 
-func useVariedFixtures(w *workload) {
-	var selected []prompt
-	for _, p := range w.prompts {
-		if p.ID == "sum-17-25" || p.ID == "queue-drain" {
-			selected = append(selected, p)
-		}
-	}
-	w.prompts = selected
-}
-
 func TestQuestionsDependOnPrivateSecretAndJob(t *testing.T) {
 	question := func(key, job byte) string {
 		w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
-		useVariedFixtures(w)
 		setTestQuestionSecret(t, filepath.Join(dir, "state.json"), key)
 		return dispatchQuestion(t, w, g, 0, job)
 	}
@@ -73,7 +62,6 @@ func TestQuestionsDependOnPrivateSecretAndJob(t *testing.T) {
 
 func TestQuestionSecretOldStateAndRestart(t *testing.T) {
 	w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
-	useVariedFixtures(w)
 	path := filepath.Join(dir, "state.json")
 	old := silentCheckpoint(t, path)
 	if _, exists := old["question_secret"]; exists {
@@ -127,28 +115,23 @@ func TestSharedQuestionsRotateByWindow(t *testing.T) {
 	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	question := func(at time.Time, seed uint64, job byte) string {
 		w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
-		useVariedFixtures(w)
-		w.prompts = w.prompts[1:]
 		w.now = func() time.Time { return at }
 		setTestQuestionSecret(t, filepath.Join(dir, "state.json"), 1)
 		return dispatchQuestion(t, w, g, seed, job)
 	}
 	first := question(start, 1, 3)
-	if next := question(start.Add(30*time.Minute), 3, 4); first != next {
+	if next := question(start.Add(5*time.Minute), 3, 4); first != next {
 		t.Fatalf("one class had two shared questions in the same window: %q and %q", first, next)
 	}
-	if first == question(start.Add(time.Hour), 1, 3) {
+	if first == question(start.Add(10*time.Minute), 1, 3) {
 		t.Fatal("shared question was reused in the next window")
 	}
 }
 
-func TestVariedQuestionsKeepTheOriginalQuote(t *testing.T) {
+func TestQuoteFollowsTheQuestionSent(t *testing.T) {
 	w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
-	useVariedFixtures(w)
-	w.prompts = w.prompts[1:]
 	w.cfg.fee, w.cfg.jobMax = 1000, 1000
-	path := filepath.Join(dir, "state.json")
-	setTestQuestionSecret(t, path, 1)
+	setTestQuestionSecret(t, filepath.Join(dir, "state.json"), 1)
 	base := w.http.Transport
 	var header string
 	w.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -164,19 +147,14 @@ func TestVariedQuestionsKeepTheOriginalQuote(t *testing.T) {
 		return base.RoundTrip(r)
 	})
 	question := dispatchQuestion(t, w, g, 0, 3)
-	p := w.prompts[0].Prompt
-	if len(question) >= len(p) {
-		t.Fatal("fixture did not shorten the question")
-	}
-	fee, ok := workloadbudget.QuestionFee(workloadbudget.PromptTokens("User: "+p+"\nAssistant:"), 256, 1, 1000000, 1)
+	fee, ok := workloadbudget.QuestionFee(workloadbudget.PromptTokens("User: "+question+"\nAssistant:"), 256, 1, 1000000, 1)
 	if !ok || header != fmt.Sprint(fee) {
-		t.Fatalf("quoted fee %s, want the original quote %d", header, fee)
+		t.Fatalf("quoted fee %s, want the quote of the question sent, %d", header, fee)
 	}
 }
 
 func TestReplaySendsRecordedQuestion(t *testing.T) {
 	w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
-	useVariedFixtures(w)
 	path := filepath.Join(dir, "state.json")
 	setTestQuestionSecret(t, path, 1)
 	first := dispatchQuestion(t, w, g, 0, 3)
@@ -186,7 +164,7 @@ func TestReplaySendsRecordedQuestion(t *testing.T) {
 	}
 	restarted := restartDriver(w)
 	restarted.now = func() time.Time { return w.now().Add(24 * time.Hour) }
-	restarted.prompts = []prompt{{ID: "changed", Family: "short", Prompt: "New corpus", Expect: "new"}}
+	restarted.prompts = []prompt{{ID: "changed", Prompt: "New corpus"}}
 	_ = (textAdapter{}).send(t.Context(), restarted, s.Active)
 	if g.calls.Load() != 2 || sentQuestion(g) != first {
 		t.Fatal("replay did not use the checkpoint question")

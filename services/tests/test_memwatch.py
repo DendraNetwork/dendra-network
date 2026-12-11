@@ -582,11 +582,6 @@ def test_the_context_cache_is_computed_from_the_engines_metadata():
     assert 17697 + mw.kv_cache_mb(QWEN3_MOE_INFO, 4096, 1) == 18081
 
 
-def _kit_compose():
-    """The kit's compose file, under REPO. Not found is a failure: a measurement was asked for and cannot be made."""
-    p = REPO / "deploy" / "testnet-miner" / "docker-compose.yml"
-    assert p.is_file(), f"{p} is not a file (DENDRA_REPO={os.environ.get('DENDRA_REPO') or 'unset'})"
-    return p.read_text(encoding="utf-8")
 
 
 def test_the_engines_context_and_slots_are_read_and_the_kits_context_is_the_composes():
@@ -596,13 +591,6 @@ def test_the_engines_context_and_slots_are_read_and_the_kits_context_is_the_comp
     assert mw.engine_num_parallel({}) == 1 and mw.engine_num_parallel({"DENDRA_JUDGE_NUM_PARALLEL": "2"}) == 2
     assert mw.engine_num_parallel({"DENDRA_JUDGE_NUM_PARALLEL": "0"}) is None
     assert mw.engine_num_parallel({"OLLAMA_NUM_PARALLEL": "2"}) == 1, "the engine's own variable is not this container's"
-    compose = _kit_compose()
-    block = compose.split(NL + "  ollama-cpu:" + NL, 1)[1].split(NL + NL, 1)[0]
-    assert f'OLLAMA_CONTEXT_LENGTH: "{mw.JUDGE_CONTEXT_TOKENS}"' in block, "the engine's context is the one counted"
-    # The miner is given the slots the engine is given, from the same line of the kit's .env.
-    assert 'OLLAMA_NUM_PARALLEL: "${DENDRA_CPU_NUM_PARALLEL:-}"' in block
-    miner = compose.split(NL + "  miner:" + NL, 1)[1]
-    assert 'DENDRA_JUDGE_NUM_PARALLEL: "${DENDRA_CPU_NUM_PARALLEL:-}"' in miner, "the watch counts the engine's slots"
 
 
 def test_a_lower_bound_of_the_footprint_never_opens_the_gate():

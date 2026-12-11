@@ -18,6 +18,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/credfile"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 )
 
 // Command dendra-gateway serves the chat-completions API in front of the Dendra network: any
@@ -57,6 +58,7 @@ type config struct {
 	maxPromptChars int
 	quotaFile      string
 	trustProxy     bool
+	sealPad        bool // pad each sealed prompt to the fixed ladder of sizes (DENDRA_SEAL_PAD)
 
 	dynPricing   bool
 	baseFee      int64
@@ -154,6 +156,7 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 		apiKey:            env("DENDRA_API_KEY"),
 		quotaFile:         env("DENDRA_QUOTA_FILE"),
 		trustProxy:        env("DENDRA_TRUST_PROXY") == "1",
+		sealPad:           env("DENDRA_SEAL_PAD") == "1",
 		dynPricing:        withDefault("DENDRA_DYN_PRICING", "1") == "1",
 		freeTier:          withDefault("DENDRA_FREE_TIER", "1") == "1",
 		subsidyClient:     withDefault("DENDRA_SUBSIDY_CLIENT", "bob"),
@@ -606,6 +609,8 @@ func main() {
 	srv := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", cfg.host, cfg.port),
 		ReadHeaderTimeout: 30 * time.Second,
+		// The server's own diagnostics name the peer; they are reduced to a fixed class.
+		ErrorLog: pseudonym.ServerErrorLog(os.Stderr, "gateway"),
 	}
 	logf("serving on %s:%d", cfg.host, cfg.port)
 	listener, err := net.Listen("tcp", srv.Addr)

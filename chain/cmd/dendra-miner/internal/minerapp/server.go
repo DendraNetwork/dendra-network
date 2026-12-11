@@ -168,7 +168,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch view {
 	case "":
 		view = "status"
-	case "status", "earnings", "updates", "logs":
+	case "status", "earnings", "stake", "updates", "logs":
 	default:
 		http.NotFound(w, r)
 		return
@@ -189,10 +189,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type request struct {
-	Token, Verb, CID, Name string
-	Slot                   *int
-	Confirm                bool
-	AlertURL               *string
+	Token, Verb, CID, Name, Amount string
+	Slot                           *int
+	Confirm                        bool
+	AlertURL                       *string
 }
 
 func (s *server) post(w http.ResponseWriter, r *http.Request) {
@@ -260,7 +260,7 @@ func (s *server) post(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Select a slot.", 400)
 			return
 		}
-		result, err = s.install.act(context.WithoutCancel(r.Context()), *input.Slot, input.CID, input.Name, input.Verb)
+		result, err = s.install.actAmount(context.WithoutCancel(r.Context()), *input.Slot, input.CID, input.Name, input.Verb, input.Amount)
 	}
 	if err != nil {
 		http.Error(w, sentence(err), http.StatusConflict)

@@ -84,6 +84,20 @@ func TestOutputIsBounded(t *testing.T) {
 	}
 }
 
+// The cause of a failed call names the exit code and the last line of stderr, bounded and on one line.
+func TestCauseNamesTheLastLineBounded(t *testing.T) {
+	fake(t, `echo first >&2; printf 'Error: post failed: %0400d\n\n' 7 >&2; exit 3`)
+	_, stderr, err := Command("", "query")
+	got := Cause(err, stderr)
+	if !strings.HasPrefix(got, "rc=3: Error: post failed: 000") || strings.Contains(got, "first") ||
+		len(got) > len("rc=3: ")+causeBound+3 || strings.ContainsAny(got, "\n\r") {
+		t.Fatalf("cause %q", got)
+	}
+	if got := Cause(errors.New("boom"), ""); got != "boom" {
+		t.Fatalf("cause without stderr %q", got)
+	}
+}
+
 func TestPinChainID(t *testing.T) {
 	for _, c := range []struct {
 		configured, node, want string

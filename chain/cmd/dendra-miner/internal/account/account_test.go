@@ -15,13 +15,18 @@ const addr = "dendra1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc599hjs2"
 
 var at = time.Date(2026, 12, 3, 21, 15, 0, 0, time.UTC)
 
+type transport func(*http.Request) (*http.Response, error)
+
+func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // service answers with status and body, and records the body it received.
 func service(t *testing.T, status int, body string, got *string) *Client {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hc := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
 		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
 			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
+			return w.Result(), nil
 		}
 		b, _ := io.ReadAll(r.Body)
 		if got != nil {
@@ -29,9 +34,9 @@ func service(t *testing.T, status int, body string, got *string) *Client {
 		}
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, body)
-	}))
-	t.Cleanup(srv.Close)
-	return &Client{URL: srv.URL + "/account/v1/open", Now: func() time.Time { return at }}
+		return w.Result(), nil
+	})}
+	return &Client{URL: "https://accounts.example.invalid/account/v1/open", HTTP: hc, Now: func() time.Time { return at }}
 }
 
 // Each answer of the contract has its own state and its own next step.
@@ -46,7 +51,7 @@ func TestOpenEachAnswerOfTheContract(t *testing.T) {
 	}{
 		{"opened", 200, `{"txhash":"` + hash + `","amount_udndr":1}`, Opened, time.Time{}, "opened this machine's account"},
 		{"already exists", 409, `{"error":"already_exists"}`, Exists, time.Time{}, "already knows"},
-		{"daily cap", 429, `{"error":"daily_cap"}`, DailyCap, time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC), "00:00 UTC, in 2h45m"},
+		{"daily cap", 429, `{"error":"daily_cap"}`, DailyCap, time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC), "connection or the network reached its daily limit. This machine asks again at 00:00 UTC, in 2h45m"},
 		{"bad address", 400, `{"error":"bad_address"}`, BadAddress, time.Time{}, "refused this machine's address"},
 		{"unavailable", 503, `{"error":"unavailable"}`, Unavailable, at.Add(RetryLater), "unavailable for now"},
 		{"an error under another status", 500, `{"error":"daily_cap"}`, Unread, at.Add(RetryLater), "does not name"},

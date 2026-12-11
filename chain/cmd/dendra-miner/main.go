@@ -27,8 +27,8 @@ var verbs = map[string]func([]string) int{}
 // (run_verb.go::runCLI), `status` and `reading` read the state document and the judge state only, and
 // `probe` runs in the hw-reader container, which has neither a settings file nor a network; `fit` reads the
 // cards and the model registry (through --node or DENDRA_NODE, never the declared network), or a catalog file the
-// operator names.
-var verbsWithoutNetwork = map[string]bool{"run": true, "exit": true, "status": true, "reading": true, "inventory": true, "node-disk-usage": true, "probe": true, "fit": true, "observe-node": true}
+// operator names; `tune` reads the cards and the local engine, never the network, and signs nothing.
+var verbsWithoutNetwork = map[string]bool{"run": true, "exit": true, "status": true, "reading": true, "inventory": true, "node-disk-usage": true, "probe": true, "fit": true, "tune": true, "observe-node": true}
 
 // The settings file and the network declarations a verb started on its own reads; variables so that a test
 // can point them at a fabricated tree.

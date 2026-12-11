@@ -2,7 +2,6 @@ package fit
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,14 +56,8 @@ func TestProbeAndFitOnTheSameCard(t *testing.T) {
 	if err != nil {
 		t.Skip("bash is not available: the probe is not run here")
 	}
-	f := readTiers(t)
-	var table Table
-	for _, row := range f.Tiers {
-		if row.MinBudgetMB > 0 {
-			table = append(table, Entry{ID: fmt.Sprintf("tier-%d", row.Tier), MinMemMB: row.MinBudgetMB})
-		}
-	}
 	root := repoRoot(t)
+	table := probeTable(t, root)
 	tierOf := func(c Card) int {
 		ch, err := Pick([]Card{c}, table, "")
 		if err != nil {

@@ -49,10 +49,104 @@ func readLadder(t *testing.T, root string) []ladderRow {
 	return nil
 }
 
-// TestRegistryAtTheLadderValuesAgreesWithTheProbe: a registry whose min_mem_mb are the probe's `LADDER` minimums
-// (read from deploy/hw_probe.sh, the Q6 and Q8 rows of the 32 and 48 GB cards, 27296 and 40944 MB, among them)
-// gives, through the catalog and the pick, the tier the shipped probe gives, on the cards at each edge: the
-// smallest card whose budget reaches the row, and one MB less and one MB more. The probe is run, not read.
+// modelBudgetRow is one row of deploy/hw_probe.sh::`MODEL_BUDGET`: the tier, the weights of its model in MB and the
+// budget the model asks of the card in MB.
+type modelBudgetRow struct {
+	tier                int
+	weightsMB, budgetMB uint64
+}
+
+// readModelBudget reads the `MODEL_BUDGET` of the shipped probe.
+func readModelBudget(t *testing.T, root string) []modelBudgetRow {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, "deploy", "hw_probe.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []modelBudgetRow
+	in := false
+	for _, line := range strings.Split(string(b), "\n") {
+		switch {
+		case !in && line == `MODEL_BUDGET="`:
+			in = true
+		case in && line == `"`:
+			return rows
+		case in && strings.TrimSpace(line) != "":
+			f := strings.Split(line, "|")
+			if len(f) != 3 {
+				t.Fatalf("a row of the model budget is not tier|weights|budget: %q", line)
+			}
+			tier, err1 := strconv.Atoi(f[0])
+			w, err2 := strconv.ParseUint(f[1], 10, 64)
+			bud, err3 := strconv.ParseUint(f[2], 10, 64)
+			if err1 != nil || err2 != nil || err3 != nil {
+				t.Fatalf("a row of the model budget has no figures: %q", line)
+			}
+			rows = append(rows, modelBudgetRow{tier, w, bud})
+		}
+	}
+	t.Fatal("the model budget is not in deploy/hw_probe.sh")
+	return nil
+}
+
+// classFor is the min_mem_mb a record declares for a card class whose probe threshold is th: the smallest one whose
+// class (ClassMB) is th, so the registry's declaration and the probe's class edge are the same card.
+func classFor(t *testing.T, th uint64) uint64 {
+	t.Helper()
+	for m := th; m <= th*2; m++ {
+		if (Entry{MinMemMB: m}).ClassMB() == th {
+			return m
+		}
+	}
+	t.Fatalf("no min_mem_mb has the class %d MB", th)
+	return 0
+}
+
+// probeTable is the catalog the probe's own tables describe: one entry per tier that serves a model, its card class
+// the ladder's minimum (classFor) and its weights those of MODEL_BUDGET, so its budget is the probe's.
+func probeTable(t *testing.T, root string) Table {
+	t.Helper()
+	budgets := map[int]uint64{}
+	for _, r := range readModelBudget(t, root) {
+		budgets[r.tier] = r.weightsMB
+	}
+	var table Table
+	for _, r := range readLadder(t, root) {
+		if r.minMB > 0 {
+			table = append(table, Entry{ID: fmt.Sprintf("tier-%d", r.tier), MinMemMB: classFor(t, r.minMB), WeightsMB: budgets[r.tier]})
+		}
+	}
+	return table
+}
+
+// TestDecidedClassesAreTheProbesWithinOneMB: the registry declares the five decided models by card class (8192,
+// 12288, 24576, 32768 and 49152 MB, chain/app/genesis_mainnet_models.go::decidedModelPrices); the class a card
+// reaches (ClassMB, 98 percent) is the probe's threshold, to the MB for four of them and within 1 MB for the 48 GB
+// one, where the probe rounds twice.
+func TestDecidedClassesAreTheProbesWithinOneMB(t *testing.T) {
+	rows := readLadder(t, repoRoot(t))
+	decided := []uint64{49152, 32768, 24576, 12288, 8192}
+	var thresholds []uint64
+	for _, r := range rows {
+		if r.minMB > 0 {
+			thresholds = append(thresholds, r.minMB)
+		}
+	}
+	if len(thresholds) != len(decided) {
+		t.Fatalf("the ladder has %d classes, the genesis %d", len(thresholds), len(decided))
+	}
+	for i, class := range decided {
+		got, want := (Entry{MinMemMB: class}).ClassMB(), thresholds[i]
+		if got != want && got+1 != want {
+			t.Errorf("class %d MB: ClassMB %d, the probe says %d", class, got, want)
+		}
+	}
+}
+
+// TestRegistryAtTheLadderValuesAgreesWithTheProbe: a registry whose records declare the probe's classes (read from
+// the ladder of deploy/hw_probe.sh, the Q6 and Q8 rows of the 32 and 48 GB cards among them) and carry the weights of its
+// MODEL_BUDGET gives, through the catalog and the pick, the tier the shipped probe gives, on the cards at each edge:
+// the smallest card that reaches the class, and one MB less and one MB more. The probe is run, not read.
 func TestRegistryAtTheLadderValuesAgreesWithTheProbe(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
@@ -68,10 +162,17 @@ func TestRegistryAtTheLadderValuesAgreesWithTheProbe(t *testing.T) {
 	if q6, q8 := byTier[6], byTier[7]; !strings.Contains(q6.models, "q6_K") || !strings.Contains(q8.models, "q8_0") || q6.minMB == 0 || q8.minMB <= q6.minMB {
 		t.Fatalf("the ladder no longer has the Q6 row at tier 6 and the Q8 row at tier 7: %+v %+v", q6, q8)
 	}
+	weights := map[int]uint64{}
+	for _, b := range readModelBudget(t, root) {
+		weights[b.tier] = b.weightsMB
+	}
 	var recs []record
 	for _, r := range rows {
 		if r.minMB > 0 {
-			recs = append(recs, text(fmt.Sprintf("tier-%d", r.tier), r.minMB))
+			if weights[r.tier] == 0 {
+				t.Fatalf("tier %d serves a model and the probe has no weights for it", r.tier)
+			}
+			recs = append(recs, textW(fmt.Sprintf("tier-%d", r.tier), classFor(t, r.minMB), weights[r.tier]<<20))
 		}
 	}
 	entries, err := (&RegistryCatalog{Chain: registryAt(t, 100, recs...)}).Entries()
@@ -91,13 +192,8 @@ func TestRegistryAtTheLadderValuesAgreesWithTheProbe(t *testing.T) {
 		if r.minMB == 0 {
 			continue
 		}
-		edge := (r.minMB*100 + BudgetPercent - 1) / BudgetPercent
-		for edge*BudgetPercent/100 < r.minMB {
-			edge++
-		}
-		for edge > 1 && (edge-1)*BudgetPercent/100 >= r.minMB {
-			edge--
-		}
+		// The smallest card that reaches the class is the ladder's own figure: the records declare it.
+		edge := r.minMB
 		// The tier under this one is the next row: tier numbers are not contiguous (the ladder holds the five
 		// classes of the genesis registry, and keeps each tier's number).
 		below := 0

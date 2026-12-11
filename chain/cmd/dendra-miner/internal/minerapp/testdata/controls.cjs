@@ -9,15 +9,16 @@ function page(cid) {
   const actions = [];
   const prompts = [];
   const storage = new Map();
-  const control = verb => ({dataset: {verb}, addEventListener(_, fn) { handlers[verb] = fn; }});
-  const buttons = ['Start', 'Stop', 'Restart'].map(control);
+  const control = ([verb, textContent]) => ({dataset: {verb}, textContent, addEventListener(_, fn) { handlers[verb] = fn; }});
+  const buttons = [['start', 'Start miner'], ['stop', 'Stop miner'], ['restart', 'Restart miner']].map(control);
   const elements = {
     main: {dataset: {slot: '1', name: 'card-b', cid}},
     '#unlock': {addEventListener(_, fn) { handlers.unlock = fn; }},
-    '#token': {value: 'one-use'}, '#message': {}
+    '#token': {value: 'one-use'}, '#message': {},
+    '#alert-settings': {addEventListener() {}}, '#alert-url': {}, '#save-alert': {}
   };
   const ctx = {
-    document: {querySelector: key => elements[key], querySelectorAll: () => buttons},
+    document: {querySelector: key => elements[key], querySelectorAll: key => key === '[data-stake]' ? [] : buttons},
     sessionStorage: {getItem: k => storage.get(k), setItem: (k,v) => storage.set(k,v), removeItem: k => storage.delete(k)},
     window: {confirm: msg => { prompts.push(msg); return ctx.accept; }},
     location: {reload() { ctx.reloaded = true; }},
@@ -37,11 +38,11 @@ function page(cid) {
     assert.equal(elements['#token'].value, '');
     assert.ok(buttons.every(b => b.disabled === !cid));
     if (!cid) continue;
-    await handlers.Restart();
+    await handlers.restart();
     assert.equal(actions.length, 1);
-    assert.match(prompts[0], /Stop and then restart card-b in slot 1/);
+    assert.match(prompts[0], /Restart miner for slot 1\?/);
     ctx.accept = true;
-    await handlers.Restart();
+    await handlers.restart();
     assert.deepEqual(actions[1].data, {verb:'restart',slot:1,cid,name:'card-b',confirm:true});
     assert.equal(actions[1].options.headers['X-Dendra-Tab'], 'tab-key');
     assert.equal(ctx.reloaded, true);

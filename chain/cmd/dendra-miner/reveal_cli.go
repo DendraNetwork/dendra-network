@@ -56,6 +56,9 @@ func openReveal(id, relayURL, dir string, epochBlocks uint64, noMarker bool, pol
 }
 
 func revealCLI(args []string) int {
+	if code, refused := rootRefusal("reveal"); refused {
+		return code
+	}
 	flags := flag.NewFlagSet("dendra-miner reveal", flag.ContinueOnError)
 	id := flags.String("id", "", "registered miner, the primary")
 	relayURL := flags.String("relay", "", "relay URL")

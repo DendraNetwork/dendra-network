@@ -210,9 +210,30 @@ func ensure(m map[string]map[string]*string) map[string]map[string]*string {
 func cardRows(run Run) (*table, error) {
 	t, err := query(run, CardQuery)
 	if err == nil {
+		for _, uuid := range t.order {
+			mb := number(t.rows[uuid]["memory.total"])
+			if mb != nil && *mb > 0 {
+				continue
+			}
+			// Some drivers return a complete row with an unsupported memory field.
+			if totals, e := query(run, []string{"uuid", "memory.total"}); e == nil {
+				for _, id := range t.order {
+					if v := totals.rows[id]["memory.total"]; v != nil {
+						t.rows[id]["memory.total"] = v
+					}
+				}
+			}
+			break
+		}
 		return t, nil
 	}
 	var qe *queryError
+	if errors.As(err, &qe) && !strings.Contains(qe.why, "not a valid field") {
+		// A driver can reject optional fields without naming the offending field.
+		if totals, e := query(run, []string{"uuid", "memory.total"}); e == nil {
+			return totals, nil
+		}
+	}
 	if !errors.As(err, &qe) || !strings.Contains(qe.why, "not a valid field") {
 		return nil, err
 	}
@@ -233,6 +254,34 @@ func cardRows(run Run) (*table, error) {
 		return nil, &queryError{"no field could be read"}
 	}
 	return all, nil
+}
+
+// ColdBudget reads available memory before the pod starts its own engine.
+func ColdBudget(run Run) (string, error) {
+	t, err := query(run, []string{"uuid", "memory.total", "memory.free"})
+	if err != nil {
+		t, err = query(run, []string{"uuid", "memory.total"})
+	}
+	if err != nil {
+		t, err = query(run, []string{"uuid"})
+	}
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, uuid := range t.order {
+		total := t.rows[uuid]["memory.total"]
+		if total == nil {
+			fmt.Fprintln(&b, uuid, "? ?")
+			continue
+		}
+		free := "?"
+		if v := t.rows[uuid]["memory.free"]; v != nil {
+			free = *v
+		}
+		fmt.Fprintln(&b, uuid, *total, free)
+	}
+	return b.String(), nil
 }
 
 // Card is one card of the detail, its fields in the reference's order.

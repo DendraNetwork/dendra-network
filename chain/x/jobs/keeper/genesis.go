@@ -397,12 +397,20 @@ func (k Keeper) InitGenesis(ctx context.Context, genState types.GenesisState) er
 			JuryKey: e.JuryKey, Round: e.Round,
 			CommitEnd: initH + e.CommitBlocksRemaining, RevealEnd: initH + e.RevealBlocksRemaining,
 			MaxRounds: e.MaxRounds, CommitBlocks: e.CommitBlocks, RevealBlocks: e.RevealBlocks, Retired: e.Retired,
+			MuteBilled: e.MuteBilled,
 		}); err != nil {
 			return err
 		}
 	}
 	for _, e := range genState.PendingVerdictPhase {
 		if err := k.PendingVerdictPhase.Set(ctx, collections.Join(initH+e.BlocksRemaining, e.Id)); err != nil {
+			return err
+		}
+	}
+	// The judge rules (judge_rules.go) apply from the first block of a chain exported while they applied, and
+	// stay off otherwise: no epoch 16 genesis carries the flag, so a replay from one keeps them off.
+	if genState.JudgeRulesActive {
+		if err := k.JudgeRulesHeight.Set(ctx, 0); err != nil {
 			return err
 		}
 	}
@@ -1032,9 +1040,13 @@ func (k Keeper) ExportGenesis(ctx context.Context) (*types.GenesisState, error) 
 			JuryKey: r.JuryKey, Round: r.Round,
 			CommitBlocksRemaining: r.CommitEnd - now, RevealBlocksRemaining: r.RevealEnd - now,
 			MaxRounds: r.MaxRounds, CommitBlocks: r.CommitBlocks, RevealBlocks: r.RevealBlocks, Retired: r.Retired,
+			MuteBilled: r.MuteBilled,
 		})
 		return false, nil
 	}); err != nil {
+		return nil, err
+	}
+	if genesis.JudgeRulesActive, err = k.judgeRulesActive(ctx); err != nil {
 		return nil, err
 	}
 	// The appointment is relative to the same clock, so it is exported the same way, not floored: an

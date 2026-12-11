@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,6 +144,7 @@ func TestDeliveryStops(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sk, envelope := sealedDelivery(t)
 			var fetched atomic.Int32
+			var reasoned atomic.Bool
 			m := deliveryMiner(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/list":
@@ -174,6 +176,9 @@ func TestDeliveryStops(t *testing.T) {
 						fmt.Fprint(w, `{"models":[{"name":"worker:latest"}]}`)
 					}
 				case "/api/generate":
+					if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), `"think":true`) {
+						reasoned.Store(true)
+					}
 					if tc.name == "generation" {
 						w.WriteHeader(503)
 					} else {
@@ -205,6 +210,9 @@ func TestDeliveryStops(t *testing.T) {
 			checkDeliveryFailure(t, m, tc.stage, tc.reason)
 			if (fetched.Load() > 0) != tc.fetched {
 				t.Fatalf("fetches=%d", fetched.Load())
+			}
+			if generates := tc.name == "generation" || tc.name == "embedding"; reasoned.Load() != generates {
+				t.Fatalf("the job was asked with reasoning: %v", reasoned.Load())
 			}
 			j, err := m.journal()
 			if err != nil {

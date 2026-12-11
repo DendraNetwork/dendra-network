@@ -363,7 +363,7 @@ func (w *modelInitWorld) run(script string, env map[string]string) (string, int)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, w.sh, "-c", script)
 	cmd.Dir = w.dir
-	cmd.Env = []string{"PATH=" + w.bin, "FAKE_WORLD=" + w.world, "FAKE_STORE=" + w.store, "LC_ALL=C"}
+	cmd.Env = []string{"TMPDIR=" + w.dir, "PATH=" + w.bin, "FAKE_WORLD=" + w.world, "FAKE_STORE=" + w.store, "LC_ALL=C"}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
@@ -483,6 +483,10 @@ func newModelInitCase(t *testing.T, network, id string) *modelInitCase {
 		t.Fatal(err)
 	}
 	c.env = env
+	c.env["DENDRA_CARD_CHOICE"] = filepath.Join(c.w.dir, "work-model.pull")
+	if err := os.WriteFile(c.env["DENDRA_CARD_CHOICE"], []byte(id+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	c.hexA, c.srcA = c.w.blob("the decided weights of text-a")
 	hexB, _ := c.w.blob("the decided weights of text-b")
 	c.hexE, c.srcE = c.w.blob("the embedder")
@@ -1084,5 +1088,30 @@ func TestModelInitCPUJudgePullsOnlyEmbedder(t *testing.T) {
 	c.run()
 	if c.code != 0 || !c.w.called("pull "+c.embed) || c.w.called("pull "+defaultJudgeModel) || c.w.calledVerb("cp") {
 		t.Fatalf("CPU judge embedder init exit %d: %s", c.code, c.out)
+	}
+}
+
+func TestModelInitUsesCardSelection(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-a")
+	p := filepath.Join(c.w.dir, "card-choice")
+	if err := os.WriteFile(p, []byte("text-a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c.env["DENDRA_CARD_CHOICE"] = p
+	c.w.lib(c.tagA, c.hexA, c.srcA)
+	c.env["DENDRA_MODEL_ID"] = "text-b"
+	c.run()
+	if c.code != 0 || !c.w.called("pull "+c.tagA) || c.w.called("pull ns/model-b:q8") {
+		t.Fatal(c.out, c.w.calls())
+	}
+}
+
+func TestPausedModelInitIgnoresOldReceipt(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-a")
+	c.w.lib(c.tagA, c.hexA, c.srcA)
+	c.env["DENDRA_WORK_MODEL_PAUSED"] = "1"
+	c.run()
+	if c.code != 0 || c.w.called("pull "+c.tagA) || !c.w.called("pull "+c.embed) {
+		t.Fatal(c.out, c.w.calls())
 	}
 }

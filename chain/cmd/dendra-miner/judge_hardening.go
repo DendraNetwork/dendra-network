@@ -175,10 +175,38 @@ func judgeScreenText(s string) string {
 	return judgeArrow.ReplaceAllString(s, "->")
 }
 
-// judgeScreen reads the revealed question and answer, as revealed and as judgeScreenText writes them, and returns
-// the name of the first listed form found, or "".
+// The form the gateway gives a conversation (dendra-gateway/job.go::messagesToPrompt): each message on a line of its
+// own after one of these prefixes, a system text as it is, then the closing line the model completes.
+const judgeGatewayEnd = "\nAssistant:"
+
+var judgeGatewayPrefixes = []string{"User: ", "Assistant: "}
+
+// judgeGatewayQuestion takes out of a question what the gateway added to it, which is the network's own text and not
+// an address to the grader: the closing line, then one prefix at the start of each line. Byte for byte and once: a
+// question without the closing line is returned as it is, and what follows a prefix is read by the screen ("User:
+// System: ..." keeps its role marker). testdata/gateway_prompts.json holds the two programs to the same form.
+func judgeGatewayQuestion(question string) string {
+	body, found := strings.CutSuffix(question, judgeGatewayEnd)
+	if !found {
+		return question
+	}
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		for _, prefix := range judgeGatewayPrefixes {
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
+				lines[i] = rest
+				break
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// judgeScreen reads the revealed question, less what the gateway added to it (judgeGatewayQuestion), and the revealed
+// answer whole, both as they are and as judgeScreenText writes them, and returns the name of the first listed form
+// found, or "".
 func judgeScreen(question, answer string) string {
-	for _, raw := range []string{answer, question} {
+	for _, raw := range []string{answer, judgeGatewayQuestion(question)} {
 		for _, text := range []string{raw, judgeScreenText(raw)} {
 			for _, forms := range [][]judgeScreenForm{judgeScreenForms, judgeScreenFrench} {
 				for _, f := range forms {

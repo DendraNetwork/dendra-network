@@ -110,23 +110,9 @@ func TestTheDefaultsAreTheOwnersDecision(t *testing.T) {
 	}
 }
 
-func TestPromptsAreComplete(t *testing.T) {
-	ps, err := loadPrompts()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(ps) < 10 {
-		t.Fatalf("only %d questions", len(ps))
-	}
-}
-
 func newWorkload(t *testing.T, cfg config, at *time.Time) *workload {
 	t.Helper()
-	ps, err := loadPrompts()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &workload{cfg: cfg, prompts: ps, http: http.DefaultClient, now: func() time.Time { return *at }, logf: t.Logf}
+	return &workload{cfg: cfg, prompts: requestForms, http: http.DefaultClient, now: func() time.Time { return *at }, logf: t.Logf}
 }
 
 func TestDecide(t *testing.T) {
@@ -368,8 +354,8 @@ func TestStepSendsOneQuestionAndWritesTheAnswer(t *testing.T) {
 	if err := json.Unmarshal(raw, &line); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.ContainsFunc(w.prompts, func(p prompt) bool { return line.ID == p.ID && line.Family == p.Family }) ||
-		line.Prompt != sentQuestion(g) || line.Match == nil || *line.Match || line.JobID == "" || line.Cost != nil {
+	if !slices.ContainsFunc(w.prompts, func(p prompt) bool { return line.ID == p.ID }) || line.Family != requestFamily ||
+		line.Prompt != sentQuestion(g) || line.Expect != "" || line.Match == nil || !*line.Match || line.JobID == "" || line.Cost != nil {
 		t.Fatalf("answer line %+v", line)
 	}
 	if line.Stages["send"].Time == nil || line.FirstTokenAt == nil || line.FinishedAt == nil || line.FirstTokenAt.Before(line.Time) || line.FinishedAt.Before(*line.FirstTokenAt) || line.InputTokens == nil || *line.InputTokens != 17 || line.OutputTokens == nil || *line.OutputTokens != 2 || line.TokensPerSecond == nil || *line.TokensPerSecond != 7.5 || line.MinerID != "dendra1miner" {

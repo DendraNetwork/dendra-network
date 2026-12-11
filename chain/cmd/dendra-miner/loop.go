@@ -48,7 +48,9 @@ type miner struct {
 	listingNote func(int, error)
 	failureNote func(object)
 	// serving is the serve gate's verdict on the work model (serve_gate.go): a job is taken only on a model served.
-	serving serving
+	serving     serving
+	mainnetWork bool
+	cardNote    func(string)
 }
 
 // journalError is a commitment journal a pass could not read or write (miner.py::_journal_for_pass,
@@ -106,6 +108,9 @@ func openMinerForRole(id, relay, dir, backend string, cpuJudge bool) (*miner, er
 	if c.ChainID, err = chaincli.PinChainID(os.Getenv("DENDRA_CHAIN_ID"), text(info["network"])); err != nil {
 		return nil, err
 	}
+	if c.ChainID == "dendra" && (backend != "ollama" || os.Getenv("DENDRA_CHAIN_ID") != c.ChainID || strings.TrimSpace(os.Getenv("DENDRA_MODEL_ID")) == "") {
+		return nil, errors.New("start the installed mainnet miner with its signed network settings")
+	}
 	sealWith := pass
 	if kr == "test" && os.Getenv("DENDRA_MINER_PASSPHRASE") == "" {
 		sealWith = ""
@@ -129,7 +134,7 @@ func openMinerForRole(id, relay, dir, backend string, cpuJudge bool) (*miner, er
 		clear(sk)
 		return nil, errors.New("VRF identity unreadable")
 	}
-	m := &miner{id: id, relay: strings.TrimRight(relay, "/"), dir: dir, address: address, sk: sk, vsk: vsk, chain: c, done: map[string]bool{}, model: os.Getenv("DENDRA_MODEL_ID")}
+	m := &miner{mainnetWork: c.ChainID == "dendra" && !cpuJudge, id: id, relay: strings.TrimRight(relay, "/"), dir: dir, address: address, sk: sk, vsk: vsk, chain: c, done: map[string]bool{}, model: os.Getenv("DENDRA_MODEL_ID")}
 	m.engine = engine{Name: backend, Endpoint: env("OLLAMA_ENDPOINT", "http://localhost:11434"), Model: env("OLLAMA_MODEL", "llama3.1:8b-instruct-q4_K_M"), EmbedMode: strings.ToLower(env("DENDRA_EMBED_MODE", "hash")), EmbedModel: os.Getenv("DENDRA_EMBED_API_MODEL")}
 	if m.engine.EmbedMode == "st" {
 		clear(sk)
@@ -149,6 +154,10 @@ func openMinerForRole(id, relay, dir, backend string, cpuJudge bool) (*miner, er
 	// The mock backend serves no weights file: the gate checks the engine's, and names them in every commit.
 	if backend == "ollama" {
 		m.serving.gate = models.ProcessGate()
+	}
+	// The profile the tuning measured for this machine (G140), when there is one and it is still valid for it.
+	if backend == "ollama" && !cpuJudge {
+		applyTuningAtStart(realTuneDeps(), m.engine.Model)
 	}
 	m.readWeights()
 	return m, nil
@@ -363,6 +372,8 @@ func (m *miner) anchorFailure(key string, e object, tries int) string {
 	if m.chain.matches(key, commit) {
 		return ""
 	}
+	// Admission checked the model before inference. Finish the recorded answer
+	// with its original weights even if the card policy has changed since.
 	reason := "commit inclusion not confirmed"
 	for n := 0; n < tries; n++ {
 		// The kit is this process's, never the journal's: a replay after an update declares the new kit.
@@ -496,6 +507,9 @@ func (m *miner) readyForRequest() string {
 		return "miner is draining"
 	}
 	if !m.serves() {
+		if m.serving.verdict.CardReason != "" {
+			return m.serving.verdict.CardReason
+		}
 		return "model or weights refused by the registry gate"
 	}
 	if m.engine.Name == "ollama" {

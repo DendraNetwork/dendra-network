@@ -126,7 +126,7 @@ func TestDailyOpeningLimitIncludesUnansweredAndReservedJobs(t *testing.T) {
 
 // A class whose answers are slow keeps to one job per online miner, and a fast one stops at its daily target.
 func TestSlowClassLeavesWorkersToTheOthers(t *testing.T) {
-	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC)
 	models, online := fleet(map[string][2]int{"text-32gb": {2, 2}, "text-8gb": {1, 1}})
 	weights := keepOnline(models, online)
 	s := state{Day: now.Format(time.DateOnly), Use: map[string]usage{}, Slots: map[int]jobSlot{}}

@@ -16,9 +16,10 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
 
-// The chain's facts, read from the node. Reads that decode no transaction go to the node's
-// REST (port 1317) and CometBFT RPC, over kept-alive connections: one `dendrad query` is a
-// process, and the gateway asks before every submission and every settlement wait.
+// The chain's facts, read from the node. Every read goes to the node's REST (port 1317) and
+// CometBFT RPC, over kept-alive connections: one `dendrad query` is a process, and the gateway
+// asks before every submission, every settlement wait and every poll of a transaction. Only the
+// signing and broadcast of a transaction (and the one read of a key's address) still run dendrad.
 // DENDRA_CHAIN_READ=cli forces the CLI path everywhere; there is no automatic fallback, a
 // read that fails over REST is a failed read, exactly as it is on the CLI.
 const (
@@ -50,6 +51,10 @@ type chainClient struct {
 	paramsAt          time.Time
 	noteAt            time.Time
 
+	// readUnit is the length of one "second" of a read timeout; zero means a second. Only the
+	// tests shorten it, to bound a silent node in milliseconds.
+	readUnit time.Duration
+
 	// The work models in force (model_id.go::workModels), kept for paramsTTLS like the params.
 	workRows []modelInfo
 	workAt   time.Time
@@ -69,15 +74,25 @@ func newChainClient(cfg *config, logf func(string, ...any)) *chainClient {
 
 // chainID is the process-wide cached resolution. A network does not change name while the
 // process runs; asking the node on every transaction would turn a slow node into a slow signer.
+//
+// The node is asked with c.mu released: a read that fails reports itself through note, which takes
+// c.mu, and every other read of the client takes it too. Two first calls at once may both ask the
+// node; they read the same network, and the first confirmed id is the one kept.
 func (c *chainClient) chainID() (string, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.chainIDv != "" {
-		return c.chainIDv, nil
+	cached := c.chainIDv
+	c.mu.Unlock()
+	if cached != "" {
+		return cached, nil
 	}
-	id, confirmed, err := resolveChainID(c.cfg)
+	id, confirmed, err := resolveChainID(c.cfg, c.servedNetwork())
 	if confirmed {
-		c.chainIDv = id
+		c.mu.Lock()
+		if c.chainIDv == "" {
+			c.chainIDv = id
+		}
+		id = c.chainIDv
+		c.mu.Unlock()
 	}
 	return id, err
 }
@@ -143,47 +158,70 @@ func (c *chainClient) note(msg string) {
 	c.logf("chain read failed: %s", msg)
 }
 
-// httpJSON GETs base+target and returns the JSON object it answers with, or nil when it could
-// not be read: no base, refused connection, timeout, a status other than 200, a body that is
-// not JSON or not an object. An empty object is a reading. The whole read is bounded in time
-// at three times the timeout of one read, as the prototype bounds it.
-func (c *chainClient) httpJSON(base, target string, timeoutS int) map[string]any {
+// readBound is the time one read may take in all: timeoutS seconds, as the CLI path bounds the
+// same read with runCommand(argv, timeoutS).
+func (c *chainClient) readBound(timeoutS int) time.Duration {
+	unit := c.readUnit
+	if unit <= 0 {
+		unit = time.Second
+	}
+	return time.Duration(timeoutS) * unit
+}
+
+// httpBody GETs base+target and returns the body of a 200 answer, or false when it could not be
+// read: no base, refused connection, timeout, a status other than 200, a body over the cap. The
+// whole read, connection and body, is bounded in time at timeoutS, as the CLI path bounds the
+// same read; the callers poll in a loop, and a longer bound would stretch every wait that holds a
+// question's reservation.
+func (c *chainClient) httpBody(base, target string, timeoutS int) ([]byte, bool) {
 	if base == "" || !strings.HasPrefix(target, "/") {
 		c.note(fmt.Sprintf("no node address for %.60s", target))
-		return nil
+		return nil, false
 	}
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		c.note(fmt.Sprintf("unusable node address %.60s", base))
-		return nil
+		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Duration(timeoutS)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), c.readBound(timeoutS))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", base+target, nil)
 	if err != nil {
 		c.note(fmt.Sprintf("%.80s%s: %v", base, clip(target, 80), err))
-		return nil
+		return nil, false
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		c.note(fmt.Sprintf("%s%s: %v", u.Host, clip(target, 80), err))
-		return nil
+		return nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		c.note(fmt.Sprintf("%s%.80s: HTTP %d", u.Host, clip(target, 80), resp.StatusCode))
-		return nil
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBody+1))
 	if err != nil {
 		c.note(fmt.Sprintf("%s%s: %v", u.Host, clip(target, 80), err))
-		return nil
+		return nil, false
 	}
 	if int64(len(body)) > maxAnswerBody {
 		c.note(fmt.Sprintf("%s%s: answer larger than the cap", u.Host, clip(target, 80)))
+		return nil, false
+	}
+	return body, true
+}
+
+// httpJSON GETs base+target and returns the JSON object it answers with, or nil when it could
+// not be read (see httpBody), or when the body is not JSON or not an object. An empty object is
+// a reading.
+func (c *chainClient) httpJSON(base, target string, timeoutS int) map[string]any {
+	body, ok := c.httpBody(base, target, timeoutS)
+	if !ok {
 		return nil
 	}
+	u, _ := url.Parse(base)
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		c.note(fmt.Sprintf("%s%.80s: the answer is not JSON", u.Host, clip(target, 80)))
@@ -196,8 +234,21 @@ func (c *chainClient) httpJSON(base, target string, timeoutS int) map[string]any
 	return doc
 }
 
+// restSegment makes one job id, commit key or hash fit a REST path: escaped, and refused when it
+// is empty or names the current or the parent directory, which would read another route.
+func restSegment(v string) (string, bool) {
+	if strings.Trim(v, ".") == "" {
+		return "", false
+	}
+	return url.PathEscape(v), true
+}
+
 func (c *chainClient) restJSON(target string, timeoutS int) map[string]any {
 	return c.httpJSON(c.restBase(), target, timeoutS)
+}
+
+func (c *chainClient) restBody(target string, timeoutS int) ([]byte, bool) {
+	return c.httpBody(c.restBase(), target, timeoutS)
 }
 
 func (c *chainClient) rpcJSON(target string, timeoutS int) map[string]any {

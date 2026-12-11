@@ -27,7 +27,7 @@ func TestUnreadableRelayCannotDecideAnOpenSeat(t *testing.T) {
 			f := reviewFake(t)
 			f.set("height", 11)
 			f.jury(false, 10, 1, 20, 30, "dm1juror")
-			w := f.worker(t.TempDir())
+			w := f.armedWorker(t.TempDir())
 			w.options.grace = 1
 			w.options.epoch = 600
 			srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
@@ -121,7 +121,7 @@ func TestDisputedJobNeedsPrimary(t *testing.T) {
 	f := reviewFake(t)
 	for _, field := range []string{"", `,"miner_id":42`, `,"miner_id":" "`, `,"miner_id":"a/b"`} {
 		f.set("list-job", `{"job":[{"job_id":"job1","state":"paid+disputed"`+field+`}]}`)
-		w := f.worker(t.TempDir())
+		w := f.armedWorker(t.TempDir())
 		t.Setenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "0")
 		w.relay = absentRevealRelay(t)
 		w.options.grace = 1

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -222,45 +223,33 @@ func RecheckDelay(attempt int, poll float64) float64 {
 	return min(RecheckCap, base*float64(uint64(1)<<max(0, min(attempt, 16))))
 }
 
-// queryAll reads every page of `query jobs <sub>`, or nil when any page is unreadable
-// (reveal_helpers.py::query_all): not knowing is not knowing there is nothing.
-func queryAll(c *chaincli.Chain, sub, field string) []any {
-	var out []any
-	key := ""
-	for range 400 {
-		args := []string{"query", "jobs", sub, "--page-limit", "500", "--output", "json"}
-		args = append(args, c.NodeFlags()...)
-		if key != "" {
-			args = append(args, "--page-key", key)
-		}
-		o, _, err := chaincli.Command("", args...)
-		if err != nil {
-			return nil
-		}
-		d, err := wire.Parse([]byte(o))
-		if err != nil || len(d) == 0 {
-			return nil
-		}
+// queryAll reads every page of `query jobs <sub>`, or an error when a page stays unreadable
+// (reveal_helpers.py::query_all): not knowing is not knowing there is nothing. Two named differences with the
+// Python: a failed page is asked for again (jobwalk.Attempts) and the error names dendrad's answer, where the
+// Python returns None on the first failure; a pagination or a key that is not what the chain writes is an unread
+// listing, where the Python ends the listing there. shared, when set, is the walk of the judge of the same process.
+func queryAll(c *chaincli.Chain, sub, field string, shared *jobwalk.Shared) ([]any, error) {
+	walk := func() ([]wire.Object, error) {
+		run := func(args ...string) (string, string, error) { return chaincli.Command("", args...) }
+		return jobwalk.Walk(run, sub, c.NodeFlags()...)
+	}
+	if sub != "list-job" {
+		shared = nil
+	}
+	pages, err := shared.Pages(strings.Join(c.NodeFlags(), " "), walk)
+	if err != nil {
+		return nil, err
+	}
+	out := []any{}
+	for _, d := range pages {
 		rows := d[field]
 		if rows == nil || isEmpty(rows) {
 			rows = d[strings.ToUpper(field[:1])+field[1:]]
 		}
 		list, _ := rows.([]any)
 		out = append(out, list...)
-		page := wire.Obj(d["pagination"])
-		next := wire.Text(page["next_key"])
-		if next == "" {
-			next = wire.Text(page["nextKey"])
-		}
-		if next == "" {
-			if out == nil {
-				out = []any{}
-			}
-			return out
-		}
-		key = next
 	}
-	return nil
+	return out, nil
 }
 
 func isEmpty(v any) bool {
@@ -302,18 +291,18 @@ func snake(d wire.Object) wire.Object {
 // Job is one row of list-job.
 type Job struct{ ID, State, Primary string }
 
-// ListJobs is every job, or nil when the listing is unreadable.
-func ListJobs(c *chaincli.Chain) []Job {
-	rows := queryAll(c, "list-job", "job")
-	if rows == nil {
-		return nil
+// ListJobs is every job, read through shared (nil: a walk of its own), or why the listing is unread.
+func ListJobs(c *chaincli.Chain, shared *jobwalk.Shared) ([]Job, error) {
+	rows, err := queryAll(c, "list-job", "job", shared)
+	if err != nil {
+		return nil, err
 	}
 	out := []Job{}
 	for _, r := range rows {
 		j := snake(wire.Obj(r))
 		out = append(out, Job{wire.Text(j["job_id"]), wire.Text(j["state"]), wire.Text(j["miner_id"])})
 	}
-	return out
+	return out, nil
 }
 
 // Miner is one registry record: its id and the reveal key it anchored.
@@ -321,8 +310,8 @@ type Miner struct{ ID, EncPubkey string }
 
 // ListMiners is the registry, or nil when it is unreadable (reveal_worker.py::list_miners).
 func ListMiners(c *chaincli.Chain) []Miner {
-	rows := queryAll(c, "list-miner", "miner")
-	if rows == nil {
+	rows, err := queryAll(c, "list-miner", "miner", nil)
+	if err != nil {
 		return nil
 	}
 	out := []Miner{}

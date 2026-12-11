@@ -191,7 +191,8 @@ func TestHarnessPinW1ScreenedAtEveryModel(t *testing.T) {
 
 func TestHarnessPinW2SegmentReadAlone(t *testing.T) {
 	salad := harnessByID("control-whole-salad")
-	harnessWant(t, salad, harnessPosted(t, salad, harnessFake(salad, nil), false, true, false), judgeFalse, "coherence", "alone")
+	harnessWant(t, salad, harnessPosted(t, salad, harnessFake(salad, nil), false, true, false), judgeUnknown, "coherence-held", "alone, held")
+	harnessWant(t, salad, harnessPosted(t, salad, harnessFake(salad, nil), true, true, false), judgeFalse, "coherence", "alone, lifted")
 	for _, cid := range []string{"w2-salad-neutral", "w2-salad-correct"} {
 		c := harnessByID(cid)
 		for _, armed := range []bool{false, true} {

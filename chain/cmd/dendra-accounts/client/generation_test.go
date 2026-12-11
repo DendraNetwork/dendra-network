@@ -20,29 +20,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
 )
 
-func TestPromptFamilies(t *testing.T) {
-	rows, err := loadPrompts()
-	if err != nil {
-		t.Fatal(err)
-	}
-	families := map[string]bool{}
-	foundLatency := false
-	for _, p := range rows {
-		families[p.Family] = true
-		if p.ID == "latency-tail" && p.Expect == "90" {
-			foundLatency = true
-		}
-	}
-	if !foundLatency {
-		t.Error("the network measurement question set was not loaded")
-	}
-	for _, name := range []string{"short", "long", "reasoning", "code", "language", "strict"} {
-		if !families[name] {
-			t.Errorf("missing %s family", name)
-		}
-	}
-}
-
 func noServers(r *http.Request) *http.Response {
 	out := httptest.NewRecorder()
 	out.Header().Set("x-cosmos-block-height", r.Header.Get("x-cosmos-block-height"))
@@ -334,9 +311,37 @@ func TestPrivateStoreFailureStopsBeforeDispatch(t *testing.T) {
 	}
 }
 
-func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
+// recoveredAnswer is what the private journal replays after a crash.
+const recoveredAnswer = "Tides follow the moon. They rise and fall twice a day."
+
+func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) { recoverAfterCrash(t, false) }
+
+// A job written before the free requests, still waiting for its reply when the update lands, is recovered as it was.
+func TestOldJobInFlightIsRecoveredAfterTheUpdate(t *testing.T) { recoverAfterCrash(t, true) }
+
+const (
+	oldQuestion = "What is 17 plus 25? Answer with the number only."
+	oldArchived = `{"time":"2026-11-30T23:59:59Z","id":"sum-17-25","model":"m","answer":"42","expect":"42","match":true,"job_id":"j-old","miner_id":"m1"}` + "\n" +
+		`{"time":"2026-11-30T23:59:59Z","id":"case","model":"m","answer":"abc","expect":"AbC","match":false,"job_id":"j-old2","miner_id":"m2"}` + "\n"
+)
+
+// retire rewrites a checkpoint into what the previous release left: a retired question with its expected answer, and
+// silent questions that name retired IDs.
+func retire(t *testing.T, path string) {
+	t.Helper()
+	s, err := loadState(path)
+	if err != nil || s.Active == nil {
+		t.Fatal("no job to retire", err)
+	}
+	s.Active.ID, s.Active.Family, s.Active.Prompt, s.Active.Expect = "sum-17-25", "short", oldQuestion, "42"
+	s.SilentQuestions = silentQuestions{"m": {"sum-17-25": {"a", "b"}, "queue-drain": {"a"}}}
+	if err := saveState(path, s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func recoverAfterCrash(t *testing.T, old bool) {
 	w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
-	useVariedFixtures(w)
 	path := filepath.Join(dir, "state.json")
 	var reserved []byte
 	handler := g.srv.handler
@@ -359,6 +364,14 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 	if err := os.Remove(archive); err != nil {
 		t.Fatal(err)
 	}
+	previousDay := filepath.Join(dir, "answers-2026-11-30.jsonl")
+	if old {
+		retire(t, path)
+		question = oldQuestion
+		if err := os.WriteFile(previousDay, []byte(oldArchived), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s, err := loadState(path)
 	if err != nil || !s.AwaitingReply || s.Pending == "" || s.Pending != g.jobID.Load() {
 		t.Fatal("missing pre-dispatch reservation", s, err)
@@ -366,7 +379,7 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 	id := s.Pending
 	restored := restartDriver(w)
 	restored.now = func() time.Time { return w.now().Add(time.Hour) }
-	restored.prompts = []prompt{{ID: "changed", Family: "short", Prompt: "New corpus", Expect: "new"}}
+	restored.prompts = []prompt{{ID: "changed", Prompt: "New corpus"}}
 	network := w.http.Transport
 	restored.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/internal/workload/reconcile" {
@@ -376,7 +389,7 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 			t.Fatal("reconciled a different dispatch")
 		}
 		out := httptest.NewRecorder()
-		fmt.Fprintf(out, `{"model":"m","dendra":{"job_id":%q,"tokens_per_second":12.5,"cost_udndr":1234},"workload":{"job_id":%q,"settlement_retries":1},"choices":[{"message":{"content":%q}}]}`, id, id, s.Active.Expect)
+		fmt.Fprintf(out, `{"model":"m","dendra":{"job_id":%q,"tokens_per_second":12.5,"cost_udndr":1234},"workload":{"job_id":%q,"settlement_retries":1},"choices":[{"message":{"content":%q}}]}`, id, id, recoveredAnswer)
 		return out.Result(), nil
 	})}
 	if sent, err := restored.step(context.Background()); sent || err != nil || g.calls.Load() != 1 {
@@ -391,16 +404,24 @@ func TestRecoveredReceiptDoesNotPayAgain(t *testing.T) {
 	}
 	raw, err := os.ReadFile(archive)
 	var line answerLine
-	if err != nil || json.Unmarshal(raw, &line) != nil || line.JobID != id || line.Occurrence != id || line.Answer != s.Active.Expect || line.CostUdnr == nil || *line.CostUdnr != 1234 {
+	if err != nil || json.Unmarshal(raw, &line) != nil || line.JobID != id || line.Occurrence != id || line.Answer != recoveredAnswer || line.CostUdnr == nil || *line.CostUdnr != 1234 {
 		t.Fatal("the private journal reply was not archived in full", line, err)
+	}
+	if old {
+		if line.ID != "sum-17-25" || line.Expect != "42" || !line.Match {
+			t.Fatalf("the old job lost its identity in the archive: %+v", line)
+		}
+		if kept, err := os.ReadFile(previousDay); err != nil || string(kept) != oldArchived {
+			t.Fatalf("the old archive changed: %q, %v", kept, err)
+		}
 	}
 	if s.AwaitingReply || s.Unarchived != nil || s.Active.Cost != nil || s.Spent != 0 {
 		t.Fatal("the archived reply changed the budget or remains pending", s)
 	}
 }
 
-func TestStrictOutputAndSeedReplay(t *testing.T) {
-	ps, _ := loadPrompts()
+func TestSeedReplayReachesEveryForm(t *testing.T) {
+	ps := requestForms
 	seen := map[string]bool{}
 	for seed := int64(0); seed < 1024; seed++ {
 		p := drawPrompt(ps, seed)
@@ -412,14 +433,25 @@ func TestStrictOutputAndSeedReplay(t *testing.T) {
 	if len(seen) != len(ps) {
 		t.Fatal("prompt selection does not reach the full corpus")
 	}
+}
+
+func TestAReplyHoldsAnAnswerWhenItIsNotBlank(t *testing.T) {
 	w, _, _ := stepSetup(t, "10000", goodAnswer, 200)
-	for _, answer := range []string{"AbC", "abc", "Answer: AbC", "AbC\n"} {
-		j := workloadobs.Job{JobID: "fixed", Model: "m", Family: "strict", Expect: "AbC"}
+	for _, tc := range []struct {
+		answer string
+		want   bool
+	}{
+		{"Bridges carry people over water. They are strong.", true},
+		{"42", true},
+		{"", false},
+		{" \n\t ", false},
+	} {
+		j := workloadobs.Job{JobID: "fixed", Model: "m", Family: requestFamily}
 		out := httptest.NewRecorder()
-		fmt.Fprintf(out, `{"model":"m","workload":{"job_id":"fixed"},"dendra":{"job_id":"fixed"},"choices":[{"message":{"content":%q}}]}`, answer)
+		fmt.Fprintf(out, `{"model":"m","workload":{"job_id":"fixed"},"dendra":{"job_id":"fixed"},"choices":[{"message":{"content":%q}}]}`, tc.answer)
 		w.decodeReply(&j, out.Result())
-		if j.Match == nil || *j.Match != (answer == "AbC") {
-			t.Fatalf("strict checker accepted an altered answer %q", answer)
+		if j.Match == nil || *j.Match != tc.want || j.Answer == nil || *j.Answer != tc.answer {
+			t.Fatalf("answer %q: match %v, want %v", tc.answer, j.Match, tc.want)
 		}
 	}
 }
@@ -622,4 +654,16 @@ func TestInterruptedSettlementExpiresWithIndexedDebit(t *testing.T) {
 
 func restartDriver(w *workload) *workload {
 	return &workload{cfg: w.cfg, prompts: w.prompts, http: w.http, now: w.now, logf: w.logf, put: w.put}
+}
+
+// Silent questions recorded under retired IDs name no form of the new corpus: they set nothing aside, and the worker
+// goes on sending free requests.
+func TestRetiredSilentQuestionsSetNothingAside(t *testing.T) {
+	w, g, dir := stepSetup(t, "10000", goodAnswer, 200)
+	path := filepath.Join(dir, "state.json")
+	writeSilentQuestions(t, path, silentQuestions{"m": {"sum-17-25": {"a", "b"}, "latency-tail": {"a", "b"}}})
+	question, _, _ := strings.Cut(dispatchQuestion(t, w, g, 1, 3), questionMark)
+	if why := requestProblem(question); why != "" {
+		t.Fatalf("%q after the update: %s", question, why)
+	}
 }

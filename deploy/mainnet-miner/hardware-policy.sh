@@ -1,4 +1,24 @@
 #!/usr/bin/env bash
+# Some drivers report one lost PCI device alongside the UUIDs still on the bus.
+kit_card_list(){
+  local raw rc=0 lost='^Unable to determine the device handle for GPU [0-9a-fA-F:.]+: (Unknown Error|GPU is lost)$'
+  raw="$("$@" -L 2>&1)" || rc=$?
+  if grep -Eq "$lost" <<< "$raw"; then
+    local devices
+    devices="$(sed -E "/$lost/d" <<< "$raw")"
+    if [ -z "$devices" ]; then
+      grep -Fq 'Unknown Error' <<< "$raw" && return 1
+      printf 'No devices were found\n'
+      return 0
+    fi
+    raw="$devices"
+    grep -Eq '^GPU [0-9]+: .+ [(]UUID: GPU-[a-fA-F0-9-]+[)]$' <<< "$raw" || return 1
+  else
+    [ "$rc" = 0 ] || return 1
+  fi
+  printf '%s\n' "$raw"
+}
+
 # Match inventory and memory readings by UUID. Indices can change at reboot.
 kit_card_memory(){
   local inventory row uuid index mb rows dirs smi
@@ -9,8 +29,9 @@ kit_card_memory(){
   dirs="${DENDRA_NVIDIA_DIRS-/usr/lib/wsl/lib:/usr/local/nvidia/bin:/opt/nvidia/bin}"
   smi="$(PATH="$PATH${dirs:+:$dirs}" command -v nvidia-smi)" || return 1
   command -v timeout >/dev/null 2>&1 && time_limit=(timeout -k 2 30)
-  if [ "$#" -gt 0 ]; then inventory="$1"
-  else inventory="$("${time_limit[@]}" "$smi" -L 2>/dev/null)" || return 1; fi
+  if [ -n "${1:-}" ]; then inventory="$1"
+  else inventory="$(kit_card_list "${time_limit[@]}" "$smi")" || return 1; fi
+  if [ "$inventory" = "No devices were found" ] && [ "${2:-}" = partial ]; then return 0; fi
   while IFS= read -r row; do
     case "$row" in [[:space:]]*MIG" "*) continue ;; esac
     [[ $row =~ $gpu_line ]] || return 1
@@ -18,16 +39,30 @@ kit_card_memory(){
     [ -z "${indices[$uuid]:-}" ] && [ -z "${numbers[$index]:-}" ] || return 1
     indices[$uuid]="$index"; numbers[$index]="$uuid"; order+=("$uuid")
   done <<< "$inventory"
-  rows="$("${time_limit[@]}" "$smi" --query-gpu=uuid,memory.total --format=csv,noheader,nounits 2>/dev/null)" || return 1
+  local partial="${2:-}" unavailable='^(GPU-[A-Za-z0-9-]+),[[:space:]]*(N/A|\[N/A\]|\[Not Supported\])$'
+  rows="$("${time_limit[@]}" "$smi" --query-gpu=uuid,memory.total --format=csv,noheader,nounits 2>/dev/null)" || {
+    [ "$partial" = partial ] || return 1
+    rows=""
+    for uuid in "${order[@]}"; do
+      row="$("${time_limit[@]}" "$smi" --id="$uuid" --query-gpu=uuid,memory.total --format=csv,noheader,nounits 2>/dev/null)" || continue
+      [[ $row == "$uuid,"* && $row != *$'\n'* ]] || return 1
+      rows+="$row"$'\n'
+    done
+  }
   while IFS= read -r row; do
-    [[ $row =~ $memory_line ]] || return 1
-    uuid="${BASH_REMATCH[1]}"; mb="$((10#${BASH_REMATCH[2]}))"
+    [ -n "$row" ] || continue
+    if [[ $row =~ $memory_line ]]; then
+      uuid="${BASH_REMATCH[1]}"; mb="$((10#${BASH_REMATCH[2]}))"
+      [ "$mb" != 0 ] || mb='?'
+    elif [[ $row =~ $unavailable ]]; then uuid="${BASH_REMATCH[1]}"; mb='?'
+    else return 1; fi
     [ -n "${indices[$uuid]:-}" ] && [ -z "${memory[$uuid]:-}" ] || return 1
     memory[$uuid]="$mb"
   done <<< "$rows"
   for uuid in "${order[@]}"; do
-    [ -n "${memory[$uuid]:-}" ] || return 1
-    printf '%s %s %s\n' "${indices[$uuid]}" "$uuid" "${memory[$uuid]}"
+    mb="${memory[$uuid]:-?}"
+    [ "$mb" != '?' ] || [ "$partial" = partial ] || return 1
+    printf '%s %s %s\n' "${indices[$uuid]}" "$uuid" "$mb"
   done
 }
 
@@ -49,6 +84,7 @@ kit_card_vram(){
   local readings index uuid mb smallest=""
   readings="$(kit_card_memory "$@")" || return 1
   while read -r index uuid mb; do
+    [ "$mb" != '?' ] || return 1
     if [ -z "$smallest" ] || [ "$mb" -lt "$smallest" ]; then smallest="$mb"; fi
   done <<< "$readings"
   [ -n "$smallest" ] || return 1
@@ -123,4 +159,99 @@ kit_judge_cpus(){
   [ "$cores" -gt 0 ] || return 1
   local quota=$((cores * pct / 100))
   printf '%s\n' "$((quota > 0 ? quota : 1))"
+}
+
+# Docker and the driver must agree about the host PID namespace.
+kit_local_engine(){
+  local pid id rest
+  grep -qi microsoft /proc/version && return 1
+  read -r pid id rest < <(timeout 10 docker inspect --format '{{.State.Pid}} {{.Id}}' "$1") || return 1
+  [[ $pid =~ ^[1-9][0-9]{0,9}$ && $id =~ ^[0-9a-f]{64}$ && $id == "$1"* && -z $rest ]] &&
+    grep -Fq -- "$id" "/proc/$pid/cgroup"
+}
+
+# Print free memory plus allocations owned by this project's engine. Ask for
+# numeric process IDs and memory only. An unread attribution stays unread.
+kit_available_memory(){
+  local kit="$1" project="$2" gpu apps engine pids after key pid mb unused free total row
+  local dirs="${DENDRA_NVIDIA_DIRS-/usr/lib/wsl/lib:/usr/local/nvidia/bin:/opt/nvidia/bin}"
+  local PATH="$PATH${dirs:+:$dirs}"
+  local -a device_filter=()
+  if [ -n "${3:-}" ]; then
+    [[ $3 =~ ^GPU-[a-fA-F0-9-]+$ ]] || return 1
+    device_filter=(--id="$3")
+  fi
+  local -A owned=() held=() matched=()
+  local device='^(GPU-[a-fA-F0-9-]+), *([0-9]{1,7}), *([0-9]{1,7})$'
+  local allocation='^(GPU-[a-fA-F0-9-]+), *([0-9]{1,10}), *([0-9]{1,7})$'
+  gpu="$(timeout 30 nvidia-smi --query-gpu=uuid,memory.total,memory.free "${device_filter[@]}" --format=csv,noheader,nounits)" || return 1
+  engine="$(timeout 10 docker ps -q --filter "label=com.docker.compose.project.working_dir=$kit" \
+    --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=ollama --filter label=com.docker.compose.oneoff=False)" || return 1
+  if [ "${4:-}" = paused ]; then
+    # Free memory alone is a lower bound while this slot has no model loaded.
+    engine=""
+  fi
+  if [ -n "$engine" ]; then
+    [[ $engine =~ ^[0-9a-f]{12}$ ]] || return 1
+    # WSL's driver can report Windows PIDs, which cannot identify a Linux container.
+    kit_local_engine "$engine" || return 1
+    pids="$(timeout 10 docker top "$engine" -eo pid)" || return 1
+    while read -r pid unused; do
+      [ "$pid" != PID ] || continue
+      [[ $pid =~ ^[1-9][0-9]{0,9}$ && -z $unused ]] || return 1
+      owned[$pid]=1
+    done <<< "$pids"
+    apps="$(timeout 30 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory "${device_filter[@]}" --format=csv,noheader,nounits)" || return 1
+    while IFS= read -r row; do
+      [ -n "$row" ] || continue
+      [[ $row =~ $allocation ]] || return 1
+      key="${BASH_REMATCH[1]}"; pid="${BASH_REMATCH[2]}"; mb="$((10#${BASH_REMATCH[3]}))"
+      [ -n "${owned[$pid]:-}" ] || continue
+      [ -z "${matched[$key,$pid]:-}" ] || return 1
+      matched[$key,$pid]=1
+      held[$key]=$(( ${held[$key]:-0} + mb ))
+    done <<< "$apps"
+    after="$(timeout 10 docker top "$engine" -eo pid)" || return 1
+    [ "$after" = "$pids" ] || return 1
+    after="$(timeout 30 nvidia-smi --query-gpu=uuid,memory.total,memory.free "${device_filter[@]}" --format=csv,noheader,nounits)" || return 1
+    [ "$after" = "$gpu" ] || return 1
+  fi
+  while IFS= read -r row; do
+    [[ $row =~ $device ]] || return 1
+    key="${BASH_REMATCH[1]}"; total="$((10#${BASH_REMATCH[2]}))"; free="$((10#${BASH_REMATCH[3]} + ${held[$key]:-0}))"
+    [ "$total" -gt 0 ] && [ "$free" -le "$total" ] || return 1
+    if [ -n "$engine" ] && [ -z "${held[$key]+set}" ]; then free='?'; fi
+    printf '%s %s %s\n' "$key" "$total" "$free"
+  done <<< "$gpu"
+}
+
+# Use the immutable local image of the installed container for a daily check.
+kit_running_image(){
+  local container image
+  container="$(timeout 10 docker ps -aq --no-trunc --filter "label=com.docker.compose.project.working_dir=$1" \
+    --filter "label=com.docker.compose.project=$2" --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False)" || return 1
+  [[ $container =~ ^[0-9a-f]{64}$ ]] || return 1
+  image="$(timeout 10 docker inspect --type container --format '{{.Image}}' "$container")" || return 1
+  [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] && printf '%s\n' "$image"
+}
+
+# The signed miner image owns the daily observations in the hardware volume.
+kit_work_model(){
+  local kit="$1" project="$2" image="$3" card="$4" first="$5" inventory="$6" measured="" rows index uuid total free
+  local -A readings=()
+  local -a flags=()
+  [[ $project =~ ^dendra-miner-mainnet(-g([1-9]|[1-5][0-9]|6[0-3]))?$ && $image =~ ^([a-z0-9][A-Za-z0-9._/:-]*@)?sha256:[0-9a-f]{64}$ ]] || return 1
+  if measured="$(kit_available_memory "$kit" "$project" "$card" "${8:-}" 2>/dev/null)"; then
+    while read -r uuid total free; do readings[$uuid,$total]="$free"; done <<< "$measured"
+  fi
+  rows="$(while read -r index uuid total; do
+    [ -n "$uuid" ] || continue
+    [ -z "$card" ] || [ "$uuid" = "$card" ] || continue
+    printf '%s %s %s\n' "$uuid" "$total" "${readings[$uuid,$total]:-?}"
+  done <<< "$inventory")"
+  [ "$first" != 1 ] || flags+=(--first-install)
+  if [[ ${7:-} =~ ^text-(8|12)gb$ ]]; then flags+=(--installed-small "$7"); fi
+  timeout 120 docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -v "dendra-mainnet${project#dendra-miner-mainnet}-hw-detail:/data/hw" --entrypoint /usr/local/bin/dendra-miner \
+    "$image" probe --daily-budget "${flags[@]}" --out /data/hw <<< "$rows"
 }

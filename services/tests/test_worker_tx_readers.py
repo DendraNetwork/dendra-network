@@ -1,6 +1,5 @@
 """The three transaction readings through the shipped workers and their CLI boundary."""
 import json
-import os
 import re
 import subprocess
 import sys
@@ -10,7 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-REPO = Path(os.environ.get("DENDRA_REPO") or Path(__file__).resolve().parents[3])
+from checkout import repo_root
+
+REPO = repo_root()
 import miner as md
 import judge_worker as jw
 import reveal_worker as rw

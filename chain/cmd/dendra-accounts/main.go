@@ -9,8 +9,8 @@
 //   - one route, POST /account/v1/open (server.go::openPath); every other path is 404;
 //   - 1 udndr per opening, a constant (config.go::openAmountUdndr), never a value of the request;
 //   - an address is opened once, for ever, and only if the chain has no account for it;
-//   - at most 50 openings a UTC day (config.go::dailyCap) and 8 per client bucket (config.go::perSourceCap), counted
-//     in a ledger on disk that a restart reads back (ledger.go);
+//   - at most 195 openings a UTC day (config.go::dailyCap), counted in a ledger on disk that a restart reads back
+//     (ledger.go);
 //   - one send at a time, settled before the next (server.go::service.open), so concurrent requests for one address
 //     send once;
 //   - the key is a keyring folder mounted read-only, never an environment variable; the service refuses to start

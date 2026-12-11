@@ -71,6 +71,10 @@ message VerdictRound {
   uint64 reveal_blocks = 7;
   // Seats removed by a replacement round, never drawn again on this jury.
   repeated string retired = 8;
+  // Judge rules (keeper/judge_rules.go): the seats that held no seal when the last commit phase of this audit
+  // jury closed were billed then (keeper/judge_rules.go::billMuteSeatsAtCommitEnd), so the conclusion does not
+  // bill them again. Always false while the rules are off.
+  bool mute_billed = 9;
 }
 
 // JudgeWeight is one judge's weight in a posted list, 0 to 10000.
@@ -103,4 +107,5 @@ message VerdictRoundEntry {
   uint64 commit_blocks = 6;
   uint64 reveal_blocks = 7;
   repeated string retired = 8;
+  bool mute_billed = 9;
 }

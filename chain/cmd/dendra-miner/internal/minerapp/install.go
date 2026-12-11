@@ -58,7 +58,13 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 func docker(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	limit := 25 * time.Second
+	if ctx.Value(longRun{}) != nil {
+		// A signed message waits for its block, so its reply comes later than a reading: it waits for longer than the
+		// verb's own budget, so the verb always answers first.
+		limit = stakeDockerLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	c := exec.CommandContext(ctx, "docker", args...)
 	out := &boundedBuffer{limit: 2 << 20}
@@ -146,16 +152,29 @@ func (i *installation) target(ctx context.Context, slot int) (target, error) {
 		t.Dir = filepath.Join(i.root, "gpu", n)
 		t.Project += "-g" + n
 	}
+	envPath := filepath.Join(t.Dir, ".env")
+	if _, err := os.Lstat(envPath); slot > 0 && os.IsNotExist(err) {
+		return t, fmt.Errorf("slot %d is waiting for its settings", slot)
+	}
 	real, err := filepath.EvalSymlinks(t.Dir)
 	if err != nil || real != t.Dir {
 		return t, errUnavailable
 	}
 	path := filepath.Join(t.Dir, "dendra-miner.conf")
-	t.Env = settings(filepath.Join(t.Dir, ".env"))
+	t.Env = settings(envPath)
 	t.Conf = settings(path)
 	t.Name = t.Env["DENDRA_MINER_ID"]
 	if t.Conf["network"] != "mainnet" || t.Env["DENDRA_NETWORK"] != "mainnet" || !nameRE.MatchString(t.Name) || t.Env["DENDRA_GPU_UUID"] != cards[slot] {
 		return t, errUnavailable
+	}
+	if marker := filepath.Join(t.Dir, ".card-slot-paused"); cards[slot] != "" {
+		if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+			card, err := readSmall(marker)
+			if err != nil || card != cards[slot] {
+				return t, errUnavailable
+			}
+			return t, fmt.Errorf("card %s is paused until the kit can use it again", card)
+		}
 	}
 	id, err := i.service(ctx, t.Project, "miner")
 	if err != nil {
@@ -216,35 +235,56 @@ type slotAction struct {
 	done     chan struct{}
 	cancel   context.CancelFunc
 	stopping bool
+	// sending is true while a stake message of this slot is in flight; unresolved is true from a send that ended
+	// without a proof until the Stake page has read the stake again.
+	sending, unresolved bool
 }
 
 func stopAction(verb string) bool { return verb == "stop" || verb == "gpu-off" }
 
-func (i *installation) act(ctx context.Context, slot int, id, name, verb string) (string, error) {
+// actAmount runs one action of a slot; amount is udndr, digits, for the Stake page's actions and empty otherwise.
+func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, amount string) (string, error) {
 	if slot < 0 || slot >= 64 || !cidRE.MatchString(id) {
+		return "", errUnavailable
+	}
+	if amount != "" && !isStakeVerb(verb) {
 		return "", errUnavailable
 	}
 	switch verb {
 	case "judge-on", "judge-off":
 		return i.queueJudge(ctx, slot, id, name, strings.TrimPrefix(verb, "judge-"))
 	case "start", "stop", "restart", "gpu-on", "gpu-off", "health-check", "machine-test", "reachability-test":
+	case "stake-add-plan", "stake-add", "stake-withdraw-plan", "stake-withdraw":
 	default:
 		return "", errUnavailable
 	}
 	s := &i.actions[slot]
 	s.mu.Lock()
 	stopping := stopAction(verb)
+	send := isStakeSend(verb)
 	if s.stopping || (s.done != nil && !stopping) || (slot == 0 && i.judgePending()) {
 		s.mu.Unlock()
 		return "", errors.New("an action is already running")
+	}
+	if stopping && s.sending {
+		s.mu.Unlock()
+		return "", errors.New("a stake change is being sent: wait for its answer before you stop the miner")
+	}
+	if send && s.unresolved {
+		s.mu.Unlock()
+		return "", errStakeUnresolved
 	}
 	previous := s.done
 	if previous != nil {
 		s.cancel()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
+	limit := 50 * time.Second
+	if send {
+		limit = stakeActionLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	done := make(chan struct{})
-	s.done, s.cancel, s.stopping = done, cancel, stopping
+	s.done, s.cancel, s.stopping, s.sending = done, cancel, stopping, send
 	s.mu.Unlock()
 	defer func() {
 		cancel()
@@ -253,6 +293,7 @@ func (i *installation) act(ctx context.Context, slot int, id, name, verb string)
 		if s.done == done {
 			s.done = nil
 			s.stopping = false
+			s.sending = false
 		}
 		s.mu.Unlock()
 	}()
@@ -287,6 +328,18 @@ func (i *installation) act(ctx context.Context, slot int, id, name, verb string)
 		return "", errUnavailable
 	}
 	switch verb {
+	case "stake-add-plan", "stake-add", "stake-withdraw-plan", "stake-withdraw":
+		if t.CID == "" || t.State != "running" {
+			return "", errors.New("start the miner before you change its stake")
+		}
+		out, err := i.stakeAct(ctx, t, verb, amount)
+		var unknown outcomeUnknown
+		if errors.As(err, &unknown) {
+			s.mu.Lock()
+			s.unresolved = true
+			s.mu.Unlock()
+		}
+		return out, err
 	case "health-check", "machine-test":
 		return i.selfTest(ctx, t, verb)
 	case "reachability-test":

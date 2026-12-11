@@ -150,6 +150,8 @@ services:
       # The client writes nothing of its own: the engine pulls. Its home is the writable /tmp of the container.
       HOME: "/tmp"
       DENDRA_NETWORK: "${DENDRA_NETWORK:?the network (DENDRA_NETWORK of the .env) is not named}"
+      DENDRA_CARD_CHOICE: "/data/hw/work-model.pull"
+      DENDRA_WORK_MODEL_PAUSED: "${DENDRA_WORK_MODEL_PAUSED:-}"
       DENDRA_MODEL_ID: "${DENDRA_MODEL_ID:?the served model (the models= line of the settings file) is not named}"
       DENDRA_EMBED_API_MODEL: "${DENDRA_EMBED_API_MODEL:-nomic-embed-text}"
       # Read the model layers and record manifests created by this installation.
@@ -180,6 +182,7 @@ services:
       DENDRA_EMBED_PIN: "nomic-embed-text 970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6"
       DENDRA_EMBED_MANIFEST: "31df23ea7daa448f9ccdbbcecce6c14689c8552222b80defd3830707c0139d4f 970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 ce4a164fc04605703b485251fe9f1a181688ba0eb6badb80cc6335c0de17ca0d"
     volumes:
+      - "hw-detail:/data/hw:ro"
       - "ollama-models:/engine-models"
     entrypoint: ["/bin/sh", "-c"]
     # The shell is run by cmd/dendra-miner/model_init_compose_test.go against a fake engine and a fabricated store.
@@ -241,6 +244,9 @@ services:
           [ "$$s_got" = "$$s_want" ] || stop "the engine's manifest of $$s_name lists $$s_got, not the decided $$s_want: an adapter, a template, params or a projector that was not decided; update the kit (install.sh), whose pins are the decided ones."
         }
         id="$$DENDRA_MODEL_ID"; tag=""; sha=""; ids=""
+        if [ "$$DENDRA_NETWORK" = mainnet ] && [ "$${DENDRA_CPU_JUDGE:-0}" != 1 ]; then
+          if [ "$${DENDRA_WORK_MODEL_PAUSED:-}" = 1 ] || ! IFS= read -r id < "$${DENDRA_CARD_CHOICE:-/data/hw/work-model.pull}"; then id=unread; fi
+        fi
         while read -r p_id p_tag p_sha p_more; do
           [ -n "$$p_id" ] || continue
           if [ -z "$$p_tag" ] || [ -n "$$p_more" ] || ! hex64 "$$p_sha"; then
@@ -285,8 +291,10 @@ services:
         until ollama list >/dev/null 2>&1; do echo "waiting for Ollama..."; sleep 2; done
         if [ "$${DENDRA_CPU_JUDGE:-0}" = 1 ]; then
           say "the judge engine installs its pinned model through judge-model-init"
+        elif [ "$$DENDRA_NETWORK" = mainnet ] && { [ "$$id" = insufficient ] || [ "$$id" = unread ]; }; then
+          say "The kit has no work model to pull for this card, so check the NVIDIA driver and run bash deploy/mainnet-miner/kit_update.sh."
         elif [ -z "$$tag" ]; then
-          [ "$$DENDRA_NETWORK" != mainnet ] || stop "$$id is not a work model of the mainnet: name one of $$ids in the models= line of the settings file, then run the installer again."
+          [ "$$DENDRA_NETWORK" != mainnet ] || stop "$$id is not a work model of the mainnet: the kit pins $$ids, so run bash deploy/mainnet-miner/kit_update.sh to restore the selected model."
           say "pulling $$id: network $$DENDRA_NETWORK pins no weights for it, the miner checks them against its registry"
           ollama pull "$$id" || stop "the pull of $$id failed: run docker compose up -d again once the network is back."
         else
@@ -483,11 +491,13 @@ services:
     command: ["run", "--id", "${DENDRA_MINER_ID:?the miner's key name is not set (DENDRA_MINER_ID, written by install.sh in the .env)}"]
     environment:
       GOMAXPROCS: "4"
+      DENDRA_HOST_SETTINGS: "${DENDRA_MINER_CONF:?name the installed settings}"
+      DENDRA_INIT_MODEL: "${DENDRA_MODEL_ID:?name the installed work model}"
       DENDRA_JUDGE_UPDATE_LOCK: /data/config/jury-lock
       DENDRA_TELEMETRY_MACHINE_DIR: "/data/telemetry-link"
       DENDRA_LIVE_CAPACITY_DIR: "/data/state"
-      # The judge's divergence guard (A12, judge_worker.go::judgeConfigFromEnv): empty keeps a divergence held as an
-      # abstention. It reaches the judge so that the arming to 1, the owner's written decision after a dated C3
+      # The judge's divergence guard (A12, judge_worker.go::judgeConfigFromEnv): empty keeps a divergence, or
+      # an answer read as incoherent, held as an abstention. It reaches the judge so that the arming to 1, the owner's written decision after a dated C3
       # pass, is not ignored in silence; dendra_gardes_env.sh checks that it is set here.
       DENDRA_JUDGE_DIVERGENCE_SLASH: "${DENDRA_JUDGE_DIVERGENCE_SLASH:-}"
       # The ambiguity vote and the bound of a judge call to its model (A5), transmitted for the same reason
@@ -595,6 +605,7 @@ services:
       - "${DENDRA_WSL_DISK_PROBE:-/sys/fs/cgroup}:/run/dendra-wsl-disk-probe:ro"
     environment:
       GOMAXPROCS: "4"
+      DENDRA_NETWORK: "${DENDRA_NETWORK:?name the network}"
       DENDRA_HW_HOST_CONTAINER: "1"
       DENDRA_WSL_HOST_MOUNT: "${DENDRA_WSL_HOST_MOUNT:-}"
       NVIDIA_DRIVER_CAPABILITIES: "utility"

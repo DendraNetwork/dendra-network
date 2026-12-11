@@ -7,8 +7,8 @@
 # (stake bond), see README.md, the manual 'create-validator' step.
 #
 # --- Peer redundancy: read this before you bond stake ---
-# SEEDS and PERSISTENT_PEERS are comma-separated lists. node-join.sh writes each string verbatim into
-# config.toml (`seeds = ` / `persistent_peers = `), so naming several hosts costs nothing, and it is the only
+# SEEDS and PERSISTENT_PEERS are comma-separated lists. node-join.sh gives a peer in both lists
+# the persistent role in config.toml. Naming several hosts costs nothing, and it is the only
 # thing that gives this node a second way into the network.
 # How many hosts your network-info.txt names in each field is a reading, not a property of this file: open it
 # and count the comma-separated entries. If a field names one, that node has exactly one possible peer and no

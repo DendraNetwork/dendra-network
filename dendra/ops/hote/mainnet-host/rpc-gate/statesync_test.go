@@ -52,7 +52,7 @@ func TestStateSyncOpensNothingElse(t *testing.T) {
 			t.Errorf("%s is allowed", m)
 		}
 	}
-	if len(allowed) != 12 {
-		t.Errorf("%d methods allowed, want the 12 named in allowed.go: a new one needs its caller and its bench", len(allowed))
+	if len(allowed) != 13 {
+		t.Errorf("%d methods allowed, want the 13 named in allowed.go: a new one needs its caller and its bench", len(allowed))
 	}
 }

@@ -4,7 +4,8 @@
 // (x/jobs/types/verdict_seal.go::SealOf), then opens it in the reveal phase with the same vote and salt. A
 // judge that loses the salt between the two cannot open its seal and is billed a missed draw; a judge that
 // opened with another vote would be refused by the chain. So the vote and the salt of a seat are drawn once,
-// written to disk atomically before any seal leaves the process, and never written again with another vote.
+// written to disk atomically before any seal leaves the process, and never written again with another vote. The one
+// exception is a record the judge gives up on purpose (Forget): its vote is never opened.
 //
 // One file per seat, `<dir>/<sha256 of the seat>.json`, mode 0600 (the salt is a secret until the reveal),
 // written through a temporary file of its own (fsync, then a rename, or a link that fails when the record exists
@@ -173,6 +174,30 @@ func (b *Box) List() ([]Record, error) {
 		out = append(out, *r)
 	}
 	return out, nil
+}
+
+// Forget removes every record drop names and returns how many. A record that does not read is left where it is: Load
+// and List still report it.
+func (b *Box) Forget(drop func(Record) bool) (int, error) {
+	entries, err := os.ReadDir(b.dir)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		r, err := b.read(filepath.Join(b.dir, e.Name()))
+		if err != nil || !drop(*r) {
+			continue
+		}
+		if err := b.Remove(r.Seat); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 func encode(r *Record) ([]byte, error) {

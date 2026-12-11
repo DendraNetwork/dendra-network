@@ -36,6 +36,7 @@
 # --cron records its visit in kit-update.last and appends to the kit's log. Use the same --dir as the installer if you changed it.
 #
 # Usage: bash deploy/mainnet-miner/kit_update.sh [--dir <dir>] [--network mainnet|testnet] [--plan | --cron]
+#   --check-cards   check the running mainnet card slots on the installed release only
 #   --dir      where the per-chain-id directories are (default $HOME/dendra-miner, as install.sh)
 #   --network  the network of the kit (default mainnet): its chain id is read from deploy/networks/<network>.conf
 # Exit codes: 0 completed, 1 update failed (see the log for recovery), 2 refused, 3 could not measure.
@@ -67,7 +68,7 @@ finish_update(){
   [ -z "$SIGNERS" ] || rm -f -- "$SIGNERS"
   if [ "$MODE" != plan ]; then
     release_jury || say "[kit-update] the miner is still draining; the next run tries again."
-    app_update_result "$rc" || echo "Could not record update result." >&2
+    [ "$MODE" = cards ] || app_update_result "$rc" || echo "Could not record update result." >&2
   fi
   exit "$rc"
 }
@@ -92,9 +93,10 @@ skip_stopped_windows_kit(){
     { [ -n "$(kitval DENDRA_WSL_HOST_MOUNT)" ] || [ -n "$(kitval DENDRA_DOCKER_DESKTOP_MOUNT)" ]; } || return 0
   local running saved slot
   local -a cards=("") present=()
+  source "$KITDIR/hardware-policy.sh"
   source "$KITDIR/card-slots.sh"
   running="$(running_kit_miners "$KITDIR")" || unmeasured "Docker could not read the running miners."
-  if [ -z "$running" ]; then
+  if [ -z "$running" ] && ! compgen -G "$CHAINDIR/.card-slot-*.pending" >/dev/null; then
     say "[kit-update] the Windows miner is stopped; skipping the scheduled update."
     exit 0
   fi
@@ -104,11 +106,14 @@ skip_stopped_windows_kit(){
   IFS=, read -ra cards <<< "$saved"
   [ "${#cards[@]}" -le 64 ] || refuse "the recorded card list has more than 64 slots."
   while read -r _ slot; do
+    [ -n "$slot" ] || continue
     [ "$slot" -lt "${#cards[@]}" ] && [ -z "${present[$slot]:-}" ] || unmeasured "Docker reported an unexpected card slot."
     present[slot]=1
   done <<< "$running"
   for slot in "${!cards[@]}"; do
+    slot_waiting "$CHAINDIR" "$slot" "${cards[slot]}" && continue
     if [ -z "${present[$slot]:-}" ]; then
+      slot_confirmed_absent "${cards[slot]}" && continue
       say "[kit-update] Windows miner slot $slot is stopped; skipping the scheduled update."
       exit 0
     fi
@@ -334,9 +339,21 @@ PY
     0) export JURY_UPDATE_TICKET="$ticket"; return 0 ;;
     4) # Only an installer holds the verified image this takes, and it waits for the judge itself.
        if [ "${RESUMING:-0}" = 1 ] && [ "${phase:-}" != rollback ]; then return 0; fi
+       # A rollback has no installer to ask it: the tree it returns to is the one this judge was installed from, so
+       # replaying that installation leaves the running judge as it is. Failing here would end every pass with 3 and
+       # leave the clone on the candidate for good.
+       if [ "${ROLLING_BACK:-0}" = 1 ]; then
+         say "[kit-update] the running judge predates this updater and cannot be held; the rollback goes on without."
+         return 0
+       fi
        unmeasured "the running judge predates this updater and has not left the jury draw" ;;
     2) refuse "an audit or appeal seat is still open; the running judge will finish it before a later update" ;;
-    *) unmeasured "the judge's withdrawal and seats could not be confirmed before the deadline" ;;
+    *) # A rollback that waited on a judge it cannot read would leave a miner that does not run on the candidate.
+       if [ "${ROLLING_BACK:-0}" = 1 ]; then
+         say "[kit-update] the judge's withdrawal and seats could not be confirmed; the rollback goes on without."
+         return 0
+       fi
+       unmeasured "the judge's withdrawal and seats could not be confirmed before the deadline" ;;
   esac
 }
 
@@ -376,6 +393,8 @@ run_install(){
   export DENDRA_EXTERNAL_ADDRESS="${DENDRA_EXTERNAL_ADDRESS:-$(kitval DENDRA_EXTERNAL_ADDRESS)}"
   if [ "$MODE" = cron ]; then
     ( cd "$REPO" && DENDRA_KIT_UPDATE_CRON=1 bash deploy/mainnet-miner/install.sh "$@" --yes ); rc=$?
+  elif [ "${quiet_shared_visit:-0}" = 1 ]; then
+    ( cd "$REPO" && bash deploy/mainnet-miner/install.sh "$@" --yes ); rc=$?
   else
     ( cd "$REPO" && bash deploy/mainnet-miner/install.sh "$@" --yes ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
   fi
@@ -438,6 +457,10 @@ rollback(){ # Record recovery and return failure after an unsuccessful installer
   fi
   say "[kit-update] $1: going back to kit-before-update ($HEAD_NOW)."
   write_pending rollback || failed "the rollback could not be recorded in $PENDING."
+  # The candidate's installer gave the judge back when it ended, and a candidate judge that runs can take a seat before
+  # the previous installation replaces it: hold it again for the whole rollback. The marker above stays
+  # when a seat is open, so the next pass comes back here. The hold is best effort for a judge that cannot be read.
+  ROLLING_BACK=1 wait_for_jury
   # The restored tag may predate the probe. Keep the current copy across checkout.
   probe="$(cat -- "$KITDIR/miner-ready.sh" 2>/dev/null)" || probe=""
   if ! out="$(
@@ -470,7 +493,7 @@ replay(){
   say "[kit-update] the recorded installation exited $rc."
   case "$rc" in
     0) rm -f -- "$PENDING" || failed "the completed update marker could not be removed."; APP_RESULT=updated; say "[kit-update] updated to $CAND. Done."; exit 0 ;;
-    75) say "[kit-update] the judge deferred installation. The marker stays for the next run."; exit 3 ;;
+    75) say "[kit-update] the installer deferred this update. The marker stays for the next run."; exit 3 ;;
     2) rollback "the installation refused on the new tree (exit 2)" ;;
     *) rollback "the installation failed on the new tree (exit $rc)" ;;
   esac
@@ -490,6 +513,7 @@ verify_candidate(){
   if [ "$RESUMING" = 1 ]; then
     [ "$CAND_COMMIT" = "$resume_commit" ] || refuse "$CAND no longer names the recorded candidate commit."
   elif [ "$CAND_COMMIT" = "$HEAD_NOW" ]; then
+    maintain_cards || failed "run kit_update.sh again to finish the card check."
     say "[kit-update] this clone already carries the tree of $CAND: nothing to do."
     exit 0
   fi
@@ -499,6 +523,7 @@ verify_candidate(){
   [ -n "$KIT_CAND" ] || refuse "the docker/KIT_VERSION of $CAND cannot be read from its tree."
   if [ "$KIT_CAND" -lt "$KIT_NOW" ] || { [ "$KIT_CAND" = "$KIT_NOW" ] && [ "$CROSS_EPOCH" = 0 ]; }; then
     [ "$RESUMING" = 0 ] || refuse "$CAND does not carry a newer kit than the previous checkout (kit $KIT_NOW)."
+    maintain_cards || failed "run kit_update.sh again to finish the card check."
     say "[kit-update] the newest release $CAND carries no newer kit than this clone (kit $KIT_NOW): nothing newer to move to."; exit 0
   fi
   # The candidate's VERSION: its own account of its gates and of the commit it was generated from.
@@ -546,6 +571,188 @@ write_pending(){
   fi
 }
 
+# Compare the recorded bindings with one complete inventory. A failed read changes no slot.
+maintain_cards(){
+  local rc=0
+  if [ -d "$CHAINDIR/.model-repair.pending" ]; then repair_work_model || return 1; fi
+  (reconcile_card_slots) || rc=$?
+  repair_work_model || return 1
+  return "$rc"
+}
+
+reconcile_card_slots(){
+  local cards rows uuid mb slot dir project discovery changed=0 primary=0
+  local -a slots=()
+  local -A present=() recorded=()
+  [ "$NET" = mainnet ] && [ "$MODE" != plan ] && [ -n "$TAG_NOW" ] || return 0
+  cards="$(kitval DENDRA_SLOT_CARDS)"
+  discovery="$(kitval DENDRA_SLOT_DISCOVERY)"
+  [ "$(kitval DENDRA_GPU)" = on ] || [ "$discovery" = all ] || return 0
+  if [ -n "$cards" ]; then
+    [[ $cards =~ ^GPU-[a-f0-9-]+(,GPU-[a-f0-9-]+)*$ ]] || return 1
+    IFS=, read -ra slots <<< "$cards"
+    [ "${#slots[@]}" -le 64 ] || return 1
+  fi
+  rows="$(kit_card_memory "" partial)" || { say "Card discovery is waiting for a readable NVIDIA inventory."; return 0; }
+  while read -r _ uuid mb; do
+    [ -n "$uuid" ] || continue
+    present[$uuid]="$mb"
+  done <<< "$rows"
+  if [ -z "$cards" ]; then
+    [ "${#present[@]}" -gt 1 ] || return 0
+    # The installer withdraws the shared judge after migration preflight succeeds.
+    changed=1
+  fi
+  for slot in "${!slots[@]}"; do
+    uuid="${slots[slot]}"
+    [ -z "${recorded[$uuid]:-}" ] || return 1
+    recorded[$uuid]=1
+    dir="$CHAINDIR"; [ "$slot" = 0 ] || dir="$dir/gpu/$slot"
+    project="dendra-miner-mainnet"
+    [ "$slot" = 0 ] || project="$project-g$slot"
+    if [ -z "${present[$uuid]:-}" ]; then
+      if [ ! -f "$dir/.card-slot-paused" ] || [ -f "$CHAINDIR/.card-slot-$slot.pending" ]; then
+        changed=1
+        [ "$slot" != 0 ] || primary=1
+      fi
+    elif slot_waiting "$CHAINDIR" "$slot" "$uuid" || [ ! -f "$dir/.env" ]; then
+      changed=1
+      [ "$slot" != 0 ] || primary=1
+    elif card_engine_failed "$project" "$uuid"; then
+      changed=1
+      [ "$slot" != 0 ] || primary=1
+    fi
+  done
+  if [ "$discovery" = all ]; then
+    for uuid in "${!present[@]}"; do
+      [ -z "${recorded[$uuid]:-}" ] || continue
+      if [ "${present[$uuid]}" = '?' ]; then say "Card $uuid is waiting for a memory reading."
+      elif kit_model_for_mb "${present[$uuid]}" >/dev/null; then changed=1
+      else say "Card $uuid has no supported model at ${present[$uuid]} MiB and will be left out."; fi
+    done
+  fi
+  [ "$changed" = 1 ] || return 0
+  [ "$primary" = 0 ] || wait_for_jury || return 1
+  if [ -z "$cards" ]; then
+    local reason="$CHAINDIR/.card-layout-reason" before="" after="" report rc=0 quiet_shared_visit=1
+    [ ! -f "$reason" ] || before="$(cat -- "$reason")"
+    report="$(set -o pipefail; DENDRA_CARD_VISIT=1 DENDRA_CARD_INVENTORY="$rows" run_install "${IWORDS[@]}" 2>&1 | tail -c 8192)" || rc=$?
+    if [ "$rc" != 0 ]; then say "$report"; return "$rc"; fi
+    if [ -f "$reason" ]; then
+      after="$(cat -- "$reason")" || return 1
+      [ "$after" = "$before" ] || say "Keeping the shared layout because $after."
+    elif [ -n "$(kitval DENDRA_SLOT_CARDS)" ]; then say "The shared miner moved to card slots."; fi
+    return 0
+  fi
+  DENDRA_CARD_VISIT=1 DENDRA_CARD_INVENTORY="$rows" run_install "${IWORDS[@]}"
+}
+
+# Replay the same signed installer only when a slot differs. The marker survives
+# both file replacements and the model pull, including a stop between them.
+repair_work_model(){
+  local cards rows uuid mb dir model slot project image inventory_seen="" repair=0 marker="$CHAINDIR/.model-repair.pending"
+  local -a slots=("")
+  local -A memory=()
+  [ "$NET" = mainnet ] && [ "$MODE" != plan ] && [ -n "$TAG_NOW" ] || return 0
+  [ "$(kitval DENDRA_GPU)" = on ] || return 0
+  cards="$(kitval DENDRA_SLOT_CARDS)"
+  if [ -n "$cards" ]; then
+    [[ $cards =~ ^GPU-[a-f0-9-]+(,GPU-[a-f0-9-]+)*$ ]] || return 1
+    IFS=, read -ra slots <<< "$cards"
+    [ "${#slots[@]}" -le 64 ] || return 1
+  fi
+  rows="$(kit_card_memory "" partial)" || { say "[kit-update] Card memory is unread. Check the NVIDIA driver and run the updater again."; [ ! -d "$marker" ]; return; }
+  while read -r _ uuid mb; do
+    [ -n "$uuid" ] || continue
+    memory[$uuid]="$mb"
+    inventory_seen=present
+  done <<< "$rows"
+  for slot in "${!slots[@]}"; do
+    uuid="${slots[slot]}"; dir="$CHAINDIR"; mb="$inventory_seen"
+    [ "$slot" = 0 ] || dir="$CHAINDIR/gpu/$slot"
+    if [ -n "$uuid" ]; then
+      [ ! -f "$dir/.card-slot-paused" ] || continue
+      [ "$(sed -n 's/^DENDRA_GPU_UUID=//p' "$dir/.env")" = "$uuid" ] || return 1
+      mb="${memory[$uuid]:-}"
+    fi
+    if [ -z "$mb" ]; then
+      say "[kit-update] No supported card was read for slot $slot. Check the NVIDIA driver and run the updater again."
+      [ ! -d "$marker" ] || return 1
+      continue
+    fi
+    project=dendra-miner-mainnet
+    [ "$slot" = 0 ] || project="$project-g$slot"
+    if ! image="$(kit_running_image "$KITDIR" "$project")"; then
+      say "[kit-update] Cannot identify the miner image for slot $slot. The next visit will check the model again."
+      [ ! -e "$marker" ]; return
+    fi
+    local conf_model init_model retained="" paused=""
+    [ ! -f "$dir/.work-model-paused" ] || paused=paused
+    conf_model="$(sed -n 's/^models=//p' "$dir/dendra-miner.conf")"
+    init_model="$(sed -n 's/^DENDRA_MODEL_ID=//p' "$dir/.env")"
+    [ "$conf_model" != "$init_model" ] || retained="$conf_model"
+    model="$(kit_work_model "$KITDIR" "$project" "$image" "$uuid" 0 "$rows" "$retained" "$paused")" || return 1
+    if [ "$model" = unread ]; then continue; fi
+    if [ "$model" = insufficient ]; then
+      if [ -z "$paused" ]; then
+        local pause
+        pause="$(mktemp "$dir/.work-model-paused.XXXXXX")" &&
+          printf 'insufficient\n' > "$pause" && mv -fT -- "$pause" "$dir/.work-model-paused" || return 1
+      fi
+      say "[kit-update] Other programs hold too much card memory. Free card memory and run this updater again."
+      continue
+    fi
+    [ "$conf_model" = "$model" ] && [ "$init_model" = "$model" ] && [ ! -e "$dir/.work-model-paused" ] || repair=1
+  done
+  [ "$repair" = 1 ] || [ -d "$marker" ] || return 0
+  wait_for_jury || return 1
+  local staged="$marker" name active saved snapshot_file
+  local operator_fields='/^[[:space:]]*(wallet|owner|stake_max|auto_stake|DENDRA_INSTALL_ARGS)[[:space:]]*=/'
+  if [ ! -e "$marker" ]; then
+    staged="$(mktemp -d "$CHAINDIR/.model-repair.XXXXXX")" || return 1
+  fi
+  [[ -d $staged && ! -L $staged ]] || return 1
+  for slot in "${!slots[@]}"; do
+    dir="$CHAINDIR"; [ "$slot" = 0 ] || dir="$CHAINDIR/gpu/$slot"
+    [ -e "$dir/.env" ] || continue
+    if [ "$staged" = "$marker" ]; then
+      # A failed retry must not undo payout or staking changes made since the original repair.
+      active="$(awk "$operator_fields" "$dir/dendra-miner.conf" "$dir/.env")" &&
+        saved="$(awk "$operator_fields" "$marker/$slot-dendra-miner.conf" "$marker/$slot-.env")" || return 1
+      [ "$active" != "$saved" ] || continue
+    fi
+    # Replace the replay arguments first. Until the configuration is replaced, a retry still sees the edit.
+    for name in .env dendra-miner.conf; do
+      snapshot_file="$(mktemp "$staged/.settings.XXXXXX")" && cp -p -- "$dir/$name" "$snapshot_file" &&
+        mv -fT -- "$snapshot_file" "$staged/$slot-$name" || return 1
+    done
+  done
+  [ "$staged" = "$marker" ] || mv -T -- "$staged" "$marker" || return 1
+  (
+    # shellcheck disable=SC2329  # run by the EXIT trap below, whose body is a string
+    restore_pair(){
+      local slot dir name tmp
+      for slot in "${!slots[@]}"; do
+        dir="$CHAINDIR"; [ "$slot" = 0 ] || dir="$CHAINDIR/gpu/$slot"
+        if [ ! -f "$dir/.env" ] && [ -f "$dir/.card-slot-paused" ] && [ ! -f "$marker/$slot-.env" ]; then continue; fi
+        for name in .env dendra-miner.conf; do
+          tmp="$(mktemp "$dir/.model-restore.XXXXXX")" &&
+            cp -p -- "$marker/$slot-$name" "$tmp" && mv -fT -- "$tmp" "$dir/$name" || return 1
+        done
+      done
+    }
+    trap 'rc=$?; if [ "$rc" != 0 ]; then restore_pair || say "[kit-update] Run kit_update.sh to finish restoring the model settings."; fi' EXIT
+    trap 'exit 143' TERM HUP INT
+    say "[kit-update] Restoring the work model selected by the cards."
+    run_install "${IWORDS[@]}" || exit 1
+    trap - EXIT
+    # Retire the entire recovery record at once, after all initializers have finished.
+    local retired
+    retired="$(mktemp -d "$CHAINDIR/.model-repaired.XXXXXX")" &&
+      mv -T -- "$marker" "$retired" && rm -r -- "$retired"
+  )
+}
+
 # Retry each installed card's own queue, including on days with no new release.
 retry_model_cleanup(){
   local cards slot dir suffix
@@ -590,7 +797,13 @@ main(){
     return 0
   fi
   unset JURY_UPDATE_TICKET JURY_IMAGE DENDRA_KIT_RECHECK_JUDGE
+  local package_tag="" package_clone=""
+  if [ "${1:-}" = --hive-release ]; then
+    [ "$#" = 3 ] && [[ $2 =~ $RELEASE_TAG_RE && $3 = /* ]] || refuse "the package must name its release and installed clone"
+    package_tag="$2"; package_clone="$3"; shift 3
+  fi
   while [ $# -gt 0 ]; do case "$1" in
+    --check-cards) MODE=cards; shift ;;
     --plan) MODE=plan; shift ;;
     --cron) MODE=cron; shift ;;
     --dir) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --dir needs a directory\n' >&2; exit 2; }; DIR="$2"; shift 2 ;;
@@ -603,6 +816,9 @@ main(){
   export GIT_NO_REPLACE_OBJECTS=1
 
   KITDIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)"
+  if [ -n "$package_clone" ]; then
+    KITDIR="$(cd "$package_clone/deploy/mainnet-miner" && pwd -P)" || refuse "cannot open the installed mainnet clone"
+  fi
   REPO="${KITDIR%/deploy/mainnet-miner}"
   [ "$REPO" != "$KITDIR" ] || refuse "this script must run from deploy/mainnet-miner/ of the clone ($KITDIR)"
   [ -n "$DIR" ] || { [ -n "${HOME:-}" ] || refuse "HOME is not set: pass --dir"; DIR="$HOME/dendra-miner"; }
@@ -670,6 +886,7 @@ main(){
 
   # A marker names the transaction. Only the tag and the saved rollback tree can authorize replay.
   if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
+    [ "$MODE" != cards ] || refuse "finish the pending release update before checking the cards."
     pending="$(cat -- "$PENDING")" || refuse "the pending update marker could not be read."
     CAND="$(pending_value candidate)"; resume_commit="$(pending_value candidate_commit)"
     from="$(pending_value from)"; bb="$(pending_value branch)"; phase="$(pending_value phase)"
@@ -739,7 +956,19 @@ main(){
     esac
     IWORDS+=("${RWORDS[$n]}"); ORIGINAL_WORDS+=("${RWORDS[$n]}")
   done
+  if [ "$NET" = mainnet ]; then
+    source "$KITDIR/card-slots.sh" || failed "cannot read the installed card slot policy."
+  fi
   skip_stopped_windows_kit
+  if [ "$MODE" = cards ]; then
+    [ "$NET" = mainnet ] && [ -n "$TAG_NOW" ] && [ "$TAG_NOW" = "$(kitval DENDRA_APP_RELEASE)" ] ||
+      refuse "the installed mainnet release must match this checkout to check the cards."
+    source "$KITDIR/hardware-policy.sh" || failed "cannot read the installed hardware policy."
+    running="$(running_kit_miners "$KITDIR")" || unmeasured "cannot confirm the running miner projects."
+    [ -n "$running" ] || compgen -G "$CHAINDIR/.card-slot-*.pending" >/dev/null || exit 0
+    maintain_cards
+    exit "$?"
+  fi
 
   if [ "$MODE" != plan ] && [ -d "$CHAINDIR/.judge-recheck" ]; then
     # Until the change is marked active the miner still runs with its installed settings.
@@ -763,7 +992,6 @@ main(){
     [ "$MODE" != plan ] || { say "[kit-update] --plan: verified the interrupted update to $CAND. Nothing moved."; exit 0; }
     if [ "$phase" = rollback ]; then
       HEAD_NOW="$from"
-      wait_for_jury
       rollback "resuming the interrupted rollback"
     fi
     if [ "$HEAD_NOW" = "$CAND_COMMIT" ]; then
@@ -781,10 +1009,30 @@ main(){
   fi
   say "[kit-update] this clone: ${TAG_NOW:-not at a release tag}${BRANCH_NOW:+ (branch $BRANCH_NOW)} $HEAD_NOW"
 
+  # These functions belong to the installed tree, checked above.
+  if [ "$NET" = mainnet ]; then
+    source "$KITDIR/hardware-policy.sh" || failed "cannot read the installed card policy."
+  fi
   # The candidate: the newest release tag origin publishes at this clone's epoch.
-  tmp="$(git -C "$REPO" ls-remote --tags origin 2>/dev/null)" || unmeasured "origin did not answer git ls-remote: whether a newer release exists is unknown."
+  if ! tmp="$(git -C "$REPO" ls-remote --tags origin 2>/dev/null)"; then
+    if [ -d "$CHAINDIR/.model-repair.pending" ]; then
+      repair_work_model || say "[kit-update] The work model repair will retry on the next visit."
+    fi
+    unmeasured "origin did not answer git ls-remote: whether a newer release exists is unknown."
+  fi
   tags="$(printf '%s\n' "$tmp" | awk 'NF >= 2 { print $2 }' | sed -n 's#^refs/tags/##p' | grep -v '[{][}]$' | grep -E "$RELEASE_TAG_RE" | sort -rV | head -20)"
-  [ -n "$tags" ] || { say "[kit-update] origin publishes no release tag of the form vMAJOR.MINOR.PATCH: nothing to update to."; exit 0; }
+  if [ -n "$package_tag" ]; then
+    awk -v ref="refs/tags/$package_tag" '$2==ref {published=1} END{exit !published}' <<< "$tmp" ||
+      refuse "origin does not publish the package release $package_tag"
+    [ -n "$TAG_NOW" ] && [ "$(printf '%s\n' "$TAG_NOW" "$package_tag" | sort -V | head -1)" = "$TAG_NOW" ] ||
+      refuse "the package must update an installed release to the same or a newer release"
+    tags="$package_tag"
+  fi
+  if [ -z "$tags" ]; then
+    if [ -d "$CHAINDIR/.model-repair.pending" ]; then repair_work_model || failed "run kit_update.sh again to finish the model repair."; fi
+    say "[kit-update] origin publishes no release tag of the form vMAJOR.MINOR.PATCH: nothing to update to."
+    exit 0
+  fi
   CAND=""; HIGHER=""
   for t in $tags; do
     if [ "$t" = "$TAG_NOW" ]; then break; fi
@@ -801,6 +1049,7 @@ main(){
   done
   if [ -z "$CAND" ]; then
     [ -z "$HIGHER" ] || refuse "$HIGHER changes the network rules this clone runs: the governed upgrade has not been confirmed on this local node."
+    maintain_cards || failed "run kit_update.sh again to finish the card check."
     APP_RESULT=current; [ "$TAG_NOW" != "$(kitval DENDRA_APP_RELEASE)" ] || APP_CANDIDATE="$TAG_NOW"
     if [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ "$automatic_judge" = 1 ] && [ -n "$TAG_NOW" ] &&
        [[ ",$(kitval COMPOSE_PROFILES)," != *,judge,* ]] &&

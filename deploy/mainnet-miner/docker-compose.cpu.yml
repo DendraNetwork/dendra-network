@@ -9,6 +9,8 @@ services:
     volumes:
       - "ollama-judge-models:/engine-models"
   miner:
+    environment:
+      DENDRA_CPU_JUDGE: "1"
     depends_on:
       judge-model-init:
         condition: service_completed_successfully

@@ -384,3 +384,8 @@ var (
 	JobFinishHeightKey = collections.NewPrefix("job_finish_height/value/")
 	JobTombstoneKey    = collections.NewPrefix("job_tombstone/value/")
 )
+
+// JudgeRulesHeightKey holds the height from which the judge rules apply (keeper/judge_rules.go). Absent on
+// every epoch 16 chain: only the migration of the epoch that ships the rules, or a genesis that carries them,
+// writes it.
+var JudgeRulesHeightKey = collections.NewPrefix("judge_rules_height/value/")

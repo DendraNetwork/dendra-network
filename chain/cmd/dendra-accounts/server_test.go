@@ -283,7 +283,7 @@ func TestAnAddressIsOpenedOnceForEver(t *testing.T) {
 	}
 }
 
-func TestFiftyFirstOpeningOfTheDayIsRefused(t *testing.T) {
+func TestTheDayIsFullAtItsCap(t *testing.T) {
 	f := newFake()
 	clk := newClock()
 	s := bench(t, f, t.TempDir(), clk)
@@ -294,7 +294,7 @@ func TestFiftyFirstOpeningOfTheDayIsRefused(t *testing.T) {
 	}
 	code, doc := post(s, openBody(testAddr(500)), peerN(251))
 	if code != 429 || doc["error"] != errDailyCap || f.sendCount() != dailyCap {
-		t.Fatalf("opening 51: %d %v, %d sends; want 429 daily_cap and %d sends", code, doc, f.sendCount(), dailyCap)
+		t.Fatalf("past the cap: %d %v, %d sends; want 429 daily_cap and %d sends", code, doc, f.sendCount(), dailyCap)
 	}
 	// The next UTC day opens again.
 	clk.add(12 * time.Hour)
@@ -303,37 +303,31 @@ func TestFiftyFirstOpeningOfTheDayIsRefused(t *testing.T) {
 	}
 }
 
-// A server of eight cards opens its eight miners in one day, and the ninth opening waits for the next.
-func TestOneSourceTakesEightPlacesADay(t *testing.T) {
-	if perSourceCap != 8 {
-		t.Fatalf("perSourceCap is %d, want 8", perSourceCap)
-	}
+// A server opens as many miners as it has cards on its first day, until the day is full for everyone.
+func TestOneClientOpensAsManyAccountsAsItHasCards(t *testing.T) {
 	f := newFake()
 	trusted := "192.0.2.254:5555"
 	s := bench(t, f, t.TempDir(), newClock())
 	s.cfg.trustedProxy = []byte{192, 0, 2, 254}
-	for i := 0; i < perSourceCap; i++ {
-		if code, doc := post(s, openBody(testAddr(600+i)), trusted, "203.0.113.7"); code != 200 {
+	for i := 0; i < dailyCap; i++ {
+		if code, doc := post(s, openBody(testAddr(3000+i)), trusted, "203.0.113.7"); code != 200 {
 			t.Fatalf("opening %d: %d %v", i, code, doc)
 		}
 	}
-	// The client writes its own X-Forwarded-For first; the front appends the real address last.
-	code, doc := post(s, openBody(testAddr(610)), trusted, "192.0.2.99, 203.0.113.7")
-	if code != 429 || doc["error"] != errDailyCap {
-		t.Fatalf("ninth from one source: %d %v, want 429 daily_cap", code, doc)
-	}
-	if code, _ := post(s, openBody(testAddr(611)), trusted, "203.0.113.8"); code != 200 {
-		t.Fatalf("another source: %d", code)
+	if code, doc := post(s, openBody(testAddr(3500)), trusted, "203.0.113.8"); code != 429 || doc["error"] != errDailyCap {
+		t.Fatalf("one more than the day: %d %v, want 429 daily_cap", code, doc)
 	}
 }
 
-// The per-source cap through the front: an IPv6 client is its /64, an IPv4 client its address, an IPv4-mapped
+// The limit of lost sends through the front: an IPv6 client is its /64, an IPv4 client its address, an IPv4-mapped
 // address the IPv4 address it maps, and a peer that is not the front is its own address whatever header it writes.
 func TestTheSourceIsTheSlash64OrTheIPv4Address(t *testing.T) {
 	f := newFake()
+	f.outcome = "lost"
 	front := "192.0.2.254:5555"
 	s := bench(t, f, t.TempDir(), newClock())
 	s.cfg.trustedProxy = []byte{192, 0, 2, 254}
+	const lost = 503
 	n := 900
 	open := func(peer string, xff ...string) int {
 		n++
@@ -341,9 +335,9 @@ func TestTheSourceIsTheSlash64OrTheIPv4Address(t *testing.T) {
 		return code
 	}
 	// Each of the three sources below spends all its places but two first.
-	for i := 0; i < perSourceCap-2; i++ {
+	for i := 0; i < lostPerSource-2; i++ {
 		for _, c := range [][2]string{{front, "2001:db8:1:2::b"}, {front, "203.0.113.7"}, {"192.0.2.50:1", "203.0.113.19"}} {
-			if got := open(c[0], c[1]); got != 200 {
+			if got := open(c[0], c[1]); got != lost {
 				t.Fatalf("opening %d of %v: %d", i, c, got)
 			}
 		}
@@ -354,23 +348,23 @@ func TestTheSourceIsTheSlash64OrTheIPv4Address(t *testing.T) {
 		xff  string
 		want int
 	}{
-		{"an address of a /64, one place left after it", front, "2001:db8:1:2::a", 200},
-		{"the last place of the same /64", front, "2001:db8:1:2:ffff:ffff:ffff:ffff", 200},
+		{"an address of a /64, one place left after it", front, "2001:db8:1:2::a", lost},
+		{"the last place of the same /64", front, "2001:db8:1:2:ffff:ffff:ffff:ffff", lost},
 		{"one more address of the same /64", front, "2001:db8:1:2:1234::1", 429},
-		{"another /64 of the same /48", front, "2001:db8:1:3::a", 200},
-		{"an IPv4 address, one place left after it", front, "203.0.113.7", 200},
-		{"the same IPv4 address mapped in IPv6", front, "::ffff:203.0.113.7", 200},
+		{"another /64 of the same /48", front, "2001:db8:1:3::a", lost},
+		{"an IPv4 address, one place left after it", front, "203.0.113.7", lost},
+		{"the same IPv4 address mapped in IPv6", front, "::ffff:203.0.113.7", lost},
 		{"the IPv4 address once more", front, "203.0.113.7", 429},
-		{"its neighbour in the same /24", front, "203.0.113.8", 200},
-		{"a peer that is not the front, one place left after it", "192.0.2.50:1", "203.0.113.20", 200},
-		{"the same peer, another header", "192.0.2.50:1", "203.0.113.21", 200},
+		{"its neighbour in the same /24", front, "203.0.113.8", lost},
+		{"a peer that is not the front, one place left after it", "192.0.2.50:1", "203.0.113.20", lost},
+		{"the same peer, another header", "192.0.2.50:1", "203.0.113.21", lost},
 		{"the same peer once more", "192.0.2.50:1", "203.0.113.22", 429},
 	} {
 		if got := open(c.peer, c.xff); got != c.want {
 			t.Errorf("%s (%s, %s): %d, want %d", c.name, c.peer, c.xff, got, c.want)
 		}
 	}
-	if want := 8 + 3*(perSourceCap-2); f.sendCount() != want {
+	if want := 8 + 3*(lostPerSource-2); f.sendCount() != want {
 		t.Fatalf("%d sends, want %d", f.sendCount(), want)
 	}
 }
@@ -441,8 +435,8 @@ func TestRestartInTheMiddleOfTheDayKeepsTheCount(t *testing.T) {
 			t.Fatalf("opening %d after the restart: %d", i, code)
 		}
 	}
-	if code, doc := post(s2, openBody(testAddr(990)), peerN(251)); code != 429 || doc["error"] != errDailyCap {
-		t.Fatalf("opening 51 after the restart: %d %v", code, doc)
+	if code, doc := post(s2, openBody(testAddr(1199)), peerN(251)); code != 429 || doc["error"] != errDailyCap {
+		t.Fatalf("past the cap after the restart: %d %v", code, doc)
 	}
 	if code, _ := post(s2, openBody(testAddr(900)), peerN(252)); code != 409 {
 		t.Fatalf("an address of before the restart: %d, want 409", code)
@@ -771,13 +765,13 @@ func TestAnExistingAccountOnAFullDayIsAlreadyExists(t *testing.T) {
 		}
 	}
 	f.mu.Lock()
-	f.accounts[testAddr(2099)] = true
+	f.accounts[testAddr(2999)] = true
 	f.mu.Unlock()
-	code, doc := post(s, openBody(testAddr(2099)), peerN(251))
+	code, doc := post(s, openBody(testAddr(2999)), peerN(251))
 	if code != 409 || doc["error"] != errAlreadyExists || f.sendCount() != dailyCap {
 		t.Fatalf("an existing account on a full day: %d %v, %d sends; want 409 already_exists and %d sends", code, doc, f.sendCount(), dailyCap)
 	}
-	if code, doc := post(s, openBody(testAddr(2098)), peerN(252)); code != 429 || doc["error"] != errDailyCap {
+	if code, doc := post(s, openBody(testAddr(2998)), peerN(252)); code != 429 || doc["error"] != errDailyCap {
 		t.Fatalf("a new address on a full day: %d %v, want 429 daily_cap", code, doc)
 	}
 }
@@ -793,8 +787,8 @@ func TestAReleasedSendStillCountsAgainstItsSource(t *testing.T) {
 	for i := 0; i < maxBroadcastsPerDay+3; i++ {
 		post(s, openBody(testAddr(2100)), "198.51.100.9:1")
 	}
-	if n := f.sendCount(); n != perSourceCap {
-		t.Fatalf("one source asking for one lost address: %d broadcasts, want %d", n, perSourceCap)
+	if n := f.sendCount(); n != lostPerSource {
+		t.Fatalf("one source asking for one lost address: %d broadcasts, want %d", n, lostPerSource)
 	}
 	// The count is on disk: a restart the same day keeps it.
 	s = bench(t, f, dir, clk)

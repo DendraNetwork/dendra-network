@@ -71,8 +71,7 @@ func repoRoot(t *testing.T) string {
 }
 
 type tiersFile struct {
-	GPUBudgetPercent uint64 `json:"gpu_budget_percent"`
-	Tiers            []struct {
+	Tiers []struct {
 		Tier        int    `json:"tier"`
 		MinBudgetMB uint64 `json:"min_budget_mb"`
 		MinVRAMMB   uint64 `json:"min_vram_mb"`
@@ -99,12 +98,35 @@ func readTiers(t *testing.T) tiersFile {
 	return f
 }
 
-// TestBudgetPercentIsTheProbes: the share of the card the model may take is the probe's, read from the file
-// generated from it, so the kit and the hardware page cannot disagree on a card.
-func TestBudgetPercentIsTheProbes(t *testing.T) {
+// TestModelBudgetsAreTheProbes: the budget of each model is the probe's, read from deploy/hw_probe.sh::MODEL_BUDGET
+// and recomputed here by BudgetMB from the weights the table gives, at the safe settings (the 4096 token context,
+// one slot, an f16 cache the registry pins for the decided models), and the hardware page's file (tiers.json,
+// generated from the probe) carries the same budgets and the same card classes; so the kit and the page cannot
+// disagree on what a model asks.
+func TestModelBudgetsAreTheProbes(t *testing.T) {
+	root := repoRoot(t)
+	rows := readModelBudget(t, root)
+	if len(rows) == 0 {
+		t.Fatal("the probe has no model budget")
+	}
+	for _, r := range rows {
+		if got := BudgetMB(r.weightsMB, Safe(), "f16"); got != r.budgetMB {
+			t.Errorf("tier %d: the probe says %d MB, BudgetMB gives %d MB for %d MB of weights", r.tier, r.budgetMB, got, r.weightsMB)
+		}
+	}
 	f := readTiers(t)
-	if f.GPUBudgetPercent != BudgetPercent {
-		t.Fatalf("BudgetPercent is %d, tiers.json says %d", BudgetPercent, f.GPUBudgetPercent)
+	byTier := map[int]uint64{}
+	for _, r := range rows {
+		byTier[r.tier] = r.budgetMB
+	}
+	ladder := map[int]uint64{}
+	for _, r := range readLadder(t, root) {
+		ladder[r.tier] = r.minMB
+	}
+	for _, row := range f.Tiers {
+		if row.MinBudgetMB != byTier[row.Tier] || row.MinVRAMMB != ladder[row.Tier] {
+			t.Errorf("tiers.json tier %d: budget %d and card %d, the probe has %d and %d", row.Tier, row.MinBudgetMB, row.MinVRAMMB, byTier[row.Tier], ladder[row.Tier])
+		}
 	}
 }
 
@@ -121,25 +143,34 @@ func TestEveryRangeGetsItsModel(t *testing.T) {
 			if !c.Fits || c.Operator {
 				t.Fatalf("fits=%v operator=%v", c.Fits, c.Operator)
 			}
-			if c.Entry.MinMemMB > c.UsableMB {
-				t.Fatalf("the pick needs %d MB and the card offers %d", c.Entry.MinMemMB, c.UsableMB)
+			if c.Entry.NeedMB() > c.UsableMB {
+				t.Fatalf("the pick needs %d MB and the card offers %d", c.Entry.NeedMB(), c.UsableMB)
 			}
 		})
 	}
 }
 
 // TestEveryTierEdgeOfTheHardwarePage is the same bench on tiers.json itself: a table with one entry per
-// tier, at that tier's own minimum budget, is picked from exactly the card memory the file gives for the tier
-// and from one MB less the tier below. A tier above 5 (32 and 48 GB) is in the file, or this fails.
+// tier, whose card class is the file's own minimum card memory and whose budget is the file's own model budget
+// (probeTable), is picked from exactly the card memory the file gives for the tier and from one MB less the tier
+// below. A tier above 5 (32 and 48 GB) is in the file, or this fails.
 func TestEveryTierEdgeOfTheHardwarePage(t *testing.T) {
 	f := readTiers(t)
 	if len(f.Tiers) == 0 || f.Tiers[0].Tier < 7 {
 		t.Fatalf("tiers.json tops out at tier %d: the 32 and 48 GB cards are not in the ladder", f.Tiers[0].Tier)
 	}
-	var table Table
+	table := probeTable(t, repoRoot(t))
 	for _, row := range f.Tiers {
 		if row.MinBudgetMB > 0 {
-			table = append(table, Entry{ID: fmt.Sprintf("tier-%d", row.Tier), MinMemMB: row.MinBudgetMB})
+			var e *Entry
+			for i := range table {
+				if table[i].ID == fmt.Sprintf("tier-%d", row.Tier) {
+					e = &table[i]
+				}
+			}
+			if e == nil || e.NeedMB() != row.MinBudgetMB || e.ClassMB() != row.MinVRAMMB {
+				t.Fatalf("tier %d: the table has %+v, the file has a budget of %d MB and a class of %d MB", row.Tier, e, row.MinBudgetMB, row.MinVRAMMB)
+			}
 		}
 	}
 	for i, row := range f.Tiers {
@@ -169,7 +200,8 @@ func TestEveryTierEdgeOfTheHardwarePage(t *testing.T) {
 }
 
 // TestMemoryTakenByOtherUsesLowersThePick: a desktop or another program holding memory is taken off what
-// the model may use, and the headroom of the card stays whatever they take: the pick leaves it free.
+// the model may use, and the budget of the model (its weights, its cache, the engine's overhead) stays whatever
+// they take: the pick leaves it free.
 func TestMemoryTakenByOtherUsesLowersThePick(t *testing.T) {
 	empty := mustPick(t, []Card{card(24564, 0)}, ladder(t), "")
 	light := mustPick(t, []Card{card(24564, 1000)}, ladder(t), "")
@@ -180,22 +212,27 @@ func TestMemoryTakenByOtherUsesLowersThePick(t *testing.T) {
 	if heavy.Entry.ID != "m-12b-q8" {
 		t.Fatalf("heavy session: picked %q", heavy.Entry.ID)
 	}
-	// 24564 MB less 8000 in use leaves 16564 free; the headroom, 15 percent of the card (3684 MB), is kept.
-	if heavy.UsableMB != 24564-8000-3684 {
-		t.Fatalf("usable %d, want what is free less the headroom", heavy.UsableMB)
+	// 24564 MB less 8000 in use leaves 16564 free, which is what the model may take: no share is kept off it,
+	// the budgets are in the entries.
+	if heavy.UsableMB != 24564-8000 {
+		t.Fatalf("usable %d, want what is free", heavy.UsableMB)
 	}
-	// On a card nothing else uses, the share of the card is the cap, as the probe has it.
-	if empty.UsableMB != 20879 {
+	if empty.UsableMB != 24564 {
 		t.Fatalf("usable %d on an empty card", empty.UsableMB)
 	}
-	// A card that is 1 MB short of the headroom plus the model does not get the model.
-	edge := card(24564, 24564-3684-19500)
+	// A card that is 1 MB short of the budget of the model does not get the model, and the budget is the one
+	// of the entry, 18172 MB for 16 032 MB of weights, not a share of the card.
+	need := empty.Entry.NeedMB()
+	if need != 18172 {
+		t.Fatalf("the budget of the 27B Q4 entry is %d MB", need)
+	}
+	edge := card(24564, 24564-need)
 	if c := mustPick(t, []Card{edge}, ladder(t), ""); c.Entry.ID != "m-27b-q4" {
 		t.Fatalf("at the edge: %q", c.Entry.ID)
 	}
 	edge.FreeMB--
 	if c := mustPick(t, []Card{edge}, ladder(t), ""); c.Entry.ID == "m-27b-q4" {
-		t.Fatal("one MB short of the headroom still got the model")
+		t.Fatal("one MB short of the budget still got the model")
 	}
 	// More used than the card has is a reading that makes no sense: nothing is usable, never a wrap.
 	if _, err := Pick([]Card{card(8000, 9000)}, ladder(t), ""); !errors.Is(err, ErrNothingFits) {
@@ -205,21 +242,21 @@ func TestMemoryTakenByOtherUsesLowersThePick(t *testing.T) {
 
 // TestRealCardOfTheReview: figures as nvidia-smi gives them on an 8 GB card with a desktop on it: total 8151,
 // the driver's own share 260, in use 1133, free 6759. total - used says 7018 free, which is 259 MB more than
-// the card has; the pick reads the free figure, keeps the headroom off it (1222 MB), and the 6000 MB entry
-// does not fit what is left (5537 MB). Said so, with the entry the empty card would hold.
+// the card has; the pick reads the free figure, and the 6977 MB entry (5057 MB of weights) does not fit what is
+// free (6759 MB). Said so, with the entry the empty card would hold.
 func TestRealCardOfTheReview(t *testing.T) {
 	real := Card{Fingerprint: "fp", Name: "Bench card 8 GB", TotalMB: 8151, FreeMB: 6759, UsedMB: 1133}
-	if got := Usable(real); got != 5537 {
-		t.Fatalf("usable %d, want 6759 free less 1222 of headroom", got)
+	if got := Usable(real); got != 6759 {
+		t.Fatalf("usable %d, want the 6759 MB the driver reports free", got)
 	}
 	_, err := Pick([]Card{real}, ladder(t), "")
 	var nf *NothingFitsError
-	if !errors.As(err, &nf) || nf.IfEmpty == nil || nf.IfEmpty.ID != "m-e4b-q4" || nf.UsableMB != 5537 {
+	if !errors.As(err, &nf) || nf.IfEmpty == nil || nf.IfEmpty.ID != "m-e4b-q4" || nf.UsableMB != 6759 || nf.SmallestMB != 6977 {
 		t.Fatalf("%v %+v", err, nf)
 	}
-	// The same card with the desktop closed: 7891 free (the driver's 260 stay taken), usable 6669.
+	// The same card with the desktop closed: 7891 free (the driver's 260 stay taken), usable 7891.
 	closed := Card{Fingerprint: "fp", TotalMB: 8151, FreeMB: 7891, UsedMB: 0}
-	if c := mustPick(t, []Card{closed}, ladder(t), ""); c.Entry.ID != "m-e4b-q4" || c.UsableMB != 6669 {
+	if c := mustPick(t, []Card{closed}, ladder(t), ""); c.Entry.ID != "m-e4b-q4" || c.UsableMB != 7891 {
 		t.Fatalf("%+v", c)
 	}
 	// The empty card the used one would be: what is free plus what is in use.
@@ -229,14 +266,19 @@ func TestRealCardOfTheReview(t *testing.T) {
 }
 
 // TestPickNeverExceedsWhatTheCardOffers is the property, judged against the card and not against Usable: a
-// default pick needs no more than the share of the card and leaves, once the model is in, the headroom of the
-// card free; and no larger entry would have done the same.
+// default pick needs no more than the card has free, on a card that reaches its class; and no larger entry would
+// have done the same. Half the entries carry weights (their budget is their own, written out here as the sum of
+// its parts), half only a min_mem_mb (which is then their need).
 func TestPickNeverExceedsWhatTheCardOffers(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	for i := 0; i < 5000; i++ {
 		var table Table
 		for n := rng.Intn(6); n >= 0; n-- {
-			table = append(table, Entry{ID: fmt.Sprintf("m%d", n), MinMemMB: uint64(1 + rng.Intn(60000))})
+			e := Entry{ID: fmt.Sprintf("m%d", n), MinMemMB: uint64(1 + rng.Intn(60000))}
+			if rng.Intn(2) == 0 {
+				e.WeightsMB = uint64(1 + rng.Intn(50000))
+			}
+			table = append(table, e)
 		}
 		var cards []Card
 		for n := 1 + rng.Intn(3); n > 0; n-- {
@@ -250,14 +292,21 @@ func TestPickNeverExceedsWhatTheCardOffers(t *testing.T) {
 			cards = append(cards, c)
 		}
 		// fits is the card's own arithmetic, written here and not taken from the package.
-		fits := func(c Card, need uint64) bool {
-			return need <= c.TotalMB*85/100 && c.FreeMB >= need && c.FreeMB-need >= c.TotalMB*15/100
+		need := func(e Entry) uint64 {
+			if e.WeightsMB == 0 {
+				return e.MinMemMB
+			}
+			base := e.WeightsMB + 1024 // the 4096 token context of the safe settings, f16, at 262144 bytes a token
+			return base + (base*2+99)/100 + 262 + 512
+		}
+		fits := func(c Card, e Entry) bool {
+			return c.TotalMB*100 >= e.MinMemMB*98 && c.FreeMB >= need(e)
 		}
 		best := uint64(0)
 		for _, cd := range cards {
 			for _, e := range table {
-				if fits(cd, e.MinMemMB) && e.MinMemMB > best {
-					best = e.MinMemMB
+				if fits(cd, e) && need(e) > best {
+					best = need(e)
 				}
 			}
 		}
@@ -271,8 +320,8 @@ func TestPickNeverExceedsWhatTheCardOffers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("something fits and got %v", err)
 		}
-		if !fits(c.Card, c.Entry.MinMemMB) || c.Entry.MinMemMB != best {
-			t.Fatalf("picked %d MB on %+v, the largest that fits a card is %d", c.Entry.MinMemMB, c.Card, best)
+		if !fits(c.Card, c.Entry) || need(c.Entry) != best {
+			t.Fatalf("picked %d MB on %+v, the largest that fits a card is %d", need(c.Entry), c.Card, best)
 		}
 	}
 }
@@ -309,7 +358,7 @@ func TestNothingFitsSaysWhatIsShort(t *testing.T) {
 	if !errors.Is(err, ErrNothingFits) || !errors.As(err, &nf) {
 		t.Fatalf("got %v", err)
 	}
-	if nf.SmallestMB != 6000 || nf.UsableMB != 1700 || nf.IfEmpty != nil {
+	if nf.SmallestMB != 6977 || nf.UsableMB != 2000 || nf.IfEmpty != nil {
 		t.Fatalf("a card too small even when empty must not blame what is in use: %+v", nf)
 	}
 }
@@ -323,8 +372,15 @@ func TestOperatorChoice(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	c = mustPick(t, cards, ladder(t), "m-27b-q8")
-	if !c.Operator || c.Fits || c.ShortMB != 38000-c.UsableMB {
+	// The Q8 model is declared for the 48 GB class (49152 MB, reached at 48169 MB of card): a 24 GB card is short
+	// of the class by 23605 MB, and of the budget (30075 MB) by 5511 MB; the larger is reported.
+	if !c.Operator || c.Fits || c.ShortMB != 48169-24564 {
 		t.Fatalf("a model that does not fit must say so: %+v", c)
+	}
+	// A card that reaches the class but has its memory taken is short of the budget alone.
+	c = mustPick(t, []Card{card(49140, 40000)}, ladder(t), "m-27b-q8")
+	if c.Fits || c.ShortMB != 30075-9140 || !c.FitsIfEmpty {
+		t.Fatalf("a card in use must be short of the budget, and fit when empty: %+v", c)
 	}
 	if _, err := Pick(cards, ladder(t), "m-nothing"); !errors.Is(err, ErrUnknownModel) {
 		t.Fatalf("unknown model: %v", err)
@@ -452,31 +508,39 @@ func TestReadDisplay(t *testing.T) {
 	}
 }
 
-// TestSafeContextFitsTheHeadroom: the KV cache of the safe setting, at the most the largest model of the
-// registry asks per token, fits the headroom kept off every card of the ranges, the smallest included; a
-// context that does not is refused by the arithmetic here.
-func TestSafeContextFitsTheHeadroom(t *testing.T) {
+// TestSafeContextIsInTheBudget: the KV cache of the safe setting, at the most the largest model of the registry
+// asks per token, is part of every model's budget, the smallest included (the entry of the 8 GB class still fits
+// its card with it), and a context that does not fit is refused by the arithmetic here: a 32768-token context
+// takes 8192 MB, which the 8 GB class cannot hold.
+func TestSafeContextIsInTheBudget(t *testing.T) {
 	kv := Safe().KVCeilingMB()
 	if kv != 1024 {
 		t.Fatalf("the cache of the safe setting is %d MB", kv)
 	}
-	for _, r := range ranges {
-		if m := Margin(card(r.totalMB, 0)); m < kv {
-			t.Fatalf("%s: the headroom is %d MB, the cache %d MB", r.name, m, kv)
-		}
+	e4b := Entry{ID: "e4b", MinMemMB: 8192, WeightsMB: 5057}
+	if !e4b.FitsCard(card(8188, 0)) {
+		t.Fatal("the smallest model no longer fits its own class at the safe setting")
 	}
-	if big := (Settings{NumParallel: 1, ContextTokens: 32768}); Margin(card(8188, 0)) >= big.KVCeilingMB() {
-		t.Fatal("a 32768-token context fits the headroom of an 8 GB card: the bench no longer tells")
+	big := Settings{NumParallel: 1, ContextTokens: 32768}
+	if got := BudgetMB(5057, big, "f16") - BudgetMB(5057, Safe(), "f16"); got < 8192-1024 {
+		t.Fatalf("a 32768-token context raises the budget by %d MB, want at least %d", got, 8192-1024)
+	}
+	e4b.Settings = &big
+	if e4b.FitsCard(card(8188, 0)) {
+		t.Fatal("a 32768-token context fits an 8 GB card: the bench no longer tells")
 	}
 }
 
 // TestReadTable: a catalog file holds the registry's own field names, and a uint64 as the chain prints it (a
 // string of digits) or as a number; anything else is refused whole, never read as a smaller table.
 func TestReadTable(t *testing.T) {
-	good := `[{"id":"a","min_mem_mb":"6000"},{"id":"b","min_mem_mb":9200}]`
+	good := `[{"id":"a","min_mem_mb":"6000"},{"id":"b","min_mem_mb":9200,"weights_mb":"7040"}]`
 	tab, err := ReadTable([]byte(good))
-	if err != nil || len(tab) != 2 || tab[0].MinMemMB != 6000 || tab[1].MinMemMB != 9200 || tab[1].ID != "b" {
+	if err != nil || len(tab) != 2 || tab[0].MinMemMB != 6000 || tab[1].MinMemMB != 9200 || tab[1].ID != "b" || tab[0].WeightsMB != 0 || tab[1].WeightsMB != 7040 {
 		t.Fatalf("%v %+v", err, tab)
+	}
+	if tab[0].NeedMB() != 6000 || tab[1].NeedMB() != 9000 {
+		t.Fatalf("an entry with no weights needs its min_mem_mb and one with weights its budget: %d %d", tab[0].NeedMB(), tab[1].NeedMB())
 	}
 	for name, bad := range map[string]string{
 		"negative":      `[{"id":"a","min_mem_mb":"-3"}]`,

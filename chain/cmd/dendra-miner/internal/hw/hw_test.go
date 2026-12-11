@@ -140,3 +140,16 @@ func TestDetailBytesArePythons(t *testing.T) {
 		t.Fatal("a temporary file was left")
 	}
 }
+
+func TestMemoryRetryByUUID(t *testing.T) {
+	run := func(argv []string, _ time.Duration) (int, string, string, error) {
+		if argv[1] == "--query-gpu=uuid,memory.total" {
+			return 0, u1 + ", 16000", "", nil
+		}
+		return 0, strings.Replace(row(u1, CardQuery), "24564", "[N/A]", 1), "", nil
+	}
+	_, _, cards := ReadCards(nil, run, t.TempDir())
+	if len(cards) != 1 || cards[0].Numbers["memory_total_mb"] == nil || *cards[0].Numbers["memory_total_mb"] != 16000 {
+		t.Fatal(cards)
+	}
+}

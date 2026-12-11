@@ -97,6 +97,9 @@ var coverage = map[string]decision{
 	"VerdictRounds":  {carried, ""},
 	// The end-of-commit-phase appointments, carried as blocks remaining like the other deadlines.
 	"PendingVerdictPhase": {carried, ""},
+	"JudgeRulesHeight": {reanchored, "The judge rules marker (judge_rules.go). Not exported as a height, which " +
+		"means nothing on the new chain: the export writes judge_rules_active, whether the rules apply, and the " +
+		"import arms them from its first block (height 0) when it is on, and leaves them off when it is absent."},
 	// The judges' pay: a retained share is coins the module holds, the units are earned seats, the
 	// lists and roots are signed statements. All carried.
 	"HeldJudgeShare":     {carried, ""},

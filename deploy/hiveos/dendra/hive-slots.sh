@@ -15,7 +15,7 @@ hive_mainnet_dir(){
 
 # The installer saves the card order in the primary settings. That order gives each slot its project suffix.
 hive_slot_projects(){
-  local root="$1" cards slot count=1
+  local root="$1" cards slot count=1 dir project
   local -a uuids
   if [ -n "$root" ]; then
     cards="$(sed -n 's/^DENDRA_SLOT_CARDS=//p' "$root/.env")" || return 1
@@ -28,9 +28,16 @@ hive_slot_projects(){
       return 1
     fi
   fi
-  printf '%s\n' dendra-miner-mainnet
-  for ((slot = 1; slot < count; slot++)); do
-    printf 'dendra-miner-mainnet-g%s\n' "$slot"
+  for ((slot = 0; slot < count; slot++)); do
+    project=dendra-miner-mainnet; dir="$root"
+    if [ "$slot" != 0 ]; then project+="-g$slot"; dir+="/gpu/$slot"; fi
+    if [ "${2:-}" = active ] && [ -n "$root" ] && [ -e "$dir/.card-slot-paused" ]; then
+      [ -n "${uuids[slot]:-}" ] && [ ! -L "$dir/.card-slot-paused" ] && [ -f "$dir/.card-slot-paused" ] &&
+        [ "$(cat "$dir/.card-slot-paused")" = "${uuids[slot]}" ] || return 1
+      printf '[dendra] %s is paused. Its keys are kept.\n' "$project" >&2
+      continue
+    fi
+    printf '%s\n' "$project"
   done
 }
 

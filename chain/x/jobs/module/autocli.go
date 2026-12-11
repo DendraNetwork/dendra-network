@@ -127,6 +127,14 @@ func (am AppModule) AutoCLIOptions() *autocliv1.ModuleOptions {
 					Short:          "Judge state of a miner: declared, declaration height, last verdict height, missed draws; an id with no entry reads declared=false",
 					PositionalArgs: []*autocliv1.PositionalArgDescriptor{{ProtoField: "miner_id"}},
 				},
+				{
+					RpcMethod: "JudgeSeats",
+					Use:       "judge-seats [miner_id]",
+					// What a judge reads instead of the whole job list and the block results: its open seats and
+					// their clocks. A walk cut by its bound answers next_key, passed back with --start-after.
+					Short:          "Open jury seats of a miner, each with its jury's clock (anchoring height, round, commit and reveal end) and this seat's seal and reveal; next_key resumes with --start-after",
+					PositionalArgs: []*autocliv1.PositionalArgDescriptor{{ProtoField: "miner_id"}},
+				},
 			},
 		},
 		Tx: &autocliv1.ServiceCommandDescriptor{

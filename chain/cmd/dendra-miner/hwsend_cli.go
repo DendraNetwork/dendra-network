@@ -10,6 +10,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
@@ -71,6 +72,13 @@ func hwsendCLI(args []string) int {
 	}
 	e := environment()
 	d := hwsend.NewDeps(e, hwsendSign(*keydir))
+	if e["DENDRA_CHAIN_ID"] == "dendra" && verbSettings != nil && !verbSettings.CPUJudgeOnly() {
+		id := ""
+		if len(verbSettings.Models) > 0 {
+			id = verbSettings.Models[0]
+		}
+		d.WorkPolicy = func() (string, string) { return models.ProcessGate().WorkReport(id) }
+	}
 	if *registryTo != "" {
 		d = hwsend.Bench(d, hwsend.ReportURLOf(e), strings.TrimRight(*registryTo, "/"))
 	}

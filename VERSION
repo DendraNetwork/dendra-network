@@ -2,8 +2,8 @@
 # kit_version     : the operator surface. A mismatch is a warning, never a refusal.
 # consensus_epoch : the state machine. A mismatch is a fork; join.sh refuses.
 # source_commit   : last commit that touched published content, not the internal HEAD.
-kit_version=8
+kit_version=9
 consensus_epoch=16
-source_commit=05f10586865f488db00faae908b5ca899c775077
-build_source_commit=05f10586865f488db00faae908b5ca899c775077
-published_at=2026-12-08T17:11:02Z
+source_commit=22bb428e3ae117608e0cd96c2a78f280f120b4a4
+build_source_commit=716750866e65c6984d60d0be85f7196c8573249d
+published_at=2026-12-11T14:11:06Z

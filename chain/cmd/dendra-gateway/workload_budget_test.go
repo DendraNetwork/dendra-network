@@ -25,6 +25,7 @@ type signerIndex struct {
 	lagging                    bool
 	balance                    string
 	height                     int64
+	headTime                   time.Time
 	refund                     bool
 	auditRefund                int64
 	debit                      int64
@@ -49,12 +50,12 @@ func fixtureTransport(handler http.Handler) http.RoundTripper {
 
 func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handler) {
 	t.Helper()
-	idx := &signerIndex{height: 41, balance: "20000000000"}
+	clock := time.Now().UTC()
+	idx := &signerIndex{height: 41, headTime: clock, balance: "20000000000"}
 	c.chainIDv = "workload-test"
 	c.cfg.paidClient = signerAddress
 	c.cfg.dayBudget, c.cfg.totalBudget = workloadbudget.DailyLimit, workloadbudget.LifetimeLimit
 	key := map[string]string{"@type": "/cosmos.crypto.secp256k1.PubKey", "key": "fixture"}
-	clock := time.Now().UTC()
 	return idx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		height := idx.height
 		if _, err := os.Stat(os.Getenv("DENDRA_TEST_TX_LOG") + ".advanced"); err == nil {
@@ -83,6 +84,8 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 			sequence = fmt.Sprint(3 + len(idx.laterSettlementHeights))
 		}
 		switch {
+		case r.URL.Path == verdictTxPath:
+			writeVerdictTx(w)
 		case idx.auditRefund > 0 && r.URL.Path == "/block_search" && strings.Contains(r.URL.Query().Get("query"), "audit_retention_unwound"):
 			fmt.Fprint(w, `{"result":{"total_count":"1","blocks":[{"block":{"header":{"height":"44","chain_id":"workload-test"}}}]}}`)
 		case idx.auditRefund > 0 && r.URL.Path == "/block_results" && r.URL.Query().Get("height") == "44":
@@ -110,7 +113,7 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
 			fmt.Fprintf(w, `{"balance":{"denom":"udndr","amount":%q}}`, idx.balance)
 		case strings.HasSuffix(r.URL.Path, "/blocks/latest"):
-			fmt.Fprintf(w, `{"block":{"header":{"height":"%d","time":%q,"chain_id":"workload-test"}}}`, height, clock.Format(time.RFC3339Nano))
+			fmt.Fprintf(w, `{"block":{"header":{"height":"%d","time":%q,"chain_id":"workload-test"}}}`, height, idx.headTime.Format(time.RFC3339Nano))
 		case strings.HasSuffix(r.URL.Path, "/account_info/"+signerAddress):
 			h := fmt.Sprint(height)
 			if r.Header.Get("x-cosmos-block-height") != h {

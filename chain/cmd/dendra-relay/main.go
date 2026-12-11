@@ -31,6 +31,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 )
 
 // defaultPort is the port the relay listens on without an argument.
@@ -185,6 +187,8 @@ func run(args []string, env getenv, stdout, stderr io.Writer, lookup ...func(str
 		WriteTimeout:      timeout,
 		IdleTimeout:       timeout,
 		ReadHeaderTimeout: timeout,
+		// The server's own diagnostics name the peer; they are reduced to a fixed class.
+		ErrorLog: pseudonym.ServerErrorLog(stderr, "relay"),
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		fmt.Fprintf(stderr, "[relay] cannot serve on %s:%s: %v\n", host, port, err)

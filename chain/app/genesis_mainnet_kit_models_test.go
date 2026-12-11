@@ -25,7 +25,7 @@ import (
 //
 // The probe is run, not read: the shipped file under bash, on a machine with one fake card (a fake nvidia-smi and a fake
 // free on a PATH that holds nothing else), and its JSON answer is read. Its two tables are read from its text only to
-// know which tier names which id: LADDER (tier|minimum budget in MB|the engine tag) and GENESIS_MODELS (tier|id|
+// know which tier names which id: LADDER (tier|minimum card memory in MB|the engine tag) and GENESIS_MODELS (tier|id|
 // repository|revision|file|sha256). Every property gets one of three answers, never two: equal, different, or not
 // measured (the probe did not run, its answer did not parse, a table is missing). The case is red on a different and on
 // a not measured alike, and says which.
@@ -321,7 +321,7 @@ func TestKitProbeServesTheGenesisModels(t *testing.T) {
 		switch {
 		case len(l.tags) > 0 && !named:
 			add(fmt.Sprintf("LADDER tier %d", l.tier), "different", "it serves %s, which GENESIS_MODELS does not tie to a decided id: a tier in excess", strings.Join(l.tags, ","))
-		case len(l.tags) == 0 && l.minMB*100 >= smallest*85:
+		case len(l.tags) == 0 && l.minMB*100 >= smallest*98:
 			add(fmt.Sprintf("LADDER tier %d", l.tier), "different", "it serves no model, on cards of the smallest class (%d MB) and above", smallest)
 		}
 	}

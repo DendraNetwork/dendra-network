@@ -14,6 +14,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 )
 
@@ -64,6 +65,23 @@ func openPresence(id, dir string, note func(string, map[string]any), log func(st
 	gate := proofGate(&ch, address, sk, vsk)
 	p := &presence.Prover{ID: id, Dir: dir, VSK: vsk, Chain: cli, Probe: rec.Run, Prove: vrfProve, Note: note, Log: log,
 		Hold: presence.DrainHold(dir), Allowed: gate.Allowed}
+	if c.ChainID == "dendra" && (verbSettings == nil || !verbSettings.CPUJudgeOnly()) {
+		p.Allowed = func() (bool, string) {
+			if verbSettings == nil || len(verbSettings.Models) == 0 {
+				return false, "Run the installer to restore the mainnet model settings."
+			}
+			id := verbSettings.Models[0]
+			v := models.ProcessGate().Verdict(&ch, models.RoleWork, id, id)
+			if !v.Serve {
+				return false, v.Why()
+			}
+			return gate.Allowed()
+		}
+		if verbSettings != nil && len(verbSettings.Models) > 0 {
+			gen.Model = verbSettings.Models[0]
+			gen.Endpoint = verbSettings.Engine
+		}
+	}
 	return &presence.Task{Prover: p, Epoch: &presence.Epoch{Run: read, Note: note, Log: log},
 		CLI: &presence.KitCLI{Run: runAnswer, Note: note, Log: log}, Kit: kit.Version(env("DENDRA_KIT_VERSION_FILE", kit.VersionFile))}, nil
 }

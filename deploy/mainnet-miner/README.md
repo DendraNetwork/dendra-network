@@ -42,12 +42,13 @@ Without `--yes`, the bootstrap prints the plan and changes nothing.
 | Option | Effect |
 |---|---|
 | `--network mainnet` | Required. The network is read from `deploy/networks/mainnet.conf` of the clone. |
-| `--gpus all` | One identity per NVIDIA card (`-Gpus all` on Windows). Each slot has its own model, key and stake. Without this option, a new installation uses one identity and the smallest card sets the model class. |
+| `--gpus all` | The default for multiple NVIDIA cards. Each supported card gets its own model, key and stake. Use a list such as `--gpus 2,0` to select specific cards in that order. Windows accepts `-Gpus`. |
+| `--replace-card OLD,NEW` | Give the absent card’s slot to an unused replacement. Pass both NVIDIA UUIDs, separated by a comma, to this installer with the usual installation options and `--yes`. The old card must be absent and the replacement must still be unassigned. |
 | `--judge on` or `--judge off` | Set the judge role when calling this script directly. The bootstrap uses `--judge` or `--no-judge`. |
 | `--wallet <address>` | The wallet that is paid. `--wallet new` makes one on your terminal: 24 words, shown once. |
 | `--owner <address>` | The same as `--wallet` when it is given alone. |
 | `--owner-signs` | The owner's wallet signs the registration, bonds the stake, and alone updates or deletes the miner. |
-| `--stake-max <amount>` | A cap on the stake, in udndr (1 DNDR = 1,000,000 udndr). A new installation defaults to `auto`, the amount the chain requires of the role. Reinstalling keeps the existing cap unless you specify a new one. |
+| `--stake-max <amount>` | A cap on the stake, in udndr (1 DNDR = 1,000,000 udndr). A new installation defaults to `auto`, the amount the chain requires of the role. The primary keeps its cap. With an explicit cap, automatically added slots start with a zero cap and automatic staking off. Allocate part of the machine cap before enabling staking on another slot. |
 | `--no-auto-stake` | The kit stakes nothing from your pay. |
 | `--no-node` | No full node on this machine: the miner reads the network's node. |
 | `--no-upnp` | No port request to the router. |
@@ -65,7 +66,16 @@ them with the ones the project publishes.
 
 ## What the kit starts
 
-With `--gpus`, each card slot gets a Compose project, starting with `dendra-miner-mainnet`.
+Each card slot gets a Compose project, starting with `dendra-miner-mainnet`.
+On a shared rig the next eligible update keeps the original signing key, stake and history on slot 0.
+The largest card that fits takes that slot. Equal memory is settled by UUID so reboot order cannot change the choice.
+The daily check keeps those bindings, pauses an unavailable card and retries it when it returns.
+If a shared installation cannot split, the update starts the new release in the shared layout.
+The installer shows the reason and saves it in `.card-layout-reason` beside the primary settings. The daily card check retries.
+When a card reading fails, a budget verified within 24 hours can authorize only the last verified model.
+While the work model is refused, the miner withholds its presence proof, which also affects jury eligibility.
+With automatic selection a new card can join the same payout wallet. A list of selected cards stays fixed.
+Back up each new slot using the volume and passphrase path in the installer output or the app's Key backups panel.
 The containers run as an unprivileged user.
 
 | Service | What it does | When |
@@ -81,7 +91,13 @@ For a CPU-only judge, `ollama-cpu` serves the embedder as well. The node is on b
 supplies a genesis and peers. `--no-node` turns it off. State sync needs two RPC hosts to agree. With one host the node
 replays from genesis unless the release needs a post-upgrade snapshot. The installer checks free space on the Docker
 data filesystem and, on WSL, on the backing Windows drive. The disk budget includes the selected roles, each
-card slot's model and a single 20 GiB reserve for the local node. If the models fit and the node would exceed that
+card slot's private model store (8, 12, 24, 32 or 48 GiB per work model), and a single 20 GiB reserve for the local node.
+Allow 2,560 MiB of host RAM per card below 16 GiB and 3,584 MiB per card at or above 16 GiB.
+Only the 8 GB class was measured during generation with Ollama 0.34.4 and text-8gb. The engine used
+878 MiB of anonymous memory, 116 MiB of shared memory and 31 MiB of kernel memory. The model file cache was reclaimable. The kit also budgets the host, node and CPU judge.
+When resources are limited, automatic selection tries the largest cards first.
+If the account service reaches its limit for the connection or the network, the affected miners wait until midnight UTC.
+The installed miners continue working. If the models fit and the node would exceed that
 budget, the installer keeps the miner and judge roles and uses the project's public RPC. Before starting the kit, it
 checks over HTTPS that the RPC is synced on the declared chain. An existing node container is removed when Compose
 applies that plan. Its data volume remains available for a later run.

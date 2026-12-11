@@ -129,6 +129,7 @@ func TestRefusalsSettleOrRetry(t *testing.T) {
 		f, p, _ := world(t, "cc33", 0, 100, 0, 42)
 		f.txOut = `{"txhash":"` + hash + `","code":7,"raw_log":"` + tc.reason + `"}`
 		f.ok = false
+		f.height = 0 // a refused broadcast has no inclusion
 		got := p.Once(time.Unix(1000, 0), []string{"--kit-version", "1"})
 		if (got == "cc33") != tc.settled {
 			t.Fatal(tc.reason, got)
@@ -390,8 +391,9 @@ func TestKitFloorAfterUnknownEpochRetriesChallenge(t *testing.T) {
 	f, p, _ := world(t, "ee", 0, 100, 0, 42)
 	f.txOut = `{"code":7,"txhash":"` + hash + `","raw_log":"below min_kit_version"}`
 	f.ok = false
+	f.height = 0 // a refused broadcast has no inclusion
 	p.Once(time.Now(), nil)
-	f.ok = true
+	f.ok, f.height = true, 42
 	f.txOut = `{"txhash":"` + hash + `"}`
 	p.Once(time.Now(), []string{"--kit-version", "17"})
 	if len(f.txs) != 2 || f.txs[1][len(f.txs[1])-1] != "17" || p.record()["state"] != Proven {

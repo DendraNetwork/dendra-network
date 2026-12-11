@@ -58,7 +58,7 @@ SVC=""
 for _d in "$ROOT/services" "$ROOT/services"; do
   [ -r "$_d/final_season_address.py" ] && { SVC="$_d"; break; }
 done
-for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
+for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/mainnet-miner/kit_update.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
   [ -r "$_f" ] || refuse "$_f is missing from this tree."
 done
 if [ -z "$SVC" ] || [ ! -r "$SVC/modea/cosmos_addr.py" ] || [ ! -r "$SVC/modea/__init__.py" ]; then
@@ -115,7 +115,7 @@ trap 'rm -rf "$STAGE"' EXIT
 P="$STAGE/dendra"
 mkdir -p "$P/lib/modea" || exit 1
 cp "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$P/" || exit 1
-cp "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
+cp "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/mainnet-miner/kit_update.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
 cp "$SVC/final_season_address.py" "$P/lib/" || exit 1
 cp "$SVC/modea/__init__.py" "$SVC/modea/cosmos_addr.py" "$P/lib/modea/" || exit 1
 if [ -n "$MINER_PIN" ]; then

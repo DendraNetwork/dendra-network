@@ -285,6 +285,25 @@ for peers in "$SEEDS" "$PERSISTENT_PEERS"; do
   fi
 done
 if [ -f "$CFG/config.toml" ]; then
+  # Older declarations can list a persistent peer as a seed, even under another address.
+  SEEDS="$(awk -v seeds="$SEEDS" -v persistent="$PERSISTENT_PEERS" '
+    function identity(peer) {
+      sub(/@.*/, "", peer)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", peer)
+      return tolower(peer)
+    }
+    BEGIN {
+      n = split(persistent, peers, ",")
+      for (i = 1; i <= n; i++) keep[identity(peers[i])] = 1
+      n = split(seeds, peers, ",")
+      sep = ""
+      for (i = 1; i <= n; i++) {
+        if (!(identity(peers[i]) in keep)) {
+          printf "%s%s", sep, peers[i]
+          sep = ","
+        }
+      }
+    }')" || exit 1
   sed -i "s|^seeds = .*|seeds = \"$SEEDS\"|" "$CFG/config.toml"
   sed -i "s|^persistent_peers = .*|persistent_peers = \"$PERSISTENT_PEERS\"|" "$CFG/config.toml"
   _s="$(sed -n 's|^seeds = "\(.*\)"|\1|p' "$CFG/config.toml" | head -1)"

@@ -15,12 +15,12 @@ const (
 	openAmountUdndr int64 = 1
 	// maxOpenAmountUdndr is the cap the amount is checked against at the start: 0 < amount <= cap.
 	maxOpenAmountUdndr int64 = 1
-	// dailyCap is the number of openings of one UTC day (R273 e: at most 50 a day).
-	dailyCap = 50
-	// perSourceCap is the number of openings one client bucket may take in one UTC day (an IPv4 address, or the /64
-	// of an IPv6 one): without it, one caller with throwaway addresses takes the day's 50 places from everyone. A
-	// machine registers one miner per card, so 8 lets a server of eight cards in on its first day.
-	perSourceCap = 8
+	// dailyCap is the number of openings of one UTC day, for everyone together (R340: no limit per client). It only
+	// keeps a day's sends under the floor the key must hold; the chain's own registration cap is lower.
+	dailyCap = 195
+	// lostPerSource is the number of sends that reach no block one client bucket may cause in one UTC day (an IPv4
+	// address, or the /64 of an IPv6 one). Without it, one caller repeating them uses up the day's broadcasts.
+	lostPerSource = 8
 	// maxBroadcastsPerDay bounds the transactions of one day, refused and released ones included: a send that keeps
 	// failing at a fee cannot drain the key, even while the cap's places are given back.
 	maxBroadcastsPerDay = 2 * dailyCap

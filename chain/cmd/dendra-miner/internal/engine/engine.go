@@ -36,6 +36,7 @@ type Engine struct {
 
 // Load requests the work model with the same context the next generation will use.
 func (e *Engine) Load() bool {
+	e.checkTuningEngine()
 	body, err := GenerationRequest(e.Model, "", 1, e.NumCtx)
 	if err != nil {
 		return false
@@ -109,18 +110,51 @@ func (e *Engine) generate(prompt string, limit int, bound time.Duration, request
 	return answer, inTok, outTok, nil
 }
 
-// GenerationRequest builds the same deterministic request for jobs and presence probes.
+// GenerationRequest builds the deterministic request of the presence probes, of the miner's probes, of the load and of a
+// job answered without reasoning (Answer). Every request to the work model carries the same engine options, the
+// installed tuning included, so that the engine keeps one runner of the model (Tuning).
 func GenerationRequest(model, prompt string, limit, numCtx int) ([]byte, error) {
-	if limit == 0 {
-		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
-	}
-	limit = min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
-	options := wire.Object{"temperature": 0.0, "top_k": 1, "seed": 0, "num_predict": limit}
-	if numCtx > 0 {
-		options["num_ctx"] = numCtx
+	return generationBody(model, prompt, limit, numCtx, true)
+}
+
+// MeasurementRequest is GenerationRequest without the tuning: the request of the measurement (internal/tune), which
+// adds the options of the setting it tries to the miner's own.
+func MeasurementRequest(model, prompt string, limit, numCtx int) ([]byte, error) {
+	return generationBody(model, prompt, limit, numCtx, false)
+}
+
+func generationBody(model, prompt string, limit, numCtx int, tuned bool) ([]byte, error) {
+	options := baseOptions(outputLimit(limit), numCtx)
+	if tuned {
+		ApplyTuning(options, model, numCtx)
 	}
 	payload := wire.Object{"model": model, "prompt": prompt, "stream": false, "think": false, "options": options}
 	return json.Marshal(payload)
+}
+
+// outputLimit is the number of tokens an answer may take, from the limit of its request; 0 is the default.
+func outputLimit(limit int) int {
+	if limit == 0 {
+		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
+	}
+	return min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
+}
+
+// baseOptions are the options every generation of the miner sets: greedy decoding, the output limit and the context.
+func baseOptions(tokens, numCtx int) wire.Object {
+	options := wire.Object{"temperature": 0.0, "top_k": 1, "seed": 0, "num_predict": tokens}
+	if numCtx > 0 {
+		options["num_ctx"] = numCtx
+	}
+	return options
+}
+
+// generationOptions are the options of the reasoning request: baseOptions and the tuning of the work model for this
+// context (the model is not known here: see Tuning).
+func generationOptions(tokens, numCtx int) wire.Object {
+	options := baseOptions(tokens, numCtx)
+	applyTuning(options, numCtx)
+	return options
 }
 
 // ErrNoFinalAnswer means the engine returned no usable text.

@@ -22,28 +22,23 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 )
 
-// BudgetPercent is the share of a card's memory a model may take, the rest being the engine's own headroom
-// (the KV cache and the context, and the embedder the engine loads beside the model). It is the probe's
-// (deploy/hw_probe.sh, the GPU branch of BUDGET_MB), copied into sites/miner/hardware/tiers.json as
-// gpu_budget_percent, and a test compares the two.
-//
 // The probe and this package answer two questions. The probe judges the class of a card, on its total, so
 // that a machine that will run headless is not downgraded because the probe ran from a desktop; its answer
 // does not move with what the card holds at that moment. This package picks for the moment: it reads the
-// memory the driver reports free and keeps the headroom (Margin) off it, so the two agree on a card nothing
-// else uses and part ways, on purpose, on a card that is in use. A test pins both.
-const BudgetPercent = 85
+// memory the driver reports free and takes the largest model whose own budget (NeedMB, budget.go) fits it, so
+// the two agree on a card nothing else uses and part ways, on purpose, on a card that is in use. A test pins
+// both, and another holds the probe's per-model figures (deploy/hw_probe.sh::MODEL_BUDGET) to BudgetMB.
 
 // ContextTokens is the context length of the safe setting: fixed, so that it is the same on every machine,
-// and small enough that its KV cache fits the headroom (Margin) of the smallest card of the ranges. The
+// and small enough that its KV cache is a small part of the budget of any model (BudgetMB). The
 // registry pins the value a model is served with (G8, compute.context_tokens), and a pick of a model whose
 // record pins one starts from it; the value here is the kit's fallback for an entry that pins none.
 const ContextTokens = 4096
 
 // kvCeilingBytesPerToken is an upper bound on the KV cache of one token, f16, for the largest model of the
 // registry (a dense 27B model: 64 layers, 8 KV heads, 128 wide, K and V, 2 bytes). It is an assumption
-// written down, not a reading of a model; the bench of the headroom uses it, and the registry's own figure
-// replaces it when the record carries one.
+// written down, not a reading of a model; the budget of a model (BudgetMB) uses it, and the registry's own
+// figure replaces it when the record carries one.
 const kvCeilingBytesPerToken = 2 * 64 * 8 * 128 * 2
 
 // maxCardMB bounds a reading that can be a card: above it the figure is a misread, not a card.
@@ -55,6 +50,12 @@ type Entry struct {
 	// MinMemMB is the registry's min_mem_mb: the card memory the model needs at its pinned configuration,
 	// with one request in flight.
 	MinMemMB uint64
+	// WeightsMB is the size of the model's weights, in MB and rounded up: the registry's weights artifact
+	// (size_bytes). With it the entry's need is its own budget (NeedMB); 0 when the record carries none, and the
+	// need is then MinMemMB.
+	WeightsMB uint64
+	// KVCacheType is the cache type the record pins (compute.kv_cache_type); "" when it pins none, read as f16.
+	KVCacheType string
 	// Settings are the settings the registry pins for the model (its compute configuration: context_tokens and
 	// parallel_slots); nil when the record pins none, and the pick then starts from Safe.
 	Settings *Settings
@@ -86,10 +87,6 @@ type Card struct {
 	// gives the card as it would be empty (Empty).
 	UsedMB uint64
 }
-
-// Margin is the headroom kept off what is free, whatever else runs: the share of the card the budget leaves
-// out, in absolute MB. A desktop that takes memory does not shrink the KV cache the model needs.
-func Margin(c Card) uint64 { return c.TotalMB * (100 - BudgetPercent) / 100 }
 
 // Empty is the card as it would be with nothing else on it: what the driver reports free plus what is in
 // use, never more than the card.
@@ -211,18 +208,15 @@ func ReadDisplay(run hw.Run) map[string]bool {
 	return display
 }
 
-// Usable is the memory a model may take on the card now: the budget share of its total, and no more than what
-// the driver reports free once the headroom (Margin) is kept. The headroom is taken after other uses, so it
-// does not vanish when they are heavy. A card with less free than the headroom offers nothing.
+// Usable is the memory a model may take on the card now: what the driver reports free. The headroom a model
+// needs (the embedder, the engine's load overhead, its KV cache, a surplus) is in its own budget (NeedMB), so
+// none is kept off here and a model fits when its need is within it. A reading that is no card's (a total of 0 or
+// above any card, a free memory above the card) offers nothing.
 func Usable(c Card) uint64 {
 	if c.TotalMB == 0 || c.TotalMB > maxCardMB || c.FreeMB > c.TotalMB {
 		return 0
 	}
-	budget := c.TotalMB * BudgetPercent / 100
-	if c.FreeMB <= Margin(c) {
-		return 0
-	}
-	return min(budget, c.FreeMB-Margin(c))
+	return c.FreeMB
 }
 
 // Settings are the settings the kit starts from. Only what the registry does not pin is here.
@@ -237,15 +231,15 @@ type Settings struct {
 }
 
 // Safe is the setting that serves without a memory error: one request at a time, the case min_mem_mb counts,
-// and a context whose KV cache fits the headroom kept off every card. It is the fallback of an entry whose
+// and a context whose KV cache is a small part of the budget of any model. It is the fallback of an entry whose
 // record pins no compute configuration (Entry.Settings nil); a model the registry configures starts from its
 // own (Choice.Pinned).
 func Safe() Settings { return Settings{NumParallel: 1, ContextTokens: ContextTokens} }
 
 // KVCeilingMB is the KV cache, in MB, the setting can ask at most of any model of the registry (see
-// kvCeilingBytesPerToken); Margin of a card must hold it.
+// kvCeilingBytesPerToken), at f16; the budget of a model (BudgetMB) holds it.
 func (s Settings) KVCeilingMB() uint64 {
-	return uint64(s.ContextTokens) * uint64(s.NumParallel) * kvCeilingBytesPerToken / (1 << 20)
+	return KVMB(s.ContextTokens, s.NumParallel, "f16")
 }
 
 // Env is the settings as the engine reads them.
@@ -266,7 +260,7 @@ var (
 
 // NothingFitsError says how far the machine is from the smallest model.
 type NothingFitsError struct {
-	// SmallestMB is the smallest min_mem_mb among the entries, UsableMB the most any card offers now.
+	// SmallestMB is the smallest need among the entries (NeedMB), UsableMB the most any card offers now.
 	SmallestMB, UsableMB uint64
 	// IfEmpty is the largest entry the best card would hold with nothing else on it, nil when the card is
 	// too small for every entry even then. Set, the verdict is not about the card: something else holds
@@ -316,16 +310,16 @@ type Choice struct {
 	EmptyEntry *Entry
 }
 
-// largest is the entry of es with the most memory that fits within usable, nil when none; ties go to the
-// smaller id, so the answer does not depend on the order of the catalog.
-func largest(es []Entry, usable uint64) *Entry {
+// largest is the entry of es with the largest need that fits the card (Entry.FitsCard), nil when none; ties go to
+// the smaller id, so the answer does not depend on the order of the catalog.
+func largest(es []Entry, c Card) *Entry {
 	var best *Entry
 	for i := range es {
 		e := es[i]
-		if e.MinMemMB > usable {
+		if !e.FitsCard(c) {
 			continue
 		}
-		if best == nil || e.MinMemMB > best.MinMemMB || (e.MinMemMB == best.MinMemMB && e.ID < best.ID) {
+		if best == nil || e.NeedMB() > best.NeedMB() || (e.NeedMB() == best.NeedMB() && e.ID < best.ID) {
 			best = &e
 		}
 	}
@@ -399,16 +393,16 @@ func Pick(cards []Card, entries []Entry, want string) (Choice, error) {
 	var emptyCard Card
 	var smallest, mostUsable uint64
 	for _, e := range entries {
-		if smallest == 0 || e.MinMemMB < smallest {
-			smallest = e.MinMemMB
+		if smallest == 0 || e.NeedMB() < smallest {
+			smallest = e.NeedMB()
 		}
 	}
 	for _, c := range readable {
 		cf := CardFit{Card: c, UsableMB: Usable(c)}
 		mostUsable = max(mostUsable, cf.UsableMB)
-		cf.Entry = largest(entries, cf.UsableMB)
-		cf.EmptyEntry = largest(entries, Usable(c.Empty()))
-		if cf.EmptyEntry != nil && (ch.EmptyEntry == nil || cf.EmptyEntry.MinMemMB > ch.EmptyEntry.MinMemMB) {
+		cf.Entry = largest(entries, c)
+		cf.EmptyEntry = largest(entries, c.Empty())
+		if cf.EmptyEntry != nil && (ch.EmptyEntry == nil || cf.EmptyEntry.NeedMB() > ch.EmptyEntry.NeedMB()) {
 			ch.EmptyEntry, emptyCard = cf.EmptyEntry, c
 		}
 		ch.Cards = append(ch.Cards, cf)
@@ -426,10 +420,10 @@ func Pick(cards []Card, entries []Entry, want string) (Choice, error) {
 		}
 		ch.Entry, ch.Card, ch.UsableMB, ch.Operator = entries[i], best.Card, best.UsableMB, true
 		ch.Settings, ch.Pinned = settingsOf(ch.Entry)
-		ch.Fits = ch.Entry.MinMemMB <= ch.UsableMB
+		ch.Fits = ch.Entry.FitsCard(best.Card)
 		if !ch.Fits {
-			ch.ShortMB = ch.Entry.MinMemMB - ch.UsableMB
-			ch.FitsIfEmpty = ch.Entry.MinMemMB <= Usable(best.Card.Empty())
+			ch.ShortMB = ch.Entry.ShortOn(best.Card)
+			ch.FitsIfEmpty = ch.Entry.FitsCard(best.Card.Empty())
 		}
 		return ch, nil
 	}
@@ -438,8 +432,8 @@ func Pick(cards []Card, entries []Entry, want string) (Choice, error) {
 		if cf.Entry == nil {
 			continue
 		}
-		if best == nil || cf.Entry.MinMemMB > best.Entry.MinMemMB ||
-			(cf.Entry.MinMemMB == best.Entry.MinMemMB && cf.UsableMB > best.UsableMB) {
+		if best == nil || cf.Entry.NeedMB() > best.Entry.NeedMB() ||
+			(cf.Entry.NeedMB() == best.Entry.NeedMB() && cf.UsableMB > best.UsableMB) {
 			best = cf
 		}
 	}

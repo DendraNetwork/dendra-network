@@ -234,33 +234,50 @@ CPU_MODEL="$(awk -F: '/model name/{gsub(/^ +/,"",$2); print $2; exit}' /proc/cpu
 # internal/fit) is made for the moment: on the memory the driver reports free, less the headroom kept off the card.
 # The two agree on a card nothing else uses and part on a card in use (fit picks lower, this does not move); a
 # bench of that package runs this probe on the same fake cards to pin both.
-# Usable budget in MB. GPU: keep 15% headroom for the KV cache and context (a model at 100% of VRAM thrashes).
-# No GPU: fall back to RAM with a much lower cap, since CPU inference is slow. (On the testnet no machine mines
-# on the CPU any more, see the role below: these CPU rows only fill `tier` and `budget_mb`.)
+# The memory the machine offers, in MB, that the ladder below is read against. GPU: the card's total, with no share
+# taken off it: the headroom a model needs is in the model's own budget (MODEL_BUDGET below, G150), not in a share of
+# every card. No GPU: fall back to RAM with a much lower cap, since CPU inference is slow. (On the testnet no machine
+# mines on the CPU any more, see the role below: these CPU rows only fill `tier` and `budget_mb`.)
 if [ "$VRAM_MB" -gt 0 ]; then
-  BUDGET_MB=$(( VRAM_MB * 85 / 100 )); BACKEND="gpu"
+  CAPACITY_MB="$VRAM_MB"; BACKEND="gpu"
 else
-  BUDGET_MB=$(( ${RAM_MB:-0} * 40 / 100 )); BACKEND="cpu"
-  [ "$BUDGET_MB" -gt 4096 ] && BUDGET_MB=4096      # never pick a big model for CPU-only inference
+  CAPACITY_MB=$(( ${RAM_MB:-0} * 40 / 100 )); BACKEND="cpu"
+  [ "$CAPACITY_MB" -gt 4096 ] && CAPACITY_MB=4096  # never pick a big model for CPU-only inference
 fi
 
 # ---------------------------------------------------------------- model ladder
-# tier|min_budget_MB|the engine tag of the model served on this tier (empty: no model)
+# tier|min_card_MB|the engine tag of the model served on this tier (empty: no model)
 # One row per model of the genesis registry (chain/app/genesis_mainnet_models.go::decidedModelPrices, R213): the
-# tier of each is the card class of the id (8, 12, 24, 32 and 48 GB), and a card reaches a class at 98% of its memory:
-# the minimum budget is ceil(class MB x 0.98 x 0.85) (budget = 85% of the card), so a card of the class, which reports
-# a little less (8188 MB for 8192, 32607 for 32768), reaches it, and a card 3% under it (an 11 GB card under the 12 GB
-# class) does not. A card between two classes takes the lower one: a 16 GB card is tier 3, a 40 GB card is tier 6.
+# tier of each is the card class of the id (8, 12, 24, 32 and 48 GB), and a card reaches a class at 98% of its memory
+# (ceil(class MB x 0.98): 8029, 12043, 24085, 32113, 48170), so a card of the class, which reports a little less
+# (8188 MB for 8192, 32607 for 32768), reaches it, and a card 3% under it (an 11 GB card under the 12 GB class) does
+# not. A card between two classes takes the lower one: a 16 GB card is tier 3, a 40 GB card is tier 6. The class
+# decides the tier; whether the model of the tier fits the card is MODEL_BUDGET's.
 # Each tag is the Ollama library tag whose model layer is the file GENESIS_MODELS pins for the id (sha256 compared on
 # registry.ollama.ai, 2026-11-24). The numbers 1 and 4 are no longer used, so a tier number keeps its meaning.
 # Tier 0 serves nothing: a card under the smallest class runs no model of the network.
 LADDER="
-7|40944|huihui_ai/Qwen3.8-abliterated:27b-q8_0
-6|27296|huihui_ai/Qwen3.8-abliterated:27b-q6_K
-5|20472|huihui_ai/Qwen3.8-abliterated:27b-q4_K_M
-3|10236|huihui_ai/gemma-4-abliterated:12b-qat
-2|6824|huihui_ai/gemma-4-abliterated:E4b-qat
+7|48170|huihui_ai/Qwen3.8-abliterated:27b-q8_0
+6|32113|huihui_ai/Qwen3.8-abliterated:27b-q6_K
+5|24085|huihui_ai/Qwen3.8-abliterated:27b-q4_K_M
+3|12043|huihui_ai/gemma-4-abliterated:12b-qat
+2|8029|huihui_ai/gemma-4-abliterated:E4b-qat
 0|0|
+"
+# tier|weights_MB|budget_MB: the card memory the model of each tier asks (G150), in place of a share of the card. The
+# weights are the size of the file GENESIS_MODELS pins, rounded up to a MB (read from the Hugging Face file listing on
+# 2026-12-10: 29 047 084 320, 22 430 999 840, 16 810 714 400, 7 381 382 240 and 5 302 272 352 bytes). The budget is
+# fit.BudgetMB (chain/cmd/dendra-miner/internal/fit/budget.go) at the pinned settings, a 4096 token context, one
+# slot, an f16 cache: weights + KV cache (1024 MB at the largest per-token cost of the registry) + 2% of both + the
+# embedder (262 MB) + the engine's load overhead (512 MB). A bench of that package runs this table against
+# BudgetMB, so the two cannot drift; the overhead and the cache are bounds, to be measured on real cards.
+# A tier whose model asks more than its class card (a larger model on a class) is refused by that bench.
+MODEL_BUDGET="
+7|27702|30075
+6|21392|23639
+5|16032|18172
+3|7040|9000
+2|5057|6977
 "
 # tier|registry id|Hugging Face repository|revision|file|sha256: the weights the genesis registers for the model of
 # each tier, as decided (chain/app/genesis_mainnet_models.go::decidedModelWeights). Not read by this script's
@@ -275,12 +292,14 @@ GENESIS_MODELS="
 "
 # _model_id_for <tier> -> the registry id of the tier's model, empty when the tier serves none.
 _model_id_for(){ printf '%s\n' "$GENESIS_MODELS" | awk -F'|' -v t="$1" '$1==t{print $2; exit}'; }
-# The smallest model, and the smallest card that reaches its row (the budget is 85% of the card, rounded up here),
-# read from the two tables so that the words printed for a small card cannot drift from the row that refuses it.
+# The smallest model, and the smallest card that reaches its row, read from the two tables so that the words printed
+# for a small card cannot drift from the row that refuses it.
 _smallest_row="$(printf '%s\n' "$LADDER" | awk -F'|' '$1!="" && $3!=""{r=$1"|"$2} END{print r}')"
 SMALLEST_MODEL_ID="$(_model_id_for "${_smallest_row%%|*}")"
-SMALLEST_MODEL_CARD_MB=$(( (${_smallest_row#*|} * 100 + 84) / 85 ))
-# _tier_for <budget_mb> -> sets TIER, CANDIDATES, TIER_MIN_MB from the ladder. One function, called for the
+SMALLEST_MODEL_CARD_MB="${_smallest_row#*|}"
+# _budget_for <tier> -> the card memory the model of the tier asks (MODEL_BUDGET), 0 for a tier that serves none.
+_budget_for(){ printf '%s\n' "$MODEL_BUDGET" | awk -F'|' -v t="$1" '$1==t{print $3; f=1; exit} END{if(!f) print 0}'; }
+# _tier_for <card_mb> -> sets TIER, CANDIDATES, TIER_MIN_MB from the ladder. One function, called for the
 # machine below and for each card by --list-gpus, so the per-card tier cannot drift from the one the report
 # publishes.
 _tier_for(){
@@ -288,9 +307,8 @@ _tier_for(){
   TIER=0; CANDIDATES=""; TIER_MIN_MB=0
   while IFS='|' read -r _t _min _models; do
     [ -n "${_t:-}" ] || continue
-    # TIER_MIN_MB is what the tier requires; BUDGET_MB is the envelope this machine happens to have.
-    # Only the first answers "will the model fit". Set here, where the ladder is read, so it cannot
-    # drift from the row that granted the tier.
+    # TIER_MIN_MB is the card class the tier requires; BUDGET_MB is the memory the model of the tier asks.
+    # Set here, where the ladder is read, so it cannot drift from the row that granted the tier.
     if [ "$1" -ge "$_min" ]; then TIER="$_t"; CANDIDATES="$_models"; TIER_MIN_MB="$_min"; break; fi
   done < <(printf '%s\n' "$LADDER" | grep -v '^$')
 }
@@ -308,8 +326,11 @@ _model_for(){ # _model_for <candidates> -> sets MODEL (and nothing else: its cou
   _pick=$(( (10#${_h:-0} % _n) + 1 ))
   MODEL="$(printf '%s' "$1" | cut -d, -f"$_pick")"
 }
-_tier_for "$BUDGET_MB"
+_tier_for "$CAPACITY_MB"
 _model_for "$CANDIDATES"
+# The budget the report publishes: on a card, what the model of the granted tier asks (0 under the smallest class);
+# without one, the RAM figure the CPU rows read.
+if [ "$BACKEND" = "gpu" ]; then BUDGET_MB="$(_budget_for "$TIER")"; else BUDGET_MB="$CAPACITY_MB"; fi
 
 # Judge role gate.
 # A judge that is too weak votes "divergent" on answers that are correct but worded differently, and an
@@ -1123,8 +1144,8 @@ json(){
   printf '{"node_id":"%s","machine":"%s","backend":"%s","gpu":"%s","gpu_count":%d,"vram_mb":%d,"ram_mb":%s,' \
     "$NODE_ID" "$MACHINE_KEY" "$BACKEND" "$GPU_NAME" "$GPU_COUNT" "$VRAM_MB" "${RAM_MB:-null}"
   printf '"vram_free_mb":%s,"disk_free_mb":%s,' "${VRAM_FREE_MB:-null}" "${DISK_FREE_MB:-null}"
-  # `tier_min_mb` travels with `budget_mb`: a consumer that has only the envelope cannot tell
-  # whether a model fits, and would have to re-derive the ladder.
+  # `tier_min_mb` (the card class the tier needs) travels with `budget_mb` (the memory the tier's model asks):
+  # a consumer that has only one of them cannot tell whether a model fits, and would have to re-derive the ladder.
   printf '"cpu_cores":%d,"cpu":"%s","budget_mb":%d,"tier_min_mb":%d,"tier":%d,"model":"%s","judge_model":"%s",' \
     "$CPU_CORES" "$CPU_MODEL" "$BUDGET_MB" "$TIER_MIN_MB" "$TIER" "$MODEL" "$JUDGE_MODEL"
   # `can_judge` is null on an unread RAM, as --can-judge says unknown: the gate decided nothing, and a
@@ -1180,7 +1201,7 @@ case "$MODE" in
       _name="$(echo "$_name" | sed 's/^ *//;s/ *$//')"
       printf '%s\n' "$_uuid" | grep -Eq "$GPU_UUID_RE" || _uuid="?"
       if [ -n "$_mem" ]; then
-        _tier_for $(( _mem * 85 / 100 )); _model_for "$CANDIDATES"; _t="$TIER"; _m="${MODEL:--}"
+        _tier_for "$_mem"; _model_for "$CANDIDATES"; _t="$TIER"; _m="${MODEL:--}"
       else
         _t="?"; _m="?"
       fi
@@ -1204,20 +1225,16 @@ case "$MODE" in
       # on the total on purpose, since a box that will run headless must not be downgraded because the
       # probe ran from a desktop, so the gap is reported instead.
       if [ -n "${VRAM_FREE_MB:-}" ] && [ "${VRAM_FREE_MB:-0}" -gt 0 ] 2>/dev/null; then
-        # Compare with what the tier requires, not with the envelope it was granted on. BUDGET_MB is
-        # 85 % of the whole card; a tier is granted when that budget clears the ladder row's minimum.
-        # That minimum is the class threshold (98% of the class's card), not the model's own need,
-        # which the registry's min_mem_mb will give: the line says "may", never "will not fit".
-        # Warning on `free < BUDGET_MB` would fire on every desktop whose display holds a few hundred MB.
-        if [ "$VRAM_FREE_MB" -lt "$TIER_MIN_MB" ] 2>/dev/null; then
-          echo "               [!] only ${VRAM_FREE_MB} MB of it is free right now, under the ${TIER_MIN_MB} MB minimum of this"
-          echo "                   tier: the model may not fit. Free the card (display, another model)"
+        # Compare with what the model of the tier asks (BUDGET_MB, its own budget), not with the class the tier
+        # was granted on: the tier is the class of the card on its total, the model's budget is what it takes of it.
+        # The line says "may", never "will not fit": the budget is a bound, and a desktop that holds a few hundred
+        # MB on a card with room to spare does not stop the model.
+        if [ "$BUDGET_MB" -gt 0 ] 2>/dev/null && [ "$VRAM_FREE_MB" -lt "$BUDGET_MB" ] 2>/dev/null; then
+          echo "               [!] only ${VRAM_FREE_MB} MB of it is free right now, under the ${BUDGET_MB} MB the model of this"
+          echo "                   tier asks: it may not fit. Free the card (display, another model)"
           echo "                   if the load fails."
-        elif [ "$VRAM_FREE_MB" -lt "$BUDGET_MB" ] 2>/dev/null; then
-          echo "               ${VRAM_FREE_MB} MB free right now: above the ${TIER_MIN_MB} MB minimum of this tier,"
-          echo "               below the ${BUDGET_MB} MB envelope it was granted on: it should load; leave the card to it while it serves."
-        else
-          echo "               ${VRAM_FREE_MB} MB free right now (clears the ${BUDGET_MB} MB envelope)."
+        elif [ "$BUDGET_MB" -gt 0 ] 2>/dev/null; then
+          echo "               ${VRAM_FREE_MB} MB free right now (clears the ${BUDGET_MB} MB the model of this tier asks)."
         fi
       fi
     else
@@ -1237,7 +1254,7 @@ case "$MODE" in
       echo "  Disk free  : ? (unreadable on $DISK_PATH -- unknown, which is not the same as enough)"
     fi
     if [ "$ROLE" = miner ]; then
-      echo "  Budget     : ${BUDGET_MB} MB usable for the model (headroom kept for the KV cache)"
+      echo "  Budget     : ${BUDGET_MB} MB asked by the model of this tier (weights, KV cache, embedder, engine overhead)"
       echo "  Tier       : $TIER   registry id: $(_model_id_for "$TIER")"
       echo "  -> model   : $MODEL   (the model of the genesis registry for this card class)"
     elif [ "$ROLE" = judge ]; then

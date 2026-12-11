@@ -21,6 +21,7 @@ var allowed = map[string]string{
 	"blockchain":        "the site: the latest blocks",
 	"abci_info":         "dendra-judge-weights reads the application's height (node.go, AppHeight): on one machine it reaches the node through this gate, and its hourly verify reads another node's",
 	"header":            "dendra-judge-weights reads a block's time (node.go, HeaderTime); the header is a part of what block already gives",
+	"block_results":     "a sealed jury's juror reads the clock of its jury in the events of a block (chain/cmd/dendra-miner/judge_sealed.go::juryClockAt, dendrad query block-results): refused, a judge without a synced node of its own never seals nor abstains",
 	// A node that joins by state sync verifies its snapshot with CometBFT's light client against the rpc_servers its
 	// config.toml names (docker/STATESYNC_RPC, deploy/join.sh): CometBFT v0.39.4 light/provider/http/http.go calls
 	// Commit (signedHeader) and Validators (validatorSet), statesync/stateprovider.go calls ConsensusParams. Both

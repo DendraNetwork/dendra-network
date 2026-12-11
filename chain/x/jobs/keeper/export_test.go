@@ -189,6 +189,12 @@ func (k Keeper) EligibleAsJudgeAtForTest(ctx context.Context, minerId string, he
 	return k.eligibleAsJudgeAt(ctx, minerId, height, judgeFilterOf(p, true))
 }
 
+// JudgeDrawnAtForTest exposes the checked twin of the judge predicate (judge_rules.go::judgeDrawnAt) with the
+// same filter, so a bench holds the two equal.
+func (k Keeper) JudgeDrawnAtForTest(ctx context.Context, minerId string, height uint64, p types.Params) (bool, error) {
+	return k.judgeDrawnAt(ctx, minerId, height, judgeFilterOf(p, true))
+}
+
 // JudgeMissedDrawsMaxForTest is the compiled count of missed draws, so a test asserts the exclusion
 // at the chain's own cap instead of a figure of its own.
 const JudgeMissedDrawsMaxForTest = judgeMissedDrawsMax
@@ -237,4 +243,20 @@ func (k Keeper) WriteRawCommitForTest(ctx context.Context, key string, raw []byt
 		return err
 	}
 	return k.storeService.OpenKVStore(ctx).Set(bz, raw)
+}
+
+// JudgeSeatsScanLimitForTest is the bound of one JudgeSeats call, so the case that crosses it places its
+// anchors around the chain's own bound instead of a figure of its own.
+const JudgeSeatsScanLimitForTest = judgeSeatsScanLimit
+
+// JudgeRulesActiveForTest exposes the gate of the judge rules (judge_rules.go), so its height comparison and
+// its meter are measured on the gate itself.
+func (k Keeper) JudgeRulesActiveForTest(ctx context.Context) (bool, error) {
+	return k.judgeRulesActive(ctx)
+}
+
+// BillMuteSeatsAtCommitEndForTest drives the pass of judge rule 1 on one appointment, so each of its skips is
+// measured on the pass alone and not through an end blocker whose other passes could hide which one refused.
+func (k Keeper) BillMuteSeatsAtCommitEndForTest(ctx context.Context, at int64, juryKey string) error {
+	return k.billMuteSeatsAtCommitEnd(ctx, at, juryKey)
 }

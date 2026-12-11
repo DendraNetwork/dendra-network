@@ -116,3 +116,58 @@ button:disabled {
 p[role=alert] {
   color: #ffcca5;
 }
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin: 1rem 0;
+}
+
+#stake-amount {
+  width: min(100%, 16rem);
+}
+
+.cards {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,13rem),1fr));
+  gap: .8rem;
+}
+
+.card {
+  background: #1b2923;
+  border: 1px solid #415047;
+  border-left-width: .45rem;
+  border-radius: .6rem;
+  padding: .8rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.card h2 {
+  font-size: 1rem;
+  margin: 0 0 .3rem;
+}
+
+.card p {
+  margin: .2rem 0;
+}
+
+.card .word {
+  font-weight: 700;
+}
+
+.card.ok { border-left-color: #8fd18f; }
+.card.ok .word { color: #8fd18f; }
+.card.warn { border-left-color: #f1c35f; }
+.card.warn .word { color: #f1c35f; }
+.card.bad { border-left-color: #ff8f7d; }
+.card.bad .word { color: #ff8f7d; }
+.card.unread { border-left-color: #9fb0a5; }
+.card.unread .word { color: #b5c7bb; }
+
+#stake-controls p {
+  overflow-wrap: anywhere;
+}

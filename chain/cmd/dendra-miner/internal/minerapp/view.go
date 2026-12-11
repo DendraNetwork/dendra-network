@@ -39,6 +39,8 @@ type page struct {
 	GPUControls, JudgeControls               bool
 	JudgeSetting, JudgeResult                string
 	HasLocalNode, AlertsOn, AlertFailed      bool
+	Stake                                    *stakeControls
+	Cards                                    []card
 }
 
 func item(v map[string]any, keys ...string) any {
@@ -177,6 +179,8 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		}
 	}
 	switch view {
+	case "stake":
+		p.Groups, p.Stake = i.stakeView(ctx, t)
 	case "updates":
 		p.Groups = []group{i.updates(t)}
 	case "logs":
@@ -240,6 +244,9 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 				models = []string{"None"}
 			}
 		}
+		if why := value(blocks, "work_model", "message"); why != "" {
+			observed.add("Card policy", why)
+		}
 		observed.add("Registered models", strings.Join(models, ", "))
 		observed.add("Hardware report", word(value(blocks, "hardware", "outcome")))
 		observed.add("Hardware checked", epochDate(value(blocks, "hardware", "at"), 2*time.Hour))
@@ -289,7 +296,28 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 				}
 			}
 		}
+		presenceAt, _ := strconv.ParseInt(value(blocks, "presence", "at"), 10, 64)
+		hourlyAt, _ := strconv.ParseInt(value(h, "generated_epoch"), 10, 64)
+		p.Cards = dashboardCards(dashInput{Now: time.Now(), Container: t.State, WrittenAt: stamp,
+			Registration: word(value(blocks, "registration", "state")), OwnerWait: item(blocks, "registration", "owner_wait") == true,
+			Presence: phrase(value(blocks, "presence", "result")), PresenceAt: presenceAt,
+			HourlyRC: value(h, "rc"), HourlyAt: hourlyAt, HourlyKO: count(value(h, "summary", "ko")),
+			Judge: word(t.Conf["judge"]), JudgeSeat: boolean(item(blocks, "judge", "judge_declaration", "read", "declared")),
+			Update: word(settings(filepath.Join(i.root, "kit-update.result"))["result"])})
 		p.Groups = []group{i.earningPanel(ctx, t, d, h, gpu, time.Now()), config, observed, health}
+		if len(cards) > 0 {
+			backups := group{Title: "Key backups"}
+			backups.add("Save off this machine", "For each key the kit creates, back up the Docker volume together with its passphrase file. File paths start in the installation's chain directory.")
+			for n := range cards {
+				volume, dir := "dendra-mainnet", ""
+				if n > 0 {
+					volume += "-g" + strconv.Itoa(n)
+					dir = filepath.Join("gpu", strconv.Itoa(n))
+				}
+				backups.add(fmt.Sprintf("Slot %d", n), volume+"-miner-keys with "+filepath.Join(dir, "secrets", "keyring-passphrase"))
+			}
+			p.Groups = append(p.Groups, backups)
+		}
 	}
 	return p
 }

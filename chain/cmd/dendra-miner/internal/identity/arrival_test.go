@@ -14,6 +14,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/account"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 )
 
 // The path of a newcomer (R273, R275, audit of the genesis B1 and B3): a fresh key, 0 DNDR, no account on the chain.
@@ -405,6 +406,54 @@ func TestAutoStakeCompletesTheStakeOfTheDay(t *testing.T) {
 				if again := r.TopUp(); again != st || strings.Count(log.String(), c.line) != 1 {
 					t.Fatalf("a second pass: %s, the line said %d times\n%s", again, strings.Count(log.String(), c.line), log.String())
 				}
+			}
+		})
+	}
+}
+
+func TestDailyCapSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	const id = "dm1fixture"
+	const addr = wallet2
+	at := time.Unix(arrivalAt, 0).UTC()
+	next := account.NextUTCDay(at).Unix()
+	for _, tc := range []struct {
+		name, miner, address, reason string
+		retry                        int64
+		now                          time.Time
+		want                         int64
+	}{
+		{"same slot", id, addr, "account_daily_cap", next, at.Add(time.Hour), next},
+		{"different miner", "dm1other", addr, "account_daily_cap", next, at, 0},
+		{"different address", id, "different", "account_daily_cap", next, at, 0},
+		{"midnight", id, addr, "account_daily_cap", next, time.Unix(next, 0), 0},
+		{"unread", id, addr, "account_unread", next, at, 0},
+		{"invalid deadline", id, addr, "account_daily_cap", next + 86400, at, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := status.NewBoard()
+			if err := b.Set("identity", map[string]string{"id": tc.miner, "address": tc.address}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Set("registration", map[string]any{"state": "deferred", "reason": tc.reason, "retry_at": tc.retry}); err != nil {
+				t.Fatal(err)
+			}
+			doc, err := b.Document(nil, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := status.Write(path, doc); err != nil {
+				t.Fatal(err)
+			}
+			dir := fake(t, "exit 1")
+			r := &Registrar{ID: id, Addr: addr, Chain: &chaincli.Chain{}}
+			restored := r.RestoreAccountWait(path, tc.now)
+			if got := restored.RetryAt; got != tc.want {
+				t.Fatalf("got retry %d, want %d", got, tc.want)
+			}
+			state := r.Step(tc.now, false)
+			if (calls(t, dir) == "") != (tc.want != 0) || (tc.want != 0 && state != restored) {
+				t.Fatalf("registration step returned %+v after %q", state, calls(t, dir))
 			}
 		})
 	}

@@ -111,6 +111,7 @@ type Speeds struct {
 
 // Deps is what a round reaches outside this process (hw_sender.py::Deps).
 type Deps struct {
+	WorkPolicy func() (string, string)
 	// Get is an HTTP GET that follows no redirect: the code (0 when nothing answered), the answer of a 2xx
 	// (64 KiB at most, invalid UTF-8 replaced) and the milliseconds it took.
 	Get func(url string, timeout time.Duration) (code int, text string, ms int)
@@ -166,13 +167,14 @@ func Identity(keydir, asked string) string {
 
 // Detail is the part of the reader's file the report carries.
 type Detail struct {
-	memory      memoryReport
-	NodeEnabled *bool
-	Machine     string
-	Host        *Object
-	CardsState  string
-	CardsReason string
-	Cards       []any
+	WorkModel, WorkVerdict string
+	memory                 memoryReport
+	NodeEnabled            *bool
+	Machine                string
+	Host                   *Object
+	CardsState             string
+	CardsReason            string
+	Cards                  []any
 }
 
 // fresh says whether 0 <= now - at <= age, now being time.time() and at an integer, as Python compares them.
@@ -386,6 +388,10 @@ func BuildBody(d Detail, models []any, latency any, kit *uint64) ([]byte, int) {
 		doc := NewObject("schema", Schema, "kit_version", kitValue, "machine", d.Machine, "host", d.Host,
 			"cards_state", d.CardsState, "cards_reason", d.CardsReason, "cards", cards,
 			"engine", NewObject("models", models), "network", NewObject("latency_ms", latency), "memtest", tests)
+		if d.WorkVerdict != "" {
+			doc.set("work_model", d.WorkModel)
+			doc.set("work_model_verdict", d.WorkVerdict)
+		}
 		if d.NodeEnabled != nil {
 			doc.set("node_enabled", *d.NodeEnabled)
 		}
@@ -481,6 +487,9 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	}
 	now := d.Now()
 	detail := ReadDetail(dir, now)
+	if d.WorkPolicy != nil {
+		detail.WorkModel, detail.WorkVerdict = d.WorkPolicy()
+	}
 	if dir := env["DENDRA_MEMTEST_DIR"]; dir != "" {
 		detail.memory = readMemory(dir, now)
 	}

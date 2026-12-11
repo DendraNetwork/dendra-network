@@ -110,7 +110,7 @@ func candidate(reg models.Registry, m models.Model, armed bool) (Entry, *Exclude
 	case f.MinMemMB == 0:
 		return out(true, "its registry record has no min_mem_mb, and the kit does not guess a figure")
 	}
-	e := Entry{ID: m.ID, MinMemMB: f.MinMemMB}
+	e := Entry{ID: m.ID, MinMemMB: f.MinMemMB, WeightsMB: payloadMB(f)}
 	if !f.HasCompute() {
 		if armed {
 			return out(true, "its registry record has no compute configuration, and the chain enforces its model registry: the kit would not serve it")
@@ -124,5 +124,20 @@ func candidate(reg models.Registry, m models.Model, armed bool) (Entry, *Exclude
 		return out(true, "its registry record asks for speculative decoding, which Ollama, the engine of this kit, does not run")
 	}
 	e.Settings = &Settings{NumParallel: uint(f.Compute.ParallelSlots), ContextTokens: uint(f.Compute.ContextTokens)}
+	e.KVCacheType = f.Compute.KvCacheType
 	return e, nil
+}
+
+// payloadMB is the size of the files the engine loads for the record (its weights and adapter artifacts), in MB
+// and rounded up; 0 when the record names none or a size is missing, which leaves the entry to its min_mem_mb.
+// A sum that would wrap is no size: 0.
+func payloadMB(f models.Fiche) uint64 {
+	var total uint64
+	for _, a := range f.Payload() {
+		if a.SizeBytes == 0 || total+a.SizeBytes < total {
+			return 0
+		}
+		total += a.SizeBytes
+	}
+	return (total + (1 << 20) - 1) >> 20
 }

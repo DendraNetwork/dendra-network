@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
@@ -197,7 +198,7 @@ func deliveryNetwork(t *testing.T, g *gateway, dir string, readable bool, answer
 
 func TestSettleOnlyWithPrimaryAnswer(t *testing.T) {
 	for _, readable := range []bool{true, false} {
-		t.Run(fmt.Sprintf("readable_%v", readable), func(t *testing.T) {
+		run := func(t *testing.T) {
 			dir := t.TempDir()
 			g := deliveryGateway(t, dir)
 			reads := deliveryNetwork(t, g, dir, readable)
@@ -244,7 +245,8 @@ func TestSettleOnlyWithPrimaryAnswer(t *testing.T) {
 					t.Fatalf("late primary answer was not recovered exactly once: %s %s", recovered.Body, calls)
 				}
 			}
-		})
+		}
+		t.Run(fmt.Sprintf("readable_%v", readable), func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
@@ -400,7 +402,7 @@ func TestPrivateTimingAndTokenReceipt(t *testing.T) {
 
 func TestLatePrimarySettlement(t *testing.T) {
 	for _, scenario := range []string{"initial_wait", "checktx_then_paid", "pruned_reservation", "changed_gas", "expired_authorization", "advanced_before_simulation", "gas_mismatch", "budget_lost_during_simulation", "unreadable_budget", "gas_short", "attempt_limit"} {
-		t.Run(scenario, func(t *testing.T) {
+		run := func(t *testing.T) {
 			dir := t.TempDir()
 			g := deliveryGateway(t, dir)
 			deliveryNetwork(t, g, dir, true)
@@ -439,9 +441,11 @@ func TestLatePrimarySettlement(t *testing.T) {
 				if reply.Code != 200 || string(dry) != "open-job\n" || !strings.Contains(reply.Body.String(), "waiting for primary commit") {
 					t.Fatalf("dry run before primary commit or lost answer: %s %s", dry, reply.Body)
 				}
-				// The accepted answer in the same journal can settle when the commit lands.
+				// The commit lands in a new block after midnight. The opening stays on the previous day.
+				midnight := time.Now().UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+				time.Sleep(time.Until(midnight))
 				idx.missingPrimary = false
-				idx.height = 44
+				idx.height, idx.headTime = 44, midnight
 				if err := os.WriteFile(cli, []byte(strings.Replace(script, "h=41; echo", "h=44; echo", 1)), 0700); err != nil {
 					t.Fatal(err)
 				}
@@ -539,11 +543,16 @@ func TestLatePrimarySettlement(t *testing.T) {
 			} else if string(signed) != "open-job\n" {
 				t.Fatalf("uncovered settlement signed: %s", signed)
 			}
-		})
+		}
+		t.Run(scenario, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
 func TestPendingAnswerSettlesWithPrunedReservation(t *testing.T) {
+	synctest.Test(t, pendingAnswerSettlesWithPrunedReservation)
+}
+
+func pendingAnswerSettlesWithPrunedReservation(t *testing.T) {
 	dir := t.TempDir()
 	g := deliveryGateway(t, dir)
 	deliveryNetwork(t, g, dir, false)

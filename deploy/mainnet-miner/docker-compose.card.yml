@@ -1,5 +1,9 @@
 # Give the engine and its hardware reader the same physical card.
 services:
+  miner:
+    environment:
+      DENDRA_CARD_PAUSED: "${DENDRA_CARD_PAUSED:-}"
+      DENDRA_GPU_UUID: "${DENDRA_GPU_UUID:?the card UUID is required}"
   ollama:
     deploy:
       resources:
@@ -7,6 +11,7 @@ services:
           devices: [{ driver: nvidia, device_ids: ["${DENDRA_GPU_UUID:?the card UUID is required}"], capabilities: ["gpu"] }]
   hw-reader:
     environment:
+      DENDRA_GPU_UUID: "${DENDRA_GPU_UUID:?the card UUID is required}"
       NVIDIA_DRIVER_CAPABILITIES: "utility"
     deploy:
       resources:

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/confine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
@@ -138,6 +140,16 @@ func legacyEnv(s *config.Settings, n *config.Network) map[string]string {
 
 // effectiveUID is the user `run` runs as; a variable so that a test can play root.
 var effectiveUID = os.Geteuid
+
+// rootRefusal is the refusal of a verb that opens the keys (`keys`, `judge`, `reveal`) when it runs as root, like
+// `run` (G76 audit B2, kit-tls-s4); the second result is false when the user may go on.
+func rootRefusal(verb string) (int, bool) {
+	if effectiveUID() != 0 {
+		return 0, false
+	}
+	fmt.Fprintf(os.Stderr, "%s refused: user: dendra-miner %s does not run as root (uid 0); run it as the image's user 65532\n", verb, verb)
+	return exitRefused, true
+}
 
 var localNodeStatus = chaincli.LocalStatus
 
@@ -307,6 +319,10 @@ func runCLI(args []string) int {
 	if err != nil {
 		return refuse("network", err)
 	}
+	if len(s.Models) == 0 && n.ChainID == "dendra" {
+		// Keep the unresolved setting visible to the work gate while the judge runs.
+		s.Models = []string{"auto"}
+	}
 	if len(s.Models) == 0 {
 		return refuse("models", errors.New("models=auto is not read yet; name the served model ids, as the registry knows them (dendrad query modelregistry current-models)"))
 	}
@@ -354,13 +370,17 @@ func runCLI(args []string) int {
 	if s.CPUJudgeOnly() {
 		guard.JudgeModel = judgerole.DefaultModel
 	}
-	switch serveGuard(guard) {
-	case selftest.GuardOK:
-	case selftest.GuardRefused:
-		return refuse("serve guard", errors.New("the served model runs on the CPU"))
-	default:
-		fmt.Fprintln(os.Stderr, "run not measured: the serve guard could not place the served model")
-		return exitUnproven
+	if n.ChainID == "dendra" && !s.CPUJudgeOnly() && !models.ProcessGate().CardVerdict(models.RoleWork, s.Models[0], s.Models[0]).Serve {
+		models.ProcessGate().DeferredPlacement = func() bool { return serveGuard(guard) == selftest.GuardOK }
+	} else {
+		switch serveGuard(guard) {
+		case selftest.GuardOK:
+		case selftest.GuardRefused:
+			return refuse("serve guard", errors.New("the served model runs on the CPU"))
+		default:
+			fmt.Fprintln(os.Stderr, "run not measured: the serve guard could not place the served model")
+			return exitUnproven
+		}
 	}
 
 	node, local := s.Nodes(n)
@@ -385,6 +405,12 @@ func runCLI(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	board := status.NewBoard()
+	if n.ChainID == "dendra" && !s.CPUJudgeOnly() {
+		if why := models.ProcessGate().CardVerdict(models.RoleWork, s.Models[0], s.Models[0]).Why(); why != "" {
+			_ = board.SetField("work_model", "message", why)
+			fmt.Fprintln(os.Stderr, why)
+		}
+	}
 	_ = board.Set("settings", s.Effective())
 	_ = board.Set("identity", map[string]any{"id": op.ID, "address": op.Address, "owner": op.Owner, "network_node": node})
 	publishNode := func() {
@@ -436,6 +462,9 @@ func runCLI(args []string) int {
 	// kit_cli, predates_plan).
 	note := noteInto(board)
 	m.prover = m.newProver(note)
+	if n.ChainID == "dendra" && !s.CPUJudgeOnly() {
+		m.cardNote = func(reason string) { _ = board.SetField("work_model", "message", reason) }
+	}
 	log := func(line string) { fmt.Println(line) }
 	_ = board.Set("kit", map[string]any{"version": m.kit})
 	_ = board.Set("confinement", confinement)
@@ -478,6 +507,18 @@ func runCLI(args []string) int {
 	hk := newHealthKit(n, m.kit)
 	roles := newRoleGate()
 	sup := supervise.New()
+	// A daily account refusal must reach the same state file as the periodic heartbeat
+	// before the registration task sleeps. Serialize both snapshots and their writes.
+	var statusMu sync.Mutex
+	writeStatus := func() error {
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		d, err := board.Document(sup.States(), time.Now())
+		if err != nil {
+			return err
+		}
+		return status.Write(*statusPath, d)
+	}
 	tasks := []supervise.Task{
 		{Name: "peer-status", Run: func(ctx context.Context, beat func()) error {
 			return every(ctx, beat, time.Minute, func() { _ = board.Set("p2p", readMeshStatus("/data/mesh/status.json", local != "", time.Now())) })
@@ -514,11 +555,7 @@ func runCLI(args []string) int {
 				beat()
 				hk.tick(board, time.Now(), log)
 				publishNode()
-				d, err := board.Document(sup.States(), time.Now())
-				if err == nil {
-					err = status.Write(*statusPath, d)
-				}
-				if err != nil {
+				if err := writeStatus(); err != nil {
 					return fmt.Errorf("state document not written: %w", err)
 				}
 				select {
@@ -529,6 +566,9 @@ func runCLI(args []string) int {
 			}
 		}},
 	}
+	// The judge and the reveal worker both read the whole job listing every pass: one walk serves both
+	// (internal/jobwalk.Shared), where each used to walk its pages on its own.
+	walks := &jobwalk.Shared{Fresh: jobwalk.FreshDefault}
 	// The reveal is owed for every job the miner served: entrypoint-services.sh starts reveal_worker.py by
 	// default (DENDRA_MINER_REVEAL=1), with its default poll and epoch, and so does `run`.
 	tasks = append(tasks, supervise.Task{Name: "reveal", Run: func(ctx context.Context, beat func()) error {
@@ -542,6 +582,7 @@ func runCLI(args []string) int {
 		// is the reveal block of `status --json`.
 		w.StatePath = revealStatePath(*statusPath, m.id)
 		w.Publish = func(v map[string]any) { _ = board.Set("reveal", v) }
+		w.Jobs = walks
 		return every(ctx, beat, time.Duration(revealPoll*float64(time.Second)), func() { w.Pass(time.Now()) })
 	}})
 	// The self-registration (miner.py::registration_step): at the start, then at its retry time; a
@@ -558,6 +599,11 @@ func runCLI(args []string) int {
 		// registration pass writes them back into the same block.
 		var lastTopUp, lastShort atomic.Value
 		lastShort.Store((*identity.Shortfall)(nil))
+		if n.ChainID == "dendra" && r.Accounts.Configured() {
+			if wait := r.RestoreAccountWait(*statusPath, time.Now()); wait.RetryAt != 0 {
+				_ = board.Set("registration", wait)
+			}
+		}
 		tasks = append(tasks, supervise.Task{Name: "registration", Run: func(ctx context.Context, beat func()) error {
 			for {
 				beat()
@@ -567,6 +613,11 @@ func runCLI(args []string) int {
 				topUp, _ := lastTopUp.Load().(string)
 				short, _ := lastShort.Load().(*identity.Shortfall)
 				_ = board.Set("registration", map[string]any{"state": doc.State, "reason": doc.Reason, "retry_at": doc.RetryAt, "auto_stake": topUp, "auto_stake_shortfall": short})
+				if n.ChainID == "dendra" && doc.Reason == "account_daily_cap" {
+					if err := writeStatus(); err != nil {
+						fmt.Fprintf(os.Stderr, "account retry time could not be saved: %v\n", err)
+					}
+				}
 				wait := registeredReread
 				if doc.State != identity.Registered {
 					wait = identity.RegisterRetry
@@ -681,6 +732,9 @@ func runCLI(args []string) int {
 		env := environment()
 		env["DENDRA_NODE_ENABLED"] = strconv.FormatBool(local != "")
 		snd := hwsend.Open(m.id, *keydir, &m.chain.Chain, m.address, env, log)
+		if n.ChainID == "dendra" && !s.CPUJudgeOnly() {
+			snd.Deps.WorkPolicy = func() (string, string) { return models.ProcessGate().WorkReport(m.model) }
+		}
 		delay := time.Duration(0)
 		for {
 			beat()
@@ -747,6 +801,7 @@ func runCLI(args []string) int {
 			return fmt.Errorf("judge startup: %w", err)
 		}
 		defer clear(w.sk)
+		w.walks = walks
 		judge.Started(w.model)
 		defer judge.Stopped()
 		defer startJudgeTelemetry(ctx, n, w, log)()

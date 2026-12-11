@@ -96,7 +96,7 @@ func (m *miner) handle(jid string, req object, weights string) (object, string, 
 	if err != nil {
 		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
-	answer, inTok, outTok, err := m.engine.Generate(string(prompt), limit, 0)
+	answer, inTok, outTok, err := m.engine.Answer(string(prompt), limit, 0)
 	if err != nil {
 		return nil, "", "", "", jobStageError{"generation", "generation failed"}
 	}

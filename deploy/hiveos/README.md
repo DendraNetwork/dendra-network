@@ -2,7 +2,7 @@
 
 Each release publishes a HiveOS custom-miner package next to its binaries: **`dendra-<version>.tar.gz`**
 and its checksum, **`SHA256SUMS.hiveos`** (built by [`build.sh`](build.sh) from the tagged tree). The
-package runs [`deploy/install.sh`](../install.sh) for the **release tag** it was built for. The bootstrap
+package runs [`deploy/install.sh`](../install.sh) for the **release tag** it was built for. On a first installation the bootstrap
 hands over to the [mainnet miner kit](../mainnet-miner/README.md), then the package follows the miner's logs.
 
 ## Which package to use
@@ -19,7 +19,7 @@ the release tag. The mainnet kit selects the model from the cards, and the fligh
 | Miner | **Custom** |
 | Installation URL | the URL of `dendra-<version>.tar.gz` in the latest release; while a governed upgrade is pending, in the release of the epoch `network-info.txt` declares (see *A new consensus epoch* below) |
 | Wallet and worker template | `%WAL%` — the address alone, no worker name |
-| Pool URL | leave empty to use the mainnet's declared `network-info.txt` |
+| Pool URL | leave empty to use the mainnet's declared `network-info.txt`; an address must be https, a plain http one is refused |
 | Extra config arguments | one `KEY=VALUE` per line, from the list below |
 
 **Extra config** — an allow-list, nothing else is read:
@@ -30,17 +30,20 @@ the release tag. The mainnet kit selects the model from the cards, and the fligh
 - `ROLE=judge` or `ROLE=miner` sets the judge seat explicitly. When omitted, the package chooses it from
   system memory using the kit's hardware policy. The judge downloads its own model. Change the role and
   restart the miner to apply it.
-- `GPUS=all` gives each NVIDIA card its own miner slot, model, and key. Use machine registration for several
-  slots with the same payout address. With `GPUS` omitted, a fresh installation uses a shared engine and
-  the model that fits the smallest card. Existing slot bindings are reused. The card policy also applies
-  to older flight sheets that include a `MODEL` value.
+- On a rig with several NVIDIA cards, each supported card gets its own model, signing key and stake.
+  Machine registration pays all slots to the flight sheet wallet. `GPUS=all` explicitly requests this
+  layout. An owner-signed shared rig keeps its single identity through package updates. When resources prevent
+  a split, the new release starts in the shared layout and the runner retries at its next card check.
+  The kit keeps existing slot bindings by card UUID. It also selects the model for older flight
+  sheets that include a `MODEL` value.
 - `OWNER_SIGNS=1` enables [offline owner registration](#offline-owner-registration). The wallet signs the
   registration, bonds the stake and receives the pay. The rig holds the operator key.
 - `OWNER_SIGNS=0` is the default. The rig registers with its own key and uses its earnings to build its stake.
   The flight sheet wallet receives the pay once the rig reaches the stake required for its role.
   Check the wallet address in the miner's log before setting `YES=1`.
 - The rig does not update itself: the package passes `DENDRA_AUTO_UPDATE=0`, and the clone stays on the tag
-  its package names. Updating means the package of a newer release (below).
+  its package names. While the runner is active it checks the cards at restart and every 24 hours.
+  Updating the release means installing a newer package (below).
 - `LIGHT=1` — read the chain from the network's node instead of running a node on the rig (the package passes
   `install.sh --no-node`): less disk and memory, and the rig depends on that node.
 
@@ -52,9 +55,7 @@ When the configuration cannot be written (a full disk, a read-only directory), t
 by a refusal or removed — never left for the miner to apply.
 
 **When the installer stops.** The package prints an error or refusal and waits for you to correct it and
-restart the miner. It records an applied installation so the next start can resume it. A new attempt clears
-that record before the bootstrap checks out the requested tag. Restarting after a failed or interrupted attempt
-reruns the installer. Returning to the previous package URL also reinstalls that release.
+restart the miner. It records an applied installation so the next start can resume it. An installed rig resumes its existing services before the package asks the transactional updater for its signed release. An interrupted upgrade uses the updater’s saved transaction on restart.
 
 ## Offline owner registration
 
@@ -175,10 +176,8 @@ checks the archive without restoring it.
 
 ## A new consensus epoch: the governed upgrade
 
-The HiveOS package keeps its signed release tag until you change the Installation URL. Follow the upgrade
-announcement for the plan, height, and new package. A local node running the old release reaches the planned
-halt. Then change the Installation URL and restart the miner. The mainnet installer checks the release
-against the epoch in the network declaration, or the next epoch proved by the local node's upgrade plan.
+Follow the upgrade announcement for the plan, height and new release. Once the governed node upgrade
+permits the new epoch, use the installed kit updater and switch packages as described below.
 
 ## Stopping, updating, removing
 
@@ -188,8 +187,11 @@ against the epoch in the network declaration, or the next epoch proved by the lo
   holds the local node when installed. They are started with
   `restart: unless-stopped`, and stopping only the package would leave them running out of sight. Starting
   again resumes them without reinstalling, as long as the settings and the release tag have not changed.
-- **Update** by changing the Installation URL to the package of a newer release when the miner's log
-  reports a newer kit. The package stays on the tag written in its `h-manifest.conf`.
+- **Update an installed rig** by selecting the newer release package. The runner starts the installed services and requests the exact flight-sheet release from the transactional updater. To update the kit before switching the flight sheet, use
+  `bash "$HOME/dendra-network-mainnet/deploy/mainnet-miner/kit_update.sh" --network mainnet`.
+  Once that succeeds, change the Installation URL to the package for the release the updater installed.
+  Keep the flight sheet settings when switching packages. The package resumes the installed miners
+  after checking its release tag.
 - **Remove** the miner with the uninstaller of the clone the package installed, `dendra-network-mainnet` in
   the home of the user HiveOS runs the miner as (root). First stop the miner in HiveOS and take the flight
   sheet off the rig: a flight sheet still applied would start the package again, and the package installs

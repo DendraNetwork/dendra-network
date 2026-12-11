@@ -149,6 +149,8 @@ type Keeper struct {
 	VerdictRounds  collections.Map[string, types.VerdictRound]
 	// The end of each sealed jury's commit phase, keyed by (height, jury key).
 	PendingVerdictPhase collections.KeySet[collections.Pair[int64, string]]
+	// The height from which the judge rules apply (judge_rules.go); absent, they are off.
+	JudgeRulesHeight collections.Item[int64]
 	// Epoch 16, the judges' pay (types/keys.go, keeper/judge_pay.go).
 	HeldJudgeShare     collections.Map[string, uint64]
 	JudgeSeatUnits     collections.Map[string, uint64]
@@ -230,6 +232,7 @@ func NewKeeper(
 		VerdictReveals:           collections.NewMap(sb, types.VerdictRevealKey, "verdict_reveal", collections.PairKeyCodec(collections.StringKey, collections.StringKey), codec.CollValue[types.VerdictReveal](cdc)),
 		VerdictRounds:            collections.NewMap(sb, types.VerdictRoundKey, "verdict_round", collections.StringKey, codec.CollValue[types.VerdictRound](cdc)),
 		PendingVerdictPhase:      collections.NewKeySet(sb, types.PendingVerdictPhaseKey, "pending_verdict_phase", collections.PairKeyCodec(collections.Int64Key, collections.StringKey)),
+		JudgeRulesHeight:         collections.NewItem(sb, types.JudgeRulesHeightKey, "judge_rules_height", collections.Int64Value),
 		HeldJudgeShare:           collections.NewMap(sb, types.HeldJudgeShareKey, "held_judge_share", collections.StringKey, collections.Uint64Value),
 		JudgeSeatUnits:           collections.NewMap(sb, types.JudgeSeatUnitsKey, "judge_seat_units", collections.StringKey, collections.Uint64Value),
 		JudgeWeights:             collections.NewMap(sb, types.JudgeWeightsKey, "judge_weights", collections.PairKeyCodec(collections.Uint64Key, collections.StringKey), collections.Uint64Value),

@@ -96,6 +96,8 @@ case "$1" in
  printf '2026-01-01T10:00:00Z [daemon] secret words never sent\n' ;;
  exec) shift 2
  case "$*" in
+  *"dendra-miner stake read") cat "$d/stake-read";;
+  *"dendra-miner stake add "*|*"dendra-miner stake withdraw "*) echo "$*" >> "$RIG/stake-calls"; cat "$d/stake-reply";;
   *"status --json") cat "$d/status";; *"status --hourly") cat "$d/hourly";;
   "dendrad status --node https://node.invalid/rpc") cat "$RIG/tip";;
   "dendrad query block-results 48 "*) cat "$RIG/block";;
@@ -169,6 +171,31 @@ func TestInstalledMinerViews(t *testing.T) {
 		}
 		if strings.Contains(r.Body.String(), "secret words") || strings.Contains(r.Body.String(), "999.999999 DNDR") {
 			t.Fatal("foreign or private data displayed")
+		}
+	}
+}
+func TestCardSlotBackups(t *testing.T) {
+	s := rig(t)
+	root := s.install.root
+	put(t, root, ".env", "DENDRA_SLOT_CARDS=GPU-a,GPU-b,GPU-c\nDENDRA_NETWORK=mainnet\nDENDRA_GPU_UUID=GPU-a\nDENDRA_MINER_ID=card-a")
+	put(t, filepath.Join(root, "gpu", "1"), ".card-slot-paused", "GPU-b\n")
+	for slot, message := range []string{"", "Card GPU-b is paused", "Slot 2 is waiting for its settings"} {
+		r := exchange(s, "GET", fmt.Sprintf("/?slot=%d", slot), "", "", "", nil)
+		body := r.Body.String()
+		if r.Code != 200 || !strings.Contains(body, message) {
+			t.Errorf("slot %d did not show %q", slot, message)
+		}
+		if slot != 0 && !strings.Contains(body, `data-cid=""`) {
+			t.Errorf("slot %d offered an action for an unavailable card", slot)
+		}
+		for _, pair := range []string{
+			"dendra-mainnet-miner-keys with secrets/keyring-passphrase",
+			"dendra-mainnet-g1-miner-keys with gpu/1/secrets/keyring-passphrase",
+			"dendra-mainnet-g2-miner-keys with gpu/2/secrets/keyring-passphrase",
+		} {
+			if !strings.Contains(body, pair) {
+				t.Errorf("slot %d did not name %q", slot, pair)
+			}
 		}
 	}
 }

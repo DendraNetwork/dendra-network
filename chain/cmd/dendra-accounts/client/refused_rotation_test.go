@@ -16,7 +16,7 @@ func rotate(t *testing.T, models []candidate, stuck string, n int) map[string]in
 	s := state{Day: "2026-12-03", Use: map[string]usage{}}
 	picked := map[string]int{}
 	for i := 0; i < n; i++ {
-		now := time.Date(2026, 12, 3, 0, 0, i*10, 0, time.UTC)
+		now := time.Date(2026, 12, 3, 22, 0, i*10, 0, time.UTC)
 		m, _ := choose(models, map[string]int{"text-24gb": 4}, &s, 168, now)
 		if m == nil {
 			t.Fatalf("no model chosen at draw %d: %v", i, picked)

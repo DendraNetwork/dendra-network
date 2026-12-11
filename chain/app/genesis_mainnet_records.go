@@ -143,8 +143,7 @@ var (
 // embedder is v1.5 is read on the registry, where nomic-embed-text:v1.5 has the model layer of :latest.
 // The judge asks judgeCPUFloorMb, the RAM the kit asks by default of a judge machine (checkMainnetModelMemory's
 // bound). The embedder asks 1024 MB: no rule of the chain or the kit bounds it; it is loaded beside the work model
-// inside the headroom the kit keeps off every card (fit.go::BudgetPercent, 15 percent, 1228 MB of the smallest class),
-// and 1024 MB holds its 274 290 656-byte file and its context (an open value of the step-4 record, question q3).
+// inside the budget of the work model, which counts it (fit/budget.go::EmbedderMB, 262 MB), and 1024 MB holds its 274 290 656-byte file and its context (an open value of the step-4 record, question q3).
 var decidedModelRecords = map[string]decidedModelRecord{
 	"text-8gb":  {Kind: modelregistrytypes.ModelKind_MODEL_KIND_TEXT, ParamCount: 7_463_013_674, License: "apache-2.0", Compute: workCompute},
 	"text-12gb": {Kind: modelregistrytypes.ModelKind_MODEL_KIND_TEXT, ParamCount: 11_907_350_576, License: "apache-2.0", Compute: workCompute},

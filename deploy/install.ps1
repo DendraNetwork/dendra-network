@@ -1088,8 +1088,7 @@ printf 'cards=%s\n' "$(printf '%s\n' "$list" | grep -cE '^GPU [0-9]+:')"
   $encoded = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($probe.Replace([string][char]13, "")))
   $reading = WslRun @("-d", $Distro, "--exec", "sh", "-c", "echo $encoded | base64 -d | bash -s -- $ChainId")
   if ($script:WslRc -eq 0 -and $reading -cmatch '^cards=([2-9]|[1-9][0-9]+)\z') {
-    "$($Matches[1]) NVIDIA cards detected in $Distro. This installation uses one miner for the whole machine."
-    "Use -Gpus all to give each card its own miner."
+    "$($Matches[1]) NVIDIA cards detected in $Distro. Each supported card gets its own model, key and stake."
   }
 }
 

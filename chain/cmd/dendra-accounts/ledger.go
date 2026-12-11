@@ -29,8 +29,8 @@ type entry struct {
 	Address string `json:"address"`
 	// Day is the UTC day of the reservation, YYYY-MM-DD: the day whose cap it counts against.
 	Day string `json:"day"`
-	// Source is the digest of the day and the client's bucket (sourceDigest), kept for the day only: the per-source
-	// cap needs to recognise a bucket within one day, never to know an address, and never across days.
+	// Source is the digest of the day and the client's bucket (sourceDigest), kept for the day only: the limit of
+	// lost sends needs to recognise a bucket within one day, never to know an address, and never across days.
 	Source string `json:"source,omitempty"`
 	State  string `json:"state"`
 	TxHash string `json:"txhash,omitempty"`
@@ -44,7 +44,7 @@ type ledgerDoc struct {
 	Entries    []entry        `json:"entries"`
 	Broadcasts map[string]int `json:"broadcasts"`
 	// Released counts, by UTC day then source digest, the sends released that day: a released send gives the day its
-	// place back but still counts against its source (countSource), so one client cannot take every broadcast of the
+	// place back but still counts against its source (lostPerSource), so one client cannot take every broadcast of the
 	// day by asking again for an address whose sends never reach a block. Kept for the current day only, as Source.
 	Released map[string]map[string]int `json:"released,omitempty"`
 }
@@ -164,18 +164,6 @@ func (l *ledger) countDay(day string) int {
 	return n
 }
 
-// countSource is the figure the per-source cap reads: the source's reservations of the day, pending or sent, and its
-// sends released that day.
-func (l *ledger) countSource(day, source string) int {
-	n := l.doc.Released[day][source]
-	for _, e := range l.doc.Entries {
-		if e.Day == day && e.Source == source {
-			n++
-		}
-	}
-	return n
-}
-
 func (l *ledger) pending() []entry {
 	var out []entry
 	for _, e := range l.doc.Entries {
@@ -271,7 +259,7 @@ func (l *ledger) setTxHash(address, txhash string) error {
 	})
 }
 
-// forgetOldSources drops the source digests of the days before today: they serve the per-source cap of their day only.
+// forgetOldSources drops the source digests of the days before today: they serve the limit of lost sends of their day only.
 func (l *ledger) forgetOldSources(today string) error {
 	stale := false
 	for _, e := range l.doc.Entries {

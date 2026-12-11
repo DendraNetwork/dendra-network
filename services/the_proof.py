@@ -250,7 +250,7 @@ def transparency(jobs, miners, commits, audit_timing, height, top=TOP_ROWS):
                                          the registry no longer lists is counted under its own bucket
       verdicts_by_judge / ..._operator   the verdict commits (`<job>__verdict__<miner>`), by the miner that
                                          posted them
-      requests_by_model                  the model the miner named in the commit of each job
+      requests_by_model                  the model the miner named in the commit of each job (`<job>__<miner>`)
       dispute_to_verdict                 the median number of blocks from the height an audit was opened to the
                                          height that resolved it, over the audits both heights were read for
     The unit of the last one is blocks: the interval between blocks emerges from the network and varies.
@@ -287,7 +287,12 @@ def transparency(jobs, miners, commits, audit_timing, height, top=TOP_ROWS):
             if VERDICT_SEP in key:
                 mid = key.partition(VERDICT_SEP)[2]
                 votes[mid] = votes.get(mid, 0) + 1
-            elif key in ids:
+                continue
+            # A job's own commit is `<job>__<miner>` (chain/x/jobs/types/commit_key.go::ParseCommitKey): the job id is
+            # what precedes the last separator, and it holds none itself. A bare job id is no commit key the chain
+            # accepts, and `<job>__redo__<miner>` or `e<N>__reveals__<miner>` leave a residue that names no job.
+            base, sep, mid = key.rpartition("__")
+            if sep and base and mid and "__" not in base and base in ids:
                 m = c["model_id"] or "(none named)"
                 models[m] = models.get(m, 0) + 1
         out["verdicts_by_judge"] = _concentration(votes, top, "miner ids")
@@ -1613,9 +1618,12 @@ def _selftest():
         noclient["partition_ok"] is None and noclient["other_clients"] is None and "client" in noclient["unmeasured_reason"])
 
     miners = [{"id": "m1", "operator": "opA"}, {"id": "m2", "operator": "opA"}, {"id": "m3", "operator": "opB"}]
-    commits = [{"key": "o1", "model_id": "mod-x"}, {"key": "o2", "model_id": "mod-x"}, {"key": "o4", "model_id": ""},
+    # The keys as the chain writes them (chain/x/jobs/types/commit_key.go::ParseCommitKey): a job's own commit is
+    # `<job>__<miner>`, never the bare job id, which the chain refuses; an epoch marker names no job.
+    commits = [{"key": "o1__m1", "model_id": "mod-x"}, {"key": "o2__m1", "model_id": "mod-x"}, {"key": "o4__m3", "model_id": ""},
                {"key": "o1__verdict__m2", "model_id": "judge-1"}, {"key": "o2__verdict__m2", "model_id": "judge-1"},
-               {"key": "o1__verdict__m3", "model_id": "judge-1"}, {"key": "epoch-marker", "model_id": ""}]
+               {"key": "o1__verdict__m3", "model_id": "judge-1"}, {"key": "e5__reveals__m1", "model_id": ""},
+               {"key": "zz__m1", "model_id": "mod-y"}, {"key": "o3", "model_id": "mod-z"}]
     tr = build_proof(oj, {}, {}, 90, miners=miners, commits=commits,
                      audit_timing={"audits": 4, "timed": 3, "median_blocks": 12})["transparency"]
     chk("transparency: jobs by miner m1=2 of 4 served (5000 bps), by operator opA=3 of 4 (7500 bps)",
@@ -1624,8 +1632,8 @@ def _selftest():
     chk("transparency: 3 verdicts, m2 posted 2 (6666 bps), operator opA 2 and opB 1",
         tr["verdicts_by_judge"]["total"] == 3 and tr["verdicts_by_judge"]["top_share_bps"] == 6666
         and tr["verdicts_by_operator"]["distinct"] == 2)
-    chk("transparency: requests by model counts the commit of each job; an unnamed model has its own bucket; "
-        "a commit that is no job nor verdict counts for nothing",
+    chk("transparency: requests by model counts the commit <job>__<miner> of each job; an unnamed model has its own "
+        "bucket; an epoch marker, a commit of no listed job and a bare job id count for nothing",
         tr["requests_by_model"]["total"] == 3 and {r["id"] for r in tr["requests_by_model"]["top"]} == {"mod-x", "(none named)"})
     chk("transparency: dispute to verdict is blocks, with how many audits it covers, read at height 90",
         tr["dispute_to_verdict"] == {"audits": 4, "timed": 3, "median_blocks": 12, "unit": "blocks"}

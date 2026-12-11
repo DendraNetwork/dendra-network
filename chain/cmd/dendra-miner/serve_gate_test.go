@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync"
@@ -242,10 +244,10 @@ func TestJudgePassStopsOnARefusedJudge(t *testing.T) {
 	dir := t.TempDir()
 	f.set("height", 10)
 	f.jury(false, 10, 1, 20, 30, "dm1a", "dm1juror", "dm1b")
-	f.worker(dir).send(sealedObservation(10, 0), judgeFalse, false)
+	f.armedWorker(dir).send(sealedObservation(10, 0), judgeFalse, false)
 	f.set("list-job", `{"job":[{"job_id":"job1","miner_id":"dm1primary","state":"disputed"}]}`)
 	f.set("height", 21) // the reveal is simulated at 21, past the commit phase that ends at 20 (sealedChain)
-	w := f.worker(dir)
+	w := f.armedWorker(dir)
 	w.model = "judge-1"
 	g := &fixedGate{v: refused("kv_cache_type: the engine runs f16, the registry asks q8_0")}
 	w.serving.judge.gate, w.serving.work.gate = g, &fixedGate{v: served(0)}
@@ -372,5 +374,25 @@ func TestJudgeCallsImposeTheContext(t *testing.T) {
 	}
 	if n, _ := opts["/api/generate"]["num_ctx"].(float64); n != 2048 {
 		t.Fatalf("generate options %v", opts["/api/generate"])
+	}
+}
+
+func TestChangedCardFinishesJournal(t *testing.T) {
+	if os.Getenv("DENDRA_JOURNAL_FIXTURE") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestChangedCardFinishesJournal$")
+		cmd.Env = append(os.Environ(), "DENDRA_JOURNAL_FIXTURE=1", "DENDRA_CHAIN_ID=dendra")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return
+	}
+	f := newSealedFake(t)
+	f.set("height", 12)
+	configFlagsListed(t, true)
+	m := &miner{id: "dm1miner", model: "text-8gb", chain: chain{chaincli.Chain{ID: "dm1miner", ChainID: "dendra", Backend: "test"}}}
+	e := object{"commit": gateWeights, "model_id": "text-24gb", "weights_hash": gateWeights, "config_hash": gateConfig}
+	m.anchor("job1__dm1miner", e, 1)
+	if calls := f.read("calls.log"); !strings.Contains(calls, "create-commit --model-id text-24gb --weights-hash "+gateWeights) {
+		t.Fatal(calls)
 	}
 }

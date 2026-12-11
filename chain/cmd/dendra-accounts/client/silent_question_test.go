@@ -59,8 +59,8 @@ func readSilentMiners(t *testing.T, path string) []string {
 }
 
 func TestSilentQuestionDrawAndFee(t *testing.T) {
-	q := prompt{ID: "q", Family: "test", Prompt: "Short question", Expect: "yes"}
-	p := prompt{ID: "p", Family: "test", Prompt: "A longer question with a different token count", Expect: "yes"}
+	q := prompt{ID: "q", Prompt: "Short request about {subject}."}
+	p := prompt{ID: "p", Prompt: "A longer request for {audience} about {subject}, with a different token count."}
 	ps := []prompt{q, p}
 	for _, tc := range []struct {
 		name, model string
@@ -96,6 +96,7 @@ func TestSilentQuestionDrawAndFee(t *testing.T) {
 						}
 					}
 					writeSilentQuestions(t, path, tc.questions)
+					setTestQuestionSecret(t, path, 1)
 					if tc.newDay {
 						next := w.now().Add(24 * time.Hour)
 						w.now = func() time.Time { return next }
@@ -134,10 +135,11 @@ func TestSilentQuestionDrawAndFee(t *testing.T) {
 						t.Fatalf("sent to %v, want %s", body["model"], tc.model)
 					}
 					messages := body["messages"].([]any)
-					if got := messages[0].(map[string]any)["content"]; got != tc.want.Prompt {
-						t.Errorf("sent %q to %s, want %q", got, tc.model, tc.want.Prompt)
+					got := messages[0].(map[string]any)["content"].(string)
+					if stem, _, _ := strings.Cut(tc.want.Prompt, "{"); !strings.HasPrefix(got, stem) {
+						t.Errorf("sent %q to %s, want a request starting %q", got, tc.model, stem)
 					}
-					wantFee, _ := workloadbudget.QuestionFee(workloadbudget.PromptTokens("User: "+tc.want.Prompt+"\nAssistant:"), 256, 1, 1000000, 1)
+					wantFee, _ := workloadbudget.QuestionFee(workloadbudget.PromptTokens("User: "+got+"\nAssistant:"), 256, 1, 1000000, 1)
 					if fee != fmt.Sprint(wantFee) {
 						t.Errorf("sent fee %s, want %d", fee, wantFee)
 					}

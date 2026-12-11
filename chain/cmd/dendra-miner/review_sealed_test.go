@@ -57,7 +57,7 @@ func TestReviewRedoFirstThenAuditJuryIsNeverSealed(t *testing.T) {
 	dir := t.TempDir()
 	f.set("height", 9)
 	f.jury(true, 9, 1, 30, 40, "dm1juror", "dm1x")
-	w := f.worker(dir)
+	w := f.armedWorker(dir)
 	w.relay = absentRevealRelay(t)
 	if err := w.pass(); err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestReviewRedoFirstThenAuditJuryIsNeverSealed(t *testing.T) {
 		t.Errorf("defect: the judge holds an audit seat it never seals (commit phase 10..30)\n%s", f.read("tx.log"))
 	}
 	// Control: a restarted judge (same directory) does seal the audit jury.
-	w2 := f.worker(dir)
+	w2 := f.armedWorker(dir)
 	w2.relay = w.relay
 	if err := w2.pass(); err != nil {
 		t.Fatal(err)
@@ -96,7 +96,7 @@ func TestReviewAuditFirstThenRedoJuryIsSealed(t *testing.T) {
 	t.Setenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "0")
 	f.set("height", 9)
 	f.jury(false, 9, 1, 30, 40, "dm1juror", "dm1b")
-	w := f.worker(t.TempDir())
+	w := f.armedWorker(t.TempDir())
 	w.relay = absentRevealRelay(t)
 	reviewPasses(t, f, w, 9)
 	if !strings.Contains(f.read("tx.log"), "seal job1 dm1juror audit 1 ") {
@@ -122,7 +122,7 @@ func TestReviewReplacementSeatIsSealed(t *testing.T) {
 	t.Setenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "0")
 	f.set("height", 12)
 	f.jury(false, 10, 1, 20, 30, "dm1a", "dm1mute")
-	w := f.worker(t.TempDir())
+	w := f.armedWorker(t.TempDir())
 	w.relay = absentRevealRelay(t)
 	reviewPasses(t, f, w, 12, 15, 19)
 	if f.read("tx.log") != "" {
@@ -149,7 +149,7 @@ func TestReviewReplacementSeatIsSealed(t *testing.T) {
 func TestReviewSeatAnchoredDuringARetryDelayIsSealed(t *testing.T) {
 	f := reviewFake(t)
 	t.Setenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "0")
-	w := f.worker(t.TempDir())
+	w := f.armedWorker(t.TempDir())
 	w.relay = absentRevealRelay(t)
 	reviewPasses(t, f, w, 5)
 	a := w.audits["job1"]
@@ -237,7 +237,7 @@ func TestReviewRevealPhaseOfOneBlockNeverReveals(t *testing.T) {
 	dir := t.TempDir()
 	f.set("height", 10)
 	f.jury(false, 10, 1, 20, 22, "dm1juror")
-	w := f.worker(dir)
+	w := f.armedWorker(dir)
 	w.send(sealedObservation(10, 0), judgeFalse, false)
 	for h := 19; h <= 23; h++ {
 		f.set("height", h)

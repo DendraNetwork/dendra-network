@@ -1511,10 +1511,9 @@ if [ "$HANDOVER" = go-miner ]; then
   [ -z "$saved_slots" ] || add "${#installed_cards[@]} installed card identities ($saved_slots)."
   if [ "$NETWORK:$NO_GPU:$OWNER_SIGNS:$GPUS:$saved_slots" = mainnet:0:0:: ] && [[ $GPU_N =~ ^([2-9]|[1-9][0-9]+)$ ]] &&
      [ ! -e "$HOME/dendra-miner/$NET_CHAIN_ID" ] && [ ! -L "$HOME/dendra-miner/$NET_CHAIN_ID" ]; then
-    add "$GPU_N NVIDIA cards detected. This installation uses one miner for the whole machine."
-    add "Use --gpus all to give each card its own miner."
+    add "$GPU_N NVIDIA cards detected. Each supported card gets its own model, key and stake."
   fi
-  [ -z "$GPUS$saved_slots" ] || add "Each selected card registers with its own keys and stake. Any --stake-max applies to each identity. Only the first slot can run the node or judge."
+  [ -z "$GPUS$saved_slots" ] || add "Each selected card registers with its own keys and stake. A separate stake limit applies to each identity. Setting --stake-max puts the machine cap on slot 0 and turns automatic staking off on all other slots. Only the first slot can run the node or judge."
   if [ "$OWNER_SIGNS" = 1 ]; then
     add "owner registration: the owner bonds the stake and signs the registration"
   elif [ -z "$STAKE_MAX" ]; then

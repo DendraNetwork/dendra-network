@@ -26,6 +26,21 @@ const (
 	Proven        = "proven"
 	WindowClosed  = "window_closed"
 	KitBelowFloor = "kit_below_floor"
+	// Pending is a proof reserved before it is signed: it may or may not have reached the chain.
+	Pending = "pending"
+)
+
+// A pending receipt (or a proven one the chain does not show) is only sent again by the rule below. Sending the
+// same proof twice costs a fee and a sequence number: the chain records the epoch once.
+const (
+	// ResendAfter is how long a send is given to be included before it may be sent again.
+	ResendAfter = 120 * time.Second
+	// MaxSends is the most proofs one challenge may leave on their way, the first one included. A send counts
+	// unless it is certain that nothing reached the chain's mempool; the count lives in the receipt and is kept
+	// when a refusal ends it.
+	MaxSends = 3
+	// SendRetry is the pause of this process after a send that certainly went nowhere, before the next try.
+	SendRetry = 60 * time.Second
 )
 
 // Chain is what a proof needs of the chain CLI: raw reads (their exit code decides between a failed read and
@@ -60,6 +75,9 @@ type Prover struct {
 	at               time.Time
 	failedAt         time.Time
 	saidFor          string
+	limitSaid        string
+	failedSendAt     time.Time
+	failedSendFor    string
 	recordWarned     bool
 	missingVRFWarned bool
 }
@@ -188,27 +206,60 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		p.skipped(clock(), "the presence record is unreadable")
 		return p.Last
 	}
+	sends := 0
+	var earlier []string
 	if rec["challenge"] == chal {
 		switch rec["state"] {
 		case WindowClosed:
 			p.Last = chal
 			return chal
-		case Proven, "pending":
-			hash := wire.Text(rec["txhash"])
-			height, accepted := TxOnChain(p.read, hash)
-			if height == 0 {
+		case Proven, Pending:
+			// Three answers from the chain, never two: a transaction is included, the chain says it has none of
+			// them, or a lookup failed. Every hash this challenge was sent under is asked about. Only the second
+			// answer can lead to a new send, after ResendAfter, MaxSends times at most.
+			look := p.lookupAll(rec)
+			switch look.State {
+			case TxIncluded:
+				if look.Accepted {
+					if rec["state"] != Proven {
+						p.remember([]pair{{"challenge", chal}, {"state", Proven}, {"epoch", rec["epoch"]}, {"height", look.Height}, {"txhash", look.Hash}})
+						p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
+					}
+					p.Last = chal
+					return chal
+				}
+			case TxAbsent:
+				if !p.resendDue(rec, clock()) {
+					p.note(map[string]any{"at": clock().Unix(), "result": "waiting", "challenge": prefix12(chal), "why": "the previous proof is not on the chain yet"})
+					return p.Last
+				}
+			default:
 				p.skipped(clock(), "the previous proof has no readable inclusion")
 				return p.Last
 			}
-			if accepted {
-				if rec["state"] != "proven" {
-					p.remember([]pair{{"challenge", chal}, {"state", Proven}, {"epoch", rec["epoch"]}, {"height", height}, {"txhash", hash}})
-					p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": height, "challenge": prefix12(chal)})
-				}
+			earlier = receiptHashes(rec)
+		case KitBelowFloor:
+			// The receipt keeps the hashes of the sends that were on their way: one of them may have landed.
+			if look := p.lookupAll(rec); look.State == TxIncluded && look.Accepted {
+				p.remember([]pair{{"challenge", chal}, {"state", Proven}, {"epoch", rec["epoch"]}, {"height", look.Height}, {"txhash", look.Hash}})
+				p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
 				p.Last = chal
 				return chal
 			}
+			earlier = receiptHashes(rec)
 		}
+		sends = receiptSends(rec)
+		if sends >= MaxSends {
+			if p.limitSaid != chal {
+				p.limitSaid = chal
+				p.log(fmt.Sprintf("[daemon] %s availability proof for challenge %s... was sent %d times and no inclusion was seen: no more is sent for this challenge (limit %d).", p.ID, prefix12(chal), sends, MaxSends))
+			}
+			p.note(map[string]any{"at": clock().Unix(), "result": "resend limit reached", "challenge": prefix12(chal), "why": fmt.Sprintf("%d proofs sent", sends)})
+			return p.Last
+		}
+	}
+	if p.failedSendFor == chal && clock().Sub(p.failedSendAt) < SendRetry {
+		return p.Last
 	}
 	epoch, eok := windowNumber(answer, "epoch")
 	blocks, bok := windowNumber(answer, "avail_epoch_blocks")
@@ -232,6 +283,11 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		return p.Last
 	}
 	if state == Closed {
+		if rec["challenge"] == chal && rec["state"] == Proven {
+			// The chain was told in time; a receipt that proved it is not rewritten as a closed window.
+			p.Last = chal
+			return chal
+		}
 		p.windowClosed(clock(), chal, epoch, next, fmt.Sprintf("epoch %d accepts proofs up to block %d, the chain is at %d", epoch, epoch*blocks+*deadline, *height))
 		p.Last = chal
 		return chal
@@ -275,43 +331,60 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		return p.Last
 	}
 	// Reserve the challenge before signing. An interrupted broadcast can land even without a reply.
-	if !p.remember([]pair{{"challenge", chal}, {"state", "pending"}, {"epoch", epoch}}) {
+	prior, hadPrior := p.receiptBytes()
+	sends++
+	if !p.remember(pending(chal, epoch, "", earlier, clock().Unix(), sends)) {
 		return p.Last
 	}
 	out, _ := p.Chain.Tx("prove-availability", []string{p.ID, chal, hex.EncodeToString(proof)}, kitFlags)
 	tx, code, broadcast := chaincli.Transaction(out)
 	if broadcast && (code == 0 || chaincli.InMempoolCache(tx, code)) {
-		p.remember([]pair{{"challenge", chal}, {"state", "pending"}, {"epoch", epoch}, {"txhash", wire.Text(tx["txhash"])}})
+		p.remember(pending(chal, epoch, wire.Text(tx["txhash"]), earlier, clock().Unix(), sends))
 	}
 	// What counts is what the chain recorded: the height of an accepted inclusion, never a hope.
 	h, ok := p.Chain.Fate(out)
 	if !ok || h == 0 {
 		why := TxErr(out)
-		simulationRefused := strings.HasPrefix(strings.TrimSpace(out), "Error:") && strings.Contains(why, "failed to simulate tx")
-		if (broadcast && code != 0 && !chaincli.InMempoolCache(tx, code)) || h > 0 || simulationRefused {
-			if err := os.Remove(filepath.Join(p.Dir, RecordName)); err != nil {
-				p.skipped(clock(), "the rejected proof receipt could not be cleared")
+		text := why
+		switch {
+		case h > 0:
+			// Included and refused: the receipt keeps its hash and its count, and the next turn reads the refusal.
+		case (broadcast && code != 0 && !chaincli.InMempoolCache(tx, code)) || neverBroadcast(out, broadcast):
+			// Certainly nothing is on its way: this try is neither counted nor remembered, and is not repeated at once.
+			if !broadcast {
+				text = out
+			}
+			sends--
+			if !p.restore(prior, hadPrior) {
+				p.skipped(clock(), "the rejected proof receipt could not be restored")
 				return p.Last
 			}
-		} else {
+			p.failedSendAt, p.failedSendFor = clock(), chal
+		default:
 			p.note(map[string]any{"at": clock().Unix(), "result": "inclusion unverified", "challenge": prefix12(chal), "why": why})
 			return p.Last
 		}
-		if strings.Contains(why, "proof too late") {
-			p.windowClosed(clock(), chal, epoch, next, "the chain said: "+why)
+		if strings.Contains(text, "proof too late") {
+			p.windowClosed(clock(), chal, epoch, next, "the chain said: "+clip(why, 200))
 			p.Last = chal
 			return chal
 		}
-		if strings.Contains(why, kit.FloorRefusalMarker) {
+		if strings.Contains(text, kit.FloorRefusalMarker) {
 			if len(kitFlags) == 0 {
+				// Nothing is wrong with the node: the next turn waits for the kit readings, not for a pause.
+				p.failedSendFor = ""
 				p.skipped(clock(), "the chain requires a kit version; the upgrade and CLI readings will be retried")
 				return p.Last
 			}
 			// This process's kit cannot change while it runs; the record does not skip the challenge after a
 			// restart, which is when an updated kit runs.
-			p.remember([]pair{{"challenge", chal}, {"state", KitBelowFloor}, {"epoch", epoch}})
-			p.note(map[string]any{"at": clock().Unix(), "result": "kit below the chain's floor", "challenge": prefix12(chal), "why": why})
-			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the chain's min_kit_version. Update the kit; this process sends no proof for this challenge again.", p.ID, prefix12(chal), why))
+			floor := []pair{{"challenge", chal}, {"state", KitBelowFloor}, {"epoch", epoch}}
+			if len(earlier) > 0 {
+				floor = append(floor, pair{"earlier", earlier})
+			}
+			p.remember(append(floor, pair{"sends", sends}))
+			p.note(map[string]any{"at": clock().Unix(), "result": "kit below the chain's floor", "challenge": prefix12(chal), "why": clip(why, 200)})
+			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the chain's min_kit_version. Update the kit; this process sends no proof for this challenge again.", p.ID, prefix12(chal), clip(why, 200)))
 			p.Last = chal
 			return chal
 		}
@@ -332,21 +405,192 @@ func (p *Prover) skipped(at time.Time, why string) {
 	p.log(fmt.Sprintf("[daemon] %s availability proof skipped (%s)", p.ID, why))
 }
 
-// TxOnChain returns a positive height only for a readable inclusion of this exact hash.
-func TxOnChain(read func(...string) Answer, hash string) (uint64, bool) {
+// TxState is what the chain says of one transaction hash. Its zero value is the failure: a lookup that did not
+// answer says nothing about the transaction.
+type TxState int
+
+const (
+	// TxUnread: the lookup failed, or its answer is not an inclusion of this hash.
+	TxUnread TxState = iota
+	// TxIncluded: the transaction is in a block.
+	TxIncluded
+	// TxAbsent: the chain says it holds no such transaction, or there is no hash to ask about.
+	TxAbsent
+)
+
+// TxLookup is the answer of LookupTx. Height and Accepted (executed with code 0) are set for TxIncluded only.
+type TxLookup struct {
+	State    TxState
+	Height   uint64
+	Accepted bool
+	// Hash is the transaction an included answer is about.
+	Hash string
+}
+
+// LookupTx asks the chain for one transaction. Absent needs the chain's own "not found" for this exact hash (or
+// no hash at all): a node that is down, a timeout, a disabled index or any other error is Unread.
+func LookupTx(read func(...string) Answer, hash string) TxLookup {
 	if !wire.HashPattern.MatchString(hash) {
-		return 0, false
+		return TxLookup{State: TxAbsent}
 	}
 	a := read("query", "tx", hash, "--output", "json")
+	if !a.OK() {
+		if a.Ran && a.Code != 0 && strings.Contains(strings.ToLower(a.Err+"\n"+a.Out), "tx ("+strings.ToLower(hash)+") not found") {
+			return TxLookup{State: TxAbsent}
+		}
+		return TxLookup{}
+	}
 	d, code, ok := chaincli.Transaction(a.Out)
-	if !a.OK() || !ok || !strings.EqualFold(wire.Text(d["txhash"]), hash) {
-		return 0, false
+	if !ok || !strings.EqualFold(wire.Text(d["txhash"]), hash) {
+		return TxLookup{}
 	}
 	height, ok := wire.UintValue(d["height"])
 	if !ok || height == 0 || height > math.MaxInt64 {
-		return 0, false
+		return TxLookup{}
 	}
-	return height, code == 0
+	return TxLookup{State: TxIncluded, Height: height, Accepted: code == 0, Hash: hash}
+}
+
+// receiptHashes are the transaction hashes the receipt knows for its challenge: the last send's, then the
+// earlier ones. Each is a hash that may still land.
+func receiptHashes(rec map[string]any) []string {
+	var all []string
+	add := func(h string) {
+		if !wire.HashPattern.MatchString(h) || len(all) >= 2*MaxSends {
+			return
+		}
+		for _, have := range all {
+			if strings.EqualFold(have, h) {
+				return
+			}
+		}
+		all = append(all, h)
+	}
+	add(wire.Text(rec["txhash"]))
+	list, _ := rec["earlier"].([]any)
+	for _, v := range list {
+		add(wire.Text(v))
+	}
+	return all
+}
+
+// lookupAll asks the chain about every hash of the receipt. An accepted inclusion of any of them wins; else one
+// lookup that failed makes the whole answer unread; else a refused inclusion of the last send; else, with no hash
+// at all, none that the chain knows, or only refused earlier ones, the proof is absent (the last send is still due
+// its wait).
+func (p *Prover) lookupAll(rec map[string]any) TxLookup {
+	hashes := receiptHashes(rec)
+	if len(hashes) == 0 {
+		return TxLookup{State: TxAbsent}
+	}
+	var refused *TxLookup
+	unread := false
+	last := wire.Text(rec["txhash"])
+	for _, h := range hashes {
+		l := LookupTx(p.read, h)
+		switch {
+		case l.State == TxIncluded && l.Accepted:
+			return l
+		case l.State == TxIncluded && strings.EqualFold(h, last):
+			refused = &l
+		case l.State == TxUnread:
+			unread = true
+		}
+	}
+	switch {
+	case unread:
+		return TxLookup{}
+	case refused != nil:
+		return *refused
+	}
+	return TxLookup{State: TxAbsent}
+}
+
+// pending is the receipt of a proof on its way: the hash is empty until the broadcast is accepted.
+func pending(chal string, epoch int64, hash string, earlier []string, at int64, sends int) []pair {
+	f := []pair{{"challenge", chal}, {"state", Pending}, {"epoch", epoch}}
+	if hash != "" {
+		f = append(f, pair{"txhash", hash})
+	}
+	if len(earlier) > 0 {
+		f = append(f, pair{"earlier", earlier})
+	}
+	return append(f, pair{"sent_at", at}, pair{"sends", sends})
+}
+
+// neverBroadcast says that a failed send certainly reached no node: the answer is no transaction, and either its
+// text is one of the CLI's refusals before the broadcast (the simulation of --gas auto, the key, a connection that
+// was refused) or it is an error with no gas estimate. Any other failure may have left a transaction in a mempool.
+func neverBroadcast(out string, broadcast bool) bool {
+	low := strings.ToLower(out)
+	if broadcast || strings.Contains(low, "txhash") {
+		return false
+	}
+	for _, m := range []string{
+		"failed to simulate tx", "with gas used:", "key not found", "not a valid name or address", "incorrect passphrase",
+		"too many failed passphrase attempts", "connection refused", "no such host",
+	} {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	// With --gas auto the CLI writes "gas estimate: N" once the simulation has answered and before it signs and
+	// broadcasts (cosmos-sdk client/tx::BroadcastTx, reached by the autocli message command through
+	// GenerateOrBroadcastTxCLI). A failure that prints an error and no estimate came before the broadcast.
+	if !strings.Contains(low, "gas estimate:") {
+		for _, line := range strings.Split(low, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "error:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// receiptBytes is the receipt as it is on disk, to put it back after a try that went nowhere.
+func (p *Prover) receiptBytes() ([]byte, bool) {
+	b, err := os.ReadFile(filepath.Join(p.Dir, RecordName))
+	return b, err == nil
+}
+
+// restore puts the receipt back as receiptBytes read it, or removes the one this try reserved.
+func (p *Prover) restore(prior []byte, had bool) bool {
+	path := filepath.Join(p.Dir, RecordName)
+	if had {
+		return wire.PrivateWrite(path, prior) == nil
+	}
+	return os.Remove(path) == nil
+}
+
+// receiptSends is how many proofs the receipt stands for: a pending or proven receipt written without a
+// count and stands for one, any other state for none; a count that cannot be read stands for the limit, so
+// nothing more is sent on it.
+func receiptSends(rec map[string]any) int {
+	v, present := rec["sends"]
+	if !present {
+		if rec["state"] == Pending || rec["state"] == Proven {
+			return 1
+		}
+		return 0
+	}
+	n, ok := wire.UintValue(v)
+	if !ok || n > MaxSends || (n == 0 && (rec["state"] == Pending || rec["state"] == Proven)) {
+		return MaxSends
+	}
+	return int(n)
+}
+
+// resendDue says whether ResendAfter has passed since the receipt was written. The time is the receipt's
+// sent_at, or the file's modification time for a receipt without one; a time that cannot be told, or that
+// lies in the future (a clock set back), counts as passed: the limit on sends bounds the cost.
+func (p *Prover) resendDue(rec map[string]any, at time.Time) bool {
+	var sent time.Time
+	if n, ok := wire.UintValue(rec["sent_at"]); ok && n <= math.MaxInt64 {
+		sent = time.Unix(int64(n), 0)
+	} else if st, err := os.Stat(filepath.Join(p.Dir, RecordName)); err == nil {
+		sent = st.ModTime()
+	}
+	return sent.IsZero() || at.Sub(sent) >= ResendAfter || at.Before(sent)
 }
 
 // TxErr is miner.py::_tx_err: the CLI usage error, else the parsed refusal reason, else the head of
@@ -387,7 +631,7 @@ func (p *Prover) record() map[string]any {
 		return nil
 	}
 	switch rec["state"] {
-	case Proven, WindowClosed, KitBelowFloor, "pending":
+	case Proven, WindowClosed, KitBelowFloor, Pending:
 		return rec
 	default:
 		return nil
@@ -416,6 +660,15 @@ func (p *Prover) remember(fields []pair) bool {
 			b.WriteString(pyQuote(x))
 		case nil:
 			b.WriteString("null")
+		case []string:
+			b.WriteString("[")
+			for n, h := range x {
+				if n > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(pyQuote(h))
+			}
+			b.WriteString("]")
 		case *int64:
 			if x == nil {
 				b.WriteString("null")

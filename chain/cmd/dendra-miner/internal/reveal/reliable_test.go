@@ -52,6 +52,7 @@ type fakeWorld struct {
 	Step       uint64                    `json:"step"`
 	StatusDown bool                      `json:"status_down"`
 	JobsDown   bool                      `json:"jobs_down"`
+	JobsFlaky  int                       `json:"jobs_flaky"` // list-job calls that fail before one answers
 	Params     map[string]any            `json:"params"`
 	Jobs       []map[string]any          `json:"jobs"`
 	Miners     []map[string]any          `json:"miners"`
@@ -161,6 +162,13 @@ func fakeDendrad(args []string) int {
 	case head == "query jobs list-job":
 		if w.JobsDown {
 			return fail("Error: rpc error: code = Unavailable desc = node down")
+		}
+		if w.JobsFlaky > 0 {
+			w.JobsFlaky--
+			if err := saveWorld(path, w); err != nil {
+				return fail("Error: " + err.Error())
+			}
+			return fail(`Error: post failed: Post "https://api.example/rpc": read: connection reset by peer`)
 		}
 		return emit(map[string]any{"job": w.Jobs, "pagination": map[string]any{}})
 	case head == "query jobs list-miner":
@@ -1023,5 +1031,23 @@ func TestStateSetAsideNeverOverwritten(t *testing.T) {
 	}
 	if !strings.Contains(r.log.String(), "kept in memory only") {
 		t.Fatalf("no alert:\n%s", r.log.String())
+	}
+}
+
+// The audit of the judges (kit.md section 0): one failed list-job call skipped the reveal round, and the log never
+// said why. A page that fails once is read again; a listing that keeps failing names dendrad's answer.
+func TestListingReadAgainAfterAFailedCall(t *testing.T) {
+	r := newRig(t, []string{"job1"}, []string{"dm1jurora"}, 100, sealedParams(20, 1))
+	r.edit(func(x *fakeWorld) { x.JobsFlaky = 1 })
+	r.worker("").Pass(t0)
+	r.wantReveal("job1", "dm1jurora")
+}
+
+func TestUnreadListingNamesTheCause(t *testing.T) {
+	r := newRig(t, []string{"job1"}, []string{"dm1jurora"}, 100, sealedParams(20, 1))
+	r.edit(func(x *fakeWorld) { x.JobsDown = true })
+	r.worker("").Pass(t0)
+	if log := r.log.String(); !strings.Contains(log, "list-job unreadable") || !strings.Contains(log, "node down") {
+		t.Fatal("the cause of an unread listing is not in the log: ", log)
 	}
 }

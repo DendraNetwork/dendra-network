@@ -346,6 +346,7 @@ func TestOpenRedoJurorWithItsAuditVerdictOnChainPostsTheSameRedoVerdict(t *testi
 			f.set("commit-job1__dm1primary", fmt.Sprintf(`{"commit":{"prompt_commit":"pc","result_commit":%q,"model_id":"text-a"}}`, strings.Repeat("ab", 32)))
 			f.set("commit-job1__verdict__dm1juror", fmt.Sprintf(`{"commit":{"prompt_commit":%q,"result_commit":%q,"kind":"verdict"}}`, v, v))
 			w := f.redoWorker(e, t.TempDir())
+			w.config.divergenceArmed = v == "0" // an invalid verdict is repeated only with the guard armed
 			o := redoObservation(redoPrompt)
 			o.audit.onAudit = true
 			w.judge(o)

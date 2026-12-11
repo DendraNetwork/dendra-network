@@ -32,7 +32,7 @@
 #
 # Usage: bash deploy/mainnet-miner/install.sh --network mainnet|testnet [options] [--yes]
 #   --network    the network to join; its declaration is deploy/networks/<network>.conf of this clone
-#   --model      served model id on testnet. On mainnet each slot follows its card. A shared engine follows the smallest card.
+#   --model      served model id on testnet. On mainnet each card slot selects its own model.
 #   --judge      auto, on or off. Omit it to keep a recorded choice or use auto on a new kit.
 #   --no-auto-update  turn off daily kit updates and remove this kit's crontab entry
 #   --owner      the owner's wallet (dendra1...): the address the chain pays this miner's income to, the
@@ -56,8 +56,9 @@
 #                miner (about two weeks of blocks, at most 3 GB of memory). On mainnet, if only the models fit on
 #                disk, the kit checks and uses the project's public RPC.
 #   --no-upnp    the node asks the router for no port (TCP 26656): it reaches its peers but receives none
-#   --gpus       use one miner per selected mainnet card: all, indices (0,2), or NVIDIA UUIDs.
+#   --gpus       select mainnet cards by index (0,2) or NVIDIA UUID. Multiple cards default to all.
 #                The first slot keeps the existing miner. Each additional slot registers and stakes separately.
+#   --replace-card old,new    bind the slot of an absent NVIDIA UUID to an unused replacement UUID
 #   --no-gpu     install the CPU judge without giving a card to the engine. The judge needs enough system RAM.
 #   --image      <ref>@sha256:<64 hex>, testnet only: an image built from this tree, not verified by a release
 #                signature (by default the image is read from the signed files of the release the clone sits on)
@@ -119,6 +120,8 @@ take(){
   printf -v "$1" '%s' "$3"
 }
 
+install_args=("$@")
+REPLACE_CARD=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --yes) YES=1; shift ;;
@@ -130,10 +133,11 @@ while [ $# -gt 0 ]; do
     --no-upnp) NO_UPNP=1; shift ;;
     --no-gpu) NO_GPU=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    --network|--gpus|--model|--judge|--owner|--wallet|--node|--stake-max|--image|--dir)
+    --network|--replace-card|--gpus|--model|--judge|--owner|--wallet|--node|--stake-max|--image|--dir)
       [ $# -ge 2 ] || refuse "$1 needs a value"
       case "$1" in
         --network)   take NETWORK "$1" "$2" ;;
+        --replace-card) take REPLACE_CARD "$1" "$2" ;;
         --gpus)      take GPUS "$1" "$2" ;;
         --model)     take MODEL "$1" "$2" ;;
         --judge)     take JUDGE "$1" "$2" ;;
@@ -417,8 +421,103 @@ lock_kit_update(){
 }
 UPDATE_REPLAY=0
 if [ "$YES" = 1 ] && [ -d "$ROOT_DIR" ]; then
-  if [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then UPDATE_REPLAY=1; fi
+  if [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then UPDATE_REPLAY=1
+  elif [ /dev/fd/6 -ef "$ROOT_DIR/.kit-update.lock" ]; then exec 9>&6 6>&-; fi
   lock_kit_update
+fi
+
+requested_stake="$STAKE"
+requested_no_auto="$NO_AUTO_STAKE"
+requested_wallet="$WALLET"
+if [ "$OWNER_SIGNS" = 0 ] && [ -z "$requested_wallet" ]; then requested_wallet="$OWNER"; fi
+manual_settings=0
+if [ "$UPDATE_REPLAY" = 0 ] && { [ -n "$requested_wallet$requested_stake" ] || [ "$requested_no_auto" = 1 ]; }; then manual_settings=1; fi
+
+# Read a single setting with the whitespace rules of the miner's configuration reader.
+installed_setting(){
+  awk -F= -v key="$2" '
+    { name=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", name) }
+    name == key {
+      if (++count > 1 || NF != 2) exit 1
+      value=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (value == "") exit 1
+      print value
+    }' "$1"
+}
+
+# put_file <path> <mode>: the content is read from the standard input; written aside and moved into place.
+put_file(){
+  local t
+  t="$(umask 077; mktemp "$1.XXXXXX")" || return 1
+  if ! cat > "$t" || ! chmod "$2" "$t"; then rm -f "$t"; return 1; fi
+  # Preserve an unchanged configuration's bind mount across a replay.
+  if [ "${3:-}" = mounted ] && [ -f "$1" ] && [ ! -L "$1" ] &&
+     [ "$(stat -c '%a:%h' "$1")" = "${2#0}:1" ] && cmp -s "$t" "$1"; then
+    rm -f "$t"
+  else
+    mv -f "$t" "$1" || { rm -f "$t"; return 1; }
+  fi
+}
+
+restore_shared_snapshot(){
+  local slot dir
+  mv -fT -- "$shared_snapshot" "$ROOT_ENV" || return 1
+  if [ -f "$shared_conf" ]; then
+    mv -fT -- "$shared_conf" "$ROOT_DIR/dendra-miner.conf" || return 1
+  fi
+  # Only projects created by this move can be present here. Keep their keyrings,
+  # state volumes and protected files for the next daily attempt.
+  for slot in "${!rollback_cards[@]}"; do
+    [ "$slot" != 0 ] || continue
+    dir="$ROOT_DIR/gpu/$slot"
+    [ -e "$dir/.env" ] || continue
+    pause_card_slot "$slot" "${rollback_cards[slot]}" || fail "cannot stop the new project for slot $slot"
+    rm -f -- "$dir/.env" || fail "cannot withdraw the new binding for slot $slot"
+  done
+  for slot in "${!rollback_cards[@]}"; do
+    rm -f -- "$ROOT_DIR/.card-slot-$slot.pending" || return 1
+  done
+}
+release_installed_judge(){
+  local try
+  [ -e "$ROOT_DIR/.jury-drain" ] || return 0
+  for try in 1 2 3; do
+    bash "$KITDIR/kit_update.sh" --release-jury "$ROOT_DIR" && return 0
+    [ "$try" = 3 ] || sleep 2
+  done
+  return 1
+}
+
+finish_install(){
+  local rc="$1"
+  if [ "$rc" != 0 ] && [ "$recover_shared" = 1 ]; then
+    (restore_shared_snapshot) || rc=1
+    [ "$rc" != 75 ] || rc=1
+  fi
+  release_installed_judge || say "The miner is still draining. Run this command again."
+  [ -z "${UPD:-}" ] || rm -rf "$UPD"
+  exit "$rc"
+}
+
+UPD=""
+recover_shared=0
+shared_snapshot="$ROOT_DIR/.card-shared-before.env"
+shared_conf="$ROOT_DIR/.card-shared-before.conf"
+if [ "$NETWORK:$YES" = mainnet:1 ] && grep -Fxq DENDRA_SLOT_MIGRATING=1 "$ROOT_ENV" 2>/dev/null; then
+  # The previous process may have died after publishing slots. Arm rollback
+  # before even a failed inventory or a deferred Windows check can exit.
+  [[ -f $shared_snapshot && ! -L $shared_snapshot && ! -L $shared_conf ]] &&
+    ! grep -Eq '^DENDRA_(SLOT_CARDS|GPU_UUID)=' "$shared_snapshot" &&
+    original_id="$(installed_setting "$shared_snapshot" DENDRA_MINER_ID)" && [ -n "$original_id" ] &&
+    [ "$original_id" = "$(installed_setting "$ROOT_ENV" DENDRA_MINER_ID)" ] &&
+    cards="$(installed_setting "$ROOT_ENV" DENDRA_SLOT_CARDS)" &&
+    [[ $cards =~ ^GPU-[a-f0-9-]+(,GPU-[a-f0-9-]+)*$ ]] || refuse "cannot verify the saved shared card layout"
+  IFS=, read -ra rollback_cards <<< "$cards"
+  [ "${#rollback_cards[@]}" -le 64 ] || refuse "the saved slot list is too long"
+  source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
+  recover_shared=1
+  trap 'finish_install "$?"' EXIT
+  trap 'exit 143' TERM HUP INT
 fi
 
 keep_installed_wallet_settings(){
@@ -437,6 +536,16 @@ keep_installed_wallet_settings(){
   fi
 }
 read_wallet_options
+
+machine_auto_cap=0
+if [ "$NETWORK" = mainnet ]; then
+  if [ "$UPDATE_REPLAY" = 0 ] && [ -n "$requested_stake" ]; then
+    [ "$requested_stake" != auto ] || machine_auto_cap=1
+  elif [ -f "$ROOT_ENV" ]; then
+    recorded_args="$(installed_setting "$ROOT_ENV" DENDRA_INSTALL_ARGS)" || refuse "cannot read the saved installation options"
+    [[ " $recorded_args " != *" --stake-max auto "* ]] || machine_auto_cap=1
+  fi
+fi
 
 # --- an amount for a person: DNDR only (R277), from a whole number of udndr (1 DNDR = 1 000 000 udndr) --------------
 dndr(){
@@ -460,7 +569,19 @@ GPU_N=0; GPU_NAME=""; GPU_ON=0; GPU_STATE=none; GPU_READ_ERROR=0; GPU_COUNT_KNOW
 SMI="$( PATH="$PATH${NVIDIA_DIRS:+:$NVIDIA_DIRS}"; command -v nvidia-smi 2>/dev/null )" || SMI=""
 if [ -n "$SMI" ]; then
   TMO=(); command -v timeout >/dev/null 2>&1 && TMO=(timeout -k 2 30)
-  if gl="$("${TMO[@]}" "$SMI" -L 2>&1)"; then
+  read_inventory(){
+    if [ "$NETWORK" != mainnet ]; then "${TMO[@]}" "$SMI" -L 2>&1; return; fi
+    local attempt listing
+    for attempt in 1 2; do
+      listing="$(kit_card_list "${TMO[@]}" "$SMI")" || continue
+      if [[ $listing == GPU\ * || ( $attempt == 2 && $listing == "No devices were found" ) ]]; then
+        printf '%s\n' "$listing"
+        return 0
+      fi
+    done
+    return 1
+  }
+  if gl="$(read_inventory)"; then
     GPU_N="$(printf '%s\n' "$gl" | grep -c '^GPU [0-9][0-9]*:')" || true
     [ "$gl" != "No devices were found" ] || GPU_COUNT_KNOWN=1
     # Only the driver's explicit empty inventory can select a CPU judge.
@@ -474,18 +595,6 @@ fi
 [ "$NO_GPU" != 1 ] || [ "$GPU_STATE" != seen ] || GPU_STATE=off
 
 # --- the memory, the node and its port ---------------------------------------------------------------------------------
-# Read a single setting with the whitespace rules of the miner's configuration reader.
-installed_setting(){
-  awk -F= -v key="$2" '
-    { name=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", name) }
-    name == key {
-      if (++count > 1 || NF != 2) exit 1
-      value=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-      if (value == "") exit 1
-      print value
-    }' "$1"
-}
-
 check_cron_replay_slots(){
   local saved running id slot
   local -a cards=("") present=()
@@ -502,7 +611,9 @@ check_cron_replay_slots(){
     present[slot]=1
   done <<< "$running"
   for slot in "${!cards[@]}"; do
+    slot_waiting "$ROOT_DIR" "$slot" "${cards[slot]}" && continue
     if [ -z "${present[$slot]:-}" ]; then
+      slot_confirmed_absent "${cards[slot]}" && continue
       say "Windows miner slot $slot is stopped. The scheduled update is deferred."
       exit 75
     fi
@@ -511,8 +622,9 @@ check_cron_replay_slots(){
 
 # Earlier cron drivers also replay stopped containers. Check before changing their settings.
 if [ "$NETWORK:$UPDATE_REPLAY:${DENDRA_KIT_UPDATE_CRON:-}" = mainnet:1:1 ] &&
-   [ -f "$ROOT_DIR/.kit-update.pending" ] &&
-   ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending" &&
+   { [ -f "$ROOT_DIR/.kit-update.pending" ] || [ -d "$ROOT_DIR/.model-repair.pending" ]; } &&
+   ! { [ -n "${DENDRA_SHARED_LAYOUT_REASON:-}" ] && [ /dev/fd/5 -ef "$ROOT_ENV" ]; } &&
+   ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending" 2>/dev/null &&
    { grep -Eiq 'microsoft|wsl' "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null ||
      grep -Eq '^DENDRA_(WSL_HOST_MOUNT|DOCKER_DESKTOP_MOUNT)=.+' "$ROOT_ENV"; }; then
   if ! check_cron_replay_slots; then
@@ -520,20 +632,6 @@ if [ "$NETWORK:$UPDATE_REPLAY:${DENDRA_KIT_UPDATE_CRON:-}" = mainnet:1:1 ] &&
     exit 75
   fi
 fi
-
-# put_file <path> <mode>: the content is read from the standard input; written aside and moved into place.
-put_file(){
-  local t
-  t="$(umask 077; mktemp "$1.XXXXXX")" || return 1
-  if ! cat > "$t" || ! chmod "$2" "$t"; then rm -f "$t"; return 1; fi
-  # Preserve an unchanged configuration's bind mount across a replay.
-  if [ "${3:-}" = mounted ] && [ -f "$1" ] && [ ! -L "$1" ] &&
-     [ "$(stat -c '%a:%h' "$1")" = "${2#0}:1" ] && cmp -s "$t" "$1"; then
-    rm -f "$t"
-  else
-    mv -f "$t" "$1" || { rm -f "$t"; return 1; }
-  fi
-}
 
 # Compose reads the shell's environment before the --env-file: an exported DENDRA_NETWORK, DENDRA_SECRETS_DIR,
 # DENDRA_MINER_GO_IMAGE, COMPOSE_PROJECT_NAME or COMPOSE_PROFILES would win over the .env written above. Every
@@ -833,22 +931,162 @@ if [ -z "$saved_cards" ] && { grep -q '^DENDRA_GPU_UUID=' "$ROOT_ENV" 2>/dev/nul
 fi
 declare -A SLOT_MODELS=() SLOT_VRAM=()
 SLOT_UUIDS=(""); SLOT_CARDS=""
-if [ -n "$GPUS$saved_cards" ]; then
+inventory_unread=0; moving_shared=0; discover_cards=""; card_visit=0; present_slots=1; slot_readings=""
+repair_layout=0
+if [ "$UPDATE_REPLAY" = 1 ] && [ -d "$ROOT_DIR/.model-repair.pending" ]; then repair_layout=1; fi
+if [ "$NETWORK:$NO_GPU:$repair_layout" = mainnet:0:0 ] && [ "$GPU_N" -gt 1 ] && [ -z "$saved_cards" ] && [[ -z $GPUS || $GPUS = all || $GPUS = *,* ]] && [ -f "$ROOT_ENV" ]; then
+  moving_shared=1
+fi
+# Retry the same signed installer in the original layout before publishing any bindings.
+# The historical updater treats a successful installer exit as a completed release.
+shared_reason=""
+[ "$NETWORK" != mainnet ] || shared_reason="${DENDRA_SHARED_LAYOUT_REASON:-}"
+run_shared_installer(){
+  local DENDRA_SHARED_LAYOUT_REASON="$1"
+  export DENDRA_SHARED_LAYOUT_REASON
+  if [ "$UPDATE_REPLAY" = 0 ] && [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then
+    # Carry the manual installer's lock without presenting it as an updater replay.
+    bash "$KITDIR/install.sh" "${install_args[@]}" 6>&9 9>&-
+  else
+    bash "$KITDIR/install.sh" "${install_args[@]}"
+  fi
+}
+card_refusal(){
+  if [ -z "$saved_cards" ] && { [ "$moving_shared" = 1 ] || [ "$OWNER_SIGNS" = 1 ]; }; then
+    say "Keeping the shared layout because $1."
+    run_shared_installer "$1"
+    exit "$?"
+  fi
+  refuse "$1"
+}
+# A card this miner was installed with is never lost in silence: the .env of the earlier run says on, and a host that
+# lists no card now (a driver waiting for a reboot, a tool out of reach) would have the engine recreated on the CPU,
+# where the miner serves no model. That is a refusal, as when Docker loses the card; --no-gpu alone removes the card.
+PREV_GPU=""
+[ ! -f "$ROOT_ENV" ] || PREV_GPU="$(sed -n 's/^DENDRA_GPU=//p' "$ROOT_ENV" | head -1 | tr -d '[:space:]')"
+if [ "$PREV_GPU" = on ] && [ "$GPU_STATE" = none ] && [ "$NO_GPU" != 1 ]; then
+  refuse "this miner was installed with its NVIDIA card given to the engine (DENDRA_GPU=on in $ROOT_ENV), and this host lists no card now (nvidia-smi: ${SMI:-not found}; also looked for in ${NVIDIA_DIRS:-no other directory}). Going on would recreate the engine on the CPU, where the miner serves no model; nothing was changed. Check by hand: nvidia-smi -L (after a driver update the host may need a reboot). To go without the card on purpose, run this again with --no-gpu"
+fi
+if [ -n "$saved_cards" ] && [ "$GPU_N" = 0 ]; then refuse "none of the installed NVIDIA cards can be read"; fi
+if [ "$UPDATE_REPLAY:${DENDRA_CARD_VISIT:-}" = 1:1 ] && [ -z "$GPUS$saved_cards" ] && [ "$GPU_N" -lt 2 ]; then
+  exit 0
+fi
+select_slots=0
+if [ "$NETWORK:$NO_GPU" = mainnet:0 ] && [ "$GPU_N" -gt 1 ]; then select_slots=1; fi
+[ -z "$GPUS" ] || select_slots=1
+[ "$repair_layout" = 0 ] && [ -z "$shared_reason" ] || select_slots=0
+[ -z "$saved_cards" ] || select_slots=1
+if [ -n "$shared_reason" ] && [ -z "$saved_cards" ]; then
+  moving_shared=0
+  if [ -f "$ROOT_ENV" ]; then
+    saved_owner="$(installed_setting "$ROOT_DIR/dendra-miner.conf" owner)" || refuse "the installed signing mode is unreadable"
+    if [ -n "$saved_owner" ]; then
+      [[ $saved_owner =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] && payout_check "$saved_owner" >/dev/null || refuse "the installed owner is unreadable"
+      OWNER_SIGNS=1; OWNER="$saved_owner"
+    fi
+  fi
+fi
+replacement_record="$ROOT_DIR/.card-replacement"
+if [ "$NETWORK" = mainnet ] && [ -e "$replacement_record" ]; then
+  [[ -f $replacement_record && ! -L $replacement_record ]] || refuse "the pending card replacement is unreadable"
+  recorded="$(cat -- "$replacement_record")" || refuse "cannot read the pending card replacement"
+  [ -z "$REPLACE_CARD" ] || [ "$REPLACE_CARD" = "$recorded" ] || refuse "another card replacement is pending"
+  REPLACE_CARD="$recorded"
+fi
+replacement_old=""; replacement_new=""
+if [ -n "$REPLACE_CARD" ]; then
+  [ "$NETWORK:$NO_GPU" = mainnet:0 ] && [ -n "$saved_cards" ] || refuse "--replace-card needs installed mainnet card slots"
+  [[ $REPLACE_CARD =~ ^(GPU-[a-f0-9-]+),(GPU-[a-f0-9-]+)$ ]] || refuse "--replace-card takes the old and new NVIDIA UUID separated by a comma"
+  replacement_old="${BASH_REMATCH[1]}"; replacement_new="${BASH_REMATCH[2]}"
+  [[ $replacement_old != "$replacement_new" ]] || refuse "the two card UUIDs must differ"
+fi
+if [ "$select_slots" = 1 ]; then
   source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
-  select_card_slots "$saved_cards" "$GPUS" "$gl"
+  selection="$GPUS"
+  if [ "$GPUS" = all ] || [ -z "$GPUS$saved_cards" ]; then discover_cards=all
+  elif [ -f "$ROOT_ENV" ] && { [ -z "$GPUS" ] || { [ "$UPDATE_REPLAY" = 1 ] && [ "$GPUS" = "$saved_cards" ]; }; }; then
+    discover_cards="$(installed_setting "$ROOT_ENV" DENDRA_SLOT_DISCOVERY)" || refuse "cannot read the card discovery setting"
+    case "$discover_cards" in all) selection=all ;; "") ;; *) refuse "invalid card discovery setting" ;; esac
+  fi
+  if [ "$repair_layout" = 1 ]; then
+    selection="$saved_cards"
+    discover_cards="$(installed_setting "$ROOT_ENV" DENDRA_SLOT_DISCOVERY)" || refuse "cannot read the card discovery setting"
+  fi
+  if [ "$moving_shared" = 1 ]; then
+    installed_owner="$(installed_setting "$ROOT_DIR/dendra-miner.conf" owner)" || card_refusal "the signing mode is unreadable"
+    [ -z "$installed_owner" ] && [ "$OWNER_SIGNS" = 0 ] || card_refusal "its owner signs registrations"
+    [ -n "$(installed_setting "$ROOT_ENV" DENDRA_MINER_ID)" ] || refuse "its existing identity could not be read"
+  fi
+  if [ "$discover_cards" = all ] && [[ -n $saved_cards && $saved_cards != *,* ]] && [ "$OWNER_SIGNS" = 1 ]; then
+    selection="$saved_cards"
+  fi
+  bindings="$saved_cards"
+  if [ -n "$REPLACE_CARD" ]; then
+    rows="$(kit_card_memory "$gl" partial)" || refuse "cannot verify the replacement inventory"
+    if awk -v card="$replacement_old" '$2==card {found=1} END{exit !found}' <<< "$rows"; then
+      refuse "card $replacement_old is still present"
+    fi
+    awk -v card="$replacement_new" '$2==card && $3~/^[0-9]+$/ {found=1} END{exit !found}' <<< "$rows" ||
+      refuse "the replacement card has no verified memory reading"
+    slot=0
+    IFS=, read -ra previous <<< "$saved_cards"
+    for card in "${previous[@]}"; do
+      if [ "$card" = "$replacement_old" ] || [ "$card" = "$replacement_new" ]; then
+        project=dendra-miner-mainnet; [ "$slot" = 0 ] || project="$project-g$slot"
+        engine="$(card_engine "$project")" || refuse "cannot identify the old card's work engine"
+        if [ -n "$engine" ]; then
+          listing="$(kit_card_list timeout 15 docker exec "$engine" nvidia-smi)" || refuse "cannot verify the old card in its running engine"
+          if grep -Fq "(UUID: $replacement_old)" <<< "$listing"; then refuse "card $replacement_old is still present in its work engine"; fi
+        fi
+        break
+      fi
+      slot=$((slot + 1))
+    done
+    if [[ ",$saved_cards," == *",$replacement_old,"* ]]; then
+      [[ ",$saved_cards," != *",$replacement_new,"* ]] || refuse "the replacement card already has a slot"
+      bindings=",${saved_cards},"
+      bindings="${bindings/,$replacement_old,/,$replacement_new,}"
+      bindings="${bindings:1:-1}"
+    elif [ ! -f "$replacement_record" ] || [[ ",$saved_cards," != *",$replacement_new,"* ]]; then
+      refuse "the old card has no recorded slot"
+    fi
+    [ "$selection" != "$saved_cards" ] || selection="$bindings"
+  fi
+  select_card_slots "$bindings" "$selection" "$gl"
+  if [ -n "$replacement_new" ]; then
+    [[ ${SLOT_MODELS[$replacement_new]} == text-* ]] || refuse "the replacement cannot serve a work model"
+  fi
+  if [ "$UPDATE_REPLAY:${DENDRA_CARD_VISIT:-}" = 1:1 ] && [ "$slot_readings" != "${DENDRA_CARD_INVENTORY:-}" ]; then
+    card_refusal "the NVIDIA inventory changed during the daily check"
+  fi
+  if [ -n "$saved_cards" ] && { [ "$inventory_unread" = 1 ] || [ "$gl" = "No devices were found" ]; }; then GPU_STATE=seen; fi
+  present_slots=0
+  for slot in "${!SLOT_UUIDS[@]}"; do
+    card="${SLOT_UUIDS[slot]}"
+    [ -n "$card" ] || continue
+    if [ "${SLOT_MODELS[$card]}" = absent ]; then
+      slotdir="$ROOT_DIR"; [ "$slot" = 0 ] || slotdir="$ROOT_DIR/gpu/$slot"
+      if [ -f "$slotdir/.env" ]; then
+        [ "$(installed_setting "$slotdir/.env" DENDRA_GPU_UUID)" = "$card" ] || refuse "slot $slot has a different card binding"
+      fi
+    fi
+    if [ "$slot" != 0 ]; then
+      [ ! -L "$ROOT_DIR/gpu" ] && [ ! -L "$ROOT_DIR/gpu/$slot" ] || card_refusal "the directory of card slot $slot is a symbolic link"
+    fi
+    [ "${SLOT_MODELS[$card]}" = absent ] || present_slots=$((present_slots + 1))
+  done
   if [ "${#SLOT_UUIDS[@]}" -gt 1 ] && [ -f "$ROOT_ENV" ]; then
     installed_owner="$(installed_setting "$ROOT_DIR/dendra-miner.conf" owner)" || refuse "cannot read the installed miner's signing mode"
-    [ -z "$installed_owner" ] || refuse "the installed miner uses a signing owner. Multiple card slots require machine signing"
+    [ -z "$installed_owner" ] || card_refusal "the installed miner uses a signing owner"
   fi
-  readings="$(kit_card_memory "$gl")" || refuse "cannot read the card memory for the capacity inventory"
-  while read -r _ uuid mb; do SLOT_VRAM[$uuid]="$mb"; done <<< "$readings"
+  if [ "$UPDATE_REPLAY:${DENDRA_CARD_VISIT:-}" = 1:1 ] && [ "$moving_shared" = 0 ]; then card_visit=1; fi
 fi
 CPU_JUDGE=0
 if [ "$NETWORK" = mainnet ]; then
   if [ -z "$SLOT_CARDS" ] && [ "$GPU_N" -gt 0 ]; then
     GPU_VRAM="$(kit_card_vram "$gl")" || GPU_VRAM=""
   fi
-  if [ "$GPU_STATE" != seen ] && [ "$JUDGE" = on ]; then
+  if [ -z "$SLOT_CARDS" ] && [ "$GPU_STATE" != seen ] && [ "$JUDGE" = on ]; then
     CPU_JUDGE=1
     MODEL="$(awk -F'"' '/^      DENDRA_JUDGE_PIN: / {split($2,p," "); print p[1]}' "$KITDIR/docker-compose.yml")"
     [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "the signed kit names no CPU judge model"
@@ -1031,7 +1269,7 @@ desktop_virtual_disk_bytes(){
 }
 
 read_mainnet_disk(){
-  local system kernel endpoint backend status driver roots image_root snapshot path store parent inside
+  local system kernel endpoint backend status driver roots image_root snapshot path store parent inside label
   DISK_PATH="Docker's data root (host type unknown)"
   kernel="$(cat "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null)" && [ -n "$kernel" ] || return 1
   DISK_PATH="Docker's data root"
@@ -1102,7 +1340,10 @@ print("containerd" if types else "classic")
     fi
     for store in "$image_root" "$image_root/io.containerd.content.v1.content" "$image_root/io.containerd.content.v1.content/ingest" \
                  "$image_root/io.containerd.content.v1.content/blobs/sha256" "$snapshot" "$snapshot/snapshots"; do
-      DISK_PATH="Docker's containerd image store at $store"
+      # DISK_PATH is what a failed measure says; it names the settings that override discovery, as the discovery
+      # failure above does. The label of a measured store stays free of the hint.
+      DISK_PATH="Docker's containerd image store at $store (set DENDRA_CONTAINERD_ROOT and DENDRA_CONTAINERD_SNAPSHOTTER_ROOT if it cannot be measured)"
+      label="Docker's containerd image store at $store"
       parent="$image_root"
       # A snapshotter root inside the containerd root (the default, /var/lib/containerd/io.containerd.snapshotter.v1.*)
       # is probed from that root: Docker 29 keeps /var/lib/containerd at 0700 root, so a member of the docker group
@@ -1111,7 +1352,7 @@ print("containerd" if types else "classic")
         parent="$snapshot"
       fi
       path="$(disk_probe_path "$store" "$parent")" || return 1
-      measure_disk "$path" "$DISK_PATH" || return 1
+      measure_disk "$path" "$label" || return 1
       image_disks[$device]=1
     done
   fi
@@ -1368,8 +1609,11 @@ check_mainnet_disk(){
   # The host installer's floor includes one entry-level work model. Budget by card class for larger models, and
   # reserve each additional slot's model separately because each slot pulls into its own volume.
   if [ -n "$SLOT_CARDS" ]; then
-    for card in "${SLOT_UUIDS[@]}"; do models+=("${SLOT_MODELS[$card]}"); done
-  elif [ "$GPU_STATE" = seen ] && [ -n "$MODEL" ]; then
+    for slot in "${!SLOT_UUIDS[@]}"; do
+      card="${SLOT_UUIDS[slot]}"
+      [ "${SLOT_MODELS[$card]}" = absent ] || models[slot]="${SLOT_MODELS[$card]}"
+    done
+  elif [ "$GPU_STATE" = seen ] && [ -n "$MODEL" ] && [ "$MODEL" != auto ]; then
     models=("$MODEL")
   fi
   local root device root_device node_device docker_endpoint volumes default_floor=12 docker_desktop=0
@@ -1467,6 +1711,7 @@ check_mainnet_disk(){
     fi
     # A governed pin needs its running node even when the remaining disk falls below the initial node budget.
     if [ "$NODE_PIN_RECORDED" = 1 ] && [ "$UPDATE_REPLAY" = 1 ]; then return 0; fi
+    if [ -n "$shared_reason" ] && [ -f "$ROOT_ENV" ] && [ "$(installed_setting "$ROOT_ENV" DENDRA_NODE_MODE)" = on ]; then return 0; fi
     NODE_MODE=off; DISK_REMOTE=1; UPNP=off; UPNP_WHY="no node on this machine"
     NODE_WHY="$((bytes / gib)) GiB free under $where, below the $node_floor GiB needed with a local node"
     [ "$JUDGE" != on ] || NODE_WHY="$NODE_WHY, so the judge comes first"
@@ -1509,7 +1754,7 @@ identity_settings(){
   CHAINDIR="$ROOT_DIR"; PROJECT="dendra-miner-$NETWORK"
   if [ -n "$CARD_UUID" ]; then
     GPU_COMPOSE="$KITDIR/docker-compose.card.yml"
-    MODEL="${SLOT_MODELS[$CARD_UUID]}"; GPU_N=1; GPU_VRAM="${SLOT_VRAM[$CARD_UUID]}"
+    MODEL="${SLOT_MODELS[$CARD_UUID]}"; GPU_N=1; GPU_VRAM="${SLOT_VRAM[$CARD_UUID]:-}"
     GPU_NAME="$(sed -n "s/^GPU [0-9]*: \(.*\) (UUID: $CARD_UUID)$/\1/p" <<< "$gl" | tr -cd '[:print:]' | cut -c1-80)"
   fi
   if [ "$SLOT" != 0 ]; then
@@ -1522,46 +1767,71 @@ identity_settings(){
   CONF="$CHAINDIR/dendra-miner.conf"
   ENVF="$CHAINDIR/.env"
 
-  # An update replays saved arguments shared by all cards. Each installed slot keeps its own limits.
-  local replay_slot=0
-  if [ "$UPDATE_REPLAY" = 1 ] && [ "$NETWORK" = mainnet ] && [ -f "$ENVF" ]; then
-    replay_slot=1
+  local settings="$CONF" new_secondary=0
+  if [ "$SLOT" != 0 ] && [ ! -e "$ENVF" ]; then
+    new_secondary=1
+    settings="$ROOT_DIR/dendra-miner.conf"
   fi
-  if [ "$replay_slot" = 1 ] || { [ -z "$STAKE" ] && [ -f "$CONF" ]; }; then
+  if [ "$NETWORK" = mainnet ] && [ -f "$ROOT_ENV" ] && { [ -f "$ENVF" ] || [ "$new_secondary" = 1 ]; }; then
+    if [ "$UPDATE_REPLAY" = 1 ] || [ -z "$requested_wallet" ]; then
+      WALLET="$(installed_setting "$settings" wallet)" || refuse "cannot read the installed payout wallet"
+      if [ -n "$WALLET" ] || [ "$OWNER_SIGNS" = 0 ]; then
+        payout_check "$WALLET" >/dev/null || refuse "cannot verify the installed payout wallet"
+      fi
+      WALLET_FROM="the installed settings"
+    fi
+    if [ "$UPDATE_REPLAY" = 1 ] || [ "$requested_no_auto" = 0 ]; then
+      case "$(installed_setting "$settings" auto_stake || echo invalid)" in
+        off) NO_AUTO_STAKE=1 ;;
+        on|'') NO_AUTO_STAKE=0 ;;
+        *) refuse "cannot read the auto-stake setting of slot $SLOT" ;;
+      esac
+    fi
+    if [ "$UPDATE_REPLAY" = 1 ] || [ -z "$requested_stake" ]; then
+      STAKE="$(installed_setting "$settings" stake_max)" || refuse "cannot read the stake cap of slot $SLOT"
+      validate_stake
+    fi
+  elif [ -z "$STAKE" ] && [ -f "$CONF" ]; then
     STAKE="$(installed_setting "$CONF" stake_max)" || refuse "cannot read the stake cap of slot $SLOT"
     validate_stake
   fi
-  # An explicit auto restores the default on a manual reinstall.
   [ "$STAKE" != auto ] || STAKE=""
-  if [ "$replay_slot" = 1 ]; then
-    case "$(installed_setting "$CONF" auto_stake || echo invalid)" in
-      off) NO_AUTO_STAKE=1 ;;
-      on|'') NO_AUTO_STAKE=0 ;;
-      *) refuse "cannot read the auto-stake setting of slot $SLOT" ;;
-    esac
+  if [ "$SLOT" != 0 ] && { { [ "$new_secondary" = 1 ] && { [ -n "$STAKE" ] || [ "$machine_auto_cap" = 1 ]; }; } || { [ "$UPDATE_REPLAY" = 0 ] && [ -n "$requested_stake" ]; }; }; then
+    STAKE=0; NO_AUTO_STAKE=1
   fi
   if [ -n "$CARD_UUID" ] && [ -e "$ENVF" ] && { [ "$SLOT" != 0 ] || [ -n "$saved_cards" ]; }; then
     local prior
     prior="$(sed -n 's/^DENDRA_GPU_UUID=//p' "$ENVF")" || refuse "cannot read the card identity in $ENVF"
-    [ "$prior" = "$CARD_UUID" ] || refuse "the recorded card of slot $SLOT disagrees with the selection"
+    [ "$prior" = "$CARD_UUID" ] || { [ "$CARD_UUID" = "$replacement_new" ] && [ "$prior" = "$replacement_old" ]; } || refuse "the recorded card of slot $SLOT disagrees with the selection"
   fi
   # MINER_ID, as deploy/join.sh derives it (a pseudonym of the machine id, never the hostname), kept when this
   # directory's .env already has one: the identity on the chain is that name.
-  # A card this miner was installed with is never lost in silence: the .env of the earlier run says on, and a host that
-  # lists no card now (a driver waiting for a reboot, a tool out of reach) would have the engine recreated on the CPU,
-  # where the miner serves no model. That is a refusal, as when Docker loses the card; --no-gpu alone removes the card.
-  PREV_GPU=""
-  [ ! -f "$ENVF" ] || PREV_GPU="$(sed -n 's/^DENDRA_GPU=//p' "$ENVF" | head -1 | tr -d '[:space:]')"
-  if [ "$PREV_GPU" = on ] && [ "$GPU_STATE" = none ] && [ "$NO_GPU" != 1 ]; then
-    refuse "this miner was installed with its NVIDIA card given to the engine (DENDRA_GPU=on in $ENVF), and this host lists no card now (nvidia-smi: ${SMI:-not found}; also looked for in ${NVIDIA_DIRS:-no other directory}). Going on would recreate the engine on the CPU, where the miner serves no model; nothing was changed. Check by hand: nvidia-smi -L (after a driver update the host may need a reboot). To go without the card on purpose, run this again with --no-gpu"
-  fi
-  if [ "$NETWORK" = mainnet ] && [ "$GPU_READ_ERROR" = 1 ] && [ "$NO_GPU" = 0 ]; then
+  if [ "$NETWORK" = mainnet ] && [ "$GPU_READ_ERROR" = 1 ] && [ "$NO_GPU" = 0 ] && [ -z "$shared_reason" ] && [ "$inventory_unread" = 0 ]; then
     refuse "could not read the NVIDIA inventory. Check nvidia-smi -L, or choose the CPU judge with --no-gpu"
   fi
   if [ "$NETWORK" = mainnet ] && [ "$CPU_JUDGE" = 0 ]; then
+    if [ "$inventory_unread" = 1 ] && [ "$MODEL" = unread ]; then
+      MODEL="$(installed_setting "$ENVF" DENDRA_MODEL_ID)" || refuse "the installed work model is unreadable"
+    elif [ -n "$shared_reason" ] && [ -z "$MODEL" ] && [ ! -e "$ENVF" ]; then
+      MODEL=auto
+    elif { [ -n "$shared_reason" ] && [ -z "$MODEL" ]; } || [ "$MODEL" = absent ]; then
+      MODEL="$(installed_setting "$ENVF" DENDRA_MODEL_ID)" || refuse "the installed work model is unreadable"
+    fi
+    if [ "$NO_GPU" = 0 ] && [[ -z $MODEL || $MODEL = unread ]] && [ -f "$ENVF" ] && [ -f "$CONF" ]; then
+      local observed previous
+      observed="$(kit_card_memory "$gl" partial)" || refuse "Check the NVIDIA card inventory and run the installer again."
+      previous="$(installed_setting "$CONF" models)" || refuse "Restore the installed miner settings and run the installer again."
+      if [[ $previous =~ ^text-(8|12|24|32|48)gb$ ]] &&
+         [ "$previous" = "$(installed_setting "$ENVF" DENDRA_MODEL_ID)" ] &&
+         awk -v card="$CARD_UUID" '($2==card || card=="") && $3=="?" {missing=1} END{exit !missing}' <<< "$observed"; then
+        MODEL="$previous"
+      else MODEL=""; fi
+    fi
     [ -n "$MODEL" ] || refuse "could not select a model: read the total memory of every NVIDIA card and check that all can run a supported model"
-    MODEL_TAG="$(model_tag "$MODEL" < "$KITDIR/docker-compose.yml")"
-    [[ $MODEL_TAG =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "the kit has no engine tag for the selected model $MODEL"
+    if [ "$MODEL" != auto ]; then
+      MODEL_TAG="$(model_tag "$MODEL" < "$KITDIR/docker-compose.yml")"
+      [[ $MODEL_TAG =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "the kit has no engine tag for the selected model $MODEL"
+    fi
   fi
   MINER_ID=""; ID_STATE=generated
   if [ -f "$ENVF" ]; then
@@ -1783,28 +2053,27 @@ reuse_payout(){
   fi
 }
 reuse_payout
-card_notice=0
-if [ "$NETWORK:$NO_GPU:$OWNER_SIGNS:$GPUS:$saved_cards" = mainnet:0:0:: ] && [ "$GPU_N" -ge 2 ] &&
-   [ ! -e "$ROOT_DIR" ] && [ ! -L "$ROOT_DIR" ]; then
-  card_notice=1
-fi
-show_card_notice(){
-  if [ "$card_notice" = 1 ]; then
-    say "$GPU_N NVIDIA cards detected. This installation uses one miner for the whole machine."
-    say "Use --gpus all to give each card its own miner."
-  fi
-}
 declare -A planned_ids=()
 plan_identity(){
-  local STAKE="$STAKE" NO_AUTO_STAKE="$NO_AUTO_STAKE" JUDGE="$JUDGE" NODE_MODE="$NODE_MODE" NODE_WHY="$NODE_WHY" UPNP="$UPNP" UPNP_WHY="$UPNP_WHY"
+  local WALLET="$WALLET" WALLET_FROM="$WALLET_FROM" STAKE="$STAKE" NO_AUTO_STAKE="$NO_AUTO_STAKE" JUDGE="$JUDGE" NODE_MODE="$NODE_MODE" NODE_WHY="$NODE_WHY" UPNP="$UPNP" UPNP_WHY="$UPNP_WHY"
   identity_settings "$1"
+  # This is the disk estimate. The verified image samples the card before any model is installed.
+  [ -z "$CARD_UUID" ] || SLOT_MODELS[$CARD_UUID]="$MODEL"
   [ -z "${planned_ids[$MINER_ID]:-}" ] || refuse "two card slots name the same miner $MINER_ID"
   planned_ids[$MINER_ID]=1
   show_plan
 }
-for slot in "${!SLOT_UUIDS[@]}"; do
-  plan_identity "$slot"
-done
+if [ -z "$SLOT_CARDS" ]; then plan_identity 0
+else
+  # Only an installed card with an unread total needs its previous model for the disk estimate.
+  for slot in "${!SLOT_UUIDS[@]}"; do
+    card="${SLOT_UUIDS[slot]}"
+    if [ "${SLOT_MODELS[$card]}" = unread ]; then
+      retained="$(identity_settings "$slot" && printf '%s' "$MODEL")" || refuse "cannot read the installed model for slot $slot"
+      SLOT_MODELS[$card]="$retained"
+    fi
+  done
+fi
 DISK_REMOTE=0; WSL_DISK_PATH=""; WSL_HOST_MOUNT=""; DOCKER_DESKTOP_MOUNT=""; SNAPSHOTTER_ROOT=""; CONTAINERD_ROOT=""
 MIN_DISK_GB=""
 if [ "$YES" = 1 ]; then
@@ -1814,6 +2083,13 @@ if [ "$YES" = 1 ]; then
     command -v timeout >/dev/null || refuse "install timeout to check the miner after an update."
     python3 -IB -c 'from time import time_ns; import calendar, datetime, json, re' 2>/dev/null ||
       refuse "install python3 (3.7 or later) on the updater PATH to check the miner after an update."
+  fi
+fi
+if [ -n "$SLOT_CARDS" ] && [ "$present_slots" -gt 0 ] && [ "$JUDGE_RECHECK" = 0 ]; then
+  if ! fit_card_slots "$bindings"; then
+    JUDGE=off
+    say "The automatic judge is waiting for enough disk and RAM to run alongside a card slot."
+    fit_card_slots "$bindings" || refuse "the card budget could not be verified"
   fi
 fi
 if [ "$NETWORK:$JUDGE:$JUDGE_REQUEST:$JUDGE_RECHECK:$GPU_STATE" = mainnet:on::0:seen ] && [ "$INSTALLED_JUDGE" != on ] &&
@@ -1831,12 +2107,29 @@ if [ "$JUDGE_RECHECK" = 1 ]; then
   recheck_judge
   exit "$?"
 fi
+if [ -n "$SLOT_CARDS" ]; then
+  active_slots=0; model_gib=0; slot_ram=0
+  for slot in "${!SLOT_UUIDS[@]}"; do
+    card="${SLOT_UUIDS[slot]}"
+    if [ "${SLOT_MODELS[$card]}" = absent ]; then
+      say "Slot $slot is paused because card $card is unavailable."
+      continue
+    fi
+    plan_identity "$slot"
+    slot_ram=$((slot_ram + $(slot_ram_mb "$card")))
+    active_slots=$((active_slots + 1))
+    class="${SLOT_MODELS[$card]#text-}"; model_gib=$((model_gib + ${class%gb}))
+  done
+  if [ "$UPDATE_REPLAY" = 0 ] && [ -n "$requested_stake" ] && [ "${#SLOT_UUIDS[@]}" -gt 1 ]; then
+    say "Slot 0 carries the machine stake cap. Automatic staking is off on every other slot."
+  fi
+  say "$active_slots card slots need $model_gib GiB of model storage before cache credits and a RAM budget of $slot_ram MiB."
+fi
 if [ "$NODE_MODE" = on ] && ! [ -r "$NODE_COMPOSE" ]; then
   refuse "the node's compose file $NODE_COMPOSE is not in this clone: pass --no-node, or use a clone of a release that ships it"
 fi
 show_node_plan
 show_update_plan
-show_card_notice
 if [ "$YES" != 1 ]; then
   say "Nothing was written and nothing was started. Run it again with --yes to apply this plan."
   exit 0
@@ -1873,7 +2166,7 @@ fi
 # An earlier updater may already have checked out this installer. Keep descriptor
 # 8 in the installer so a withdrawal remains in force through Compose and its pulls.
 hold_installed_judge(){
-  [ -f "$CHAINDIR/.kit-update.pending" ] || return 0
+  [ -f "$CHAINDIR/.kit-update.pending" ] || [ "$moving_shared:${DENDRA_CARD_VISIT:-}" = 1:1 ] || return 0
   local profiles
   profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$ENVF")" || refuse "cannot read the installed profiles"
   case ",$profiles," in *,judge,*) ;; *) [ -e "$CHAINDIR/.judge-recheck.pending" ] || return 0 ;; esac
@@ -1889,16 +2182,6 @@ hold_installed_judge(){
     say "Update deferred until the installed judge clears its juries."
     exit 75
   fi
-}
-# Undo the withdrawal asked of an older judge, including one left by an interrupted run.
-release_installed_judge(){
-  local try
-  [ -e "$ROOT_DIR/.jury-drain" ] || return 0
-  for try in 1 2 3; do
-    bash "$KITDIR/kit_update.sh" --release-jury "$ROOT_DIR" && return 0
-    [ "$try" = 3 ] || sleep 2
-  done
-  return 1
 }
 # The watch and installer share the update lock. Keep its authenticated node pin across every replay.
 NODE_PIN=""; NODE_EPOCH=""
@@ -2017,7 +2300,8 @@ verify_release(){
 }
 TAG=""; CHAIN_EPOCH=""; UPD=""; SIGNERS_SHA=""
 # An earlier updater rolls back on any failure and knows nothing of a withdrawal asked here.
-trap 'release_installed_judge || say "[!] The miner is still draining. Run this command again."; rm -rf "$UPD"' EXIT
+[ "$recover_shared" = 1 ] ||
+trap 'release_installed_judge || say "The miner is still draining. Run this command again."; rm -rf "$UPD"' EXIT
 [ "$IMAGE_FROM" != release ] || verify_release
 
 # A card the host lists is given to the engine only when Docker can hand it to a container, tested the way compose asks
@@ -2041,21 +2325,100 @@ check_gpu(){
       if gout="$(docker run --rm --gpus "$device" -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi "$OLLAMA_IMAGE" -L 2>&1)"; then
         if [ -n "$CARD_UUID" ]; then
           listed="$(sed -nE 's/^GPU [0-9]+: .+ [(]UUID: (GPU-[a-f0-9-]+)[)]$/\1/p' <<< "$gout")"
+          if [ -z "$listed" ] && { [[ ",$saved_cards," == *",$CARD_UUID,"* ]] || [ "$discover_cards" = all ]; }; then exit 77; fi
           [ "$listed" = "$CARD_UUID" ] && [ "$(grep -c '^GPU ' <<< "$gout")" = 1 ] || refuse "Docker did not expose exactly $CARD_UUID"
+        fi
+        if [ "$NETWORK" = mainnet ] && [ -z "$CARD_UUID" ]; then
+          grep -Eq '^GPU [0-9]+: .+ [(]UUID: GPU-[a-fA-F0-9-]+[)]$' <<< "$gout" || refuse "Docker did not report an NVIDIA card in the engine container"
         fi
         say "[ok] Docker hands the card to a container: it goes to the engine ($GPU_N seen, $GPU_NAME)"
       else
+        if [ -n "$CARD_UUID" ]; then
+          docker image inspect --format '{{.Id}}' "$OLLAMA_IMAGE" >/dev/null 2>&1 || exit 78
+          if [ "$moving_shared" = 1 ] || [ "$discover_cards" = all ]; then exit 77; fi
+          if [[ ",$saved_cards," == *",$CARD_UUID,"* ]]; then exit 77; fi
+        fi
         refuse "this host has an NVIDIA card ($GPU_N seen: $GPU_NAME) and Docker cannot hand it to a container (docker said: $(printf '%s' "$gout" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)). A miner without its card serves no model. Install the NVIDIA container toolkit and register it with Docker (sudo nvidia-ctk runtime configure --runtime=docker, then restart Docker), check it by hand with: docker run --rm --gpus $device -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi $OLLAMA_IMAGE -L, and run this again. Or pass --no-gpu to install a machine that only judges. Nothing was written"
       fi ;;
     off) say "[i] --no-gpu: the engine gets no card ($GPU_N seen, $GPU_NAME)" ;;
     *)   say "[!] no NVIDIA card seen (nvidia-smi absent, failing or listing no card): the engine runs on the CPU, where the miner's serve guard refuses a model, so this machine serves no model. The judge (--judge on) runs on the CPU and is not affected." ;;
   esac
 }
-for CARD_UUID in "${SLOT_UUIDS[@]}"; do
+if [ -n "$SLOT_CARDS" ] && [ "$inventory_unread" = 0 ]; then
+  checked="$(kit_card_memory "" "${saved_cards:+partial}")" || card_refusal "the NVIDIA inventory could not be confirmed"
+  [ "$checked" = "$slot_readings" ] || card_refusal "the NVIDIA inventory changed during the check"
+fi
+working_cards=0
+declare -A unconfirmed=()
+for slot in "${!SLOT_UUIDS[@]}"; do
+  CARD_UUID="${SLOT_UUIDS[slot]}"
+  if [ -n "$CARD_UUID" ] && [ "${SLOT_MODELS[$CARD_UUID]}" = absent ]; then continue; fi
   [ -z "$CARD_UUID" ] || GPU_COMPOSE="$KITDIR/docker-compose.card.yml"
   # shellcheck disable=SC2030  # the subshell is deliberate: each card is checked with its own GPU_N and GPU_NAME, kept out of the installer
-  ( [ -z "$CARD_UUID" ] || { GPU_N=1; GPU_NAME="$CARD_UUID"; }; check_gpu ) || exit $?
+  rc=0
+  if [ "$moving_shared" = 1 ]; then
+    ( GPU_N=1; GPU_NAME="$CARD_UUID"; check_gpu ) >/dev/null 2>&1 || rc=$?
+  else
+    ( [ -z "$CARD_UUID" ] || { GPU_N=1; GPU_NAME="$CARD_UUID"; }; check_gpu ) || rc=$?
+  fi
+  if [ "$rc" != 0 ] && [ "$NETWORK" = mainnet ]; then
+    rc=0
+    # shellcheck disable=SC2030  # the probe runs in a subshell on purpose: GPU_N and GPU_NAME must not leak out
+    ( [ -z "$CARD_UUID" ] || { GPU_N=1; GPU_NAME="$CARD_UUID"; }; check_gpu ) || rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    [ "$moving_shared" != 1 ] || card_refusal "Docker could not expose each selected card"
+    if [ "$rc" = 78 ]; then
+      if [[ ",$saved_cards," == *",$CARD_UUID,"* ]]; then
+        unconfirmed[$CARD_UUID]=1
+        say "The probe image is unavailable. Keeping the installed slot for $CARD_UUID."
+        continue
+      fi
+      if [ "$discover_cards" = all ] && [ -n "$saved_cards" ] && [ "$CARD_UUID" != "$replacement_new" ]; then
+        SLOT_MODELS[$CARD_UUID]=absent
+        say "Card $CARD_UUID is waiting for the probe image."
+        continue
+      fi
+      fail "the card probe image is unavailable"
+    fi
+    if [ "$rc" = 77 ]; then
+      [ "$CARD_UUID" != "$replacement_new" ] || refuse "Docker could not confirm the replacement card"
+      project=dendra-miner-mainnet; [ "$slot" = 0 ] || project="$project-g$slot"
+      if [[ ",$saved_cards," != *",$CARD_UUID,"* ]] || slot_confirmed_absent "$CARD_UUID" || card_engine_failed "$project" "$CARD_UUID"; then
+        SLOT_MODELS[$CARD_UUID]=absent
+        say "Card $CARD_UUID is unavailable."
+      else
+        unconfirmed[$CARD_UUID]=1
+        say "The probe could not confirm card $CARD_UUID. Keeping its installed binding."
+      fi
+      continue
+    fi
+    exit "$rc"
+  fi
+  working_cards=$((working_cards + 1))
 done
+if [ "$UPDATE_REPLAY:${DENDRA_CARD_VISIT:-}" = 1:1 ] && [ -n "$shared_reason" ]; then
+  if ! grep -Fxq -- "$shared_reason" "$ROOT_DIR/.card-layout-reason" 2>/dev/null; then
+    printf '%s\n' "$shared_reason" | put_file "$ROOT_DIR/.card-layout-reason" 0600 || fail "cannot record the card layout decision"
+  fi
+  exit 0
+fi
+if [ -n "$SLOT_CARDS" ]; then
+  [ "$working_cards" -gt 0 ] || refuse "Docker could not expose any selected card. The installed miners have been left running."
+  if [ "$manual_settings" = 1 ] && [ "${#unconfirmed[@]}" -gt 0 ]; then
+    refuse "Docker could not confirm every installed card for the requested settings. Run the installer again."
+  fi
+  reachable=()
+  for card in "${SLOT_UUIDS[@]}"; do
+    if [ "${SLOT_MODELS[$card]}" != absent ] || [[ ",$saved_cards," == *",$card,"* ]]; then reachable+=("$card"); fi
+  done
+  if [ "${#reachable[@]}" != "${#SLOT_UUIDS[@]}" ]; then
+    [ "${#reachable[@]}" -gt 0 ] || refuse "Docker could not expose a supported card"
+    SLOT_UUIDS=("${reachable[@]}")
+    SLOT_CARDS="$(IFS=,; echo "${SLOT_UUIDS[*]}")"
+    check_mainnet_disk
+  fi
+fi
 if [ "$GPU_STATE" = seen ]; then GPU_STATE=on; GPU_ON=1; fi
 # Without a card, and with the judge off, nothing on this machine would serve: refused, as a card Docker cannot hand over.
 if [ "$GPU_ON" != 1 ] && [ "$JUDGE" = off ]; then
@@ -2069,8 +2432,48 @@ if [ -n "$SLOT_CARDS" ]; then
   reuse_payout
 fi
 
+if [ "$NETWORK" = mainnet ]; then
+  docker pull "$IMAGE" || fail "Could not pull the signed miner image. Run the installer again."
+fi
+# The daily budget probe of one identity decides whether its work model may be pulled now. An installed miner whose
+# card memory cannot be read keeps its old containers: the update refuses before it writes anything, as v1.0.4 did
+# (a paused model pull would leave the new release idle until the next daily visit). A first start has nothing to
+# protect and starts paused until the daily check can verify the card.
+declare -A budget_decided=()
+BUDGET_DECIDED=""
+work_budget(){ # <chain dir> <project> <card> <model>; sets BUDGET_DECIDED
+  local dir="$1" project="$2" card="$3" model="$4" first=0 rows paused=""
+  local why="Cannot check work model memory. Check the NVIDIA driver and run this installer again. The installed miner has been left running."
+  [ ! -f "$dir/.work-model-paused" ] || paused=paused
+  [ -f "$dir/.env" ] || first=1
+  if [ -n "$SLOT_CARDS" ]; then rows="$slot_readings"; else rows="$(kit_card_memory "$gl" partial)" || rows=""; fi
+  if ! BUDGET_DECIDED="$(kit_work_model "$KITDIR" "$project" "$IMAGE" "$card" "$first" "$rows" "$model" "$paused")"; then
+    BUDGET_DECIDED=unread
+    # A failed probe on a first start is tolerated only where the card layout is already shared or unread.
+    [ "$first" = 0 ] || [ -n "$shared_reason" ] || [ "$inventory_unread" = 1 ] || refuse "$why"
+  fi
+  [ "$BUDGET_DECIDED" != unread ] || [ "$first" = 1 ] || refuse "$why"
+}
+# Probe every installed identity before the first write, so that one unread card cannot leave the others replaced.
+if [ "$NETWORK" = mainnet ] && [ "$GPU_STATE" = on ] && [ "$CPU_JUDGE" = 0 ]; then
+  for b_slot in "${!SLOT_UUIDS[@]}"; do
+    b_card="${SLOT_UUIDS[b_slot]}"; b_dir="$ROOT_DIR"; b_project="dendra-miner-$NETWORK"; b_model="$MODEL"
+    [ "$b_slot" = 0 ] || { b_dir="$ROOT_DIR/gpu/$b_slot"; b_project="$b_project-g$b_slot"; }
+    if [ -n "$b_card" ]; then
+      b_model="${SLOT_MODELS[$b_card]:-}"
+      [ "$b_model" != absent ] && [ -z "${unconfirmed[$b_card]:-}" ] || continue
+    fi
+    [ -f "$b_dir/.env" ] || continue
+    work_budget "$b_dir" "$b_project" "$b_card" "$b_model"
+    budget_decided[$b_slot]="$BUDGET_DECIDED"
+  done
+fi
+primary_signer=""
+if [ -n "$SLOT_CARDS" ] && [ -f "$ROOT_ENV" ]; then
+  primary_signer="$(installed_setting "$ROOT_ENV" DENDRA_SLOT_PRIMARY_SIGNER)" || refuse "the recorded primary signer is unreadable"
+fi
 check_slot_signers(){
-  [ "${#SLOT_UUIDS[@]}" -gt 1 ] || return 0
+  [ "${#SLOT_UUIDS[@]}" -gt 1 ] || [ "$moving_shared" = 1 ] || [ -n "$primary_signer" ] || return 0
   local volumes slot suffix dir volume report address id rc
   local -A addresses=() identities=()
   volumes="$(docker volume ls -q)" || refuse "cannot list the installed key volumes"
@@ -2078,16 +2481,34 @@ check_slot_signers(){
     suffix=""; dir="$ROOT_DIR"
     if [ "$slot" != 0 ]; then suffix="-g$slot"; dir="$dir/gpu/$slot"; fi
     volume="dendra-$NETWORK$suffix-miner-keys"
-    grep -Fxq "$volume" <<< "$volumes" || continue
+    if [ "$slot" = 0 ] && { [ "$moving_shared" = 1 ] || [ -n "$primary_signer" ]; }; then
+      grep -Fxq "$volume" <<< "$volumes" || refuse "the original signing volume is missing"
+      grep -Fxq "dendra-$NETWORK-miner-state" <<< "$volumes" || refuse "the original miner state volume is missing"
+    fi
+    if ! grep -Fxq "$volume" <<< "$volumes"; then
+      continue
+    fi
     rc=0
     report="$(docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -e GOMAXPROCS=4 \
       --mount "type=volume,src=$volume,dst=/data/keys,readonly" \
       --mount "type=bind,src=$dir/secrets,dst=/run/dendra-secrets,readonly" "$IMAGE" keys address /data/keys)" || rc=$?
     id="$(sed -n 's/^identity=//p' <<< "$report")"
     address="$(sed -n 's/^address=//p' <<< "$report")"
-    if [ "$rc" = 3 ] && [ -z "$id$address" ] && grep -Fxq at_rest=none <<< "$report"; then continue; fi
-    [ "$rc" = 0 ] && [[ $id =~ ^dm1[a-z0-9]+$ && $address =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "cannot verify the signing key of slot $slot"
-    [ -z "${identities[$id]:-}${addresses[$address]:-}" ] || refuse "two card slots have the same signing identity. Restore the matching backup for each card"
+    if [ "$rc" = 3 ] && [ -z "$id$address" ] && grep -Fxq at_rest=none <<< "$report"; then
+      if [ "$slot" = 0 ] && { [ "$moving_shared" = 1 ] || [ -n "$primary_signer" ]; }; then
+        refuse "the original signing volume is empty"
+      fi
+      continue
+    fi
+    if [ "$rc" != 0 ] || ! [[ $id =~ ^dm1[a-z0-9]+$ && $address =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]]; then
+      [ "$slot" = 0 ] || card_refusal "cannot verify the signing key of slot $slot"
+      refuse "cannot verify the original signing key"
+    fi
+    [ -z "${identities[$id]:-}${addresses[$address]:-}" ] || card_refusal "two card slots have the same signing identity. Restore the matching backup for each card"
+    if [ "$slot" = 0 ]; then
+      [ -z "$primary_signer" ] || [ "$primary_signer" = "$address" ] || refuse "the original signing address has changed"
+      [ "$moving_shared" = 0 ] || primary_signer="$address"
+    fi
     identities[$id]=1; addresses[$address]=1
   done
 }
@@ -2114,6 +2535,13 @@ check_slot_secrets(){
   fi
   if [ "$SEC_READY" = 0 ]; then
     if [ "$(id -u)" != 0 ]; then
+      if [ "$UPDATE_REPLAY" = 1 ] && [ "$1" != 0 ] && [ -n "${DENDRA_KIT_UPDATE_CRON:-}" ] &&
+         [ ! -e "$dir/.env" ] && [ ! -e "$SEC" ] && [ ! -L "$SEC" ] && ! sudo -n true 2>/dev/null; then
+        VOLS="$(docker volume ls -q)" || refuse "cannot check for the original key volume of slot $1"
+        ! grep -Fxq "dendra-$NETWORK$suffix-miner-keys" <<< "$VOLS" || refuse "restore the matching passphrase for slot $1 before starting it"
+        slot_secrets_ready[$1]=new
+        return 0
+      fi
       command -v sudo >/dev/null 2>&1 || refuse "chown of the passphrase to 65532:65532 needs root and sudo is not installed: run as root; nothing was written"
       if [ -n "${DENDRA_KIT_UPDATE_CRON:-}" ] && ! sudo -n true; then
         refuse "the existing keyring files could not be reused without sudo; run the installer in a terminal"
@@ -2139,7 +2567,17 @@ check_slot_secrets(){
   fi
   slot_secrets_ready[$1]="$SEC_READY"
 }
-for slot in "${!SLOT_UUIDS[@]}"; do check_slot_secrets "$slot"; done
+for slot in "${!SLOT_UUIDS[@]}"; do
+  card="${SLOT_UUIDS[slot]}"
+  if [ "$slot" != 0 ] && [ -n "$card" ] && [ "${SLOT_MODELS[$card]}" = absent ]; then continue; fi
+  if [ "$slot" != 0 ] && [ "$moving_shared" = 1 ]; then
+    # A secondary permission failure cannot cancel the existing miner's update.
+    readiness="$(check_slot_secrets "$slot" && echo "${slot_secrets_ready[slot]}")" || card_refusal "cannot verify the protected files for slot $slot"
+    slot_secrets_ready[slot]="$readiness"
+  else
+    check_slot_secrets "$slot"
+  fi
+done
 
 # --- a new wallet, before anything is written (decision 3) ---------------------------------------------------------------
 # wallet_create <dir>: the image makes the wallet on this terminal and writes its address, public, to <dir>/address.
@@ -2178,20 +2616,26 @@ save_legacy_update_args(){
 }
 
 save_legacy_update_args || fail "cannot save the previous installation options before replacing $ENVF"
-hold_installed_judge
 
 # The revision label makes Compose remount the file when its contents change.
 # The installing user owns the private directory. Only the file is mounted.
 # shellcheck disable=SC2031  # GPU_N and GPU_NAME are the values read before the loop: the per-card subshell above must not leak
 store_capacity_inventory(){
-  local dir="$CHAINDIR/inventory" count=null node gpu body
+  local dir="$CHAINDIR/inventory" count=null node gpu body backend=none
   if [ "$GPU_N" -gt 0 ] || [ "$GPU_COUNT_KNOWN" = 1 ]; then count="$GPU_N"; fi
+  # The judge backend the miner's own inventory names (chain/cmd/dendra-miner/telemetry.go::judgeBackend over
+  # internal/judgerole/gate.go::ReadGate): "cpu" when the RAM was read and reaches the judge's floor, "none" otherwise,
+  # whatever seat was chosen. The floor is JUDGE_MIN_MB, which the .env hands to the miner (DENDRA_MOE_CPU_MIN_RAM_MB).
+  # The gate's model test always passes for the miner: compose drops the operator's DENDRA_* variables (compose above)
+  # and the .env names no DENDRA_MOE_CPU_MODEL nor DENDRA_JUDGE_ALLOWLIST, so the default model meets the hard list.
+  # The capacity registry counts a CPU judge only from this field (capacity_server.py::present_hardware).
+  if [ -n "$RAM_MB" ] && [ "$RAM_MB" -ge "$JUDGE_MIN_MB" ]; then backend=cpu; fi
   node="$(printf 'capacity/%s/%s' "$CHAIN" "$MINER_ID" | sha256sum)" || return 1
   # The GPU name contains printable ASCII. Escape the two JSON string delimiters.
   gpu="${GPU_NAME//\\/\\\\}"
   gpu="${gpu//\"/\\\"}"
-  body="$(printf '{"node_id":"%s","gpu":"%s","gpu_count":%s,"vram_mb":%s,"ram_mb":%s,"model":"%s"}' \
-    "${node:0:16}" "$gpu" "$count" "${GPU_VRAM:-null}" "${RAM_MB:-null}" "$MODEL")"
+  body="$(printf '{"node_id":"%s","gpu":"%s","gpu_count":%s,"vram_mb":%s,"ram_mb":%s,"model":"%s","judge_backend":"%s"}' \
+    "${node:0:16}" "$gpu" "$count" "${GPU_VRAM:-null}" "${RAM_MB:-null}" "$MODEL" "$backend")"
   CAPACITY_INPUT="$dir/capacity-inventory.json"
   CAPACITY_REV="$(printf '%s' "$body" | sha256sum)" || return 1
   CAPACITY_REV="${CAPACITY_REV%% *}"
@@ -2199,19 +2643,48 @@ store_capacity_inventory(){
     printf '%s\n' "$body" | put_file "$CAPACITY_INPUT" 0444
 }
 
-apply_identity(){
-  UPNPDIR="$CHAINDIR/upnp"
-  SEC_READY="${slot_secrets_ready[SLOT]}"
-  ( umask 022; mkdir -p "$CHAINDIR/windows" ) || fail "cannot create $CHAINDIR"
-  lock_kit_update
-  if [ "$SLOT" = 0 ] && [ -e "$ROOT_ENV" ]; then
-    current="$(sed -n 's/^DENDRA_SLOT_CARDS=//p' "$ROOT_ENV")" || refuse "cannot read the installed card list"
-    [ "$current" = "$saved_cards" ] || refuse "the card selection changed during installation. Run the installer again"
-  fi
-  exec 7< "$CHAINDIR" || fail "cannot open $CHAINDIR"
-  flock -x 7 || fail "cannot lock $CHAINDIR"
+initial_hardware_snapshot(){
+  compose run --rm --no-deps -T hw-reader probe --hw --out /data/hw --once || echo "The initial hardware snapshot is unavailable. The reader runs during operation." >&2
+}
 
-  if [ "$SEC_READY" = 1 ]; then
+# Cron can create a new slot as the image user. Only a private staging directory is writable
+# in the container. Publish the passphrase last, before Compose can create the key volume.
+prepare_new_slot(){
+  local stage="$CHAINDIR/.card-slot-setup" out image
+  out="$stage/out"
+  [ ! -L "$stage" ] && [ ! -L "$out" ] && (umask 077; mkdir -p "$out") &&
+    [ -O "$stage" ] && [ "$(stat -c %a "$stage")" = 700 ] && [ -O "$out" ] && chmod 0733 "$out" || return 1
+  image="$(sed -n 's/^x-ollama-image: &ollama-image "\(.*\)"$/\1/p' "$KITDIR/docker-compose.yml")"
+  image_form "$image" "the slot permission helper"
+  docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -u 65532:65532 --mount "type=bind,src=$out,dst=/prepare" --entrypoint /bin/sh "$image" -ec '
+      umask 077
+      mkdir -p /prepare/secrets /prepare/upnp
+      chmod 755 /prepare/upnp
+      p=/prepare/secrets/keyring-passphrase
+      rm -f "$p.tmp"
+      head -c 32 /dev/urandom | od -An -vtx1 | tr -dc 0-9a-f > "$p.tmp"
+      test "$(wc -c < "$p.tmp")" -eq 64
+      chmod 400 "$p.tmp"
+      mv -f "$p.tmp" "$p"
+    ' || return 1
+  if [ ! -e "$UPNPDIR" ]; then mv -Tn "$out/upnp" "$UPNPDIR" || return 1; fi
+  [ ! -L "$UPNPDIR" ] && [ "$(stat -c '%u:%g:%a' "$UPNPDIR")" = 65532:65532:755 ] &&
+    [ "$(stat -c '%u:%g:%a' "$out/secrets")" = 65532:65532:700 ] &&
+    mv -Tn "$out/secrets" "$SEC" && [ ! -e "$out/secrets" ] || return 1
+  rm -df -- "$out/upnp" "$out" "$stage"
+}
+
+prepare_slot_files(){
+  local slot="$1" CHAINDIR="$ROOT_DIR"
+  [ "$slot" = 0 ] || CHAINDIR="$ROOT_DIR/gpu/$slot"
+  local SEC="$CHAINDIR/secrets" PF="$CHAINDIR/secrets/keyring-passphrase" UPNPDIR="$CHAINDIR/upnp"
+  local SEC_READY="${slot_secrets_ready[slot]}"
+  (umask 022; mkdir -p "$CHAINDIR") || fail "cannot prepare slot $slot"
+  if [ "$SEC_READY" = new ]; then
+    prepare_new_slot || fail "cannot prepare the protected files for new slot $slot"
+    say "[ok] keyring passphrase created: $PF (0400, 65532:65532)"
+  elif [ "$SEC_READY" = 1 ]; then
     say "[ok] keyring passphrase kept: $PF (0400, 65532:65532)"
   else
     # The passphrase first: nothing is started without it.
@@ -2248,6 +2721,74 @@ apply_identity(){
     priv chmod 0755 "$UPNPDIR" || fail "cannot set the mode of $UPNPDIR"
     priv chown -h 65532:65532 "$UPNPDIR" || fail "cannot give $UPNPDIR to 65532:65532 (the image's user)"
   fi
+
+}
+
+write_staking_settings(){
+  [ -z "$WALLET" ] || printf 'wallet=%s\n' "$WALLET"
+  [ -z "$STAKE" ] || printf 'stake_max=%s\n' "$STAKE"
+  [ "$NO_AUTO_STAKE" != 1 ] || printf 'auto_stake=off\n'
+}
+
+if [ "$NETWORK" = mainnet ] && ! [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then
+  # Keep a first single-slot install locked until it records the release.
+  ( umask 022; mkdir -p "$ROOT_DIR" ) || fail "cannot create $ROOT_DIR"
+  lock_kit_update
+fi
+
+# An earlier installer reads the root slot list on rollback. Protect every
+# advertised identity before the first replacement of the root settings.
+for slot in "${!slot_secrets_ready[@]}"; do
+  [ "$slot" != 0 ] || continue
+  (prepare_slot_files "$slot") || card_refusal "the protected files for slot $slot could not be prepared"
+done
+
+if [ "$moving_shared" = 1 ]; then
+  [[ ! -L $shared_snapshot && ( ! -e $shared_snapshot || -f $shared_snapshot ) &&
+     ! -L $shared_conf && ( ! -e $shared_conf || -f $shared_conf ) ]] &&
+    put_file "$shared_conf" 0644 < "$ROOT_DIR/dendra-miner.conf" &&
+    put_file "$shared_snapshot" 0600 < "$ROOT_ENV" || card_refusal "cannot preserve the shared card layout"
+  rollback_cards=("${SLOT_UUIDS[@]}")
+  recover_shared=1
+  trap 'finish_install "$?"' EXIT
+  trap 'exit 143' TERM HUP INT
+fi
+hold_installed_judge
+
+apply_identity(){
+  UPNPDIR="$CHAINDIR/upnp"
+  ( umask 022; mkdir -p "$CHAINDIR/windows" ) || fail "cannot create $CHAINDIR"
+  lock_kit_update
+  if [ "$SLOT" = 0 ] && [ -e "$ROOT_ENV" ]; then
+    current="$(sed -n 's/^DENDRA_SLOT_CARDS=//p' "$ROOT_ENV")" || refuse "cannot read the installed card list"
+    [ "$current" = "$saved_cards" ] || refuse "the card selection changed during installation. Run the installer again"
+  fi
+  exec 7< "$CHAINDIR" || fail "cannot open $CHAINDIR"
+  flock -x 7 || fail "cannot lock $CHAINDIR"
+
+  local work_paused=0 decided=""
+  if [ "$NETWORK" = mainnet ] && [ "$GPU_STATE" = on ] && [ "$CPU_JUDGE" = 0 ] && [ "$primary_paused:$SLOT" != 1:0 ]; then
+    # An installed identity was probed before the first write; a new slot is probed here and may start paused.
+    if [ -n "${budget_decided[$SLOT]+set}" ]; then decided="${budget_decided[$SLOT]}"
+    else work_budget "$CHAINDIR" "$PROJECT" "$CARD_UUID" "$MODEL"; decided="$BUDGET_DECIDED"; fi
+    if [ "$decided" = insufficient ] || [ "$decided" = unread ]; then
+      work_paused=1
+      printf '%s\n' "$decided" | put_file "$CHAINDIR/.work-model-paused" 0600 || fail "Cannot record the paused model pull. Run this installer again."
+      if [ "$decided" = unread ]; then
+        say "Card memory is unread. The daily check will retry."
+      else
+        say "Other programs hold too much card memory, so the kit paused work on this card."
+      fi
+      decided="$MODEL"
+    fi
+    if [ "$work_paused:$decided" != 1:auto ]; then
+      MODEL_TAG="$(model_tag "$decided" < "$KITDIR/docker-compose.yml")"
+      [ -n "$MODEL_TAG" ] || refuse "The kit could not verify the selected work model. Run this installer again."
+    fi
+    MODEL="$decided"
+  fi
+
+  [ "$SLOT" != 0 ] || prepare_slot_files 0
 
   # Record the outgoing alias and its source before replacing the settings. A later run can retry cleanup.
   if [ "$NETWORK" = mainnet ] && [ -r "$ENVF" ]; then
@@ -2293,9 +2834,7 @@ apply_identity(){
     printf 'judge=%s\n' "$JUDGE"
     [ "$DISK_REMOTE" = 1 ] || [ -z "$NODE" ] || printf 'node=%s\n' "$NODE"
     [ -z "$OWNER" ] || printf 'owner=%s\n' "$OWNER"
-    [ -z "$WALLET" ] || printf 'wallet=%s\n' "$WALLET"
-    [ -z "$STAKE" ] || printf 'stake_max=%s\n' "$STAKE"
-    [ "$NO_AUTO_STAKE" != 1 ] || printf 'auto_stake=off\n'
+    write_staking_settings
     # The node of this machine, in the miner's network namespace (network_mode: service:node), on its loopback.
     [ "$NODE_MODE" != on ] || printf 'local_node=tcp://127.0.0.1:26657\n'
   } | put_file "$CONF" 0644 mounted || fail "cannot write $CONF"
@@ -2325,7 +2864,8 @@ apply_identity(){
     IARGS+=(--wallet "$WALLET")
   fi
   [ -z "$NODE" ] || IARGS+=(--node "$NODE")
-  [ -z "$STAKE" ] || IARGS+=(--stake-max "$STAKE")
+  if [ -n "$STAKE" ]; then IARGS+=(--stake-max "$STAKE")
+  elif [ "$SLOT:$machine_auto_cap" = 0:1 ]; then IARGS+=(--stake-max auto); fi
   [ "$NO_AUTO_STAKE" != 1 ] || IARGS+=(--no-auto-stake)
   [ "$NO_NODE" != 1 ] || IARGS+=(--no-node)
   [ "$NO_UPNP" != 1 ] || IARGS+=(--no-upnp)
@@ -2350,8 +2890,12 @@ apply_identity(){
       printf 'DENDRA_APP_PUBLIC=%s/app-public\n' "$ROOT_DIR"
     fi
     printf 'DENDRA_NETWORK=%s\n' "$NETWORK"
+    [ "$primary_paused:$SLOT" != 1:0 ] || echo DENDRA_CARD_PAUSED=1
+    [ "$SLOT:$recover_shared" != 0:1 ] || echo DENDRA_SLOT_MIGRATING=1
+    [ "$SLOT:$discover_cards" != 0:all ] || echo DENDRA_SLOT_DISCOVERY=all
     if [ -n "$CARD_UUID" ]; then
       printf 'DENDRA_GPU_UUID=%s\nDENDRA_SLOT_SUFFIX=%s\n' "$CARD_UUID" "$SUFFIX"
+      if [ "$SLOT" = 0 ] && [ -n "$primary_signer" ]; then printf 'DENDRA_SLOT_PRIMARY_SIGNER=%s\n' "$primary_signer"; fi
       [ "$SLOT" != 0 ] || printf 'DENDRA_SLOT_CARDS=%s\n' "$SLOT_CARDS"
     fi
     [ "$CPU_JUDGE" = 0 ] || printf 'DENDRA_MODEL_ENGINE=ollama-cpu\n'
@@ -2371,6 +2915,7 @@ apply_identity(){
     if [ -e /etc/hive-release ] || [ -d /hive/bin ] || [ "${DENDRA_HIVEOS:-}" = 1 ]; then echo DENDRA_INVENTORY_HIVEOS=yes; else echo DENDRA_INVENTORY_HIVEOS=no; fi
     if [ -n "${RUNPOD_POD_ID:-}${CONTAINER_ID_VAST:-}${VAST_CONTAINERLABEL:-}" ]; then echo DENDRA_INVENTORY_CLOUD_POD=yes; elif [ ! -e /.dockerenv ] && [ ! -e /run/.containerenv ]; then echo DENDRA_INVENTORY_CLOUD_POD=no; fi
     printf 'DENDRA_MINER_GO_IMAGE=%s\n' "$IMAGE"
+    [ "$work_paused" = 0 ] || echo DENDRA_WORK_MODEL_PAUSED=1
     printf 'DENDRA_MODEL_ID=%s\n' "$MODEL"
     [ -z "$MODEL_TAG" ] || printf 'DENDRA_MODEL_TAG=%s\n' "$MODEL_TAG"
     printf 'DENDRA_AUTO_UPDATE=%s\n' "$AUTO_UPDATE"
@@ -2425,17 +2970,37 @@ apply_identity(){
     # shellcheck disable=SC2174  # mode 0755 is wanted on app-public only: its parent, ROOT_DIR, was created above
     [ ! -L "$ROOT_DIR/app-public" ] && mkdir -p -m 0755 "$ROOT_DIR/app-public" || fail "cannot prepare the app address directory"
   fi
-  compose pull || fail "docker compose pull failed: the files are written; run this command again once the image is reachable"
+  if ! compose pull; then
+    # The shared project needs these release images too. Let the updater roll back.
+    if [ "$recover_shared:$SLOT" = 1:0 ]; then
+      echo "The primary project's release images could not be pulled." >&2
+      exit 79
+    fi
+    fail "docker compose pull failed: the files are written; run this command again once the image is reachable"
+  fi
   if [ "$SLOT:$INSTALLED_JUDGE:$JUDGE" = 0:on:off ]; then
     remove_judge_services || fail "cannot stop and remove the previous judge services"
   fi
+  if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ] && [ -f "$CHAINDIR/.work-model-paused" ]; then
+    compose up -d --no-build ollama && compose up --no-deps --exit-code-from model-init model-init ||
+      fail "Cannot finish the paused model pull. Run this installer again."
+  fi
   # --remove-orphans: a reinstall with the node off (--no-node, or the judge first) removes the node's container that an
   # earlier install started, since its compose file is no longer given; its volumes are kept.
-  compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+  if [ "$primary_paused:$SLOT" = 1:0 ]; then
+    if [ "$NODE_MODE" = on ]; then compose up -d --no-build node node-observer upnp || fail "cannot start the local node"; fi
+    if [ "$JUDGE" = on ]; then compose up -d --no-build judge-model-init || fail "cannot start the CPU judge engine"; fi
+    compose up -d --no-build --no-deps miner || fail "cannot start the primary miner"
+  else
+    compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+  fi
+  if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ]; then
+    rm -f -- "$CHAINDIR/.work-model-paused" || fail "Cannot finish recording the model pull. Run this installer again."
+  fi
   # The update lock keeps the new judge out of juries from here on.
   [ "$SLOT" != 0 ] || release_installed_judge || fail "the miner is still draining: the request in its keys volume could not be removed. Run this command again"
 
-  compose run --rm --no-deps -T hw-reader probe --hw --out /data/hw --once || echo "The initial hardware snapshot is unavailable. The reader runs during operation." >&2
+  if [ "$primary_paused:$SLOT" != 1:0 ]; then initial_hardware_snapshot; fi
   compose run --rm --no-deps -T inventory-init || echo "The initial capacity snapshot is unavailable. The miner refreshes it during operation." >&2
 
   # Even the v1.0.0 updater commits the transaction on this installer's exit code.
@@ -2511,33 +3076,111 @@ apply_identity(){
   say "Logs: docker compose -p $PROJECT logs -f miner"
 }
 
-if [ "$NETWORK" = mainnet ] && ! [ /dev/fd/9 -ef "$ROOT_DIR/.kit-update.lock" ]; then
-  # Keep a first single-slot install locked until it records the release.
-  ( umask 022; mkdir -p "$ROOT_DIR" ) || fail "cannot create $ROOT_DIR"
-  lock_kit_update
+restore_shared_layout(){
+  local failed_slot="$1"
+  restore_shared_snapshot || fail "cannot restore the shared card layout"
+  recover_shared=0
+  local reason="slot $failed_slot could not start in the per-card layout"
+  say "Keeping the shared layout because $reason."
+  local rc=0
+  # The open settings file identifies this restart to the Windows cron check.
+  DENDRA_CARD_VISIT='' run_shared_installer "$reason" 5<"$ROOT_ENV" || rc=$?
+  # The old updater treats 75 as an operator stop, even if this move stopped the miner.
+  [ "$rc" != 75 ] || exit 1
+  [ "$rc" = 0 ] || exit "$rc"
+  rm -f -- "$shared_snapshot" "$shared_conf" || say "The previous layout backup could not be removed."
+  exit 0
+}
+if [ -n "$REPLACE_CARD" ]; then
+  printf '%s\n' "$REPLACE_CARD" | put_file "$replacement_record" 0600 || fail "cannot record the pending card replacement"
 fi
-
+primary_paused=0
+declare -a apply_slots=()
 for slot in "${!SLOT_UUIDS[@]}"; do
-  # A subshell does not inherit the trap of hold_installed_judge.
-  ( trap 'exit 143' TERM HUP; identity_settings "$slot"; apply_identity ) || exit $?
+  card="${SLOT_UUIDS[slot]}"; slotdir="$ROOT_DIR"
+  [ "$slot" = 0 ] || slotdir="$ROOT_DIR/gpu/$slot"
+  if [ -n "$card" ]; then
+    if [ -n "${unconfirmed[$card]:-}" ]; then
+      printf '%s\n' "$card" | put_file "$ROOT_DIR/.card-slot-$slot.pending" 0600 || fail "cannot record the pending startup of slot $slot"
+      continue
+    fi
+    if [ "${SLOT_MODELS[$card]}" = absent ]; then
+      pause_card_slot "$slot" "$card" || fail "cannot finish pausing slot $slot"
+      if [ "$slot" != 0 ] && [ -f "$slotdir/.env" ] && [ "$manual_settings" = 1 ]; then
+        # The next automatic replay reads this slot's own settings when the card returns.
+        (identity_settings "$slot"
+         set -o pipefail
+         { sed -E '/^[[:space:]]*(wallet|stake_max|auto_stake)[[:space:]]*=/d' "$CONF" && write_staking_settings; } |
+           put_file "$CONF" 0644 mounted) || fail "cannot record the payout and stake settings for paused slot $slot"
+      fi
+      if [ "$slot" = 0 ] && { [ "$card_visit" = 0 ] || ! grep -Fxq DENDRA_CARD_PAUSED=1 "$ROOT_ENV"; }; then
+        primary_paused=1
+        apply_slots+=(0)
+      fi
+      continue
+    fi
+    if [ "$card_visit" = 1 ] && [ -e "$slotdir/.env" ] && ! slot_waiting "$ROOT_DIR" "$slot" "$card"; then
+      project=dendra-miner-mainnet; [ "$slot" = 0 ] || project="$project-g$slot"
+      card_engine_failed "$project" "$card" || continue
+    fi
+    printf '%s\n' "$card" | put_file "$ROOT_DIR/.card-slot-$slot.pending" 0600 || fail "cannot record the pending startup of slot $slot"
+  fi
+  apply_slots+=("$slot")
+done
+
+# If the primary is already running or its card is absent, append bindings without recreating it.
+if [ -n "$saved_cards" ] && [ "$saved_cards" != "$SLOT_CARDS" ] && [[ " ${apply_slots[*]} " != *" 0 "* ]]; then
+  settings="$(sed -e "s/^DENDRA_SLOT_CARDS=.*/DENDRA_SLOT_CARDS=$SLOT_CARDS/" \
+    -e "/^DENDRA_INSTALL_ARGS=/s/ --gpus $saved_cards / --gpus $SLOT_CARDS /" "$ROOT_ENV")" &&
+    printf '%s\n' "$settings" | put_file "$ROOT_ENV" 0600 || fail "cannot record the new card bindings"
+fi
+for slot in "${apply_slots[@]}"; do
+  # The existing project names and volumes bind each identity across every replay.
+  rc=0
+  ( trap 'exit 143' TERM HUP; identity_settings "$slot"; apply_identity ) || { rc=$?; [ "$rc" -lt 128 ] || exit "$rc"; }
+  if [ "$rc" != 0 ]; then
+    [ "$rc" != 79 ] || exit 1
+    [ "$recover_shared" = 1 ] || exit "$rc"
+    restore_shared_layout "$slot"
+  fi
+  if [ -n "$SLOT_CARDS" ] && [ "$primary_paused:$slot" != 1:0 ]; then
+    slotdir="$ROOT_DIR"; [ "$slot" = 0 ] || slotdir="$ROOT_DIR/gpu/$slot"
+    rm -f -- "$ROOT_DIR/.card-slot-$slot.pending" "$slotdir/.card-slot-paused" || fail "cannot finish recording slot $slot"
+  fi
 done
 
 if [ "$UPDATE_REPLAY" = 0 ] && [ -r "$KITDIR/memtest_run.py" ]; then
   ( umask 077; exec python3 -EsB "$KITDIR/memtest_run.py" --install --due "$ROOT_DIR" ) \
     7<&- 8>&- 9>&- </dev/null >>"$ROOT_DIR/dendra-miner.conf.hardware/memtest.log" 2>&1 &
 fi
-if [ "$NETWORK" = mainnet ]; then
+if [ "$NETWORK" = mainnet ] && { [[ " ${apply_slots[*]} " == *" 0 "* ]] || [ "$recover_shared" = 1 ]; }; then
   source "$KITDIR/app-service.sh" || fail "cannot read the miner app installer"
   install_miner_app
   # shellcheck disable=SC2181  # a plain call keeps errexit live inside install_miner_app; `|| fail` would switch it off there
   [ "$?" = 0 ] || fail "the miner app installation failed"
+  if [ -n "$shared_reason" ]; then
+    printf '%s\n' "$shared_reason" | put_file "$ROOT_DIR/.card-layout-reason" 0600 || fail "cannot record the card layout decision"
+  elif [ -n "$SLOT_CARDS" ]; then
+    rm -f -- "$ROOT_DIR/.card-layout-reason" || fail "cannot clear the card layout decision"
+  fi
   # Publish the kit release after all slot replays have passed their heartbeat checks.
-  release_env="$(sed '/^DENDRA_APP_RELEASE=/d' "$ROOT_ENV")" || fail "cannot read the installed settings"
+  release_env="$(sed -e '/^DENDRA_APP_RELEASE=/d' -e '/^DENDRA_SLOT_MIGRATING=/d' "$ROOT_ENV")" || fail "cannot read the installed settings"
   printf '%s\nDENDRA_APP_RELEASE=%s\n' "$release_env" "$TAG" |
     put_file "$ROOT_ENV" 0600 || fail "cannot record the installed release"
+  # The new release has replayed the same slots and pulled their models. Its next
+  # daily check must take a new snapshot before repairing any of these settings.
+  if [ "$repair_layout" = 1 ] && [ -f "$ROOT_DIR/.kit-update.pending" ]; then
+    retired="$(mktemp -d "$ROOT_DIR/.model-repaired.XXXXXX")" &&
+      mv -T -- "$ROOT_DIR/.model-repair.pending" "$retired" || fail "cannot finish the previous model repair"
+    rm -r -- "$retired" || say "The old model repair backup could not be removed."
+  fi
+  if [ "$recover_shared" = 1 ]; then
+    recover_shared=0
+    rm -f -- "$shared_snapshot" "$shared_conf" || say "The previous layout backup could not be removed."
+  fi
 fi
-if [ -f "$ROOT_DIR/.judge-recheck.pending" ]; then
+if [[ " ${apply_slots[*]} " == *" 0 "* ]] && [ -f "$ROOT_DIR/.judge-recheck.pending" ]; then
   rm -f -- "$ROOT_DIR/.judge-recheck.pending" || say "The old judge change record could not be removed."
 fi
 
-show_card_notice
+if [ -n "$REPLACE_CARD" ]; then rm -f -- "$replacement_record" || fail "cannot finish recording the card replacement"; fi

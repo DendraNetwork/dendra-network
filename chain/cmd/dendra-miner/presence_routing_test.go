@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
@@ -165,5 +166,24 @@ func TestDaemonWaitsForUpgradeReading(t *testing.T) {
 	m.presence()
 	if attempts != 1 || !m.epochApplied {
 		t.Fatalf("recovered daemon: attempts %d, applied %t", attempts, m.epochApplied)
+	}
+}
+
+func TestPresenceFollowsWorkAdmission(t *testing.T) {
+	attempts := 0
+	m := miner{mainnetWork: true, model: "text-24gb", prover: &presence.Prover{VSK: make([]byte, 64), Allowed: func() (bool, string) {
+		attempts++
+		return false, ""
+	}}}
+	g := &fixedGate{v: models.Verdict{CardReason: "card memory is unread"}}
+	m.serving.gate = g
+	m.presence()
+	if attempts != 0 {
+		t.Fatal("presence attempted for refused work")
+	}
+	g.v = models.Verdict{Serve: true}
+	m.presence()
+	if attempts != 1 {
+		t.Fatal("verified work lost presence")
 	}
 }

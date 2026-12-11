@@ -40,6 +40,22 @@ func (m *miner) presence() {
 	if m.prover == nil {
 		m.prover = m.newProver(nil)
 	}
+	if m.mainnetWork {
+		ok := m.serves()
+		if m.cardNote != nil {
+			if why := m.serving.verdict.CardReason; why != "" {
+				m.cardNote(why)
+			} else {
+				m.cardNote(m.serving.verdict.CardNotice)
+			}
+		}
+		if !ok {
+			if m.prover.Note != nil {
+				m.prover.Note("presence", map[string]any{"at": time.Now().Unix(), "result": "not attempted", "why": m.serving.verdict.Why()})
+			}
+			return
+		}
+	}
 	if m.epochUnknown {
 		if m.prover.Note != nil {
 			m.prover.Note("presence", map[string]any{"at": time.Now().Unix(), "result": "not attempted", "why": "the chain upgrade could not be read"})

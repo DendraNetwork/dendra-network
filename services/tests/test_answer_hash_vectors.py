@@ -9,15 +9,13 @@ The salt of a vector that names a reveal key is SHA-256 in lowercase hex of sk |
 """
 import hashlib
 import json
-import os
-import pathlib
 import unicodedata
 
 import pytest
 
-# The repository the vectors are read from: DENDRA_REPO, which the battery points at the whole tree when it plays a
-# copy of prototype/ alone, else this file's.
-REPO = pathlib.Path(os.environ.get("DENDRA_REPO") or pathlib.Path(__file__).resolve().parents[3])
+from checkout import repo_root
+
+REPO = repo_root()
 VECTORS = REPO / "chain" / "x" / "jobs" / "types" / "testdata" / "answer_hash_vectors.json"
 DOMAIN = "dendra/answer-hash/v1"
 

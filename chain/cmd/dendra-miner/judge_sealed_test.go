@@ -22,7 +22,12 @@ import (
 // h > commit_end is checked at H, its h <= reveal_end and SealVerdict's h <= commit_end at N. The state lives in
 // files under $FAKE_STATE: height, round, commit_end, reveal_end, jury-0 and jury-1 (the audit-committee answers;
 // jury-<job>-0 and jury-<job>-1, when present, answer for that job alone),
-// block-<h>.json, list-job (the dispute list; list-unreadable: it does not read), and the seat's seal-* and
+// block-<h>.json (block-results-refused: the node refuses the method, as the public gate does), list-job (the
+// dispute list; list-unreadable: it does not read; list-job-2: the page after the key k2, which fails once while
+// list-page2-fails-once is present), seats (the JudgeSeats answer of `query jobs judge-seats`; seats-<key>: the
+// answer after --start-after <key>; seats-err: what dendrad prints on a failed call; absent: the answer of a dendrad
+// built before the query, which does not know the command), job-<id> (the get-job answer; job-err: a failed read;
+// absent: NotFound), and the seat's seal-* and
 // revealed-* files. lose-next-seal: the next seal is lost; drop-next-seal (drop-next-reveal): the next seal (reveal)
 // lands but its answer does not come back; exec-fail-next-seal: the next seal is broadcast but fails in its block,
 // which query tx reports with its code.
@@ -45,6 +50,8 @@ hash() { printf '%064d' "$(wc -l < "$S/calls.log")"; }
 case "$*" in
   status*) printf '{"node_info":{"network":"dendra-bench"},"sync_info":{"latest_block_height":"%s","catching_up":%s,"latest_block_time":"%s"}}\n' "$H" "$catching" "$(date -u +%FT%TZ)"; exit 0 ;;
   "query block-results "*)
+    # The public gate's refusal, as the CLI prints it (rpc-gate/rpcgate.go: 403 and JSON-RPC -32601).
+    [ -e "$S/block-results-refused" ] && { echo "Error: error in json rpc client, with http response metadata: (Status: 403 Forbidden, Protocol HTTP/1.1). response error: RPC error -32601 - method not allowed: block_results" >&2; exit 1; }
     # The real command prints YAML unless --output json is asked for (server/cmt_cmds.go, PrintRaw).
     case "$*" in *"--output json"*) ;; *) printf 'height: "%s"\ntxs_results: null\n' "$3"; exit 0 ;; esac
     f="$S/block-$3.json"; [ "$3" -le "$H" ] && [ -r "$f" ] && cat "$f" && exit 0
@@ -52,8 +59,24 @@ case "$*" in
     echo "Error: height $3 must be less than or equal to the current blockchain height $H" >&2; exit 1 ;;
   "query jobs list-job"*)
     [ -e "$S/list-unreadable" ] && { echo "Error: rpc error: code = Unavailable desc = node down" >&2; exit 1; }
-    f="$S/list-job"; [ -r "$f" ] && cat "$f" && exit 0
+    f="$S/list-job"
+    case "$*" in *"--page-key k2"*)
+      f="$S/list-job-2"
+      if [ -e "$S/list-page2-fails-once" ]; then rm "$S/list-page2-fails-once"; echo 'Error: post failed: Post "https://api.example/rpc": read: connection reset by peer' >&2; exit 1; fi ;;
+    esac
+    [ -r "$f" ] && cat "$f" && exit 0
     echo '{"job":[],"pagination":{}}'; exit 0 ;;
+  "query jobs judge-seats"*)
+    [ -r "$S/seats-err" ] && { cat "$S/seats-err" >&2; exit 1; }
+    [ -r "$S/seats" ] || { echo 'Error: unknown command "judge-seats" for "dendrad query jobs"' >&2; exit 1; }
+    f="$S/seats"; prev=""
+    for a in "$@"; do [ "$prev" = "--start-after" ] && f="$S/seats-$a"; prev="$a"; done
+    [ -r "$f" ] && cat "$f" && exit 0
+    echo "Error: rpc error: code = Unknown desc = no page after this key" >&2; exit 1 ;;
+  "query jobs get-job"*)
+    [ -e "$S/job-err" ] && { echo "Error: rpc error: code = Unavailable desc = node down" >&2; exit 1; }
+    set -- $pos; f="$S/job-$1"; [ -r "$f" ] && cat "$f" && exit 0
+    echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1 ;;
   "query jobs audit-committee"*)
     set -- $pos
     case "$1" in pruned-*) echo "Error: rpc error: code = NotFound desc = unknown job" >&2; exit 1 ;; esac
@@ -165,6 +188,14 @@ func (f *sealedFake) worker(dir string) *judgeWorker {
 	return w
 }
 
+// armedWorker is worker with the divergence guard armed (DENDRA_JUDGE_DIVERGENCE_SLASH=1), under which an invalid
+// vote is sealed and revealed; unarmed, none leaves (judge_invalid_guard_test.go).
+func (f *sealedFake) armedWorker(dir string) *judgeWorker {
+	w := f.worker(dir)
+	w.config.divergenceArmed = true
+	return w
+}
+
 // sealedObservation is a job whose audit seat is held (anchored at auditAt, 0: the height did not read) and
 // whose redo seat is held when redoAt is not 0.
 func sealedObservation(auditAt, redoAt int64) judgeObservation {
@@ -183,7 +214,7 @@ func TestSealedJudgeSealsRestartsAndRevealsTheSameVote(t *testing.T) {
 	f.set("height", 10)
 	f.jury(false, 10, 1, 20, 30, "dm1a", "dm1juror", "dm1b")
 
-	w := f.worker(dir)
+	w := f.armedWorker(dir)
 	o := sealedObservation(10, 0)
 	w.send(o, judgeFalse, false)
 	if !o.audit.done {
@@ -216,7 +247,7 @@ func TestSealedJudgeSealsRestartsAndRevealsTheSameVote(t *testing.T) {
 	}
 
 	// A restart: a new process on the same directory, which judges the answer valid this time.
-	w2 := f.worker(dir)
+	w2 := f.armedWorker(dir)
 	o2 := sealedObservation(10, 0)
 	o2.audit.seat = ""
 	if !w2.sealedHeld(o2) {
@@ -302,7 +333,7 @@ func TestSealedJudgeFollowsAReplacementRound(t *testing.T) {
 			f.set("height", 10)
 			f.jury(false, 10, 1, 20, 30, "dm1juror", "dm1mute")
 			f.set(flag, 1)
-			w := f.worker(dir)
+			w := f.armedWorker(dir)
 			w.send(sealedObservation(10, 0), judgeFalse, false)
 			// The round closes at 20 with a replacement round 2 (commit_end 40, reveal_end 50).
 			f.set("block-20.json", `{"height":20,"finalize_block_events":[{"type":"audit_round_opened","attributes":[
@@ -380,14 +411,14 @@ func TestSealedJudgeDoesNotSealAJuryItCannotPlace(t *testing.T) {
 	f := newSealedFake(t)
 	f.set("height", 10)
 	f.set("jury-0", `{"members":["dm1juror"],"anchored_height":"10"}`)
-	w := f.worker(t.TempDir())
+	w := f.armedWorker(t.TempDir())
 	o := sealedObservation(10, 0)
 	w.send(o, judgeFalse, false)
 	if o.audit.done || f.read("tx.log") != "" {
 		t.Fatalf("a jury with no anchoring event was voted on: done=%v\n%s", o.audit.done, f.read("tx.log"))
 	}
 	f.set("block-10.json", `{"height":10,"finalize_block_events":[{"type":"audit_requested","attributes":[{"key":"job_id","value":"job1"},{"key":"commit_end","value":"20"},{"key":"reveal_end","value":"20"}]}]}`)
-	w = f.worker(t.TempDir())
+	w = f.armedWorker(t.TempDir())
 	w.send(o, judgeFalse, false)
 	if o.audit.done || f.read("tx.log") != "" {
 		t.Fatalf("a jury with an unreadable clock was voted on\n%s", f.read("tx.log"))
@@ -653,7 +684,7 @@ func TestSealedJudgeSendsNothingForASeatItNoLongerHolds(t *testing.T) {
 	f.set("height", 10)
 	f.jury(false, 10, 1, 20, 30, "dm1juror", "dm1b")
 	f.set("lose-next-seal", 1)
-	w := f.worker(dir)
+	w := f.armedWorker(dir)
 	w.send(sealedObservation(10, 0), judgeFalse, false)
 	f.set("block-20.json", `{"height":20,"finalize_block_events":[{"type":"audit_round_opened","attributes":[
 {"key":"job_id","value":"job1"},{"key":"round","value":"2"},{"key":"committee","value":"dm1b,dm1fresh"},

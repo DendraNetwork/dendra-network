@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/account"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 )
 
 // The registration states (miner.py::`REGISTERED`, `DEFERRED`, `REFUSED`, `UNREAD`).
@@ -89,7 +91,8 @@ type Registrar struct {
 	// saidState is the last state of the auto-stake that was logged (TopUp).
 	saidState string
 	// retryAt is the next attempt an answer named (the account service's daily cap); zero is RegisterRetry.
-	retryAt time.Time
+	retryAt          time.Time
+	savedAccountWait RegistrationDoc
 }
 
 func (r *Registrar) sleep(d time.Duration) {
@@ -278,11 +281,32 @@ type RegistrationDoc struct {
 	RetryAt int64  `json:"retry_at"`
 }
 
+// RestoreAccountWait carries today's refusal across a restart of the same miner.
+func (r *Registrar) RestoreAccountWait(path string, now time.Time) RegistrationDoc {
+	r.savedAccountWait = RegistrationDoc{}
+	doc, err := status.Read(path)
+	if err != nil || r.ID == "" || r.Addr == "" || doc.WrittenAt.After(now) ||
+		!account.NextUTCDay(doc.WrittenAt).Equal(account.NextUTCDay(now)) {
+		return r.savedAccountWait
+	}
+	var miner struct{ ID, Address string }
+	var registration RegistrationDoc
+	if json.Unmarshal(doc.Blocks["identity"], &miner) == nil && miner.ID == r.ID && miner.Address == r.Addr &&
+		json.Unmarshal(doc.Blocks["registration"], &registration) == nil && registration.State == Deferred &&
+		registration.Reason == "account_daily_cap" && registration.RetryAt == account.NextUTCDay(now).Unix() {
+		r.savedAccountWait = registration
+	}
+	return r.savedAccountWait
+}
+
 // Step is Attempt, and when the next one is due (miner.py::registration_step): the time an answer named (the
 // account service's daily cap at 00:00 UTC), else RegisterRetry. A draining miner registers nothing: the registry is
 // still read, a miner the chain records stays registered, and an absent one is deferred with the reason draining,
 // retried as soon as the drain is gone.
 func (r *Registrar) Step(now time.Time, draining bool) RegistrationDoc {
+	if r.savedAccountWait.RetryAt > now.Unix() {
+		return r.savedAccountWait
+	}
 	var st, why string
 	if draining {
 		r.retryAt = time.Time{}

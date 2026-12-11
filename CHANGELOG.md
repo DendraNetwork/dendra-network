@@ -19,6 +19,108 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.5
+
+`kit_version` moves from 8 to 9; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A
+`v1.0.2`, `v1.0.3` or `v1.0.4` kit with a scheduled daily update takes it automatically. For `v1.0.0` or `v1.0.1`, run
+`bash deploy/mainnet-miner/kit_update.sh` once. On HiveOS, install the release package.
+
+### The miner kit
+
+- **The kit's judge could read a short exact answer, such as a sorted list, as noise and vote against it.** It now
+  abstains in that case. A judge that had sealed votes waiting when it is updated may miss their reveal.
+- **The kit's judge now reads questions that come through the gateway.** Before, their labels made it abstain.
+- **A judge reads its own seats instead of walking every job.** It asks the node for the jobs it holds a seat on
+  (`dendrad query jobs judge-seats`) and reads only those. A node that does not know the query yet, or a query that
+  fails, sends the judge back to the job list for that pass, and the log says why. When a page of the list fails, the
+  judge and the reveal worker ask for it again, up to three times, share one walk of the list, and log the last line
+  dendrad printed instead of `exit status 1`.
+- **A busy local node keeps its queries.** A query to the machine's own node used to wait 3 seconds, the time meant for
+  the status probe, and then moved the whole process to the public RPC. A query now waits 60 seconds and only the status
+  probe keeps the 3. A judge on a loaded CPU stays on its own node.
+- **A refused `block_results` is named.** A sealed jury's judge reads the clock of its jury in the blocks. When the node
+  in use refuses that method, the log now says that no seal, reveal or abstention can go out and that the judge needs a
+  node that serves `block_results`, such as the machine's own synced node.
+- **A judge on the CPU is declared in the capacity inventory.** The inventory of the miner and the one the installer
+  writes now carry `judge_backend`: `cpu` when the system memory reaches the judge's floor, `none` otherwise, whatever
+  seat was chosen. Without the field the capacity registry counted no CPU judge from these inventories.
+- **An update that goes back to the previous release holds the judge.** The installer of the failed release gave the
+  judge back when it ended, so a judge could take a seat before the previous installation replaced it. The return now
+  holds the judge again first. A seat still open stops the pass, and the next scheduled pass resumes the return. A judge
+  too old to be held, or one that cannot be read, no longer stops the return, which used to leave the clone on the
+  failed release.
+- **The disk refusal names both containerd settings after a failed measure.** When the installer finds Docker's
+  containerd image store but cannot measure one of its directories, the refusal now names `DENDRA_CONTAINERD_ROOT` and
+  `DENDRA_CONTAINERD_SNAPSHOTTER_ROOT`, which you can set to point it at the right directories.
+- **HiveOS refuses a Pool URL in plain http.** A network declaration read over unencrypted http lets anyone on the path name the node
+  and the relay. The package now accepts an `https` address or an empty field, and says so when it refuses. If your
+  Pool URL starts with `http://`, change it.
+- **`keys`, `judge` and `reveal` refuse to run as root**, as `run` already did. They stop before they read an argument or
+  a key. Run them as the image's user, 65532.
+- **The miner app has a Stake page.** It shows the miner's stake, the minimum the chain asks for its role, read from the
+  chain, and the withdrawals this machine sent. Add and Withdraw first show a plan and ask you to type the amount again.
+  An amount above what the balance or the stake allows is refused, and a second send waits until the first one has an
+  outcome. A withdrawal is paid by the chain after its waiting time. Only the key that created the miner signs: for a
+  miner created by an owner wallet, the page reads and says why it cannot act. The same verb runs in the miner's
+  container: `dendra-miner stake read`, `add <amount>` and `withdraw <amount>`, which only print a plan without `--yes`.
+- **The status page has cards.** Each card says in a word and a colour whether a reading is fine, needs attention or is a
+  problem. A reading the page could not make shows "Not read", never "Fine".
+- **A model's memory budget is counted per model.** The probe no longer takes 85 percent of a card. Each model of the
+  network carries its own budget: its weights, its context cache and what the engine needs to load it. The tier a card
+  reaches does not change. `deploy/hw_probe.sh`, the miner's `fit` and the hardware page print that figure, and the
+  probe's free-memory warning compares against it. The figures are bounds, not measures.
+- **Each NVIDIA card has its own slot, and the kit picks its model.** On a machine with several cards the installer
+  gives each card a slot with its own model, key and stake: `--gpus all`, or `--gpus` naming cards by index or UUID.
+  `--replace-card OLD,NEW` moves a slot to a new card. On mainnet the model comes from the card's memory, not from an
+  option: a requested id that differs is listed in the plan as "the card policy selected X
+  (requested: Y)", a HiveOS `MODEL` line from an older flight sheet is accepted and the card policy still selects, and a
+  cloud pod ignores `DENDRA_MODEL_ID`. A card the kit cannot use is left out or paused, and the app and the status page
+  say which card and why.
+- **A card's model is checked every day.** The daily update and the miner read each card's memory again and settle on
+  one of three answers: a model, "too small", or "unread". A reading that fails keeps the installed model instead of
+  pausing the miner. While a card's model is refused, that miner takes no jobs and sends no presence, so it does not
+  count toward a jury.
+- **The work model reasons before it answers.** The engine now lets the model reason first, within 1024 tokens and the
+  context of the card, and returns only the answer: the reasoning never reaches the client. If the reasoning runs past
+  its time, the miner asks again without it, and a slow or long reasoning makes it skip reasoning for the next ten
+  minutes.
+- **The miner app lists the key backups.** For each slot it names the Docker volume to save, `dendra-mainnet-miner-keys`
+  for slot 0 and `dendra-mainnet-g<N>-miner-keys` after it, with the passphrase file that goes with it.
+
+### Nodes
+
+- **`dendrad query jobs judge-seats <miner_id>` lists the open seats of a judge.** For each seat it gives the job, the
+  round and the clock of its jury. It reads one page at a time (`--start-after` takes the `next_key` of the previous
+  page), writes nothing, and is also served at `/dendra/jobs/v1/judge_seats/{miner_id}`. A node still on the previous
+  binary does not answer it; the judges of the kit fall back to the job list.
+- **Two rules for judges come with the next chain upgrade.** They are in the binary and switched off, so nothing on the
+  chain changes with this release.
+- **A seed that is also a persistent peer is dropped from the seeds.** `node-join.sh` compares node IDs, even when the
+  address differs, because a node dialled both ways is cut for asking for addresses too often. New `network-info.txt`
+  files name each node in one field only (`PERSISTENT_PEERS` stays empty).
+- **`join.sh` and `bond_validator.sh` refuse the legacy node tag.** If the image a recreate would start is
+  `dendra/node:latest`, they stop and ask you to pin `DENDRA_NODE_IMAGE` to a digest or an image ID. The uninstaller
+  takes only a digest or an ID for its backup image too.
+
+### Network services
+
+- **The public RPC serves `block_results`.** A judge without a synced node of its own reads the clock of its jury
+  there, where the gate used to refuse the method.
+- **A few judges on the CPU no longer read as none.** The public count was rounded down to a multiple of 5, so one to
+  four judges showed 0. It is now rounded up: 0 stays 0, and a figure reads as "at most N".
+- **The relay and the gateway write no client address in their logs.** Their HTTP servers used to log the peer address
+  and a stack trace when a handshake or a handler failed. They now log one fixed line per class of fault and per
+  minute.
+- **The relay keeps a newer deposit when an older one is evicted.** The removal of an evicted deposit's file used to
+  run after the lock was released and could erase the file of a newer deposit under the same key, lost at the next
+  restart. The file goes in the same step as its entry now.
+- **A slow registry read no longer holds up known miners.** The relay reads the miner and job registries outside its
+  lock. A deposit from a miner it already knows is answered at once; only a lookup the copy in place cannot answer
+  waits for the read in flight, and an older read never replaces a newer copy.
+- **The account service opens more new addresses a day.** It opens at most 195 a day in all (it was 50), and a client
+  whose sends keep missing a block is limited to 8 lost sends a day. The wallet
+  and the miner site no longer quote the old figures. A day ends at 00:00 UTC.
+
 ## v1.0.4
 
 `kit_version` moves from 7 to 8; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A

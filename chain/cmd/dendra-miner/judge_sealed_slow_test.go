@@ -223,7 +223,7 @@ func TestSealedSeatAnchoredDuringASlowEngineCallTakesTheHeldVote(t *testing.T) {
 	f := newSealedFake(t)
 	f.set("height", 9)
 	f.jury(true, 9, 1, 30, 40, "dm1juror", "dm1x")
-	w := f.worker(t.TempDir())
+	w := f.armedWorker(t.TempDir())
 	w.sealed.every = 10 * time.Millisecond
 	a := &judgeAudit{}
 	w.audits["job1"] = a

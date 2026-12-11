@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 )
 
@@ -33,20 +34,29 @@ func firstField(d object, names ...string) any {
 }
 
 func (c *chain) judgeJobs(flags ...string) ([]judgeJob, error) {
+	return c.judgeJobsFrom(nil, flags...)
+}
+
+// judgeJobsFrom reads the job listing through shared, so that the reveal worker of the same process uses the same
+// walk (jobwalk.Shared); a listing at a fixed height (flags) is never shared. A page that fails is asked for again,
+// and an unread listing names dendrad's answer (jobwalk.Walk).
+func (c *chain) judgeJobsFrom(shared *jobwalk.Shared, flags ...string) ([]judgeJob, error) {
 	var jobs []judgeJob
 	// The live voting pass needs the primary. A withdrawal at a fixed height
 	// checks only the anchored committees for each disputed job.
 	withdrawalSnapshot := len(flags) == 2 && flags[0] == "--height"
-	pageKey := ""
-	for range 400 {
-		args := []string{"query", "jobs", "list-job", "--page-limit", "500", "--output", "json"}
-		if pageKey != "" {
-			args = append(args, "--page-key", pageKey)
-		}
-		d, err := c.read(append(args, flags...)...)
-		if err != nil || len(d) == 0 {
-			return nil, errors.New("list-job unreadable")
-		}
+	walk := func() ([]object, error) {
+		run := func(args ...string) (string, string, error) { return command("", args...) }
+		return jobwalk.Walk(run, "list-job", append(append([]string{}, flags...), c.nodeFlags()...)...)
+	}
+	if len(flags) > 0 {
+		shared = nil
+	}
+	pages, err := shared.Pages(strings.Join(c.nodeFlags(), " "), walk)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range pages {
 		if d["job"] == nil && d["Job"] == nil && d["pagination"] == nil {
 			return nil, errors.New("list-job page unreadable")
 		}
@@ -56,41 +66,166 @@ func (c *chain) judgeJobs(flags ...string) ([]judgeJob, error) {
 			return nil, errors.New("list-job rows unreadable")
 		}
 		for _, item := range rows {
-			row := obj(item)
-			id, _ := firstField(row, "job_id", "jobId").(string)
-			state, _ := firstField(row, "state", "State").(string)
-			if id == "" || state == "" {
-				return nil, errors.New("list-job row unreadable")
+			job, err := judgeJobOf(obj(item), "list-job", withdrawalSnapshot)
+			if err != nil {
+				return nil, err
 			}
-			var disputed, resolved bool
-			for _, marker := range strings.Split(state, "+") {
-				disputed = disputed || marker == "disputed"
-				resolved = resolved || marker == "resolved"
-			}
-			primary, _ := firstField(row, "miner_id", "minerId").(string)
-			if disputed && !resolved && !withdrawalSnapshot && !judgeJobID.MatchString(primary) {
-				return nil, errors.New("disputed job has no readable primary")
-			}
-			height, _ := pythonInt(firstField(row, "dispute_height", "disputeHeight"))
-			jobs = append(jobs, judgeJob{id: id, primary: primary, state: state, height: height, disputed: disputed && !resolved, resolved: resolved})
-		}
-		page := obj(d["pagination"])
-		if d["pagination"] != nil && page == nil {
-			return nil, errors.New("pagination response unreadable")
-		}
-		key := page["next_key"]
-		if key == nil || key == "" {
-			key = page["nextKey"]
-		}
-		pageKey, ok = key.(string)
-		if key != nil && !ok {
-			return nil, errors.New("pagination key unreadable")
-		}
-		if pageKey == "" {
-			return jobs, nil
+			jobs = append(jobs, job)
 		}
 	}
-	return nil, errors.New("job pagination limit reached")
+	return jobs, nil
+}
+
+// judgeJobOf reads one job row of x/jobs, from the listing (`from` list-job) or from get-job: its id, its state and
+// the markers the pass reads in it, its primary (required on a dispute still open, except at a withdrawal's fixed
+// height) and its dispute height.
+func judgeJobOf(row object, from string, withdrawalSnapshot bool) (judgeJob, error) {
+	id, _ := firstField(row, "job_id", "jobId").(string)
+	state, _ := firstField(row, "state", "State").(string)
+	if id == "" || state == "" {
+		return judgeJob{}, fmt.Errorf("%s row unreadable", from)
+	}
+	var disputed, resolved bool
+	for _, marker := range strings.Split(state, "+") {
+		disputed = disputed || marker == "disputed"
+		resolved = resolved || marker == "resolved"
+	}
+	primary, _ := firstField(row, "miner_id", "minerId").(string)
+	if disputed && !resolved && !withdrawalSnapshot && !judgeJobID.MatchString(primary) {
+		return judgeJob{}, errors.New("disputed job has no readable primary")
+	}
+	height, _ := pythonInt(firstField(row, "dispute_height", "disputeHeight"))
+	return judgeJob{id: id, primary: primary, state: state, height: height, disputed: disputed && !resolved, resolved: resolved}, nil
+}
+
+// judgeSeatsRecheck is how long a chain or a dendrad that does not know JudgeSeats is left alone before it is asked
+// again: the query arrives with an upgrade of the chain, and asking on every pass of 4 s would be one more call each.
+const judgeSeatsRecheck = 10 * time.Minute
+
+// judgeSeatsUnknown is what dendrad prints when the query is not known, from the shipped code: a dendrad built before
+// it (cobra: `unknown command "judge-seats" for "dendrad query jobs"`), a chain that does not route it over the
+// CometBFT RPC (cosmos-sdk baseapp/abci.go::Query: "unknown query path", which client/query.go::sdkErrorToGRPCError
+// gives as codes.Unknown), or over gRPC (grpc-go server.go: codes.Unimplemented, "unknown method JudgeSeats").
+var judgeSeatsUnknown = regexp.MustCompile(`unknown command "judge-seats"|unknown query path|code = Unimplemented\b`)
+
+// errJudgeSeatsUnknown says that the chain or the local dendrad does not know the JudgeSeats query.
+var errJudgeSeatsUnknown = errors.New("JudgeSeats is not known here")
+
+// judgeSeatJobs is the jobs this identity holds an open seat on, from the JudgeSeats query (chain branch of the
+// judges: x/jobs/keeper/query_judge_seats.go, proto/dendra/jobs/v1/query.proto; autocli command `query jobs
+// judge-seats [miner_id] --start-after <next_key>`), each job read once with get-job so that the pass sees the same
+// row as from the listing. The kit holds no generated client for the query: it goes through dendrad's autocli, so a
+// dendrad built before the query answers errJudgeSeatsUnknown, like a chain that does not route it. The answer is
+// all the seats or an error: a page that does not read, a seat that names no job, a page key that does not move, or a
+// seated job that does not read. A job gone since its seat was listed (NotFound) is left out, as the query itself
+// leaves out a job that is gone or resolved.
+func (c *chain) judgeSeatJobs() ([]judgeJob, error) {
+	var ids []string
+	seen := map[string]bool{}
+	key := ""
+	for page := 1; ; page++ {
+		if page > jobwalk.MaxPages {
+			return nil, fmt.Errorf("judge-seats unreadable: more than %d pages", jobwalk.MaxPages)
+		}
+		args := []string{"query", "jobs", "judge-seats", "--output", "json"}
+		if key != "" {
+			args = append(args, "--start-after", key)
+		}
+		out, stderr, err := command("", append(append(args, c.nodeFlags()...), "--", c.ID)...)
+		if err != nil {
+			if judgeSeatsUnknown.MatchString(stderr) {
+				return nil, errJudgeSeatsUnknown
+			}
+			return nil, fmt.Errorf("judge-seats unreadable: page %d: %s", page, chaincli.Cause(err, stderr))
+		}
+		d, err := parse([]byte(out))
+		if err != nil {
+			return nil, fmt.Errorf("judge-seats unreadable: page %d is not a JSON object", page)
+		}
+		// The block the answer reads is never 0 on a chain that answers: a page without it is not an answer.
+		if h, ok := heightValue(d["height"]); !ok || h <= 0 {
+			return nil, fmt.Errorf("judge-seats unreadable: page %d carries no height", page)
+		}
+		raw := d["seats"]
+		rows, ok := raw.([]any)
+		if raw != nil && !ok {
+			return nil, fmt.Errorf("judge-seats unreadable: page %d seats are not a list", page)
+		}
+		for _, item := range rows {
+			id, _ := firstField(obj(item), "job_id", "jobId").(string)
+			if !judgeJobID.MatchString(id) {
+				return nil, fmt.Errorf("judge-seats unreadable: page %d has a seat that names no job", page)
+			}
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		rawKey := firstField(d, "next_key", "nextKey")
+		next, ok := rawKey.(string)
+		if rawKey != nil && !ok {
+			return nil, fmt.Errorf("judge-seats unreadable: page %d key is not a string", page)
+		}
+		if next == "" {
+			break
+		}
+		if next == key {
+			return nil, fmt.Errorf("judge-seats unreadable: page %d names its own key %q as the next page", page, next)
+		}
+		key = next
+	}
+	jobs := make([]judgeJob, 0, len(ids))
+	for _, id := range ids {
+		d, absent, err := c.judgeRead("get-job", id)
+		if err != nil {
+			return nil, fmt.Errorf("judge-seats: get-job %s unreadable: %v", id, err)
+		}
+		if absent {
+			continue
+		}
+		job, err := judgeJobOf(obj(firstField(d, "job", "Job")), "get-job", false)
+		if err != nil {
+			return nil, fmt.Errorf("judge-seats: %v", err)
+		}
+		if job.id != id {
+			return nil, fmt.Errorf("judge-seats: get-job %s answered the job %q", id, job.id)
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
+}
+
+// listJobs is the jobs a judge pass looks at. It is the one place the pass learns its seats. The JudgeSeats query
+// gives the jobs this identity is seated on (judgeSeatJobs); a chain or a dendrad that does not know it is answered
+// by the walk of the whole listing, read once for the judge and the reveal worker of this process (w.walks, its
+// pages replayed by jobwalk.Walk), and is asked again judgeSeatsRecheck later. A JudgeSeats that the chain knows but
+// that does not read also gives the walk, for this pass only, and its cause is printed once until it changes.
+//
+// With the seats, a job this identity holds no seat on is not looked at: the ledger counts no "not-seated" for it,
+// and the reveal worker walks the listing on its own.
+func (w *judgeWorker) listJobs() ([]judgeJob, error) {
+	now := time.Now()
+	if now.Before(w.seatsOff) {
+		return w.chain.judgeJobsFrom(w.walks)
+	}
+	jobs, err := w.chain.judgeSeatJobs()
+	switch {
+	case err == nil:
+		w.seatsCause = ""
+		return jobs, nil
+	case errors.Is(err, errJudgeSeatsUnknown):
+		w.seatsOff = now.Add(judgeSeatsRecheck)
+		if w.seatsCause != err.Error() {
+			w.seatsCause = err.Error()
+			fmt.Printf("[judge] %s: the chain or dendrad does not answer JudgeSeats yet, the job list is walked (asked again in %s)\n", w.chain.ID, judgeSeatsRecheck)
+		}
+	default:
+		if w.seatsCause != err.Error() {
+			w.seatsCause = err.Error()
+			fmt.Printf("[judge] %s: JudgeSeats did not read (%v), the job list is walked for this pass\n", w.chain.ID, err)
+		}
+	}
+	return w.chain.judgeJobsFrom(w.walks)
 }
 
 func (c *chain) judgeRead(sub, key string, flags ...string) (object, bool, error) {

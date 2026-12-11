@@ -22,6 +22,7 @@ var clientsAllowed = map[string]string{
 	"internal/selftest/readers.go":  "httpGet reads the engines; the relay read that carries the token goes through NetworkClient (checks_relay.go::c5Queue)",
 	"internal/capacity/round.go":    "Post's tlsConfig is a parameter its only caller passes as nil (capacity_cli.go): the system roots",
 	"internal/engine/engine.go":     "a JSON request to the engine's /api/generate and /api/embeddings: an engine is not a network address",
+	"internal/engine/answer.go":     "a streamed request to the engine's /api/generate, no redirect followed, bounded in time and size: an engine is not a network address",
 	"internal/engine/weights.go":    "a JSON request to the engine's /api/show: an engine is not a network address",
 	"internal/engine/version.go":    "a JSON request to the engine's /api/version: an engine is not a network address",
 	"internal/presence/probe.go":    "a JSON request to the engine's /api/generate: an engine is not a network address",

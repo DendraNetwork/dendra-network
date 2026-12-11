@@ -76,13 +76,20 @@ func judgeCommit(v judgeTruth) (string, error) {
 	}
 }
 
+// judgeDivergence keeps an invalid verdict only while the divergence guard is armed (A12), whatever stage reached it:
+// unarmed, it becomes a named abstention. The coherence stage is no exception. It reads the answer without its
+// question, and an exact answer that is a list of values or a string of letters can read there as word salad.
 func judgeDivergence(v judgeTruth, stage string, armed bool) (judgeTruth, string) {
-	if v != judgeFalse || stage == "coherence" {
+	if v != judgeFalse {
 		return v, stage
 	}
-	if stage == "slash" || stage == "legacy" {
-		if armed {
+	switch stage {
+	case "coherence", "slash", "legacy":
+		switch {
+		case armed:
 			return v, stage
+		case stage == "coherence":
+			return judgeUnknown, "coherence-held"
 		}
 		return judgeUnknown, "divergence-held"
 	}
@@ -537,7 +544,9 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 				return judgeResult{}, err
 			}
 			if v == judgeFalse {
-				return judgeResult{Verdict: judgeFalse, Stage: "coherence", Trace: map[string]any{"stage": "coherence", "refs": []string{}, "n_gen": 0}}, nil
+				r := judgeResult{Trace: map[string]any{"stage": "coherence", "refs": []string{}, "n_gen": 0}}
+				r.Verdict, r.Stage = judgeDivergence(v, "coherence", c.divergenceArmed)
+				return r, nil
 			}
 		}
 		if pm == judgeUnknown {
@@ -548,9 +557,9 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	// A text that addresses the grader is not judged to a valid vote. The review of D16
 	// (finding C4) showed that stopping every other stage hands the primary its second goal: a
 	// listed form added to a wrong answer turns the slash it would get into an abstention. So the stages run, an
-	// invalid vote (the coherence stage, or the divergence path once the guard is lifted) is kept, and every other
-	// outcome, a valid vote and the benefit of the doubt included, ends at instruction-in-data. The over-cap rule
-	// of decision 5 is applied the same way.
+	// invalid vote (which judgeDivergence leaves only once the guard is armed) is kept, and every other outcome, a
+	// valid vote and the benefit of the doubt included, ends at instruction-in-data. The over-cap rule of decision 5
+	// is applied the same way.
 	form := judgeScreen(prompt, answer)
 	r, err := judgeDecide(answer, prompt, cap, c, f)
 	if err != nil {

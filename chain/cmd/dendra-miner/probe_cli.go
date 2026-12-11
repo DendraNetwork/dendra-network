@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 )
 
 const probePeriod = 5 * time.Minute
@@ -22,12 +24,45 @@ func init() { verbs["probe"] = probeCLI }
 func probeCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner probe", flag.ContinueOnError)
 	hwMode := flags.Bool("hw", false, "read the private hardware detail")
+	daily := flags.Bool("daily-budget", false, "read the daily card memory sample from standard input")
+	installed := flags.String("installed-small", "", "retain an installed small model while card memory is unread")
+	first := flags.Bool("first-install", false, "apply the first card reading on a new installation")
+	work := flags.Bool("work-model", false, "print the work model selected by this reading")
 	role := flags.Bool("role", false, "say the role of this machine: miner, judge or refused")
 	out := flags.String("out", "", "directory the detail is written to (--hw)")
 	once := flags.Bool("once", false, "one reading, then exit (--hw)")
 	root := flags.String("root", "/", "directory /proc and /sys are read under (--hw)")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *hwMode == *role {
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "probe takes exactly one of --hw or --role")
+		return exitRefused
+	}
+	if *daily {
+		if *hwMode || *role || *out == "" || *work {
+			return exitRefused
+		}
+		d, err := workmodel.UpdateBudget(*out, os.Stdin, *first, time.Now(), *installed)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return exitUnproven
+		}
+		if notice := d.Notice(); notice != "" {
+			fmt.Fprintln(os.Stderr, notice)
+		}
+		if d.State == "unread" {
+			fmt.Println("unread")
+			return exitStopped
+		}
+		if d.Model == "" {
+			fmt.Println("insufficient")
+		} else {
+			fmt.Println(d.Model)
+		}
+		return exitStopped
+	}
+	if *hwMode == *role || (*first && !*work) {
+		return exitRefused
+	}
+	if *work && (!*hwMode || !*once) {
 		return exitRefused
 	}
 	if *role {
@@ -57,11 +92,39 @@ func probeCLI(args []string) int {
 				return exitFailed
 			}
 		} else {
+			if *work || env["DENDRA_NETWORK"] == "mainnet" {
+				if err := workmodel.Record(*out, d); err != nil {
+					fmt.Fprintln(os.Stderr, "Card memory could not be recorded.")
+					if *once {
+						return exitFailed
+					}
+				}
+			}
 			if err := writeTelemetryProbe(*out, *root, d, hw.ReadCardTelemetry(hw.Exec, d.Cards)); err != nil {
 				fmt.Println("telemetry hardware snapshot could not be written")
 				if *once {
 					return exitFailed
 				}
+			}
+			if *work {
+				rows, err := hw.ColdBudget(hw.Exec)
+				var sampled workmodel.Decision
+				if err == nil {
+					sampled, err = workmodel.UpdateBudget(*out, strings.NewReader(rows), *first, time.Now(), *installed)
+				}
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "Card budget unavailable:", err)
+				}
+				decision := workmodel.Read(*out, env["DENDRA_GPU_UUID"], time.Now())
+				if decision.State == "unread" && sampled.Model == *installed && *installed != "" && decision.Refusal(*installed, *installed) == "" {
+					decision.Model = *installed
+				}
+				if decision.Model == "" {
+					fmt.Fprintln(os.Stderr, "Card memory is", decision.State)
+					return exitUnproven
+				}
+				fmt.Println(decision.Model)
+				return exitStopped
 			}
 			if *once {
 				fmt.Printf("hardware detail read: cards %s %s (%d)\n", d.CardsState, d.CardsReason, len(d.Cards))

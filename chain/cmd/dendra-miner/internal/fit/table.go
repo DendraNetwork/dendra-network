@@ -25,14 +25,16 @@ func (f *figure) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// ReadTable reads a catalog from JSON: a list of {"id", "min_mem_mb"}, the registry's own field names. It
+// ReadTable reads a catalog from JSON: a list of {"id", "min_mem_mb"} and, optionally, "weights_mb" (the size of
+// the weights, which gives the entry its own budget, NeedMB), the registry's own field names. It
 // serves the benches that run off the chain (`fit --catalog <file>`); the kit's own choice reads the registry
 // (RegistryCatalog). A file it cannot read whole is refused whole, and so is an entry without a figure, which
 // a pick would read as fitting every card. Its entries pin no settings.
 func ReadTable(data []byte) (Table, error) {
 	var rows []struct {
-		ID       string `json:"id"`
-		MinMemMB figure `json:"min_mem_mb"`
+		ID        string `json:"id"`
+		MinMemMB  figure `json:"min_mem_mb"`
+		WeightsMB figure `json:"weights_mb"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -50,7 +52,7 @@ func ReadTable(data []byte) (Table, error) {
 		if r.MinMemMB == 0 {
 			return nil, fmt.Errorf("%w: %q has no min_mem_mb", ErrBadCatalog, r.ID)
 		}
-		t = append(t, Entry{ID: r.ID, MinMemMB: uint64(r.MinMemMB)})
+		t = append(t, Entry{ID: r.ID, MinMemMB: uint64(r.MinMemMB), WeightsMB: uint64(r.WeightsMB)})
 	}
 	return t, nil
 }

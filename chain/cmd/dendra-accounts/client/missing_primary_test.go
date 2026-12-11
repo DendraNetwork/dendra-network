@@ -64,7 +64,6 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				j.GatewayReceipt = false
 			case "late_primary", "late_primary_fast", "late_primary_gap", "late_primary_hashless", "late_primary_legacy_limit", "late_primary_lost", "late_primary_out_of_gas", "late_primary_fee_disappears", "late_primary_unreadable", "late_primary_above_cap", "late_primary_recovered_intent", "late_primary_slow_reads", "late_primary_checkpoint_miner", "late_primary_opening_refused", "late_primary_opening_unspecified", "late_primary_generation", "late_primary_journal_miner", "late_primary_during_declaration":
 				j.Retries = new(0)
-				j.Expect = *j.Answer
 				j.Fee = 2000
 				w.cfg.gas = 7
 				w.cfg.dayBudget = 2014
@@ -243,14 +242,17 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 						driver.mu.Unlock()
 					}
 					if r.Header.Get("X-Dendra-Gas") != "7" || r.Header.Get("X-Dendra-Settlement-Until") != fmt.Sprint(until) {
-						t.Fatal("missing bounded gas authorization")
+						t.Error("missing bounded gas authorization")
+						return nil, fmt.Errorf("missing bounded gas authorization")
 					}
 					held, err := loadWorker(path, 3)
 					if err != nil || held.Reservation != finalCost || held.Use[model].Reserved != finalCost || held.Spent != openingCost || held.Active.GatewayReceipt {
-						t.Fatalf("new settlement gas was not checkpointed before signing: %+v", held)
+						t.Errorf("new settlement gas was not checkpointed before signing: %+v", held)
+						return nil, fmt.Errorf("new settlement gas was not checkpointed before signing")
 					}
 					if held.Active.DebitUntil != until {
-						t.Fatal("lost the authorized height before dispatch")
+						t.Error("lost the authorized height before dispatch")
+						return nil, fmt.Errorf("lost the authorized height before dispatch")
 					}
 					retries++
 					if fast {

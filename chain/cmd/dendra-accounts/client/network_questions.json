@@ -1,6 +1,0 @@
-[
-  {"id":"latency-tail","family":"reasoning","prompt":"Ten completed jobs have sorted gateway latencies of 10, 11, 12, 12, 13, 17, 18, 19, 40 and 90 milliseconds. Use the nearest-rank definition of p95: choose the observation at rank ceil(0.95 times the sample size), starting at rank one. Return the latency in milliseconds as an integer.","expect":"90"},
-  {"id":"distinct-draws","family":"code","prompt":"A database contains these (job, miner) rows: (1,A), (2,B), (3,A), (4,C), (5,B). What single integer does select count(distinct miner) from draws return?","expect":"3"},
-  {"id":"observed-cost","family":"long","prompt":"A report covers four attempted jobs. The first cost 120 units including gas. For the second, the gateway certified that the open was refused before broadcast and no fee was charged. The third completed with a confirmed debit of 30 units. The last job has no receipt yet. Compute the mean over the jobs whose cost is known. Write only the number in units.","expect":"50"},
-  {"id":"absent-latency","family":"strict","prompt":"Write exactly one compact JSON object with the key jobs and the integer value 3. A latency observation is missing and must be omitted. Use lowercase keys, no spaces and no other text.","expect":"{\"jobs\":3}"}
-]

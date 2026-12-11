@@ -58,7 +58,7 @@ type JobRegistry interface {
 type registryCache struct {
 	mu            sync.Mutex
 	fetch         func() ([]byte, error)
-	parseBody     func(body []byte) error
+	parseBody     func(body []byte) (registryCopy, error)
 	now           func() float64
 	expiry        float64
 	lastRead      float64
@@ -67,6 +67,20 @@ type registryCache struct {
 	truncated     bool
 	lookupsDone   int
 	lookupsFailed int
+	// readsBegun numbers the reads of the source in the order they began, and copyFrom is the
+	// number of the read the copy in place came from, so a slower, older read never replaces it.
+	readsBegun uint64
+	copyFrom   uint64
+	// pending is closed when the latest read that began is over, landed or not; nil when no read
+	// is in flight. A lookup the copy in place would answer wrong waits on it.
+	pending chan struct{}
+}
+
+// registryCopy is what one read of the source yields. It is built without the lock and swapped in
+// whole under it, so a lookup never sees half of a read.
+type registryCopy struct {
+	entries   map[string]string
+	truncated bool
 }
 
 func newRegistryCache(fetch func() ([]byte, error), now func() float64, expiry float64) *registryCache {
@@ -90,22 +104,68 @@ func (c *registryCache) stateLocked() RegState {
 	return Fees
 }
 
+// settleLocked waits for the read in flight when the copy in place would answer this lookup wrong:
+// never read, past its expiry, or without the entry asked for. Each of those would refuse a caller
+// the read may accept, or accept one it may refuse (an operator the chain has replaced). A lookup
+// the current copy can answer does not wait: that is the point of reading the source without the
+// lock. The wait lasts at most the read, which the gateway client bounds (registryTimeout). The
+// caller holds c.mu, and holds it again on return.
+func (c *registryCache) settleLocked(id string) {
+	for c.pending != nil {
+		if _, known := c.entries[id]; known && c.stateLocked() == Fees {
+			return
+		}
+		wait := c.pending
+		c.mu.Unlock()
+		<-wait
+		c.mu.Lock()
+	}
+}
+
 // refresh reads the source once. A failed read changes nothing but the counters: the copy, if any,
-// stays what it was, and the state says so.
+// stays what it was, and the state says so. The source is read without the lock: every signed
+// deposit looks the copy up, and one slow gateway read must not hold them all until its timeout;
+// only the lookups the copy in place cannot answer wait for it (settleLocked). The read is
+// numbered before it starts and swapped in only if no later read has landed first.
 func (c *registryCache) refresh() bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.readsBegun++
+	ticket := c.readsBegun
+	done := make(chan struct{})
+	c.pending = done
+	c.mu.Unlock()
+	defer func() {
+		// Over, landed or not: the lookups waiting for this read decide on what is in place now.
+		c.mu.Lock()
+		if c.pending == done {
+			c.pending = nil
+		}
+		c.mu.Unlock()
+		close(done)
+	}()
 	body, err := c.fetch()
 	if err != nil {
 		return false
 	}
 	parse := c.parseBody
 	if parse == nil {
-		parse = c.parseMinerList
+		parse = parseMinerList
 	}
-	if err := parse(body); err != nil {
+	fresh, err := parse(body)
+	if err != nil {
 		return false
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ticket < c.copyFrom {
+		// A read that began before the one in place carries an older registry: swapping it in
+		// would bring back an operator the chain has replaced. The read itself succeeded, and the
+		// copy is at least as fresh as it.
+		return true
+	}
+	c.copyFrom = ticket
+	c.entries = fresh.entries
+	c.truncated = fresh.truncated
 	c.read = true
 	c.lastRead = c.now()
 	return true
@@ -113,10 +173,10 @@ func (c *registryCache) refresh() bool {
 
 // parseMinerList reads the payload of the miner registry. An entry without its id or its operator
 // is dropped, so an empty string can never be read back as an operator.
-func (c *registryCache) parseMinerList(body []byte) error {
+func parseMinerList(body []byte) (registryCopy, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return err
+		return registryCopy{}, err
 	}
 	var rows []json.RawMessage
 	for _, key := range []string{"miner", "Miner", "miners"} {
@@ -137,10 +197,9 @@ func (c *registryCache) parseMinerList(body []byte) error {
 		}
 	}
 	if len(entries) == 0 {
-		return fmt.Errorf("no usable miner entries")
+		return registryCopy{}, fmt.Errorf("no usable miner entries")
 	}
-	c.entries = entries
-	return nil
+	return registryCopy{entries: entries}, nil
 }
 
 // minerRegistry is the registry cache as the write verdict consumes it.
@@ -151,13 +210,14 @@ type minerRegistry struct{ *registryCache }
 func newJobRegistry(fetch func() ([]byte, error), now func() float64, expiry float64,
 	reader func(jobID string) ([]byte, error)) *jobRegistry {
 	j := &jobRegistry{registryCache: newRegistryCache(fetch, now, expiry), reader: reader, byID: map[string]jobEntry{}}
-	j.parseBody = j.parseJobList
+	j.parseBody = parseJobList
 	return j
 }
 
 func (m minerRegistry) operator(minerID string) (string, RegState) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.settleLocked(minerID)
 	return m.entries[minerID], m.stateLocked()
 }
 
@@ -190,10 +250,10 @@ func jobPair(v any) (string, string) {
 	return id, client
 }
 
-func (j *jobRegistry) parseJobList(body []byte) error {
+func parseJobList(body []byte) (registryCopy, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
-		return fmt.Errorf("invalid job list")
+		return registryCopy{}, fmt.Errorf("invalid job list")
 	}
 	var rows []any
 	for _, name := range []string{"job", "Job", "jobs"} {
@@ -210,13 +270,13 @@ func (j *jobRegistry) parseJobList(body []byte) error {
 		}
 	}
 	if len(entries) == 0 {
-		return fmt.Errorf("no usable job entries")
+		return registryCopy{}, fmt.Errorf("no usable job entries")
 	}
 	var truncated bool
 	if v, ok := doc["pagination"]; ok && v != nil {
 		p, ok := v.(map[string]any)
 		if !ok {
-			return fmt.Errorf("invalid pagination")
+			return registryCopy{}, fmt.Errorf("invalid pagination")
 		}
 		switch x := p["next_key"].(type) {
 		case string:
@@ -226,9 +286,7 @@ func (j *jobRegistry) parseJobList(body []byte) error {
 			truncated = true
 		}
 	}
-	j.entries = entries
-	j.truncated = truncated
-	return nil
+	return registryCopy{entries: entries, truncated: truncated}, nil
 }
 
 func (j *jobRegistry) touch(id string) {
@@ -243,6 +301,7 @@ func (j *jobRegistry) touch(id string) {
 
 func (j *jobRegistry) client(jobID string) (string, RegState) {
 	j.mu.Lock()
+	j.settleLocked(jobID)
 	if v, ok := j.entries[jobID]; ok {
 		state := j.stateLocked()
 		j.mu.Unlock()

@@ -3,7 +3,7 @@
 # file h-run.sh reads (CUSTOM_CONFIG_FILENAME, from h-manifest.conf), and decides nothing else:
 #   CUSTOM_TEMPLATE     "Wallet and worker template": set it to %WAL% alone. The wallet is the owner address
 #                       (dendra1...) of the mainnet miner: h-run.sh passes it to install.sh as --owner.
-#   CUSTOM_URL          "Pool URL": optional. The network-info.txt of the network to join; empty, the public
+#   CUSTOM_URL          "Pool URL": optional, https only. The network-info.txt of the network to join; empty, the public
 #                       network's, as deploy/install.sh names it.
 #   CUSTOM_USER_CONFIG  "Extra config arguments": KEY=VALUE, one per line, from this allow-list only:
 #                         YES=1             consent. Without it nothing is installed or started: h-run.sh
@@ -98,8 +98,9 @@ _dendra_hive_config(){
       *[!A-Za-z0-9._:/@,=?%+~-]*)
         refused="${refused}the Pool URL holds a character this package does not pass on (a quote, a dollar sign, a space...): leave it empty, or give the network-info.txt address
 "; url="" ;;
-      http://*|https://*) : ;;
-      *) refused="${refused}the Pool URL is not an http(s) address: leave it empty, or give the network-info.txt address
+      https://*) : ;;
+      # A declaration fetched over plain http would let anyone on the path name the node and the relay.
+      *) refused="${refused}the Pool URL is not an https address: leave it empty, or give the network-info.txt address
 "; url="" ;;
     esac
   fi
@@ -170,7 +171,29 @@ _dendra_hive_config(){
     refused="${refused}the package's hardware policy could not be read
 "
   else
-    if ! model="$(kit_card_model)"; then
+    # The runner compares this reading on restart. Only the signed installer selects the served models.
+    local rows uuid mb class classes=""
+    model=""
+    if rows="$(kit_card_memory)"; then
+      if [[ $rows == *$'\n'* ]]; then
+        while read -r _ uuid mb; do
+          class="$(kit_model_for_mb "$mb")" || class=unsupported
+          classes+="$uuid:$class"$'\n'
+        done <<< "$rows"
+        model="$(LC_ALL=C sort <<< "${classes%$'\n'}")"
+        model="${model//$'\n'/,}"
+      else
+        read -r _ uuid mb <<< "$rows"
+        model="$(kit_model_for_mb "$mb")" || model=""
+      fi
+    else
+      rows=""
+    fi
+    if [ -z "$rows" ] && [ -r "$here/lib/hive-slots.sh" ] &&
+       { [ "$owner_signs" = 1 ] || (source "$here/lib/hive-slots.sh" && [ -n "$(hive_mainnet_dir)" ]); }; then
+      model=unread
+      printf '[dendra] Card memory is unread. The signed kit will check the card budget.\n'
+    elif [ -z "$model" ]; then
       refused="${refused}the NVIDIA cards could not be matched to a model. Check their memory with nvidia-smi.
 "
     fi

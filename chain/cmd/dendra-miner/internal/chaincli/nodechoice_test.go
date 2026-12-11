@@ -250,6 +250,29 @@ func TestHTTPSLocalStatus(t *testing.T) {
 	}
 }
 
+// A query to this machine's node gets the time of any CLI call: a page of 500 jobs on a CPU the judge's model keeps
+// busy takes more than the status probe's 3 s, and moving to the network's node for it cost the judge its clock
+// (audit of the judges, kit.md section 0.4). The status probe itself stays short.
+func TestBusyLocalNodeKeepsItsQueries(t *testing.T) {
+	fake(t, `case "$*" in
+  status*127.0.0.1*) exec sleep 5 ;;
+  *127.0.0.1*) sleep 4; echo '{"from":"local"}' ;;
+  *) echo '{"from":"remote"}' ;;
+esac`)
+	n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://rpc.example", ChainID: benchChain, Status: func(string) ([]byte, error) { return statusDoc(benchChain, "9", time.Now(), "false"), nil }}
+	Choose(n)
+	t.Cleanup(func() { Choose(nil) })
+	out, _, err := Command("", "query", "jobs", "list-job", "--node", n.Remote)
+	if err != nil || !strings.Contains(out, "local") || n.Node() != n.Local {
+		t.Fatalf("a slow local query moved to the network's node: %q, %v, node %s", out, err, n.Node())
+	}
+	start := time.Now()
+	out, _, err = Command("", "status", "--node", n.Remote)
+	if err != nil || !strings.Contains(out, "remote") || time.Since(start) > 4500*time.Millisecond {
+		t.Fatalf("a hung status probe was not cut short: %q, %v after %s", out, err, time.Since(start))
+	}
+}
+
 func TestLocalNotFoundDoesNotSwitchRPC(t *testing.T) {
 	fake(t, `case "$*" in *127.0.0.1*) echo 'Error: rpc error: code = NotFound desc = miner not found' >&2; exit 1 ;; *) echo '{}';; esac`)
 	n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://rpc.example", ChainID: benchChain, Status: func(string) ([]byte, error) { return statusDoc(benchChain, "9", time.Now(), "false"), nil }}

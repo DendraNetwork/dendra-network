@@ -11,10 +11,12 @@ import (
 )
 
 type judgeLedger struct {
-	path                            string
-	plain, changed                  bool
-	since                           int64
-	seats                           map[string]map[string]bool
+	path           string
+	plain, changed bool
+	since          int64
+	seats          map[string]map[string]bool
+	// anchored: the votes seen on the chain, "1" valid, "0" invalid, and "abstain" once an abstention was revealed on a
+	// sealed jury (judge_sealed.go::revealedName).
 	anchored, attempts, abstentions map[string]int
 	pending                         map[string]string
 	said                            map[[2]string]bool

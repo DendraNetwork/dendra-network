@@ -300,9 +300,11 @@ func (s *relay) authed(r *http.Request) bool {
 		n := s.prevHits
 		s.mu.Unlock()
 		if n == 1 || n == 10 || n == 100 || n%500 == 0 {
-			fmt.Fprintf(os.Stdout, "[relay] previous token still in use (%d requests) from %s - "+
-				"this client is not migrated. Do not remove DENDRA_RELAY_TOKEN_PREV while this counter keeps rising.\n",
-				n, s.clientIP(r))
+			// No peer address here: the relay journals no client address (pseudonymous usage). The
+			// counter alone says when the rotation can be closed.
+			fmt.Fprintf(os.Stdout, "[relay] previous token still in use (%d requests) - "+
+				"a client is not migrated. Do not remove DENDRA_RELAY_TOKEN_PREV while this counter keeps rising.\n",
+				n)
 		}
 	}
 	return cur || prev
@@ -666,6 +668,12 @@ func (s *relay) put(kind, key string, data []byte) error {
 		// identical-bytes retry still evicted these keys.
 		s.store.bump()
 		said = s.fillTransitionLocked(kind)
+		// The files go in the same critical section as their entries. Once the lock is released, a
+		// deposit of an evicted key writes a new file under the same name, and a removal made after
+		// it would erase that file while its entry stays in RAM, lost at the next restart.
+		for _, k := range evicted {
+			s.disk.remove(kind, k)
+		}
 	}
 	s.store.mu.Unlock()
 	if said != "" {
@@ -673,9 +681,6 @@ func (s *relay) put(kind, key string, data []byte) error {
 	}
 	if len(evicted) > 0 {
 		s.counters.add("evictions_age", int64(len(evicted)))
-		for _, k := range evicted {
-			s.disk.remove(kind, k)
-		}
 	}
 
 	// Check and write under the same lock, or the write-once guard does not hold: two deposits of

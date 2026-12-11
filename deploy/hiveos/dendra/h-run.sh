@@ -6,7 +6,7 @@
 # waits. With it, it runs lib/install.sh --yes for the mainnet (--network mainnet), with the role from h-config.sh
 # (--miner or --judge when requested) and the tag this package was built for (DENDRA_REF in h-manifest.conf),
 # with the flight sheet's wallet (--owner), optional offline owner registration (OWNER_SIGNS=1: --owner-signs),
-# optional card slots (--gpus all), and --no-node when the rig reads the chain from the
+# per-card slots, and --no-node when the rig reads the chain from the
 # network's public RPC (LIGHT=1). The Go miner's installer takes no other option from this package: it refuses
 # --payout-address, --payout-lock, --light, --after-upgrade and --miner-image-file (deploy/install.sh).
 # Then it follows the miner's logs in the foreground, which is what HiveOS shows.
@@ -64,7 +64,7 @@ KEYTOOL="$HERE/lib/backup-keys.sh"
 LOGS_PID=""; NAP_PID=""; INSTALL_PID=""; LIGHT=""
 RUN_ACTIVE=0
 # Print the package update instructions when the hook starts.
-HR_UPDATE_HINT="install the HiveOS package of a newer release: change the flight sheet Installation URL"
+HR_UPDATE_HINT="run kit_update.sh while the rig is mining, then select its release in the flight sheet Installation URL"
 
 hr_say(){ printf '[dendra] %s\n' "$*"; }
 
@@ -92,8 +92,21 @@ hr_compose_cards(){
     status=1
   fi
   for project in "${projects[@]}"; do
+    if [ "$#" = 2 ] && ! grep -Fxq "$project" <<< "$2"; then
+      # Slot zero also owns the node and CPU engine. Restart the installed services that can run without its card.
+      if [ "$project" = "$PROJECT" ]; then
+        local services service id
+        services="$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.oneoff=False --format '{{.ID}} {{.Label "com.docker.compose.service"}}')" || return 2
+        for service in node-net node upnp node-observer ollama-cpu miner; do
+          id="$(awk -v service="$service" '$2 == service {print $1}' <<< "$services")"
+          [ -n "$id" ] || continue
+          [[ $id =~ ^[0-9a-f]{12}$ ]] && docker start "$id" || status=2
+        done
+      fi
+      continue
+    fi
     if ! docker compose -p "$project" "$action"; then
-      if [ "$action" = start ] && [ "$project" != "$PROJECT" ]; then
+      if [ "$action" = start ] && [ "${#projects[@]}" -gt 1 ]; then
         hr_say "could not start $project."
         [ "$status" = 1 ] || status=2
       else
@@ -228,13 +241,16 @@ case "$ROLE" in auto|miner|judge) : ;; *) hr_wait "refused: the configuration's 
 case "$LIGHT" in 0|1) : ;; *) hr_wait "refused: the configuration's LIGHT is neither 0 nor 1. Nothing was started." ;; esac
 case "$OWNER_SIGNS" in 0|1) : ;; *) hr_wait "refused: the configuration's OWNER_SIGNS is neither 0 nor 1. Nothing was started." ;; esac
 case "$WALLET" in dendra1*) : ;; *) hr_wait "refused: the configuration names no owner address. Nothing was started." ;; esac
-# The hardware reading from h-config.sh also tells the runner when to reapply a shared installation.
-if [ "$MODEL" = auto ] || ! [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]]; then
-  hr_wait "refused: the configuration names no usable model (MODEL: one id of letters, digits and . _ : / -, not auto): h-config.sh writes it from the flight sheet. Nothing was started."
+# The package records card readings for the next restart. The signed kit checks them again.
+card_reading='GPU-[0-9a-f-]+:(text-(8|12|24|32|48)gb|unsupported)'
+if [ "$MODEL" = auto ] || ! [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ || $MODEL =~ ^$card_reading(,$card_reading)+$ ]]; then
+  hr_wait "refused: the configuration names no usable model. Apply the flight sheet to read the cards again."
 fi
+. "$HERE/lib/hive-slots.sh" || hr_wait "refused: the package's slot reader is missing. Nothing was started."
 case "$GPUS" in ""|all) : ;; *) hr_wait "refused: GPUS takes all or is left unset. Nothing was started." ;; esac
 if [ "$GPUS" = all ] && [ "$OWNER_SIGNS" = 1 ]; then
-  hr_wait "refused: GPUS=all requires machine registration. Set OWNER_SIGNS=0 to use all cards. Nothing was started."
+  root="$(hive_mainnet_dir)" && installed_projects="$(hive_slot_projects "$root")" || hr_wait "The installed card bindings could not be read."
+  [[ $installed_projects != *$'\n'* ]] || hr_wait "refused: GPUS=all requires machine registration. Set OWNER_SIGNS=0 to use all cards. Nothing was started."
 fi
 case "$WALLET$URL" in *[!A-Za-z0-9._:/@,=?%+~-]*) hr_wait "refused: the configuration carries a character this package does not pass on. Nothing was started." ;; esac
 [ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS): $IGNORED"
@@ -265,7 +281,7 @@ hr_result(){ # the word install.sh wrote for its last action, or nothing: one li
   case "$w" in ""|*[!a-z_]*) printf '' ;; *) printf '%s' "$w" ;; esac
 }
 hr_say "automatic update: not scheduled; $HR_UPDATE_HINT."
-hr_say "role $ROLE, light $LIGHT, owner address $WALLET, shared-engine model reading $MODEL, network mainnet (network-info: ${URL:-the public one})"
+hr_say "role $ROLE, light $LIGHT, owner address $WALLET, card reading $MODEL, network mainnet (network-info: ${URL:-the public one})"
 if [ "$OWNER_SIGNS" = 1 ]; then
   hr_say "owner registration: sign offline on your own computer. After installation, follow the commands in the miner's log."
 fi
@@ -324,16 +340,16 @@ KEY+="${DENDRA_WAN_PORT:+|wan=$DENDRA_WAN_PORT}${DENDRA_EXTERNAL_ADDRESS:+|addre
 MARK="$STATE/applied"
 # A package from before the state moved out of its directory kept the mark there: it is moved once.
 if [ -e "$HERE/.applied" ] && [ ! -e "$MARK" ]; then mv -f "$HERE/.applied" "$MARK" 2>/dev/null; fi
-. "$HERE/lib/hive-slots.sh" || hr_wait "refused: the package's slot reader is missing. Nothing was started."
 hr_resume(){
   local status=0 root expected project running
-  hr_compose_cards start || status=$?
-  [ "$status" != 1 ] || return 1
   if ! root="$(hive_mainnet_dir)" || { [ "$GPUS" = all ] && [ -z "$root" ]; } ||
-      ! expected="$(hive_slot_projects "$root")"; then
+      ! expected="$(hive_slot_projects "$root" active)"; then
     hr_say "degraded: the installed card slots could not be read."
     return 2
   fi
+  if [ -n "$root" ]; then hr_compose_cards start "$expected" || status=$?
+  else hr_compose_cards start || status=$?; fi
+  [ "$status" != 1 ] || return 1
   if [ -n "$root" ]; then
     if ! running="$(hive_running_miners)"; then
       hr_say "degraded: Docker could not confirm which miner projects started."
@@ -341,6 +357,7 @@ hr_resume(){
     fi
     running="$(awk '{print $2}' <<< "$running")"
     while IFS= read -r project; do
+      [ -n "$project" ] || continue
       if ! grep -Fxq "$project" <<< "$running"; then
         hr_say "degraded: $project did not start."
         status=2
@@ -349,8 +366,65 @@ hr_resume(){
   fi
   return "$status"
 }
+# Keep release updates under flight-sheet control. The local visit only reconciles cards on this package's release.
+hr_same_release(){
+  [ -r "$1/deploy/mainnet-miner/kit_update.sh" ] &&
+    [ "$(git -C "$1" describe --exact-match --tags HEAD 2>/dev/null)" = "$DENDRA_REF" ] &&
+    git -C "$1" diff --quiet "refs/tags/$DENDRA_REF" -- deploy/mainnet-miner/kit_update.sh
+}
+hr_check_cards(){
+  local repo="${DENDRA_DIR:-$HOME/dendra-network-mainnet}"
+  hr_same_release "$repo" || return 0
+  local INSTALL="$repo/deploy/mainnet-miner/kit_update.sh"
+  hr_install --check-cards --network mainnet
+  [ "$_rc" = 0 ] || hr_say "The card check will retry on the next visit."
+}
+# The installed updater may already have applied this package's release. Match every flight-sheet
+# setting, omitting only the release and the hardware reading from the previous run.
+hr_updated_settings(){
+  local root
+  [ -n "$prior" ] && [ "$(cut -d'|' -f2-5,7- <<< "$prior")" = "$(cut -d'|' -f2-5,7- <<< "$KEY")" ] &&
+    hr_same_release "${DENDRA_DIR:-$HOME/dendra-network-mainnet}" && root="$(hive_mainnet_dir)" &&
+    [ -n "$root" ] && grep -Fxq "DENDRA_APP_RELEASE=$DENDRA_REF" "$root/.env"
+}
+# Hive stops the previous package before invoking this runner. Bring the installed
+# services back first, then update under the same release and rollback checks as cron.
+hr_apply(){
+  local installed repo="${DENDRA_DIR:-$HOME/dendra-network-mainnet}" seat
+  installed="$(hive_mainnet_dir)" || { _rc=2; return; }
+  if [ -z "$installed" ]; then hr_install --yes "${ARGS[@]}"; return; fi
+  hr_resume || hr_say "Some installed services could not resume. Checking the package release."
+  # Older installs recorded the applied release in the package state only.
+  # The packaged installer can also bring Docker back before opening the clone.
+  if [[ ${prior:-} == "$DENDRA_REF|"* ]] && [ ! -e "$installed/.kit-update.pending" ] &&
+     ! grep -q '^DENDRA_APP_RELEASE=' "$installed/.env"; then
+    hr_install --yes "${ARGS[@]}"
+    return
+  fi
+  if ! hr_same_release "$repo" || [ -e "$installed/.kit-update.pending" ] ||
+     ! grep -Fxq "DENDRA_APP_RELEASE=$DENDRA_REF" "$installed/.env"; then
+    local INSTALL="$HERE/lib/kit_update.sh"
+    hr_install --hive-release "$DENDRA_REF" "$repo"
+    [ "$_rc" = 0 ] || return
+    hr_same_release "$repo" && grep -Fxq "DENDRA_APP_RELEASE=$DENDRA_REF" "$installed/.env" ||
+      { hr_say "The installed release could not move to $DENDRA_REF."; _rc=2; return; }
+    hr_updated_settings && return 0
+  fi
+  # Apply a changed flight sheet only from the package's verified checkout.
+  git -C "$repo" diff --quiet "refs/tags/$DENDRA_REF" -- || { _rc=2; return; }
+  local INSTALL="$repo/deploy/mainnet-miner/install.sh"
+  case "$ROLE" in auto) seat=auto ;; judge) seat=on ;; miner) seat=off ;; esac
+  local options=(--network mainnet --owner "$WALLET" --judge "$seat" --no-auto-update)
+  [ -z "$GPUS" ] || options+=(--gpus "$GPUS")
+  [ "$LIGHT" != 1 ] || options+=(--no-node)
+  [ "$OWNER_SIGNS" != 1 ] || options+=(--owner-signs)
+  hr_install --yes "${options[@]}"
+}
 resume_status=1
-if [ -r "$MARK" ] && [ "$(cat "$MARK" 2>/dev/null)" = "$KEY" ]; then
+prior="$(cat "$MARK" 2>/dev/null)" || prior=""
+same_settings=0
+if [ "$prior" = "$KEY" ] || hr_updated_settings; then same_settings=1; fi
+if [ "$same_settings" = 1 ]; then
   resume_status=0
   hr_resume || resume_status=$?
 fi
@@ -363,7 +437,7 @@ else
   # From here the clone and the kit change, whatever the outcome: the mark of the previous installation no longer
   # describes them (see the header), and it is written again only once this one is applied.
   rm -f "$MARK" "$RESULT"
-  hr_install --yes "${ARGS[@]}"
+  hr_apply
   case "$_rc" in
     0) : ;;
     3) if [ "$(hr_result)" = join_unmeasured ]; then
@@ -375,6 +449,12 @@ else
   esac
   printf '%s\n' "$KEY" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
 fi
+if [ "$same_settings" = 1 ]; then
+  hr_check_cards
+  if [ "$resume_status" = 0 ] && [ "$prior" != "$KEY" ]; then
+    printf '%s\n' "$KEY" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
+  fi
+fi
 flock -u 9
 if [ "$OWNER_SIGNS" = 1 ]; then
   hr_say "keys: back up the rig's operator key to keep operating the same miner after a reflash."
@@ -385,6 +465,22 @@ hive_backup_hint "$KEYTOOL" "${DENDRA_BACKUP_DIR:-$CONF_HOME/backups}" "$GPUS"
 
 docker compose -p "$PROJECT" logs -f --tail 100 9>&- &
 LOGS_PID=$!
+while kill -0 "$LOGS_PID" 2>/dev/null; do
+  sleep 86400 &
+  NAP_PID=$!
+  wait -n
+  if ! kill -0 "$LOGS_PID" 2>/dev/null; then
+    kill "$NAP_PID" 2>/dev/null
+    wait "$NAP_PID" 2>/dev/null
+    break
+  fi
+  NAP_PID=""
+  if flock -n 9; then
+    if [ "$(cat "$RUN_LOCK")" = "$$" ]; then hr_check_cards; fi
+    flock -u 9
+  fi
+done
+NAP_PID=""
 wait "$LOGS_PID"
 _rc=$?
 LOGS_PID=""

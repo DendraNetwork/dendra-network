@@ -41,8 +41,27 @@ export DENDRA_EMBED_API_MODEL=nomic-embed-text
 export OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS=/data/engine/models
 export OLLAMA_NUM_PARALLEL=1 OLLAMA_KV_CACHE_TYPE=f16 OLLAMA_FLASH_ATTENTION=1 OLLAMA_KEEP_ALIVE=1h
 export DENDRA_ENGINE_PARALLEL_SLOTS=$OLLAMA_NUM_PARALLEL DENDRA_ENGINE_KV_CACHE_TYPE=$OLLAMA_KV_CACHE_TYPE
-export DENDRA_MODEL_ID=${DENDRA_MODEL_ID:-auto}
-case $DENDRA_MODEL_ID in auto|text-8gb|text-12gb|text-24gb|text-32gb|text-48gb) ;; *) refuse "Unknown mainnet work model." ;; esac
+export DENDRA_HW_DIR=/data/hw
+unset DENDRA_GPU_UUID
+reader_env=(env -i DENDRA_NETWORK=mainnet PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" GOMAXPROCS="${GOMAXPROCS:-4}"
+    DENDRA_INVENTORY_CLOUD_POD=yes DENDRA_INVENTORY_IMAGE="${DENDRA_INVENTORY_IMAGE:-}")
+
+cloud_work_model(){
+    if [[ -v DENDRA_MODEL_ID ]]; then
+        echo "[pod] The kit selects the mainnet work model from the cards and ignores DENDRA_MODEL_ID." >&2
+    fi
+    local -a options=()
+    local installed
+    if [[ -f /data/config/dendra-miner.conf ]]; then
+        installed="$(sed -n 's/^models=//p' /data/config/dendra-miner.conf)"
+        [[ $installed != text-8gb && $installed != text-12gb ]] || options+=(--installed-small "$installed")
+    else options+=(--first-install); fi
+    DENDRA_MODEL_ID=$("${reader_env[@]}" DENDRA_HW_CARDS=gpu DENDRA_HW_HOST_CONTAINER=1 dendra-miner \
+        probe --hw --once --out "$DENDRA_HW_DIR" --work-model "${options[@]}") ||
+        refuse "Cannot select a work model from the visible cards. Check the NVIDIA driver and restart the pod."
+    export DENDRA_MODEL_ID DENDRA_INIT_MODEL="$DENDRA_MODEL_ID" DENDRA_CARD_CHOICE="$DENDRA_HW_DIR/work-model.pull"
+}
+cloud_work_model
 write_config() {
     local conf
     conf=$(mktemp /data/config/.miner.XXXXXX)
@@ -55,15 +74,6 @@ write_config
 local_keys=$(dendra-miner keys list)
 [[ $local_keys != *"\"$payout\""* ]] || refuse "The payout key is on this volume."
 rm -f /tmp/dendra-pod-ready /data/state/status.json
-if [[ $DENDRA_MODEL_ID == auto ]]; then
-    # keys list has verified this declaration against the image's release signers.
-    node=$(sed -n 's/^node=//p' /app/networks/mainnet.conf)
-    [[ -n $node ]] || refuse "The signed mainnet declaration names no node."
-    fit=$(dendra-miner fit --node "$node") || refuse "Cannot fit a registry model to this card."
-    DENDRA_MODEL_ID=$(awk '$1 == "model" {print $2}' <<< "$fit")
-    [[ $DENDRA_MODEL_ID =~ ^text-(8|12|24|32|48)gb$ ]] || refuse "No supported work model fits this GPU."
-    write_config
-fi
 if command -v nvidia-smi >/dev/null; then
     cards=$(nvidia-smi --query-gpu=uuid --format=csv,noheader)
     [[ -n $cards && ( $cards != *$'\n'* || ${DENDRA_ALLOW_IDLE_GPUS:-0} == 1 ) ]] ||
@@ -92,11 +102,11 @@ cloud_store_inventory /data/keys pod || echo "[pod] No usable capacity inventory
 
 children=()
 cloud_group_alive(){ # cloud_group_alive <pgid> -> 0 while a process of that group lives
-  local f line rest st pp pg more
+  local f line rest st pg
   for f in /proc/[0-9]*/stat; do
     IFS= read -r line 2>/dev/null < "$f" || continue
     rest="${line##*) }"
-    read -r st pp pg more <<< "$rest"
+    read -r st _ pg _ <<< "$rest"
     [ "$pg" = "$1" ] && [ "$st" != Z ] && return 0
   done
   return 1
@@ -139,6 +149,8 @@ children+=("$init")
 wait -n -p ended || exit 1
 [[ $ended == "$init" ]] || exit 1
 children=("${children[0]}")
+"${reader_env[@]}" DENDRA_HW_CARDS=gpu DENDRA_HW_HOST_CONTAINER=1 setsid dendra-miner probe --hw --out "$DENDRA_HW_DIR" &
+children+=("$!")
 touch /tmp/dendra-pod-ready
 setsid dendra-miner run --id pod & children+=("$!")
 echo DENDRA_CLOUD_STATE=running

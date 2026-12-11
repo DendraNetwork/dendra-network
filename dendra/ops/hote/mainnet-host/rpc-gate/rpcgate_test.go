@@ -385,3 +385,11 @@ func TestLimitListener(t *testing.T) {
 		t.Fatalf("after one close, %d waiting, want 2", n)
 	}
 }
+
+// A sealed jury's juror reads its jury clock through block_results (judge_sealed.go::juryClockAt): a judge that uses
+// the public RPC never seals nor abstains when the gate refuses it.
+func TestJudgeClockRouteAllowed(t *testing.T) {
+	if !isAllowed("block_results") {
+		t.Fatal("block_results is refused: a judge on the public RPC cannot read its jury clock")
+	}
+}

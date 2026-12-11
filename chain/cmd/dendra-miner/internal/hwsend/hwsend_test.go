@@ -512,3 +512,10 @@ func TestHardwareReportCarriesEnabledAndDisabledNodeModes(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkModelInPrivateBody(t *testing.T) {
+	b, _ := BuildBody(Detail{WorkModel: "text-12gb", WorkVerdict: "different"}, nil, nil, nil)
+	if !strings.Contains(string(b), `"work_model":"text-12gb","work_model_verdict":"different"`) {
+		t.Fatal(string(b))
+	}
+}

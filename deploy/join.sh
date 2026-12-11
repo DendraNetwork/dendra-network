@@ -6671,7 +6671,7 @@ CHAIN_ID=$CHAIN_ID
 GENESIS_URL=$GENESIS_URL
 GENESIS_SHA256=${GENESIS_SHA256:-}
 SEEDS=${SEEDS:-}
-PERSISTENT_PEERS=${PERSISTENT_PEERS:-${SEEDS:-}}
+PERSISTENT_PEERS=${PERSISTENT_PEERS:-}
 # Advertised to peers so they can dial back. Empty = advertise nothing, which is right behind
 # NAT. Set it to your public host:port once the P2P port is forwarded; the node refuses a
 # private or wildcard value rather than gossiping one to everybody else.
@@ -6753,16 +6753,8 @@ EOF
   if [ -n "$_run_img" ] && [ -z "$_img_ref" ]; then
     die "a node is already running here, and the image a recreate would start could not be resolved ('docker compose config --images node' in $NODE_KIT answered nothing). Joining must never recreate a running node on an image nobody has checked: make that command answer, then re-run."
   fi
+  [ "$_img_ref" != dendra/node:latest ] || die "the legacy node tag is unsupported. Pin DENDRA_NODE_IMAGE to a digest or image ID."
   _tag_img="$(docker image inspect "$_img_ref" --format '{{.Id}}' 2>/dev/null || true)"
-  if [ "$_img_ref" = dendra.invalid/node:latest ] && [ -z "$_tag_img" ]; then
-    local legacy_img
-    legacy_img="$(docker image inspect dendra/node:latest --format '{{.Id}}' 2>/dev/null || true)"
-    if [ -n "$legacy_img" ] && { [ -z "$_run_img" ] || [ "$legacy_img" = "$_run_img" ]; } &&
-       docker tag "$legacy_img" "$_img_ref"; then
-      _tag_img="$legacy_img"
-      say "  [i] Existing local node image is also tagged $_img_ref"
-    fi
-  fi
   # Three answers, not two. An empty `_tag_img` does not mean "nothing to refuse", it means
   # "nobody can say what compose would resolve this image to": the image is not present locally, so an
   # `up`/`recreate` will pull it, and that is precisely the case where the consensus binary can change
@@ -6774,9 +6766,6 @@ EOF
     case "${_img_ref%%/*}" in
       *.invalid|*.invalid:*)
         printf -v _local_image_advice 'export DENDRA_NODE_IMAGE=%q' "$_run_img"
-        if [[ "$_img_ref" != *@* ]]; then
-          printf -v _local_image_advice 'docker tag %q %q' "$_run_img" "$_img_ref"
-        fi
         die "a node is already running here, and the local image $_img_ref is absent.
    To keep its binary, run this command, then re-run the join from the same shell:
      $_local_image_advice" ;;

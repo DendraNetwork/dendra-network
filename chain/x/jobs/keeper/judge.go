@@ -19,12 +19,16 @@ import (
 // `judge_verdict_window_blocks` of the draw height, and it has not been seated on
 // `judge_missed_draws_max` concluded audits without answering. The primary draw (committee.go) is
 // unchanged: a judge is drawn as a primary like any present miner.
+// Under the judge rules (judge_rules.go) a seat of a sealed audit jury that never sealed counts when the
+// last commit phase it was summoned to ends, before the audit concludes.
 //
 // The shape is the one the juror vitality rule kept: "summoned and never voted" is counted (the missed draws),
 // "never summoned" is not. A judge excluded on a quiet network comes back by declaring again, which
 // rewrites its declaration height and resets its counter, so no exclusion is for life. That declaration
 // pays the ordinary fee (free_work.go::freeWorkMiner): free, it would let a judge that never votes wipe
-// its count for nothing.
+// its count for nothing. Under the judge rules the first such declaration of an emission epoch is free
+// for a judge the draws skip (judge_rules.go::freeRedeclaration), so an empty wallet is no longer a
+// life exclusion.
 // The bar does not move: `auditRelativeBar` is unchanged in text and in callers, and a
 // seat already anchored keeps its place in that audit's denominator whatever happens to its judge.
 
@@ -104,7 +108,8 @@ func withinWindow(height, date, window uint64) bool {
 // declareJudge writes a `judge = true` declaration: the pool entry, the declaration height, and the
 // counter back to 0 (absent). A judge that declares again while already in the pool reopens its
 // trial window and clears its missed draws: that is the way back for a judge the count excluded. A
-// declaration that finds a count pays the ordinary fee (free_work.go::freeWorkMiner).
+// declaration that finds a count pays the ordinary fee (free_work.go::declarationPays), except, under the
+// judge rules, the first of an emission epoch by a judge the draws skip (judge_rules.go::freeRedeclaration).
 func (k Keeper) declareJudge(ctx context.Context, minerId string, height uint64) error {
 	if err := k.MinerJudge.Set(ctx, minerId); err != nil {
 		return err
@@ -262,6 +267,9 @@ func (k Keeper) seatAnswered(ctx context.Context, jobId, mid string, onAudit, on
 }
 
 // recordMissedDraws counts, once per audit, the judges seated on `jobId` that never answered.
+// Under the judge rules, a seat that held no seal when the jury's last commit phase closed was counted then
+// (judge_rules.go::billMuteSeatsAtCommitEnd) and is skipped here; the seats that sealed and never revealed
+// are still counted here.
 // It runs inside `clearAuditCommittee`, so every point where an audit leaves the
 // disputed state (a real resolution of `resolveDisputedAudit`, `AdjudicateDispute`,
 // `unwindStrandedRetention`, `ResolveDispute`) counts before the anchors are purged, and a second
@@ -285,17 +293,8 @@ func (k Keeper) seatAnswered(ctx context.Context, jobId, mid string, onAudit, on
 // the store, like the purge next to it: the counter is an eligibility input, never money, and a
 // missed write leaves a judge one draw more lenient, which the next conclusion corrects.
 func (k Keeper) recordMissedDraws(ctx context.Context, jobId string) {
-	// A judge the chain refuses is not a judge that failed to answer: when the job's judge model was
-	// revoked after the job opened, or the registry is enforced and the job names no judge, every verdict of
-	// the job is refused (`job_models.go::commitModelAllowed`), so no seat is billed.
-	if job, err := k.Job.Get(ctx, jobId); err == nil {
-		if job.JudgeModelId != "" {
-			if _, ok := k.servableModel(ctx, job.JudgeModelId); !ok {
-				return
-			}
-		} else if p, pErr := k.Params.Get(ctx); pErr == nil && p.EnforceModelRegistry {
-			return
-		}
+	if job, err := k.Job.Get(ctx, jobId); err == nil && k.judgeRefusesVerdicts(ctx, job) {
+		return
 	}
 	audit := k.anchoredSeats(ctx, jobId)
 	redo := k.anchoredSeats(ctx, redoAnchorKey(jobId))
@@ -307,21 +306,42 @@ func (k Keeper) recordMissedDraws(ctx context.Context, jobId string) {
 	for _, mid := range redo {
 		onRedo[mid] = true
 	}
+	// Judge rules: the seats that held no seal when the last commit phase closed were billed then
+	// (judge_rules.go::billMuteSeatsAtCommitEnd); the conclusion bills the others, a seal never revealed.
+	billedAtCommitEnd := k.mutesBilledAtCommitEnd(ctx, jobId)
 	counted := map[string]bool{}
 	for _, mid := range audit {
 		if counted[mid] {
 			continue
 		}
 		counted[mid] = true
+		if billedAtCommitEnd {
+			if sealed, err := k.VerdictSeals.Has(ctx, collections.Join(jobId, mid)); err != nil || !sealed {
+				continue
+			}
+		}
 		k.billUnansweredSeat(ctx, jobId, mid, onAudit[mid], onRedo[mid])
 	}
+}
+
+// judgeRefusesVerdicts reports whether the chain refuses every verdict of the job: its judge model was revoked
+// after the job opened, or the registry is enforced and the job names no judge (`job_models.go::commitModelAllowed`).
+// A judge the chain refuses is not a judge that failed to answer, so no seat of such a job is billed.
+func (k Keeper) judgeRefusesVerdicts(ctx context.Context, job types.Job) bool {
+	if job.JudgeModelId != "" {
+		_, ok := k.servableModel(ctx, job.JudgeModelId)
+		return !ok
+	}
+	p, err := k.Params.Get(ctx)
+	return err == nil && p.EnforceModelRegistry
 }
 
 // billUnansweredSeat counts one missed draw for one seat, under the skips `recordMissedDraws`
 // states: a departed miner, a miner that is not a declared judge, a seat that answered, a seat drawn
 // before the declaration its judge holds now. Epoch 16: a seat replaced at the end of a commit phase
 // is billed here at that moment (audit_round.go::closeCommitPhase), because it leaves the jury and
-// the conclusion will not see it.
+// the conclusion will not see it. Under the judge rules, so is a seat still mute when the jury's last
+// commit phase closes (judge_rules.go::billMuteSeatsAtCommitEnd).
 func (k Keeper) billUnansweredSeat(ctx context.Context, jobId, mid string, onAudit, onRedo bool) {
 	if registered, err := k.Miner.Has(ctx, mid); err != nil || !registered {
 		return

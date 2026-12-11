@@ -106,11 +106,22 @@ func fitRegistry(t *testing.T, recs ...fitRecord) *fitChain {
 	return &fitChain{t: t, current: `{"height":"100"}`, models: string(b), params: `{"params":{"enforce_model_registry":false}}`}
 }
 
-// fitLadder is the registry of the benches: one text model per range, at the minimums of the hardware ladder.
+// fitTextW is fitText with a weights artifact of the given size in bytes, so the model's budget is its own.
+func fitTextW(id string, classMB, weightsBytes uint64) fitRecord {
+	return fitWith(fitText(id, classMB), "artifacts", []any{fitRecord{
+		"role": "ARTIFACT_ROLE_WEIGHTS", "path": id + ".gguf", "size_bytes": fmt.Sprint(weightsBytes),
+		"sha256": strings.Repeat("ab", 32), "merkle_root": strings.Repeat("cd", 32),
+	}})
+}
+
+// fitLadder is the registry of the benches: one text model per range, each declaring the card class of the genesis
+// registry (8192, 12288, 24576, 32768 and 49152 MB; 16384 for the made-up 12B model at Q8) and carrying the size of
+// its weights file; the budget of each (6977, 9000, 14173, 18172, 23639 and 30075 MB) is computed from them.
 func fitLadder(t *testing.T) *fitChain {
 	t.Helper()
-	return fitRegistry(t, fitText("m-e4b-q4", 6000), fitText("m-12b-q4", 9200), fitText("m-12b-q8", 11000),
-		fitText("m-27b-q4", 19500), fitText("m-27b-q6", 26000), fitText("m-27b-q8", 38000))
+	return fitRegistry(t, fitTextW("m-e4b-q4", 8192, 5302272352), fitTextW("m-12b-q4", 12288, 7381382240),
+		fitTextW("m-12b-q8", 16384, 12700000000), fitTextW("m-27b-q4", 24576, 16810714400),
+		fitTextW("m-27b-q6", 32768, 22430999840), fitTextW("m-27b-q8", 49152, 29047084320))
 }
 
 // fitRig is what `fit` reads the chain through in a bench, and what it asked for.
@@ -229,8 +240,8 @@ func TestFitVerbOnEachRange(t *testing.T) {
 
 func TestFitVerbOtherUsesLowerThePick(t *testing.T) {
 	rc, out, _ := fitRunVerb(t, fakeSMI(24564, 9000), "--json")
-	// 15564 MB free less the headroom of 3684: 11880 usable, the 11000 MB entry fits and the 19500 MB one does not.
-	if a := fitDecode(t, out); rc != exitStopped || a.Model != "m-12b-q8" || a.UsableMB != 24564-9000-3684 {
+	// 15564 MB free, all usable: the 14173 MB entry fits and the 18172 MB one does not.
+	if a := fitDecode(t, out); rc != exitStopped || a.Model != "m-12b-q8" || a.UsableMB != 24564-9000 {
 		t.Fatalf("rc %d %+v", rc, a)
 	}
 	// The verb says what the other uses cost, so an operator whose own engine holds the card can tell.
@@ -248,6 +259,10 @@ func TestFitVerbOperatorModel(t *testing.T) {
 	rc, out, stderr := fitRunVerb(t, fakeSMI(24564, 0), "--json", "--model", "m-27b-q8")
 	if a := fitDecode(t, out); rc != exitFailed || a.Fits || a.Model != "m-27b-q8" || !strings.Contains(stderr, "short by") {
 		t.Fatalf("rc %d %+v %q", rc, a, stderr)
+	}
+	// It says what the model asks (its own budget, not a share of the card) and the card class it is declared for.
+	if !strings.Contains(stderr, "it needs 30075 MB free, on a card of at least 48169 MB") || !strings.Contains(out, `"need_mb":30075`) {
+		t.Fatalf("the need is not said: out %q err %q", out, stderr)
 	}
 	if rc, _, stderr := fitRunVerb(t, fakeSMI(24564, 0), "--model", "m-nothing"); rc != exitRefused || !strings.Contains(stderr, "not in the registry") {
 		t.Fatalf("unknown model: rc %d %q", rc, stderr)
@@ -351,7 +366,7 @@ func TestFitOnTheRealCardOfTheReview(t *testing.T) {
 		t.Fatalf("rc %d out %q err %q", rc, out, stderr)
 	}
 	rc, out, _ = fitRunVerb(t, fakeSMIFree(8151, 0, 7891), "--json")
-	if a := fitDecode(t, out); rc != exitStopped || a.Model != "m-e4b-q4" || a.UsableMB != 6669 {
+	if a := fitDecode(t, out); rc != exitStopped || a.Model != "m-e4b-q4" || a.UsableMB != 7891 {
 		t.Fatalf("rc %d %+v", rc, a)
 	}
 }
@@ -364,7 +379,7 @@ func TestFitOnACardThatDrivesADisplay(t *testing.T) {
 	const move = "connect the display to another card or to the processor's graphics"
 	rc, out, stderr := fitRunVerb(t, fakeSMIDisplay(8151, 1133, 6759, "Enabled"), "--json")
 	if rc != exitFailed || out != "" || !strings.Contains(stderr, display) || !strings.Contains(stderr, move) ||
-		!strings.Contains(stderr, "m-e4b-q4") || !strings.Contains(stderr, "5537 MB") {
+		!strings.Contains(stderr, "m-e4b-q4") || !strings.Contains(stderr, "6759 MB") || !strings.Contains(stderr, "6977 MB") {
 		t.Fatalf("display on: rc %d out %q err %q", rc, out, stderr)
 	}
 	// The operator's model on the same card: the same verdict.
@@ -385,8 +400,9 @@ func TestFitOnACardThatDrivesADisplay(t *testing.T) {
 		t.Fatalf("display unknown: rc %d err %q", rc, stderr)
 	}
 	// A larger card that drives a display still serves; when the display's use costs it a model, the note
-	// says so. Usable 19000 - 3684 = 15316: the 16 GB entry; empty, the 24 GB one.
-	rc, out, stderr = fitRunVerb(t, fakeSMIDisplay(24564, 5564, 19000, "Enabled"), "--json")
+	// says so. 17000 MB free is under the 18172 MB the 24 GB entry asks and over the 14173 MB of the 16 GB one;
+	// empty, the 24 GB one.
+	rc, out, stderr = fitRunVerb(t, fakeSMIDisplay(24564, 7564, 17000, "Enabled"), "--json")
 	if a := fitDecode(t, out); rc != exitStopped || a.Model != "m-12b-q8" ||
 		!strings.Contains(stderr, "[i]") || !strings.Contains(stderr, display) || !strings.Contains(stderr, "m-27b-q4") {
 		t.Fatalf("display costs a model: rc %d %+v err %q", rc, a, stderr)

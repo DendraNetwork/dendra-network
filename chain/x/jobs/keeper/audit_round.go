@@ -59,10 +59,10 @@ func (k Keeper) openSealedRound(ctx context.Context, juryKey string, h int64, p 
 	if err := k.VerdictRounds.Set(ctx, juryKey, r); err != nil {
 		return r, err
 	}
-	if r.Round < r.MaxRounds {
-		if err := k.PendingVerdictPhase.Set(ctx, collections.Join(r.CommitEnd, juryKey)); err != nil {
-			return r, err
-		}
+	// Under the judge rules the commit phase of an audit jury is booked even when no round may replace it, so
+	// that its mute seats are billed when it ends (judge_rules.go::bookCommitPhase).
+	if err := k.bookCommitPhase(ctx, r, juryKey); err != nil {
+		return r, err
 	}
 	return r, nil
 }
@@ -88,7 +88,7 @@ func (k Keeper) runVerdictPhases(ctx context.Context, h int64, seed string) erro
 		if err := k.PendingVerdictPhase.Remove(ctx, key); err != nil {
 			return err
 		}
-		if err := k.closeCommitPhase(ctx, h, key.K1(), key.K2(), seed); err != nil {
+		if err := k.endCommitPhase(ctx, h, key.K1(), key.K2(), seed); err != nil {
 			return err
 		}
 	}
@@ -111,8 +111,8 @@ func (k Keeper) runVerdictPhases(ctx context.Context, h int64, seed string) erro
 // 67 % to about 63 %. That is the price of the liveness, and `audit_max_rounds` = 1 refuses it.
 //
 // Only a seat that is replaced leaves. With fewer free candidates than mute seats, the mute seats left
-// unreplaced stay on the jury, may still seal in the new round, and are billed at the conclusion if
-// they do not: the jury keeps the size it was drawn with, and its bar with it.
+// unreplaced stay on the jury, may still seal in the new round, and are billed if they do not, at the
+// conclusion (under the judge rules, when that round's phase ends): the jury keeps its size and its bar.
 //
 // Nothing happens when: the entry is stale (the clock moved) or drained after its height, the jury is in its last round, it is
 // not an audit jury (the redo jury is not replaced), the job is resolved, the job's judge model is
@@ -251,10 +251,8 @@ func (k Keeper) closeCommitPhase(ctx context.Context, h, at int64, juryKey, seed
 	if err := k.PendingAuditResolve.Set(ctx, collections.Join(round.RevealEnd, jobId)); err != nil {
 		return err
 	}
-	if round.Round < round.MaxRounds {
-		if err := k.PendingVerdictPhase.Set(ctx, collections.Join(round.CommitEnd, jobId)); err != nil {
-			return err
-		}
+	if err := k.bookCommitPhase(ctx, round, jobId); err != nil {
+		return err
 	}
 	sdk.UnwrapSDKContext(ctx).EventManager().EmitEvent(sdk.NewEvent("audit_round_opened",
 		sdk.NewAttribute("job_id", jobId),

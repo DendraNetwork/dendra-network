@@ -27,7 +27,7 @@ func TestProofRPCStaysPrivateAndReadOnly(t *testing.T) {
 		want    int
 	}{
 		{g, "GET", "/block_search", "", 403},
-		{g, "GET", "/block_results", "", 403},
+		{g, "GET", "/block_results?height=1", "", 200},
 		{g, "POST", "/", `{"jsonrpc":"2.0","id":1,"method":"block_search"}`, 403},
 		{http.HandlerFunc(g.proofRPC), "GET", "/block_search?page=1", "", 200},
 		{http.HandlerFunc(g.proofRPC), "GET", "/broadcast_tx_sync", "", 403},
