@@ -10,9 +10,9 @@
 # The base is the digest of the multi-platform index that docker/Dockerfile.gateway-go pins, and the compiler is the
 # one the `toolchain` directive of chain/go.mod names: nothing is downloaded at build time beyond the modules.
 
-FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS build
+FROM golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS build
 
-ENV GOTOOLCHAIN=go1.26.11
+ENV GOTOOLCHAIN=go1.26.12
 ARG VERSION=dev
 ARG COMMIT=unknown
 WORKDIR /chain

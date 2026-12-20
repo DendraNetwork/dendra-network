@@ -65,6 +65,9 @@ func TestIndexedOpeningAfterRefusal(t *testing.T) {
 			if s.Pending != j.JobID || s.Reservation != reserved || j.Cost != nil {
 				t.Fatalf("released while the reported hash could still debit at head %d", h.head)
 			}
+			if j.OpeningRefused == nil || !*j.OpeningRefused {
+				t.Fatal("indexed escrow cleared the conflicting refusal before the debit window closed")
+			}
 			h.head++
 			if err := w.reconcile(ctx, &s, h); err != nil {
 				t.Fatal(err)

@@ -1,18 +1,182 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
 )
 
 const deliveryHash = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+func TestMinerReusesRelayClient(t *testing.T) {
+	m := miner{id: "m", relay: "http://localhost:80"}
+	first, second := m.relayClient(), m.relayClient()
+	if first != second {
+		t.Fatal("a new relay client would lose the listing cache")
+	}
+}
+
+func TestSealedDepositRetriesQuickly(t *testing.T) {
+	m := miner{dir: t.TempDir()}
+	fails := object{}
+	for _, ceiling := range []float64{4, 10, 31, 31} {
+		if err := m.fail(fails, deliveryKey, "deposit", "sealed response transport failed: connection refused", false, nil); err != nil {
+			t.Fatal(err)
+		}
+		entry := obj(m.failures()[deliveryKey])
+		last := entry["last_at"].(json.Number)
+		next := entry["next_at"].(json.Number)
+		lastAt, _ := last.Float64()
+		nextAt, _ := next.Float64()
+		if pause := nextAt - lastAt; pause < ceiling-1.001 || pause >= ceiling {
+			t.Fatalf("deposit retry in %.3fs, want a jittered pause below %.0fs", pause, ceiling)
+		}
+	}
+}
+
+func TestExpiredDepositRetryDoesNotRun(t *testing.T) {
+	now := time.Now()
+	m := miner{id: "m1", dir: t.TempDir(), signer: &relay.Signer{}}
+	for _, job := range []string{fmt.Sprintf("job%dx01234567", now.Add(-241*time.Second).UnixMilli()), "opaque"} {
+		t.Run(job, func(t *testing.T) {
+			key := job + "__m1"
+			entry := object{"ts": now.Unix(), "request_seen_at": now.Add(-241 * time.Second).UnixMilli(),
+				"sealed": object{"nonce": "aa", "ct": "bb"}}
+			if job != "opaque" {
+				entry["request_seen_at"] = now.UnixMilli()
+			}
+			prior := object{"kind": "deposit", "failures": 1, "next_at": 0}
+			journal, fails := object{key: entry}, object{key: prior}
+			if err := m.deliver(key, entry, journal, fails, false); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := pythonInt(obj(fails[key])["failures"]); got != 1 {
+				t.Fatalf("an expired deposit retried or attempted to sign: %v", fails[key])
+			}
+			if journal[key] == nil || entry["deposited"] == true {
+				t.Fatalf("expiry changed the pending delivery receipt: %v", journal)
+			}
+		})
+	}
+}
+
+func TestLegacyDepositRetryAt31Seconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := miner{id: "m1", dir: t.TempDir(), signer: &relay.Signer{}}
+		last := time.Now().Unix()
+		entry := object{"ts": last, "sealed": object{"ct": "bb"}}
+		journal := object{deliveryKey: entry}
+		prior := object{"kind": "deposit", "failures": 1, "last_at": last, "next_at": last + 1800}
+		if err := m.writeFailures(object{deliveryKey: prior}); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			elapsed  time.Duration
+			attempts int
+		}{
+			{31*time.Second - time.Millisecond, 1},
+			{31 * time.Second, 2},
+		} {
+			time.Sleep(time.Until(time.Unix(last, 0).Add(tc.elapsed)))
+			if err := m.deliver(deliveryKey, entry, journal, m.failures(), false); err != nil {
+				t.Fatal(err)
+			}
+			saved := obj(m.failures()[deliveryKey])
+			if got, _ := pythonInt(saved["failures"]); got != tc.attempts {
+				t.Fatalf("after %s, got %d attempts, want %d", tc.elapsed, got, tc.attempts)
+			}
+		}
+	})
+}
+
+func TestDepositRetryPostDeadline(t *testing.T) {
+	// Start with a fresh shared transport so the signed POST stays in memory.
+	if os.Getenv("DENDRA_TEST_RETRY_POST") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDepositRetryPostDeadline$")
+		cmd.Env = append(os.Environ(), "DENDRA_TEST_RETRY_POST=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return
+	}
+	const key = "job1700000000000__m1"
+	m := miner{id: "m1", dir: t.TempDir(), relay: "http://localhost:80"}
+	m.chain.ID = m.id
+	fixture := secp256k1.GenPrivKey()
+	address, err := bech32.ConvertAndEncode("dendra", fixture.PubKey().Address())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.address = address
+	memo, err := relay.CanonicalDigest("res", key, m.id, []byte(`{"ct":"bb"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := relay.SignBytes(memo, address, 7, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := fixture.Sign(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeCLI(t, fmt.Sprintf(`case "$1 $2" in
+    "query auth") echo '{"account":{"account_number":"7","sequence":"3"}}' ;;
+    "tx sign") echo '{"auth_info":{"signer_infos":[{"public_key":{"key":"%s"},"mode_info":{"single":{"mode":"SIGN_MODE_LEGACY_AMINO_JSON"}}}]},"signatures":["%s"]}' ;;
+    *) exit 2 ;;
+    esac`, base64.StdEncoding.EncodeToString(fixture.PubKey().Bytes()), base64.StdEncoding.EncodeToString(sig)))
+	synctest.Test(t, func(t *testing.T) {
+		var posted atomic.Bool
+		base := http.DefaultTransport.(*http.Transport).Clone()
+		http.DefaultTransport = base
+		base.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() {
+				defer server.Close()
+				req, err := http.ReadRequest(bufio.NewReader(server))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := io.Copy(io.Discard, req.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				posted.Store(req.Method == "POST" && req.URL.Path == "/res/"+key)
+				// Leave the response pending until the client closes the connection.
+				_, _ = server.Read(make([]byte, 1))
+			}()
+			return client, nil
+		}
+		time.Sleep(time.Until(time.Unix(1700000000+239, 0)))
+		start := time.Now()
+		entry := object{"request_seen_at": start.UnixMilli(), "sealed": object{"ct": "bb"}, "deposit_started": true}
+		fails := object{}
+		if err := m.deliver(key, entry, object{key: entry}, fails, false); err != nil {
+			t.Fatal(err)
+		}
+		if !posted.Load() || time.Since(start) != time.Second || obj(fails[key])["kind"] != "deposit" {
+			t.Fatalf("posted=%v after %s, failure=%v", posted.Load(), time.Since(start), fails[key])
+		}
+	})
+}
 
 func callCount(t *testing.T, path string) int {
 	t.Helper()

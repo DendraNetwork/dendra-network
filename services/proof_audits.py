@@ -11,6 +11,7 @@ from urllib.parse import quote, urlencode
 from c3_gate import _count, _search_heights
 
 DAY_S = 24 * 60 * 60
+SUSPENDED_AUDIT_QUORUM = 2147483647  # Proposal 6 (R345).
 REPLY_LIMIT = 4 * 1024 * 1024
 BLOCK_EVENTS = {
     "audit_requested": "committee", "redo_committee_anchored": "committee",
@@ -196,7 +197,8 @@ def _summary(counts, eligible, unwinds, without_jury, models):
         "verdicts": {key: counts[key] for key in ("valid", "invalid", "abstained")},
         "unwound_without_jury": len(unwinds & without_jury) if without_jury is not None else None,
         "eligible_by_model": [
-            {"judge_model": judge, "embedding_model": embed, "eligible": count, "quorum_required": floor}
+            {"judge_model": judge, "embedding_model": embed, "eligible": count,
+             "quorum_required": None if floor == SUSPENDED_AUDIT_QUORUM else floor}
             for judge, embed in sorted(pairs)
             for count, floor in [eligible.get((judge, embed), (None, None))]
         ],

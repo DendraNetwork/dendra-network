@@ -12,11 +12,19 @@ import (
 
 // GetKind reads one stored object of a kind, or nil (relay_client.py::get).
 func (c *Client) GetKind(kind, key string) wire.Object {
-	b, status, err := Call("GET", c.URL+"/"+kind+"/"+url.PathEscape(key), nil, Headers(c.URL), 15*time.Second, MaxItem)
-	if err != nil || status >= 400 {
+	target := c.URL + "/" + kind + "/" + url.PathEscape(key)
+	b, status, err := Call("GET", target, nil, Headers(c.URL), 15*time.Second, MaxItem)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, transportError("relay transport failed", target, status, err))
 		return nil
 	}
 	d, _ := wire.Parse(b)
+	if status == 304 || status >= 400 {
+		if status != 404 || d["error"] != "not found" {
+			fmt.Fprintf(os.Stderr, "relay returned HTTP %d: %s\n", status, target)
+		}
+		return nil
+	}
 	return d
 }
 
@@ -50,12 +58,17 @@ func (c *Client) PutStatus(kind, key string, body wire.Object, kit *uint64, s *S
 	for k, v := range signed {
 		h[k] = v
 	}
-	_, status, err := Call("POST", c.URL+"/"+kind+"/"+url.PathEscape(key), b, h, 30*time.Second, MaxItem)
+	target := c.URL + "/" + kind + "/" + url.PathEscape(key)
+	_, status, err := Call("POST", target, b, h, 30*time.Second, MaxItem)
 	switch {
-	case err == nil && status >= 200 && status < 300:
+	case err != nil:
+		fmt.Fprintln(os.Stderr, transportError("relay transport failed", target, status, err))
+	case status >= 200 && status < 300:
 		return Stored
-	case err == nil && status == 409:
+	case status == 409:
 		return Exists
+	default:
+		fmt.Fprintf(os.Stderr, "relay deposit returned HTTP %d: %s\n", status, target)
 	}
 	return Refused
 }

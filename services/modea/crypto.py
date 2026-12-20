@@ -10,9 +10,11 @@ Dependency: `cryptography` (pip install cryptography).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 from dataclasses import dataclass
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey, X25519PublicKey,
@@ -53,8 +55,33 @@ def encrypt(key: bytes, plaintext: bytes, *, aad: bytes = b"") -> Sealed:
     return Sealed(nonce=nonce, ct=ct)
 
 
+def encrypt_prompt(key: bytes, plaintext: bytes, *, aad: bytes) -> Sealed:
+    """Offer the v1 answer domain. Each prompt must have a fresh session key."""
+    nonce = hmac.digest(key, b"dendra/accept-answer/v1", "sha256")[:12]
+    return Sealed(nonce, AESGCM(key).encrypt(nonce, plaintext, aad))
+
+
 def decrypt(key: bytes, sealed: Sealed, *, aad: bytes = b"") -> bytes:
     return AESGCM(key).decrypt(sealed.nonce, sealed.ct, aad)
+
+
+def decrypt_request(key: bytes, sealed: Sealed, *, aad: bytes) -> bytes:
+    if len(sealed.nonce) != 12:
+        raise ValueError("the request nonce must be 12 bytes")
+    return decrypt(key, sealed, aad=aad)
+
+
+def decrypt_answer(key: bytes, sealed: Sealed, *, job: bytes, prompt_nonce: bytes) -> bytes:
+    if len(sealed.nonce) != 12:
+        raise ValueError("the answer nonce must be 12 bytes")
+    if not prompt_nonce or sealed.nonce == prompt_nonce:
+        raise ValueError("the answer needs a distinct, known prompt nonce")
+    if len(prompt_nonce) == 12:
+        try:
+            return decrypt(key, sealed, aad=b"dendra/answer/v1\x00" + job + prompt_nonce)
+        except InvalidTag:
+            pass
+    return decrypt(key, sealed, aad=job)
 
 
 def zeroize(buf: bytearray) -> None:

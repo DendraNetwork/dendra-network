@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -33,11 +34,16 @@ func (a *app) stopPlanned(v chainView) (bool, string) {
 	if plan == 0 || !v.read || v.height != plan || (a.cfg.upgradeInfo != "" && !v.confirmedHalt) {
 		return false, ""
 	}
-	if age := a.now().Unix() - v.movedAt; age < 0 || age >= int64(a.cfg.planGraceH)*3600 {
+	if !a.withinPlanGrace(v.movedAt) {
 		return false, ""
 	}
 	return true, fmt.Sprintf("planned stop: the node reports plan height %d (counted as planned for %d h)",
 		plan, a.cfg.planGraceH)
+}
+
+func (a *app) withinPlanGrace(at int64) bool {
+	age := a.now().Unix() - at
+	return age >= 0 && age < int64(a.cfg.planGraceH)*3600
 }
 
 // The validator can halt between polls while the access node is still catching up.
@@ -65,7 +71,9 @@ func (a *app) haltView(st *alertState) chainView {
 		Name   string
 		Height int64
 	}
-	if err := json.NewDecoder(f).Decode(&marker); err != nil || marker.Name == "" || marker.Height != plan ||
+	dec := json.NewDecoder(f)
+	if err := dec.Decode(&marker); err != nil || dec.Decode(&struct{}{}) != io.EOF ||
+		marker.Name == "" || marker.Height != plan ||
 		(a.cfg.planName != "" && marker.Name != a.cfg.planName) {
 		return v
 	}

@@ -76,7 +76,7 @@ from c3_gate import (DISPUTED_CLASSES, ORIGIN_CACHE_MAX_IDS, _unquotable, audit_
                      audit_partition, chain_moved, new_origin_cache, read_unwind_origin, rpc_reader,
                      state_markers)
 from modea import cosmos_addr  # noqa: E402
-from proof_audits import judge_snapshot, read_window, socket_rpc_reader  # noqa: E402
+from proof_audits import SUSPENDED_AUDIT_QUORUM, judge_snapshot, read_window, socket_rpc_reader  # noqa: E402
 
 
 def origin_partition(jobs, generator, gateway, height, workload=None):
@@ -567,10 +567,11 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
                     "and repeat juries. Commits and reveals count sealed vote events in the window, including "
                     "those from juries seated earlier. Model eligibility is the latest observed below-floor "
                     "draw grouped by the job's listed judge and embedder. A missing observation is null. "
+                    "During suspension the quorum and its comparison with judge presence are null. "
                     "The vote bar is at least two thirds of the seated jury and at least the quorum floor. "
                     "silence_slash_bps has no effect: the only code that reads it, antievasion.go::clawbackPayment, "
                     "has no production caller, so a silent miner is not charged by that parameter. "
-                    "A null field means not measurable, never zero. Public research testnet.",
+                    "Other null fields mean not measurable, never zero. Public research testnet.",
         },
     }
 
@@ -1793,6 +1794,9 @@ def _read_audit_health(jobs, height, origin, part):
     miners = dc.list_all("list-miner", "miner", height=height, **LIST_BOUNDS)
     health = judge_snapshot(height, miners, dc.rest_json, _rpc_get)
     present, quorum = health["judges_present"], health["quorum_required"]
+    health["suspended"] = None if quorum is None else quorum == SUSPENDED_AUDIT_QUORUM
+    if health["suspended"]:
+        health["quorum_required"] = quorum = None
     health["below_quorum"] = None if present is None or quorum is None else present < quorum
     health.update(last_24h=None, unmeasured_reason=None)
     models = {j["id"]: (j.get("judge_model_id"), j.get("embed_model_id")) for j in jobs}

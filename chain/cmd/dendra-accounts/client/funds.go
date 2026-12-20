@@ -12,6 +12,9 @@ import (
 )
 
 // The host calls this mode without a keyring, database or API credentials.
+// fundsDeadline bounds the lifetime funding check; it must stay below the host step that runs it.
+const fundsDeadline = 150 * time.Second
+
 func checkFunds(args []string, rest string) error {
 	if len(args) != 3 || rest == "" {
 		return errors.New("expected a signer, lifetime budget, balance floor and node REST endpoint")
@@ -25,7 +28,9 @@ func checkFunds(args []string, rest string) error {
 	if err != nil || floor < workloadbudget.MinimumFloor {
 		return errors.New("invalid balance floor")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The lifetime scan reads every debit since the first job: it took 29 s on mainnet on 2026-12-09.
+	// dendra_host.sh::update_service gives the whole start preflight 180 s.
+	ctx, cancel := context.WithTimeout(context.Background(), fundsDeadline)
 	defer cancel()
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	get := func(ctx context.Context, path string, height int64, out any) error {

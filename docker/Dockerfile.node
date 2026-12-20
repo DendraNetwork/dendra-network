@@ -13,8 +13,11 @@
 # refuses a base without a digest and a compiler that differs from the toolchain line of go.mod.
 
 # --- Stage 1: chain binaries ---
-FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS chainbuild
-RUN apt-get update && apt-get install -y --no-install-recommends git build-essential \
+FROM golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS chainbuild
+COPY docker/trixie.sources /etc/apt/sources.list.d/debian.sources
+RUN candidate() { LC_ALL=C apt-cache policy "$1" | sed -n 's/^  Candidate: //p'; } && \
+    apt-get --error-on=any update && \
+    apt-get install -y --no-install-recommends git="$(candidate git)" build-essential="$(candidate build-essential)" \
     && rm -rf /var/lib/apt/lists/*
 
 # The compiler is the one pinned by the `toolchain` directive of chain/go.mod. The official golang
@@ -22,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git build-essen
 # toolchain go.mod names at build time. Naming the version here, equal to the directive and to the tag of
 # the base above, means the compiler is the one already in the pinned base and nothing is downloaded. When
 # the directive moves, the tag and digest of the base and this line move with it.
-ENV GOTOOLCHAIN=go1.26.11
+ENV GOTOOLCHAIN=go1.26.12
 
 # Version stamped into the binary. Without it `dendrad version` prints an empty line and an operator
 # cannot tell which build is running. The injection is the one used by .github/workflows/release.yml:
@@ -57,7 +60,10 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /go/bin/dendra-miner ./c
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN install -d -m 1777 /run/dendra-observations
 # The Debian base already supplies coreutils.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq \
+COPY docker/trixie.sources /etc/apt/sources.list.d/debian.sources
+RUN candidate() { LC_ALL=C apt-cache policy "$1" | sed -n 's/^  Candidate: //p'; } && \
+    apt-get --error-on=any update && \
+    apt-get install -y --no-install-recommends ca-certificates="$(candidate ca-certificates)" curl="$(candidate curl)" jq="$(candidate jq)" \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=chainbuild /go/bin/dendrad /usr/local/bin/dendrad
 COPY --from=chainbuild /go/bin/dendra-vrf /usr/local/bin/dendra-vrf

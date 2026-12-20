@@ -43,6 +43,7 @@ func NetworkEnv(settingsPath, networkDir string, getenv func(string) string) (ma
 type VerbNetwork struct {
 	Env           map[string]string
 	Settings      *Settings
+	Declaration   *Network
 	LocalNode     string
 	DeclaredRelay string
 }
@@ -114,5 +115,5 @@ func ResolveVerbNetwork(settingsPath, networkDir string, getenv func(string) str
 			return VerbNetwork{}, &Error{File: settingsPath, Key: name, Why: "the environment's " + name + ": " + err.Error(), Err: err}
 		}
 	}
-	return VerbNetwork{Env: out, Settings: s, LocalNode: local, DeclaredRelay: n.Relay}, nil
+	return VerbNetwork{Env: out, Settings: s, Declaration: n, LocalNode: local, DeclaredRelay: n.Relay}, nil
 }

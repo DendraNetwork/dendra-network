@@ -373,7 +373,7 @@ func TestBoardFieldsFromSources(t *testing.T) {
 	want := []embedField{
 		{"Height", "387,116", true},
 		{"Last block", "12 s ago", true},
-		{"Node memory", "1,234 MiB (alert from 2,400)", true},
+		{"Node memory", "1,234 MiB (alert from 1,843)", true},
 		{"Nodes", "29 live, 26 proven", true},
 		{"GPUs proven", "26, 340 GiB VRAM", true},
 		{"Judges", "15 active, declared", true},
@@ -405,6 +405,26 @@ func TestBoardFieldsFromSources(t *testing.T) {
 	f.pass(387200)
 	if got := fieldValue(t, b.lastLive(), "Node memory"); got != "not checked (skipped)" {
 		t.Errorf("a skipped check: %q", got)
+	}
+}
+
+func TestBoardMemoryThresholdFromLastReading(t *testing.T) {
+	f := newMemoryFixture(t, nil)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		capMiB int64
+		want   string
+	}{
+		{2048, "1,000 MiB (alert from 1,843)"},
+		{2688, "1,000 MiB (alert from 2,419)"},
+		{0, "?"},
+	} {
+		dockerFor(f, "abc\n", chainInspect(tc.capMiB<<20))
+		results := f.app.evaluate(ctx, &alertState{})
+		b := f.app.composeBoard(ctx, nil, results)
+		if got := fieldValue(t, liveEmbed(b, f.clock), "Node memory"); got != tc.want {
+			t.Errorf("after reading cap %d MiB, want %q, got %q", tc.capMiB, tc.want, got)
+		}
 	}
 }
 

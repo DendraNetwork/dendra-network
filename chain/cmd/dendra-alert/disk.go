@@ -143,7 +143,7 @@ func (a *app) checkDiskPath(path, key string, st diskStat, err error) checkResul
 		}}}
 	}
 	if err != nil {
-		return unreadable(err.Error())
+		return unreadable("statfs failed")
 	}
 	if st.blockSize == 0 || st.blocks == 0 || st.free > st.blocks || st.avail > st.free || st.blockSize > math.MaxUint64/st.blocks {
 		return unreadable("statfs answered figures that do not fit together")

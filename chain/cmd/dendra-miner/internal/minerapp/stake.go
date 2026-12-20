@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 )
 
 // The Stake page. The figures come from `dendra-miner stake read` run in the miner's container, and the two buttons
@@ -21,10 +22,21 @@ import (
 var amountRE = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 
 type stakeControls struct {
-	CanSign               bool
-	AddCap, WithdrawCap   string // udndr, digits; "" when the page offers no such action
-	AddText, WithdrawText string // the same amounts in DNDR
-	Reason                string
+	CanSign                       bool
+	AddCap, WithdrawCap           string // udndr, digits; "" when the page offers no such action
+	AddText, WithdrawText         string // the same amounts in DNDR
+	Reason                        string
+	AutoMode, AutoTarget, AutoCap string
+	AutoPaused                    bool
+	StakeReadError                string
+	StakeAddPending               bool
+	AutoUnreadable                bool // the saved settings could not be read: staking is paused until they are saved again
+}
+
+var autoStakeVerbs = map[string]string{
+	"stake-auto-minimum": identity.AutoStakeMinimum,
+	"stake-auto-target":  identity.AutoStakeTarget,
+	"stake-auto-off":     identity.AutoStakeOff,
 }
 
 // stakeVerbs are the actions of the page: the plan of a message, then the message.
@@ -35,7 +47,10 @@ var stakeVerbs = map[string][2]string{
 	"stake-withdraw":      {"withdraw", "--yes"},
 }
 
-func isStakeVerb(verb string) bool { _, ok := stakeVerbs[verb]; return ok }
+func isStakeVerb(verb string) bool {
+	_, ok := stakeVerbs[verb]
+	return ok || autoStakeVerbs[verb] != ""
+}
 
 // isStakeSend is a stake verb that signs, as opposed to its plan.
 func isStakeSend(verb string) bool { return stakeVerbs[verb][1] != "" }
@@ -79,6 +94,9 @@ func text(s string, limit int) string {
 
 // stakeAct runs one action of the page and returns the text the page shows. amount is udndr, digits.
 func (i *installation) stakeAct(ctx context.Context, t target, verb, amount string) (string, error) {
+	if mode := autoStakeVerbs[verb]; mode != "" {
+		return i.saveAutoStake(ctx, t, mode, amount)
+	}
 	spec, ok := stakeVerbs[verb]
 	if !ok || !amountRE.MatchString(amount) {
 		return "", errors.New("the amount is not a whole number above zero")
@@ -114,7 +132,7 @@ func (i *installation) stakeAct(ctx context.Context, t target, verb, amount stri
 		return "", errors.New(why)
 	}
 	plan := text(value(d, "plan"), 600)
-	if warn := text(value(d, "warning"), 300); warn != "" {
+	if warn := text(value(d, "warning"), 700); warn != "" {
 		plan += "\n" + warn
 	}
 	if spec[1] == "" {
@@ -123,7 +141,32 @@ func (i *installation) stakeAct(ctx context.Context, t target, verb, amount stri
 	if item(d, "sent") != true {
 		return "", outcomeUnknown{"The miner did not confirm that the transaction was sent, so it may have been." + unknownTail}
 	}
-	return plan + "\n" + text(value(d, "result"), 300), nil
+	return plan + "\n" + text(value(d, "result"), 700), nil
+}
+
+func (i *installation) saveAutoStake(ctx context.Context, t target, mode, raw string) (string, error) {
+	p := identity.AutoStakePolicy{Mode: mode}
+	if mode == identity.AutoStakeTarget && amountRE.MatchString(raw) {
+		p.Target, _ = strconv.ParseUint(raw, 10, 64)
+	}
+	if !p.Valid() || (mode != identity.AutoStakeTarget && raw != "") {
+		return "", errors.New("choose a target above zero and at most " + amount(strconv.FormatUint(identity.AutoStakeTargetCap, 10)))
+	}
+	args := []string{"exec", t.CID, minerBin, "stake", "auto-stake", mode}
+	if mode == identity.AutoStakeTarget {
+		args = append(args, raw)
+	}
+	out, err := i.run(ctx, args...)
+	d := decode(out)
+	if value(d, "schema") == "1" {
+		if result := text(value(d, "result"), 300); err == nil && item(d, "ok") == true && result != "" {
+			return result, nil
+		}
+		if why := text(value(d, "why"), 400); why != "" {
+			return "", errors.New(why)
+		}
+	}
+	return "", errors.New("the miner did not confirm the automatic staking settings")
 }
 
 // stakeView is the Stake page: the groups of figures, and the controls.
@@ -181,8 +224,24 @@ func (i *installation) stakeView(ctx context.Context, t target) ([]group, *stake
 		ctl.Reason = signer
 	}
 	g.add("Who signs", signer)
+	ctl.StakeReadError = text(value(d, "stake_read_error"), 2048)
+	ctl.StakeAddPending = item(d, "auto_stake_add_pending") == true
 	if item(d, "can_sign") == true {
 		ctl.CanSign = true
+		p := identity.AutoStakePolicy{Mode: value(d, "auto_stake", "mode")}
+		p.Target, _ = strconv.ParseUint(value(d, "auto_stake", "target_udndr"), 10, 64)
+		if p.Mode == identity.AutoStakeUnreadable {
+			// The form still shows, with minimum selected, so that saving a choice resumes the staking.
+			ctl.AutoMode, ctl.AutoUnreadable = identity.AutoStakeMinimum, true
+			ctl.AutoCap = amount(strconv.FormatUint(identity.AutoStakeTargetCap, 10))
+		} else if p.Valid() {
+			ctl.AutoMode = p.Mode
+			ctl.AutoCap = amount(strconv.FormatUint(identity.AutoStakeTargetCap, 10))
+			ctl.AutoPaused = item(d, "auto_stake_paused") == true
+			if p.Mode == identity.AutoStakeTarget {
+				ctl.AutoTarget = strings.TrimSuffix(amount(strconv.FormatUint(p.Target, 10)), " DNDR")
+			}
+		}
 		if c := value(d, "add_cap_udndr"); amountRE.MatchString(c) {
 			ctl.AddCap, ctl.AddText = c, amount(c)
 		}

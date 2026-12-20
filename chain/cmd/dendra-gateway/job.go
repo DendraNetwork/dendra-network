@@ -90,10 +90,12 @@ type beforeEscrowError struct{ error }
 // submission is a job that opened: its id, the committee, the session keys (kept to open the
 // answers), and the members the sealed prompt never reached.
 type submission struct {
+	fromV105    bool // set only when resuming a v1.0.5 pending journal entry
 	servedModel string
 	jid         string
 	committee   []string
 	keys        map[string][]byte
+	promptNonce map[string][]byte // the nonce of the prompt sealed for each member
 	beacon      string
 	undelivered []string
 }
@@ -190,6 +192,7 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 	}
 	beacon := n.chain.getBeacon(jid)
 	keys := map[string][]byte{}
+	nonces := map[string][]byte{}
 	var undelivered []string
 	for _, mid := range comm {
 		cpub := onchainPub[mid]
@@ -220,6 +223,7 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 			return nil, err
 		}
 		keys[mid] = key
+		nonces[mid] = sub.sealedPrompt.nonce
 		// The fee is already escrowed when this runs; this deposit is what hands the sealed
 		// prompt to the miner. "exists" counts as delivered: the store is write-once, so a
 		// retry after a lost response answers 409 while the sealed prompt sits there readable.
@@ -248,7 +252,7 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		n.logf("job %s: %d/%d committee member(s) were never handed the prompt -> %s",
 			jid, len(undelivered), len(comm), strings.Join(undelivered, ", "))
 	}
-	return &submission{servedModel: served, jid: jid, committee: comm, keys: keys, beacon: beacon, undelivered: undelivered}, nil
+	return &submission{servedModel: served, jid: jid, committee: comm, keys: keys, promptNonce: nonces, beacon: beacon, undelivered: undelivered}, nil
 }
 
 // jobResults opens the answers available at the relay. A missing or undecryptable answer is
@@ -266,7 +270,7 @@ func (n *networkJobs) jobResults(sub *submission, private ...*txMeter) map[strin
 		if errNonce != nil || errCt != nil {
 			continue
 		}
-		text, err := openResult(sub.jid, sub.keys[mid], sealed{nonce: nonce, ct: ct})
+		text, err := sub.openResult(mid, sealed{nonce: nonce, ct: ct})
 		if err != nil {
 			continue
 		}
@@ -498,7 +502,7 @@ func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, mo
 			return nil, errors.New("missing private primary")
 		}
 		pending := pendingResult{
-			Job: sub.jid, Model: model, Primary: sub.committee[0], Key: sub.keys[sub.committee[0]],
+			Job: sub.jid, Model: model, Primary: sub.committee[0], Key: sub.keys[sub.committee[0]], PromptNonce: sub.promptNonce[sub.committee[0]],
 			Input: promptTokens(prompt), Limit: outAllow, Fee: fee, OpenUntil: meter.openUntil,
 			DrawTime: meter.drawTime, Committee: sub.committee, Beacon: sub.beacon,
 		}

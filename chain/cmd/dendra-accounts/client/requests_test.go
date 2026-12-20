@@ -177,12 +177,17 @@ func TestAnAnswerFitsTheOutputLimit(t *testing.T) {
 	}
 }
 
-// installedInputBound is the bound the escrow ceiling of the host was approved with. An update refuses a build whose
-// bound differs (workload_exception.sh::update_worker, "the quote inputs changed"), so it moves only with the ceiling.
+// installedInputBound is the bound the escrow ceiling of the host was approved with. An update whose bound differs
+// reprices the ceiling (workload_exception.sh::update_worker), so it moves only with the ceiling.
 const installedInputBound = 186
 
-// The host build reads the input bound from questions.go: the value it prints is the one the Go side holds, and it is
-// the installed one.
+// installedQuoteInputs is the quote-inputs.json the installed escrow ceiling was priced with, byte for byte: the input
+// bound, the priced transactions and the single reference speed (catalog.go::workloadReferenceTPS). An update whose
+// build prints anything else reprices the ceiling.
+const installedQuoteInputs = `{"input": 186, "transactions": 4, "speed": 17}`
+
+// The host build reads the input bound from questions.go: the value it prints is the one the Go side holds, and the
+// file it prints is the installed one.
 func TestTheHostBuildReadsTheInputBound(t *testing.T) {
 	if questionInputTokens != installedInputBound {
 		t.Fatalf("the input bound is %d, the installed ceiling was priced with %d", questionInputTokens, installedInputBound)
@@ -206,6 +211,9 @@ func TestTheHostBuildReadsTheInputBound(t *testing.T) {
 	}
 	if err != nil || json.Unmarshal(out, &inputs) != nil || inputs.Input != installedInputBound {
 		t.Fatalf("host build input bound %q (%v), want %d", out, err, installedInputBound)
+	}
+	if string(out) != installedQuoteInputs {
+		t.Fatalf("host build quote inputs %q, the installed ceiling was priced with %q", out, installedQuoteInputs)
 	}
 }
 

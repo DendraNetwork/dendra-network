@@ -233,6 +233,14 @@ cp)
 esac
 `
 
+// The source transport is faked at the model-fetch boundary. The original fixture still controls
+// the files seen by ollama show and ollama cp, including damaged bytes and a moved tag.
+const modelInitFakeFetch = `#!@SH@
+[ "$1" = model-fetch ] && [ "$2" = "$FAKE_STORE" ] || exit 2
+printf '%s %s\n' "$3" "$5" >> "$FAKE_WORLD/index-pins"
+exec ollama pull "$3"
+`
+
 // modelInitWorld is one fabricated machine: the store, the fake engine's world and the PATH of the image.
 type modelInitWorld struct {
 	t                 *testing.T
@@ -364,7 +372,14 @@ func (w *modelInitWorld) run(script string, env map[string]string) (string, int)
 	cmd := exec.CommandContext(ctx, w.sh, "-c", script)
 	cmd.Dir = w.dir
 	cmd.Env = []string{"TMPDIR=" + w.dir, "PATH=" + w.bin, "FAKE_WORLD=" + w.world, "FAKE_STORE=" + w.store, "LC_ALL=C"}
+	fakeFetch := filepath.Join(w.bin, "model-fetch")
+	if err := os.WriteFile(fakeFetch, []byte(strings.ReplaceAll(modelInitFakeFetch, "@SH@", w.sh)), 0o700); err != nil {
+		w.t.Fatal(err)
+	}
 	for k, v := range env {
+		if k == "DENDRA_MODEL_FETCH" && v == "/model-tools/dendra-miner" {
+			v = fakeFetch
+		}
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	out, err := cmd.CombinedOutput()
@@ -460,6 +475,22 @@ func TestModelInitServiceShape(t *testing.T) {
 		t.Fatalf("the miner does not wait for model-init's success: %v", miner["depends_on"])
 	}
 	modelInitShell(t, svc)
+}
+
+// TestJudgeModelInitWaitsForModelInit holds the two fetches apart: each checks the disk reserve of
+// internal/modelfetch/blob.go::space alone, so run together on one disk they could each pass it and leave the
+// local node less than the reserve between them.
+func TestJudgeModelInitWaitsForModelInit(t *testing.T) {
+	doc := modelInitCompose(t)
+	judge := modelInitService(t, doc, "judge-model-init")
+	dep, _ := judge["depends_on"].(map[string]any)
+	cond, _ := dep["model-init"].(map[string]any)
+	if cond["condition"] != "service_completed_successfully" {
+		t.Fatalf("judge-model-init does not wait for model-init to end: %v", judge["depends_on"])
+	}
+	if _, ok := dep["ollama-cpu"]; !ok {
+		t.Fatalf("judge-model-init no longer depends on its engine: %v", judge["depends_on"])
+	}
 }
 
 // modelInitCase is the shipped model-init run on a world, with fabricated pins for text-a and text-b.
@@ -920,6 +951,7 @@ func newJudgeInitCase(t *testing.T, network string, ramKB int64) *judgeInitCase 
 	c.env["DENDRA_JUDGE_PIN"] = c.tag + " " + c.tag + " " + c.hexJ
 	c.env["DENDRA_JUDGE_MANIFEST"] = c.w.decided(c.tag, c.hexJ)
 	c.env["DENDRA_JUDGE_STORE"] = c.w.store
+	c.env["DENDRA_JUDGE_FETCH_STORE"] = c.w.store
 	c.env["DENDRA_MEMINFO"] = c.w.meminfo
 	c.meminfo(fmt.Sprintf("MemTotal:       %d kB\nMemFree:         1000 kB\nMemAvailable:   %d kB\n", ramKB, ramKB/2))
 	return c
@@ -1082,6 +1114,35 @@ func TestJudgeModelInitOtherModel(t *testing.T) {
 	}
 }
 
+func TestModelInitNamesItsDockerVolume(t *testing.T) {
+	base := modelInitCompose(t)
+	path := filepath.Join(composeRepoRoot(t), "deploy", "mainnet-miner", "docker-compose.cpu.yml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cpu map[string]any
+	if err := yaml.Unmarshal(raw, &cpu); err != nil {
+		t.Fatal(err)
+	}
+	volumes := base["volumes"].(map[string]any)
+	for _, test := range []struct {
+		doc                    map[string]any
+		service, volume, mount string
+	}{
+		{base, "model-init", "ollama-models", "/engine-models"},
+		{base, "judge-model-init", "ollama-judge-models", "/model-store"},
+		{cpu, "model-init", "ollama-judge-models", "/engine-models"},
+	} {
+		svc := modelInitService(t, test.doc, test.service)
+		env := svc["environment"].(map[string]any)
+		name := volumes[test.volume].(map[string]any)["name"]
+		if !modelInitHas(modelInitVolumes(svc), test.volume+":"+test.mount) || env["DENDRA_MODEL_VOLUME"] != name {
+			t.Errorf("%s at %s reports volume %v, want %q", test.service, test.mount, env["DENDRA_MODEL_VOLUME"], name)
+		}
+	}
+}
+
 func TestModelInitCPUJudgePullsOnlyEmbedder(t *testing.T) {
 	c := newModelInitCase(t, "mainnet", defaultJudgeModel)
 	c.env["DENDRA_CPU_JUDGE"] = "1"
@@ -1113,5 +1174,136 @@ func TestPausedModelInitIgnoresOldReceipt(t *testing.T) {
 	c.run()
 	if c.code != 0 || c.w.called("pull "+c.tagA) || !c.w.called("pull "+c.embed) {
 		t.Fatal(c.out, c.w.calls())
+	}
+}
+
+func TestModelInitUsesTheVerifiedFetcher(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-a")
+	c.w.lib(c.tagA, c.hexA, c.srcA)
+	for _, opt := range []string{"DENDRA_MODEL_FETCH", "DENDRA_MODEL_MIRRORS", "DENDRA_MODEL_IMPORT"} {
+		if _, ok := c.env[opt]; !ok {
+			t.Fatalf("model-init does not pass %s to the shell", opt)
+		}
+	}
+	c.env["DENDRA_MODEL_FETCH"] = filepath.Join(c.w.dir, "missing-fetcher")
+	c.run()
+	c.mustStop("the pull of " + c.tagA + " failed")
+	if c.w.calledVerb("pull") || c.w.calledVerb("cp") {
+		t.Fatalf("model-init bypassed the verified fetcher: %v", c.w.calls())
+	}
+}
+
+func TestEngineVolumesStagesTheReleaseFetcher(t *testing.T) {
+	doc := modelInitCompose(t)
+	volumes := modelInitService(t, doc, "engine-volumes")
+	if !modelInitHas(modelInitVolumes(volumes), "model-tools:/data/state") {
+		t.Fatal("engine-volumes does not stage its helper in the shared tool volume")
+	}
+	for _, name := range []string{"model-init", "judge-model-init"} {
+		svc := modelInitService(t, doc, name)
+		if !modelInitHas(modelInitVolumes(svc), "model-tools:/model-tools:ro") {
+			t.Fatalf("%s cannot read the helper from the tool volume", name)
+		}
+	}
+	src := filepath.Join(t.TempDir(), "miner")
+	if err := os.WriteFile(src, []byte("release executable"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if err := stageModelFetcher(dst, src); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dst, "dendra-miner")
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o555 {
+		t.Fatalf("the fetcher is not executable: %v, %v", info, err)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil || string(body) != "release executable" {
+		t.Fatalf("the staged helper does not match the image's binary: %q, %v", body, err)
+	}
+}
+
+func TestModelImportBindIsOptIn(t *testing.T) {
+	doc := modelInitCompose(t)
+	for _, name := range []string{"model-init", "judge-model-init"} {
+		svc := modelInitService(t, doc, name)
+		for _, volume := range svc["volumes"].([]any) {
+			var target string
+			switch spec := volume.(type) {
+			case map[string]any:
+				target, _ = spec["target"].(string)
+			case string:
+				// The source can contain colons, including a Compose variable default.
+				if i := strings.LastIndexByte(spec, ':'); i >= 0 && !strings.HasPrefix(spec[i+1:], "/") {
+					spec = spec[:i]
+				}
+				target = spec[strings.LastIndexByte(spec, ':')+1:]
+			}
+			if filepath.Clean(target) == "/model-import" {
+				t.Fatalf("%s cannot start without the removable import folder", name)
+			}
+		}
+	}
+}
+
+func TestModelEnginesKeepUnreferencedVerifiedBlobs(t *testing.T) {
+	doc := modelInitCompose(t)
+	for _, name := range []string{"ollama", "ollama-cpu"} {
+		svc := modelInitService(t, doc, name)
+		if got := svc["environment"].(map[string]any)["OLLAMA_NOPRUNE"]; got != "1" {
+			t.Fatalf("%s can prune verified blobs before their manifest is published: OLLAMA_NOPRUNE=%q", name, got)
+		}
+	}
+}
+
+func TestModelInitRefusesAnAliasWithRelabeledLayers(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-a")
+	pins := c.w.lib(c.tagA, c.hexA, c.srcA)
+	c.w.flag("cp-wrong", fmt.Sprintf("config %s\nmodel %s\nprojector %s\ntemplate %s\n", pins[0], pins[1], pins[3], pins[2]))
+	c.run()
+	c.mustStop("manifest of text-a", "differs from")
+}
+
+func TestModelInitPassesReleaseIndexPins(t *testing.T) {
+	workPin := strings.Repeat("a", 64)
+	embedPin := strings.Repeat("b", 64)
+	judgePin := strings.Repeat("c", 64)
+	check := func(w *modelInitWorld, want string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(w.world, "index-pins"))
+		if err != nil || string(raw) != want {
+			t.Fatalf("fetcher index pins = %q, want %q (%v)", raw, want, err)
+		}
+	}
+	work := newModelInitCase(t, "mainnet", "text-a")
+	work.w.lib(work.tagA, work.hexA, work.srcA)
+	work.env["DENDRA_MODEL_INDEX_PINS"] = "unused " + judgePin + "\n" + work.tagA + " " + workPin
+	work.env["DENDRA_EMBED_INDEX_PIN"] = embedPin
+	work.run()
+	if work.code != 0 {
+		t.Fatal(work.out)
+	}
+	check(work.w, work.tagA+" "+workPin+"\n"+work.embed+" "+embedPin+"\n")
+
+	judge := newJudgeInitCase(t, "mainnet", 40000*1024)
+	judge.w.lib(judge.tag, judge.hexJ, judge.srcJ)
+	judge.env["DENDRA_JUDGE_INDEX_PIN"] = judgePin
+	judge.run()
+	if judge.code != 0 {
+		t.Fatal(judge.out)
+	}
+	check(judge.w, judge.tag+" "+judgePin+"\n")
+}
+
+func TestModelInitRefusesAmbiguousIndexPins(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-a")
+	c.w.lib(c.tagA, c.hexA, c.srcA)
+	c.env["DENDRA_MODEL_INDEX_PINS"] = c.tagA + " " + strings.Repeat("a", 64) + "\n" +
+		c.tagA + " " + strings.Repeat("b", 64)
+	c.run()
+	c.mustStop("DENDRA_MODEL_INDEX_PINS")
+	if c.w.calledVerb("pull") {
+		t.Fatal("an ambiguous index pin reached the fetcher")
 	}
 }

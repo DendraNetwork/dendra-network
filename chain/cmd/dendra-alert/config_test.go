@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// Refusals and small choices of loadConfig and parseSettingsFile that the
+// Refusals and small choices of loadConfigFromEnv and parseSettingsFile that the
 // first config tests leave out.
 
 func TestConfigMoreRefusals(t *testing.T) {
@@ -16,7 +16,7 @@ func TestConfigMoreRefusals(t *testing.T) {
 		{setCapacity, "capacity-without-scheme"},
 		{setProgramme, "ftp://x"},
 		{setPayoutDir, "relative/payout"},
-		{setMemMiB, "0"},
+		{setMemPercent, "0"},
 		{setKitLeadH, "0"},
 		{setSilentH, "0"},
 		{setReadS, "0"},
@@ -31,7 +31,7 @@ func TestConfigMoreRefusals(t *testing.T) {
 		}
 	}
 	env := map[string]string{
-		"HOME": t.TempDir(), setStallS: "1", setMemMiB: "1", setKitLeadH: "1",
+		"HOME": t.TempDir(), setStallS: "1", setMemPercent: "50", setKitLeadH: "1",
 		setKitBelowMax: "0", setSilentH: "1", setUnknownN: "1", setRepeatH: "1", setReadS: "1",
 	}
 	if _, err := loadConfig(func(k string) string { return env[k] }); err != nil {

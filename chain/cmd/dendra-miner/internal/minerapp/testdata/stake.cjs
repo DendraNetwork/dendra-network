@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function page({caps = {add: '99980000', withdraw: '500000000'}, answer, unlocked = true} = {}) {
+function page({caps = {add: '99980000', withdraw: '500000000'}, answer, unlocked = true, auto = false} = {}) {
   const handlers = {};
   const posts = [];
   const prompts = [];
@@ -23,12 +23,21 @@ function page({caps = {add: '99980000', withdraw: '500000000'}, answer, unlocked
     '#unlock': {addEventListener(_, fn) { handlers.unlock = fn; }},
     '#token': {value: ''}, '#message': {textContent: ''}, '#stake-amount': {value: '', disabled: true}
   };
+  if (auto) Object.assign(elements, {
+    '#auto-stake': {addEventListener(_, fn) { handlers.saveAuto = fn; }},
+    '#auto-stake-mode': {value: 'minimum', addEventListener(_, fn) { handlers.autoMode = fn; }},
+    '#auto-stake-target': {value: ''},
+    '#save-auto-stake': {},
+    '#auto-stake-message': {textContent: ''}
+  });
   const ctx = {
     document: {querySelector: key => elements[key], querySelectorAll: key => key === '[data-stake]' ? stakeButtons : key === '[data-verb]' ? controls : []},
     sessionStorage: {getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k)},
-    window: {confirm: () => { throw new Error('confirm is not the stake gesture'); }, prompt: text => { prompts.push(text); return ctx.typed(text); }},
+    window: {confirm: auto ? () => ctx.confirm() : () => { throw new Error('confirm is not the stake gesture'); },
+      prompt: text => { prompts.push(text); return ctx.typed(text); }},
     location: {reload() {}},
     typed: () => null,
+    confirm: () => false,
     async fetch(url, options) {
       const data = JSON.parse(options.body);
       posts.push({url, data, options});
@@ -41,6 +50,43 @@ function page({caps = {add: '99980000', withdraw: '500000000'}, answer, unlocked
 }
 
 (async () => {
+  {
+    const locked = page({auto: true, unlocked: false});
+    assert.equal(locked.elements['#save-auto-stake'].disabled, true);
+    const p = page({auto: true});
+    const e = p.elements;
+    assert.equal(e['#auto-stake-target'].disabled, true);
+    e['#auto-stake-mode'].value = 'target';
+    p.handlers.autoMode();
+    assert.equal(e['#auto-stake-target'].disabled, false);
+    e['#auto-stake-target'].value = '23.123456';
+    const event = {preventDefault() {}};
+    await p.handlers.saveAuto(event);
+    assert.equal(p.posts.length, 0);
+    p.ctx.confirm = () => true;
+    await p.handlers.saveAuto(event);
+    assert.deepEqual(p.posts[0].data, {verb: 'stake-auto-target', slot: 1, cid: p.cid, name: 'card-b', amount: '23123456', confirm: true});
+    e['#auto-stake-mode'].value = 'off';
+    await p.handlers.saveAuto(event);
+    assert.equal(p.posts[1].data.verb, 'stake-auto-off');
+    assert.equal(p.posts[1].data.amount, '');
+    assert.notEqual(e['#auto-stake-message'].textContent, '');
+  }
+  // A target the page cannot read as DNDR sends nothing, even once the gesture is confirmed.
+  {
+    const p = page({auto: true});
+    const e = p.elements;
+    p.ctx.confirm = () => true;
+    e['#auto-stake-mode'].value = 'target';
+    p.handlers.autoMode();
+    for (const bad of ['', '0', '0.000000', 'abc', '1.1234567', '1,5', '-3', '1e3', '1000000000000000']) {
+      e['#auto-stake-target'].value = bad;
+      e['#auto-stake-message'].textContent = '';
+      await p.handlers.saveAuto({preventDefault() {}});
+      assert.equal(p.posts.length, 0, 'sent for ' + JSON.stringify(bad));
+      assert.notEqual(e['#auto-stake-message'].textContent, '', 'silent for ' + JSON.stringify(bad));
+    }
+  }
   // Buttons are off without a session or without a cap, on with both.
   {
     const p = page({caps: {add: '', withdraw: '5'}});

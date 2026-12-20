@@ -70,6 +70,8 @@ type Prover struct {
 	Allowed func() (bool, string)
 	Note    func(name string, value map[string]any)
 	Log     func(string)
+	// Accepted reports the epoch and inclusion height of a proof to the relay warning.
+	Accepted func(epoch, height uint64)
 
 	Last             string
 	at               time.Time
@@ -222,9 +224,10 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 			case TxIncluded:
 				if look.Accepted {
 					if rec["state"] != Proven {
-						p.remember([]pair{{"challenge", chal}, {"state", Proven}, {"epoch", rec["epoch"]}, {"height", look.Height}, {"txhash", look.Hash}})
+						p.remember(chal, Proven, pair{"epoch", rec["epoch"]}, pair{"height", look.Height}, pair{"txhash", look.Hash})
 						p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
 					}
+					p.reportProof(rec["epoch"], look.Height)
 					p.Last = chal
 					return chal
 				}
@@ -241,8 +244,9 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		case KitBelowFloor:
 			// The receipt keeps the hashes of the sends that were on their way: one of them may have landed.
 			if look := p.lookupAll(rec); look.State == TxIncluded && look.Accepted {
-				p.remember([]pair{{"challenge", chal}, {"state", Proven}, {"epoch", rec["epoch"]}, {"height", look.Height}, {"txhash", look.Hash}})
+				p.remember(chal, Proven, pair{"epoch", rec["epoch"]}, pair{"height", look.Height}, pair{"txhash", look.Hash})
 				p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
+				p.reportProof(rec["epoch"], look.Height)
 				p.Last = chal
 				return chal
 			}
@@ -333,13 +337,13 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 	// Reserve the challenge before signing. An interrupted broadcast can land even without a reply.
 	prior, hadPrior := p.receiptBytes()
 	sends++
-	if !p.remember(pending(chal, epoch, "", earlier, clock().Unix(), sends)) {
+	if !p.rememberPending(chal, epoch, "", earlier, clock().Unix(), sends) {
 		return p.Last
 	}
 	out, _ := p.Chain.Tx("prove-availability", []string{p.ID, chal, hex.EncodeToString(proof)}, kitFlags)
 	tx, code, broadcast := chaincli.Transaction(out)
 	if broadcast && (code == 0 || chaincli.InMempoolCache(tx, code)) {
-		p.remember(pending(chal, epoch, wire.Text(tx["txhash"]), earlier, clock().Unix(), sends))
+		p.rememberPending(chal, epoch, wire.Text(tx["txhash"]), earlier, clock().Unix(), sends)
 	}
 	// What counts is what the chain recorded: the height of an accepted inclusion, never a hope.
 	h, ok := p.Chain.Fate(out)
@@ -378,11 +382,11 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 			}
 			// This process's kit cannot change while it runs; the record does not skip the challenge after a
 			// restart, which is when an updated kit runs.
-			floor := []pair{{"challenge", chal}, {"state", KitBelowFloor}, {"epoch", epoch}}
+			floor := []pair{{"epoch", epoch}}
 			if len(earlier) > 0 {
 				floor = append(floor, pair{"earlier", earlier})
 			}
-			p.remember(append(floor, pair{"sends", sends}))
+			p.remember(chal, KitBelowFloor, append(floor, pair{"sends", sends})...)
 			p.note(map[string]any{"at": clock().Unix(), "result": "kit below the chain's floor", "challenge": prefix12(chal), "why": clip(why, 200)})
 			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the chain's min_kit_version. Update the kit; this process sends no proof for this challenge again.", p.ID, prefix12(chal), clip(why, 200)))
 			p.Last = chal
@@ -393,8 +397,9 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		return p.Last
 	}
 	txhash := wire.Text(tx["txhash"])
-	p.remember([]pair{{"challenge", chal}, {"state", Proven}, {"epoch", epoch}, {"height", h}, {"txhash", txhash}})
+	p.remember(chal, Proven, pair{"epoch", epoch}, pair{"height", h}, pair{"txhash", txhash})
 	p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": h, "challenge": prefix12(chal), "probe_s": r.Seconds})
+	p.reportProof(uint64(epoch), h)
 	p.log(fmt.Sprintf("[daemon] %s availability PROVEN (VRF) for challenge %s... (the served model answered a test request in %s s)", p.ID, prefix12(chal), pyFloat(r.Seconds)))
 	p.Last = chal
 	return chal
@@ -506,16 +511,16 @@ func (p *Prover) lookupAll(rec map[string]any) TxLookup {
 	return TxLookup{State: TxAbsent}
 }
 
-// pending is the receipt of a proof on its way: the hash is empty until the broadcast is accepted.
-func pending(chal string, epoch int64, hash string, earlier []string, at int64, sends int) []pair {
-	f := []pair{{"challenge", chal}, {"state", Pending}, {"epoch", epoch}}
+// rememberPending keeps the receipt of a proof on its way. The hash is empty until broadcast is accepted.
+func (p *Prover) rememberPending(chal string, epoch int64, hash string, earlier []string, at int64, sends int) bool {
+	f := []pair{{"epoch", epoch}}
 	if hash != "" {
 		f = append(f, pair{"txhash", hash})
 	}
 	if len(earlier) > 0 {
 		f = append(f, pair{"earlier", earlier})
 	}
-	return append(f, pair{"sent_at", at}, pair{"sends", sends})
+	return p.remember(chal, Pending, append(f, pair{"sent_at", at}, pair{"sends", sends})...)
 }
 
 // neverBroadcast says that a failed send certainly reached no node: the answer is no transaction, and either its
@@ -644,9 +649,19 @@ type pair struct {
 }
 
 // remember stores the receipt durably in the shared key volume before the next step.
-func (p *Prover) remember(fields []pair) bool {
+func (p *Prover) remember(chal, state string, data ...pair) bool {
 	if p.Dir == "" {
 		return false
+	}
+	fields := append([]pair{{"challenge", chal}, {"state", state}}, data...)
+	// A receipt for a new attempt can replace an accepted proof that still counts for the draws.
+	if state != Proven {
+		prior := p.record()
+		if prior["state"] != Proven || prior["challenge"] != chal {
+			if epoch, height := storedProof(prior); height > 0 {
+				fields = append(fields, pair{"last_proven_epoch", epoch}, pair{"last_proven_height", height})
+			}
+		}
 	}
 	var b strings.Builder
 	b.WriteString("{")
@@ -693,7 +708,7 @@ func (p *Prover) remember(fields []pair) bool {
 
 // windowClosed is miner.py::_window_closed: recorded, noted and said once.
 func (p *Prover) windowClosed(at time.Time, chal string, epoch int64, next *int64, why string) {
-	p.remember([]pair{{"challenge", chal}, {"state", WindowClosed}, {"epoch", epoch}, {"next_at", next}})
+	p.remember(chal, WindowClosed, pair{"epoch", epoch}, pair{"next_at", next})
 	var nextAt any
 	if next != nil {
 		nextAt = *next

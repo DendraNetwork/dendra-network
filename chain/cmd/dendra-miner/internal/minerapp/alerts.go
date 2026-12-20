@@ -20,19 +20,27 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
 const alertSetting = "DENDRA_MINER_ALERT_URL"
 
 // Keep the retry journal within readSmall's bound even on a 64-slot rig.
-const maxPendingAlerts = 6
+const (
+	maxPendingAlerts      = 6
+	maxPendingRelayAlerts = 4
+)
+
+const relayQueueCheck = "relay_queue"
 
 type alertEvent struct {
 	ID    string `json:"id"`
 	Slot  int    `json:"slot"`
 	State string `json:"state"`
 	At    int64  `json:"observed_at"`
+	Check string `json:"check,omitempty"`
+	Cause string `json:"cause,omitempty"`
 }
 
 type alertRecord struct {
@@ -104,32 +112,59 @@ func (s *server) setAlerts(raw *string) (string, error) {
 	return "Webhook configured.", nil
 }
 
-func (i *installation) healthState(ctx context.Context, t target, now time.Time) (string, int64) {
+func relayQueueReading(d map[string]any, now time.Time) alertEvent {
+	reading := alertEvent{Check: relayQueueCheck}
+	stamp, err := time.Parse(time.RFC3339Nano, value(d, "written_at"))
+	if err != nil || value(d, "schema") != "1" || now.Sub(stamp) > status.MaxAge || stamp.Sub(now) > 15*time.Second {
+		return reading
+	}
+	poll, _ := item(d, "blocks", "jobs", "relay_poll").(map[string]any)
+	rawAt := value(poll, "at")
+	if !recent(rawAt, now, status.MaxAge) {
+		return reading
+	}
+	at, _ := strconv.ParseInt(rawAt, 10, 64)
+	warning, _ := poll["warning"].(string)
+	if cause, _ := poll["error"].(string); cause != "" && warning != "" {
+		reading.State, reading.At = "failed", at
+		if len(cause) <= 64 {
+			reading.Cause = cause
+		}
+	} else if _, err := strconv.ParseUint(value(poll, "requests"), 10, 64); err == nil && poll["error"] == nil {
+		reading.State, reading.At = "healthy", at
+	}
+	return reading
+}
+
+func (i *installation) healthReadings(ctx context.Context, t target, now time.Time) [2]alertEvent {
+	readings := [2]alertEvent{{}, {Check: relayQueueCheck}}
 	switch t.State {
 	case "exited", "dead":
-		return "failed", now.Unix()
+		readings[0] = alertEvent{State: "failed", At: now.Unix()}
+		return readings
 	case "running":
 	default:
-		return "", 0
+		return readings
 	}
 	d := i.doc(ctx, t.CID, minerBin, "status", "--json")
 	id := word(value(d, "blocks", "identity", "id"))
 	stamp, err := time.Parse(time.RFC3339Nano, value(d, "written_at"))
 	if id == "" || err != nil || value(d, "schema") != "1" || now.Sub(stamp) > 90*time.Second || stamp.Sub(now) > 15*time.Second {
-		return "", 0
+		return readings
 	}
+	readings[1] = relayQueueReading(d, now)
 	h := i.doc(ctx, t.CID, minerBin, "status", "--hourly")
 	if h["miner_id"] != id || !recent(value(h, "generated_epoch"), now, 2*time.Hour) {
-		return "", 0
+		return readings
 	}
 	at, _ := strconv.ParseInt(value(h, "generated_epoch"), 10, 64)
 	if value(h, "rc") == "1" && h["ALERT"] == true {
-		return "failed", at
+		readings[0] = alertEvent{State: "failed", At: at}
 	}
 	if value(h, "rc") == "0" && h["ALERT"] == false {
-		return "healthy", at
+		readings[0] = alertEvent{State: "healthy", At: at}
 	}
-	return "", 0
+	return readings
 }
 
 type alertSender func(context.Context, string, alertEvent) error
@@ -154,15 +189,17 @@ func (s *server) checkAlerts(ctx context.Context, send alertSender) {
 		if err != nil {
 			continue
 		}
-		state, at := s.install.healthState(ctx, t, time.Now())
+		readings := s.install.healthReadings(ctx, t, time.Now())
 		s.alertMu.Lock()
 		if s.alertURL() != dest {
 			s.alertMu.Unlock()
 			return
 		}
-		err = s.recordAlert(ctx, dest, t, state, at, send)
+		for _, reading := range readings {
+			err = s.recordAlert(ctx, dest, t, reading, send)
+			failed = failed || err != nil
+		}
 		s.alertMu.Unlock()
-		failed = failed || err != nil
 	}
 	s.alertMu.Lock()
 	defer s.alertMu.Unlock()
@@ -171,8 +208,13 @@ func (s *server) checkAlerts(ctx context.Context, send alertSender) {
 	}
 }
 
-func (s *server) recordAlert(ctx context.Context, dest string, t target, state string, at int64, send alertSender) error {
+func (s *server) recordAlert(ctx context.Context, dest string, t target, reading alertEvent, send alertSender) error {
 	path := filepath.Join(s.access, "alert-state.json")
+	maxPending := maxPendingAlerts
+	if reading.Check == relayQueueCheck {
+		path = filepath.Join(s.access, "relay-alert-state.json")
+		maxPending = maxPendingRelayAlerts
+	}
 	hash := sha256.Sum256([]byte(dest))
 	digest := hex.EncodeToString(hash[:])
 	book := alertBook{Destination: digest, Slots: map[string]alertRecord{}}
@@ -200,7 +242,7 @@ func (s *server) recordAlert(ctx context.Context, dest string, t target, state s
 		return atomicFile(path, data, 0600)
 	}
 	for _, pending := range rec.Pending {
-		if !cidRE.MatchString(pending.ID) || pending.Slot != t.Slot || pending.At <= 0 ||
+		if !cidRE.MatchString(pending.ID) || pending.Slot != t.Slot || pending.Check != reading.Check || pending.At <= 0 ||
 			pending.At > rec.LastAt || (pending.State != "healthy" && pending.State != "failed") {
 			return errors.New("the pending alert is unreadable")
 		}
@@ -220,32 +262,44 @@ func (s *server) recordAlert(ctx context.Context, dest string, t target, state s
 		}
 		return nil
 	}
-	if state == "" || state == rec.Last || at <= rec.LastAt {
+	if reading.State == "" || reading.State == rec.Last || reading.At <= rec.LastAt {
 		return flush()
 	}
-	if len(rec.Pending) >= maxPendingAlerts {
+	if len(rec.Pending) >= maxPending {
 		if err := flush(); err != nil {
 			return err
 		}
 	}
-	if rec.Last != "" || state == "failed" {
-		rec.Pending = append(rec.Pending, alertEvent{ID: random(), Slot: t.Slot, State: state, At: at})
+	if rec.Last != "" || reading.State == "failed" {
+		reading.ID, reading.Slot = random(), t.Slot
+		rec.Pending = append(rec.Pending, reading)
 	}
-	rec.Last, rec.LastAt = state, at
+	rec.Last, rec.LastAt = reading.State, reading.At
 	if err := save(); err != nil {
 		return err
 	}
 	return flush()
 }
 
+func (event alertEvent) message() string {
+	if event.Check == relayQueueCheck {
+		if event.State == "healthy" {
+			return "The miner can read its relay queue again."
+		}
+		return status.RelayQueueWarning(event.Cause)
+	}
+	if event.State == "healthy" {
+		return "The miner health check passed again."
+	}
+	return "The miner health check found a problem. Open the miner app to see what to do."
+}
+
 func postAlert(ctx context.Context, dest string, event alertEvent) error {
 	if !validAlertURL(dest) {
 		return errors.New("the webhook address is invalid")
 	}
-	message := "The miner health check found a problem. Open the miner app to see what to do."
-	if event.State == "healthy" {
-		message = "The miner health check passed again."
-	}
+	message := event.message()
+	event.Cause = ""
 	body, err := json.Marshal(struct {
 		alertEvent
 		Message string `json:"message"`

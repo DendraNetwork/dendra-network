@@ -560,7 +560,7 @@ with Relay("observe", REGISTERED, token="t" * 32) as r:
     case("...the client can still open the answer it reads back",
          Client().open_result("jobS6", session, crypto.Sealed(
              bytes.fromhex(json.loads(r.body("res", KS6))["nonce"]),
-             bytes.fromhex(json.loads(r.body("res", KS6))["ct"]))), ANSWER)
+             bytes.fromhex(json.loads(r.body("res", KS6))["ct"])), sub.sealed_prompt.nonce), ANSWER)
     rv = json.loads(r.body("reveal", KS6))
     case("...the reveal read back is the sealed shape and nothing else", sorted(rv), ["client_eph_pk", "ct", "nonce"])
     jk = crypto.derive_session_key(j_sk, bytes.fromhex(rv["client_eph_pk"]), info=reveal_helpers.REVEAL_INFO)

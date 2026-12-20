@@ -104,19 +104,18 @@ func (a *app) checkEpochPayout(ctx context.Context, blocks checkResult) checkRes
 		return checkResult{Err: err}
 	}
 	var results struct {
-		Height uint64          `json:"height"`
-		Events json.RawMessage `json:"finalize_block_events"`
+		Height uint64 `json:"height"`
+		Events []struct {
+			Type string `json:"type"`
+		} `json:"finalize_block_events"`
 	}
 	if err := json.Unmarshal(raw, &results); err != nil || results.Height != due || results.Events == nil {
 		return checkResult{Err: fmt.Errorf("cannot read the finalization events of block %d", due)}
 	}
-	var events []struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(results.Events, &events); err != nil {
-		return checkResult{Err: err}
-	}
-	for _, event := range events {
+	for _, event := range results.Events {
+		if event.Type == "" {
+			return checkResult{Err: fmt.Errorf("unreadable event at block %s", height)}
+		}
 		if event.Type == "emission_presence_epoch" {
 			return checkResult{Note: "presence payout recorded at block " + height}
 		}
@@ -129,7 +128,7 @@ func (a *app) checkEpochPayout(ctx context.Context, blocks checkResult) checkRes
 		return checkResult{Err: err}
 	}
 	var then emissionParams
-	if err := json.Unmarshal(old, &then); err != nil || then.Params.Model == "" || then.Params.EpochBlocks == 0 {
+	if err := json.Unmarshal(old, &then); err != nil || (then.Params.Model != "EMISSION_MODEL_RESERVE_SPLIT" && then.Params.Model != "EMISSION_MODEL_PRESENCE") || then.Params.EpochBlocks == 0 {
 		return checkResult{Err: fmt.Errorf("cannot read the emission schedule at block %s", height)}
 	}
 	if then.Params.Model != "EMISSION_MODEL_PRESENCE" || due%then.Params.EpochBlocks != 0 {
@@ -143,7 +142,7 @@ func (a *app) checkEpochPayout(ctx context.Context, blocks checkResult) checkRes
 // readable low balances and unrelated service conditions are still evaluated.
 func expectedDuringStop(name string, r checkResult) bool {
 	switch name {
-	case "blocks", "front", "payout":
+	case "blocks", "front":
 		return r.Err != nil || name == "blocks" && len(r.Findings) > 0
 	case "memory":
 		return len(r.Findings) == 1 && r.Findings[0].Key == "chain-down"

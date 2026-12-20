@@ -66,8 +66,9 @@ them with the ones the project publishes.
 
 ## What the kit starts
 
-Each card slot gets a Compose project, starting with `dendra-miner-mainnet`.
-On a shared rig the next eligible update keeps the original signing key, stake and history on slot 0.
+Each card slot gets a Compose project. The display starts at g0, whose project is `dendra-miner-mainnet`.
+The next cards are g1, g2 and so on, with project names ending in `-g1`, `-g2` and so on.
+On a shared rig the next eligible update keeps the original signing key, stake and history on g0.
 The largest card that fits takes that slot. Equal memory is settled by UUID so reboot order cannot change the choice.
 The daily check keeps those bindings, pauses an unavailable card and retries it when it returns.
 If a shared installation cannot split, the update starts the new release in the shared layout.
@@ -84,8 +85,10 @@ The containers run as an unprivileged user.
 | `ollama` | Serves the mining model. | Mining |
 | `model-init` | Downloads the embedder and any mining model, checking pinned weights before the miner starts. | Always, then exits |
 | `miner` | Registers, reports and runs the mining or judge duties of this identity. | Always |
-| `ollama-cpu`, `judge-model-init` | Run the CPU engine and download the judge model. | Judge on, first slot |
-| `node-net`, `upnp`, `node` | A full node with about two weeks of blocks and a 3 GB memory limit. | Node on, first slot |
+| `ollama-cpu`, `judge-model-init` | Run the CPU engine and download the judge model. | Judge on, g0 |
+| `node-net`, `upnp`, `node` | A full node with about two weeks of blocks and a 3 GB memory limit. | Node on, g0 |
+| `node-rpc-socket`, `node-share` | Share g0's RPC with the other cards on a private Docker bridge. | Node on, g0, with other cards |
+| `card-net`, `node-link` | Bring that RPC to the card's loopback address. | Other cards, when g0 shares its node |
 
 For a CPU-only judge, `ollama-cpu` serves the embedder as well. The node is on by default if the declaration
 supplies a genesis and peers. `--no-node` turns it off. State sync needs two RPC hosts to agree. With one host the node
@@ -100,7 +103,9 @@ If the account service reaches its limit for the connection or the network, the 
 The installed miners continue working. If the models fit and the node would exceed that
 budget, the installer keeps the miner and judge roles and uses the project's public RPC. Before starting the kit, it
 checks over HTTPS that the RPC is synced on the declared chain. An existing node container is removed when Compose
-applies that plan. Its data volume remains available for a later run.
+applies that plan. The installer and `dendra-miner status` give the read and required free space. Free space on the
+reported disk and rerun the installer with the same options to restore the node from its data volume. Cards use g0's
+RPC only while its view of the declared chain is current. They use the public RPC while g0 is absent or catching up.
 
 The kit writes under `$HOME/dendra-miner/<chain id>/`: the settings file `dendra-miner.conf`, the `.env` of the
 compose project, and `secrets/keyring-passphrase`. The keys live in the Docker volume `dendra-mainnet-miner-keys`.
@@ -135,7 +140,7 @@ docker compose -p dendra-miner-mainnet exec miner dendra-miner status
 
 On first connection the browser asks about the rig's own certificate. Compare its SHA-256 fingerprint with the one printed on the rig before trusting it. Anyone who can reach the page can read the status, addresses, balances and service activity. Run `~/.local/bin/dendra --token` on the rig to unlock controls in one browser tab. Each successful unlock consumes the token. A restart of the app ends its sessions. These controls assume you trust the programs in your account and the extensions in that browser.
 
-Select an installed identity. **Status** shows what may be blocking earnings and suggests the next step. Unlock the controls to run the health check, try a sample answer on the machine, or check a local node's peer connections. Slot 0 has the judge switch. On a slot with a graphics card and no judge, the GPU mining controls start or stop that slot's miner. Health alerts use an optional HTTPS webhook that you enter after unlocking. The rig keeps the address in its private `app/alerts.env` and sends a notice when a measured failure starts or clears. **Earnings** reads the latest confirmed mainnet block by default. Enter a block height for a historical reading and a job ID to read its fee held until finality. Transfers to a shared address cover everyone paid there. Held payments released to a recipient and audit events are filtered by miner. The address next to each balance or adjustment identifies its scope. A question mark means the source could not establish the value. **Logs** shows the time and category of the last 40 lines of the selected service. **Updates** shows the installed release, the last verified candidate, the last scheduled visit and the recorded result.
+Select an installed identity. **Status** shows what may be blocking earnings and suggests the next step. Unlock the controls to run the health check, try a sample answer on the machine, or check a local node's peer connections. Card g0 has the judge switch. On a slot with a graphics card and no judge, the GPU mining controls start or stop that slot's miner. Health alerts use an optional HTTPS webhook that you enter after unlocking. The rig keeps the address in its private `app/alerts.env` and sends a notice when a measured failure starts or clears. **Earnings** reads the latest confirmed mainnet block by default. Enter a block height for a historical reading and a job ID to read its fee held until finality. Transfers to a shared address cover everyone paid there. Held payments released to a recipient and audit events are filtered by miner. The address next to each balance or adjustment identifies its scope. A question mark means the source could not establish the value. **Logs** shows the time and category of the last 40 lines of the selected service. **Updates** shows the installed release, the last verified candidate, the last scheduled visit and the recorded result.
 
 **Start**, **Stop** and **Restart** identify the slot and the effect before confirmation. Stop and Stop GPU mining interrupt a pending start, restart or test on that slot. A judge switch keeps running through an app restart. Reload Status to see the result and any failure reason. The browser remains available while the computing container is stopped. For service startup errors, read `journalctl -u dendra-miner-app.service` on the rig. On a cron-managed installation, check the app line in `crontab -l`. Wallet signing and recovery use the wallet's own tools.
 

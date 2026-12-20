@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Dendra: Wallet</title>
-<meta name="description" content="A wallet for Dendra: create a key in this browser tab and send DNDR from it.">
+<meta name="description" content="Use a browser extension wallet, a local wallet or a public address to manage DNDR and follow transactions on Dendra.">
 <meta name="theme-color" content="#0b1110">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=2">
@@ -42,26 +42,11 @@
   /* The script hides and shows whole blocks with this class. It must win over any display rule. */
   .hidden { display: none !important; }
 
-  /* Hero */
-  .hero { padding-block: 40px 64px; }
-  .hero__grid { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 40px 56px; }
-  .hero__main { flex: 999 1 460px; min-width: 0; }
-  .hero__how { flex: 1 1 340px; min-width: 0; }
-  .hero h1 { margin-top: 8px; }
-  .hero .lead { margin-top: 18px; }
   .chain-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 20px; color: var(--c-muted); font-size: var(--fs-small); }
   .chain-line .live { overflow-wrap: anywhere; }
   /* 16 px: below that, a phone browser zooms the page when the list is opened. */
   .chain-line select { min-height: 36px; padding: 4px 10px; border: 1px solid var(--c-line-strong); border-radius: var(--radius-sm); background: var(--night-sunken); color: var(--c-head); font: inherit; font-size: 16px; }
   .chain-note { margin-top: 8px; color: var(--c-muted); font-size: var(--fs-small); }
-  .hero .actions { margin-top: 26px; }
-  .hero__how h2 { margin-bottom: 18px; font-size: 24px; letter-spacing: -0.015em; }
-  .hero__how .steps { gap: 18px; }
-  .hero__how .steps > li { gap: 14px; }
-  .hero__how .steps > li::before { min-width: 28px; font-size: 17px; line-height: 1.5; }
-  .hero__how .steps__title { font-size: 17px; }
-  .hero__how .steps p { font-size: 15px; }
-  .hero__how .steps .is-first::before { color: var(--sand); }
   /* Library failure: the one message that says the wallet cannot work at all. A file path is one
      unbreakable token, so it may break anywhere rather than widen a phone page. */
   .lib-fail {
@@ -76,40 +61,14 @@
     overflow-wrap: anywhere;
   }
 
-  /* Facts */
-  .facts { --grid-min: 420px; margin: 0; padding: 0; list-style: none; }
-  .facts .card > * + * { margin-top: 6px; }
-  .facts h3 { font-size: 19px; }
-
   /* The wallet itself */
   .wallet-grid { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); align-items: start; }
-  @media (min-width: 1024px) {
-    .wallet-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .wallet-grid > .span-2 { grid-column: 1 / -1; }
-    /* Once a wallet is open, the network settings take the full width under the steps. */
-    .wallet-grid:has(#connectCard.hidden) > .adv { grid-column: 1 / -1; }
-  }
   .wcard { padding: 22px 24px; }
   .wcard > * + * { margin-top: 0; }
   .wcard__title { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; font-size: 21px; letter-spacing: -0.01em; }
-  .n {
-    display: grid;
-    place-items: center;
-    flex: none;
-    width: 30px;
-    height: 30px;
-    border: 1.5px solid var(--c-accent);
-    border-radius: var(--radius-sm);
-    color: var(--c-accent);
-    font-family: var(--font-mono);
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0;
-  }
   .wcard p.hint, .wcard .hint { margin-top: 12px; color: var(--c-muted); font-size: var(--fs-small); }
   .wcard .hint b { color: var(--c-head); }
   .wcard .lbl, .wcard label { display: block; margin: 16px 0 6px; color: var(--c-muted); font-size: var(--fs-small); }
-  .narrow { max-width: 760px; }
   /* A warning about the recovery phrase: a sand rule on night, the colour of the paper it asks for. */
   .wcard .caution {
     padding: 12px 16px;
@@ -174,9 +133,6 @@
     font-size: 14px;
     word-break: break-all;
   }
-  .acct { display: flex; flex-wrap: wrap; gap: 8px 48px; }
-  .acct__addr { flex: 999 1 420px; min-width: 0; }
-  .acct__bal { flex: 1 1 220px; min-width: 0; }
   .wcard .bal { margin-top: 0; color: var(--c-head); font-family: var(--font-mono); font-size: 36px; line-height: 1.2; overflow-wrap: anywhere; }
   .bal small { color: var(--c-muted); font-family: var(--font-text); font-size: 16px; font-weight: 600; }
   /* Cyan only once a value has been read from the chain; the script sets and clears it. */
@@ -224,26 +180,9 @@
     transition: transform 0.15s;
   }
   .disclosure[open] > summary::before { transform: rotate(90deg); }
-  .cmd { margin-top: 14px; padding: 0 14px; border: 1px solid var(--c-line); border-radius: var(--radius-sm); }
-  .cmd[open] { padding-bottom: 14px; }
-  .cmd .terminal { margin-top: 6px; }
-  .cmd .terminal__bar span:last-child { overflow-wrap: anywhere; }
   .adv > summary { font-family: var(--font-display); font-size: 21px; font-weight: 800; letter-spacing: -0.01em; }
   .adv[open] > summary { margin-bottom: 4px; }
   .net-status { flex: 1 1 260px; min-width: 0; padding: 10px 12px; font-size: 13px; }
-  .glance { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--c-line); }
-  .glance__head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; margin-bottom: 14px; }
-  .glance__head h4 { font-size: 17px; }
-  /* Inside a card, the shared `.card p` rule outranks the colours of the stat and badge components:
-     they are set again here, at the specificity that wins. */
-  .glance .stat__value { color: var(--c-head); font-size: 22px; }
-  .glance .stat__value.stat__value--live { color: var(--c-live); }
-  .glance .stat__value.is-unavailable { color: var(--c-muted); font-size: 16px; }
-  .glance .stat__label { color: var(--c-muted); }
-  .glance .live { color: var(--c-live); }
-  .glance .live.is-reading, .glance .live.is-unavailable { color: var(--c-muted); }
-  .golink { display: inline-flex; align-items: center; min-height: 44px; font-size: 15px; }
-
   /* What your wallet sends: the drawing reads the colours of its band. Text 12 to 13 px at every
      width: the wide drawing (760 units) shows only once the column is about that wide, the narrow
      one below, capped so its text does not grow on a tablet. */
@@ -293,7 +232,6 @@
   .toast.err { border-left-color: var(--wl-error); }
 
   @media (max-width: 640px) {
-    .hero { padding-block: 28px 52px; }
     .wcard { padding: 18px 16px; }
     .wcard__title { font-size: 19px; }
     .row > .btn { flex: 1 1 100%; }
@@ -301,9 +239,141 @@
     .bal { font-size: 30px; }
     .adv > summary { font-size: 19px; }
   }
+  #wallet [hidden] { display: none !important; }
+  #review { padding:18px; border:1px solid var(--c-line); border-radius:14px; }
+  #review, #activityList, #accountMode { margin: 16px 0; }
+  #summary { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
+  .bookV2 { margin:16px 0;padding:16px;border:1px solid #6c907355;border-radius:16px }
+  .bookV2 summary { cursor:pointer;font-weight:650 }
+  #contactBook { margin:14px 0;max-height:230px;overflow:auto;overflow-wrap:anywhere }
+  #contactBook>div { padding:10px 0;border-bottom:1px solid #6c907355 }
+  #contactBook .mono { font-size:13px }
+  #saveQR { display:block;margin:10px auto }
+  #receiveQR { width: 185px; height: 185px; image-rendering: pixelated; border-radius: 8px; }
+  #activityList { list-style: none; padding: 0; max-height: 36rem; overflow: auto; }
+  #activityList li { border-top: 1px solid var(--c-line); padding: 16px 0; overflow-wrap: anywhere; }
+  #activityList time, #activityList .mono { display: block; font-size: var(--fs-small); color: var(--c-muted); margin: 6px 0; }
+  #accountMode, #activityList strong { color: var(--c-accent); }
+  #activityFilter { color: var(--c-head); background: var(--night-bg, #12252a); padding: 8px; border-radius: 8px; }
+  #wallet:has(#sendCard.hidden) #activityCard { grid-column: 1 / -1; }
+  #accountMode, #summary { scroll-margin-top: 100px; }
+  /* Wallet home and account selection. */
+  #wallet, #help {
+    --c-accent:#a4da5c; --c-muted:#adbfB5; --c-line:#2b3c34; --c-head:#f3f5ed;
+    --c-raised:#121e1a; --c-line-strong:#3b5446; color-scheme:dark;
+    background:#0b1110; color:var(--c-head); font:16px/1.5 "Instrument Sans",system-ui,sans-serif;
+  }
+  #wallet *, #help * { box-sizing:border-box; }
+  #wallet { background:radial-gradient(ellipse at 50% 0,#182d21,transparent 58%),#0b1110; min-height:76vh; }
+  #start, #help { width:min(860px,92%); margin:auto; }
+  #start { padding:clamp(20px,4vw,48px) 0 16px; }
+  #wallet .wallet-grid { grid-template-columns:minmax(0,1fr); gap:16px; }
+  #wallet .card { border-radius:20px; border:1px solid var(--c-line); background-color:var(--c-raised); }
+  #wallet h1,#wallet h2,#help h2 { font-family:"Schibsted Grotesk",sans-serif; font-weight:650; line-height:1.2; letter-spacing:-.03em; overflow-wrap:anywhere; }
+  #wallet h1 { font-size:clamp(26px,4vw,36px); margin:0; }
+  #wallet h2,#help h2 { font-size:22px; margin:0; }
+  #wallet button { cursor:pointer; font-family:inherit; }
+  #wallet button:disabled { opacity:.52; cursor:default; }
+  #wallet :focus-visible,#help :focus-visible { outline:2px solid var(--c-accent); outline-offset:3px; }
+  #wallet [tabindex="-1"]:focus { outline:none; }
+  #wallet .btn { border-radius:12px; min-height:44px; padding:10px 18px; font-size:15px; font-weight:600; }
+  #wallet .btn--primary { background:var(--c-accent); border-color:var(--c-accent); color:#10200c; }
+  #wallet .btn--secondary { background:#1b2b22; color:var(--c-head); }
+  #wallet .textAction { background:none; border:0; color:var(--c-accent); font-size:15px; font-weight:550; min-height:42px; padding:6px; }
+  #wallet button:hover:not(:disabled) { filter:brightness(1.13); }
+  #connectCard { padding:0; }
+  #landing { max-width:790px; margin:2vh auto 0; text-align:center; }
+  .walletMark { display:grid; place-items:center; margin:0 auto 21px; width:72px; height:72px; background:linear-gradient(145deg,#305033,#182820); border:1px solid #456341; color:var(--c-accent); border-radius:23px; }
+  #subtitle, .safety { color:var(--c-muted); margin:12px auto; font-size:17px; }
+  .safety { font-size:14px; max-width:560px; line-height:1.65; }
+  .choices { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:34px 0 24px; }
+  .choices button,.accountRow { display:flex; text-align:left; align-items:center; gap:15px; color:var(--c-head);
+    border:1px solid #34463d; border-radius:17px; padding:22px 18px; background:#131f1b; font-size:18px; font-weight:600; }
+  .choices button:after { content:"\2192"; margin-left:auto; color:var(--c-muted); }
+  .choices svg { flex:none; width:44px; height:44px; color:var(--c-accent); background:#243a29; border-radius:14px;
+    padding:10px; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; fill:none; }
+  [data-kind=keplr] svg { background:linear-gradient(140deg,#36b1dd,#5e54ca); color:white; }
+  [data-kind=restore] svg { background:#153a34; color:#59dfbe; }
+  [data-kind=watch] svg { background:#2c2941; color:#c0aeff; }
+  .choices small,.accountRow small { display:block; font-size:14px; color:var(--c-muted); line-height:1.45; font-weight:400; margin-top:5px; }
+  .choices button:hover,.accountRow:hover,.accountRow[aria-current=true] { border-color:#81af60; background:#1a2a20; }
+  #accessStatus:not(:empty),#nameError:not(:empty),#balanceState:not(:empty) { color:#ffd198; margin:14px 0; overflow-wrap:anywhere; }
+  #accessStatus { text-align:center; }
+  #setupPanel { max-width:610px; margin:auto; }
+  #wallet #setupTitle { margin:12px 0; }
+  .line { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 14px; }
+  #accountMode { font-size:14px; color:var(--c-muted); margin:6px 0 0; }
+  .identity > div { min-width:0; }
+  #wallet .heroBalance { padding:20px 28px 26px; background:radial-gradient(ellipse at 100% -15%,#345d3a,transparent 70%),#14221c; border-color:#355040; }
+  .heroBalance .line { color:#cbdbce; font-size:15px; }
+  #wallet .bal { font:600 clamp(32px,5vw,45px)/1.2 "Schibsted Grotesk",sans-serif; margin:4px 0 16px; letter-spacing:-.035em; font-variant-numeric:tabular-nums; }
+  #wallet .bal small { font-size:18px; letter-spacing:0; }
+  #wallet .addr { font:14px/1.6 "JetBrains Mono",monospace; overflow-wrap:anywhere; min-width:0; }
+  .addressLine { border-top:1px solid #39513f; padding:10px 0; }
+  .shortcuts { display:flex; gap:12px; margin-top:6px; }
+  #wallet .shortcuts button { flex:1; font-size:17px; min-height:48px; }
+  #receivePanel { text-align:center; margin-top:24px; }
+  #receivePanel p { margin:10px auto 0; max-width:400px; }
+  .walletItem { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px; margin:12px 0; }
+  .accountRow { display:block; width:100%; overflow-wrap:anywhere; min-width:0; padding:12px 16px; font-size:16px; }
+  .accountRow small { font-size:13px; overflow-wrap:anywhere; }
+  #wallet .saveOption { display:flex; align-items:center; gap:10px; }
+  #wallet #remember { width:20px; min-height:20px; height:20px; flex:none; accent-color:var(--c-accent); }
+  #wallet #endAll { margin-left:12px; }
+  #wallet #editPanel { margin:16px 0; }
+  #wallet #sendInfo,#wallet #openInfo,#review { overflow-wrap:anywhere; }
+  #wallet #activityCard label { margin:0; }
+  #activityList li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px; align-items:center; }
+  #activityList time { font-size:13px; }
+  #activityList details { grid-column:1/-1; }
+  #activityList summary { cursor:pointer; font-size:14px; color:var(--c-muted); overflow-wrap:anywhere; padding:5px 0; }
+  #activityList strong.sent { color:var(--c-head); }
+  #activityList strong { color:#7de5b7; }
+  #activityList .mono { font-size:13px; }
+  #wallet #advanced,#help { background:transparent; border:none; padding:0; }
+  #wallet #advanced summary,#help > summary { cursor:pointer; color:var(--c-muted); font:500 15px/1.4 "Instrument Sans",sans-serif; padding:12px 0; }
+  #help { margin-bottom:30px; }
+  #help .container { width:100%; }
+  #help h2 { margin:24px 0 12px; }
+  .walletFacts { margin:0; padding:0; list-style:none; display:grid; gap:12px; }
+  #sendCard, #walletMenu { scroll-margin-top:100px; }
+  @media(max-width:680px){
+    #landing { margin-top:4px; }
+    .choices { grid-template-columns:1fr; gap:10px; margin:22px 0; }
+    .choices button { padding:14px; font-size:16px; gap:12px; }
+    .choices small { font-size:13px; margin-top:2px; }
+    #subtitle { font-size:15px; }
+    #wallet .heroBalance { padding:14px 16px 18px; }
+    #wallet .shortcuts button { padding:10px 4px; font-size:15px; }
+    #wallet .textAction { font-size:14px; }
+    #activityList li { grid-template-columns:minmax(0,1fr); gap:0; }
+    #activityCard .row { gap:6px; }
+    #wallet #activityCard .btn { flex:auto; padding:8px; }
+    #wallet .fields { grid-template-columns:minmax(0,1fr); }
+    #wallet #walletMenu .accountRow { padding:10px; }
+    #wallet input,#wallet select { min-width:0; max-width:100%; }
+  }
+
+  #wallet #accountCard .row { flex-wrap:nowrap; }
+  #wallet #accountCard .btn { flex:0 1 auto; }
+  #wallet #balDNDR.is-live { color:var(--c-head); }
+  #wallet .choices button { min-height:108px; }
+  #wallet .heroBalance .addr { white-space:normal; }
+  #wallet #walletAlias,#wallet #amount,#wallet #memo,#wallet #to { font-size:16px; }
+  #wallet #activityCard .row { flex-wrap:wrap; }
+  #wallet #activityCard button { flex:0 1 auto; }
+  #wallet #accountMode,#wallet #accessStatus,#wallet #setupTitle,#wallet #listTitle,#wallet #to { scroll-margin-top:100px; }
+  @media(max-width:680px){
+    #wallet .choices button { min-height:84px; }
+    #wallet .heroBalance .line { gap:3px; }
+    #wallet .heroBalance .line:first-child { align-items:center; }
+    #wallet .heroBalance .line:first-child .row { gap:4px; }
+    #wallet .heroBalance .line:first-child .textAction { padding-inline:3px; }
+  }
 </style>
+<link rel="stylesheet" href="../assets/atlas.css">
 </head>
-<body>
+<body data-page="app/wallet">
 <a class="skip-link" href="#main">Skip to content</a>
 
 <!-- Header: placed by the assembly from the partial of this site. Its links leave a page that can have a
@@ -346,85 +416,58 @@
 
 <main id="main">
 
-<!-- ====== Hero ====== -->
-<section class="band band--night hero" aria-labelledby="wallet-title">
-  <div class="container">
-    <div class="hero__grid">
-      <div class="hero__main">
-        <h1 id="wallet-title">Dendra <span class="accent">wallet.</span></h1>
-        <p class="lead">Make a wallet in this browser tab, then receive and send DNDR. The key is made here and never leaves this tab.</p>
-        <!-- The chain-id is read from the chain endpoint at load time and shown here before any wallet
-             is opened. The static text names the read in progress, nothing else. -->
-        <p class="chain-line"><label for="netSelect">Network</label>
-          <select id="netSelect"><option value="mainnet" selected>Mainnet</option></select>
-          <span>Chain</span><span class="live live--pill is-reading" id="netLabel">reading the chain-id</span></p>
-        <p class="chain-note">The mainnet started on 1 December 2026, 12:00 UTC.</p>
-        <div class="actions">
-          <a class="btn btn--primary" href="#start">Go to the wallet</a>
-          <a class="btn btn--secondary" href="#h-leaves">What your wallet sends</a>
-        </div>
-        <!-- Filled by the script only if the wallet library fails to load. -->
+<section class="band band--night" id="wallet" aria-label="Dendra wallet">
+  <div class="container section" id="start">
         <p class="lib-fail" id="libFail" role="alert" hidden></p>
         <noscript><p class="lib-fail">This wallet runs in your browser and needs JavaScript. Without it, no wallet can be created, opened or used, and the chain-id is not read.</p></noscript>
-      </div>
-      <!-- The whole journey, visible before any card opens, numbered like the cards below. -->
-      <div class="hero__how card">
-        <h2 id="h-how">How it works</h2>
-        <ol class="steps">
-          <li class="is-first"><div><h3 class="steps__title">Create</h3><p>24 random words make your key. Write them on paper now.</p></div></li>
-          <li><div><h3 class="steps__title">Your address</h3><p>It starts with <code>dendra1</code>. Copy it to receive DNDR. On the mainnet, a new address can have its account opened here.</p></div></li>
-          <li><div><h3 class="steps__title">Receive</h3><p>Share your address to receive DNDR.</p></div></li>
-          <li><div><h3 class="steps__title">Send</h3><p>Send DNDR to any <code>dendra1</code> address.</p></div></li>
-        </ol>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- ====== The facts about this wallet, stated once on this page, here ====== -->
-<section class="band band--sand" id="facts" aria-labelledby="facts-h">
-  <div class="container section">
-    <div class="section-head">
-      <h2 id="facts-h">Before you start</h2>
-      <p>What this wallet holds, and what it does not.</p>
-    </div>
-    <ul class="grid facts">
-      <li class="card"><h3>What it holds</h3><p>DNDR, the coin that pays for AI answers on Dendra. This wallet receives and sends it, and nothing else.</p></li>
-      <li class="card"><h3>No sign-up</h3><p>There is no password and no recovery service. The 24 words, your recovery phrase, are the wallet: once this tab is closed or reloaded, they are the only way back into it.</p></li>
-    </ul>
-    <section class="card mt12" aria-labelledby="another-wallet">
-      <h3 id="another-wallet">Use another wallet</h3>
-      <button class="btn btn--secondary btn--small mt12" type="button" id="suggestChain">Add Dendra</button>
-      <p id="suggestStatus" role="status"></p>
-      <p><a href="./chain-registry/chain.json">Network details</a> · <a href="./chain-registry/assetlist.json">Asset details</a></p>
-    </section>
-  </div>
-</section>
-
-<!-- ====== The wallet ====== -->
-<section class="band band--night" id="wallet" aria-labelledby="wallet-h">
-  <div class="container section">
-    <!-- Target of "Go to the wallet": the title of the steps, then the first card on screen (step 1,
-         or step 2 once a wallet is open: step 1 is hidden then). -->
-    <div id="start"></div>
-    <div class="section-head">
-      <h2 id="wallet-h">Your wallet</h2>
-      <p>Steps 2 and 3 appear once a wallet is open.</p>
-    </div>
 
     <div class="wallet-grid">
+      <div id="connectCard" class="wcard">
+        <div id="landing">
+  <div class="welcome">
+    <div class="walletMark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M25 12V8a2 2 0 0 0-2-2H8a3 3 0 0 0 0 6h19v14H8a3 3 0 0 1-3-3V9"/><rect x="19" y="16" width="10" height="6" rx="2"/><circle cx="22" cy="19" r=".7"/></svg>
+    </div>
+    <h1 id="wallet-h" tabindex="-1">Your Dendra wallet</h1>
+    <p id="subtitle">Choose how to open your wallet. You can add more accounts later.</p>
+  </div>
+  <div class="choices">
+    <button id="chooseCreate" type="button" data-kind="native">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      <span>Create a wallet<small>Start with an empty Dendra wallet.</small></span>
+    </button>
+    <button id="connectKeplr" type="button" data-kind="keplr">
+      <svg viewBox="0 0 24 24"><path d="M6 4v16M18 4l-9 8 9 8" stroke-width="3"/></svg>
+      <span>Connect Keplr<small>Approve transfers in the desktop extension.</small></span>
+    </button>
+    <button id="btnImportToggle" type="button" data-kind="restore">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+      <span>Import a wallet<small>Restore a local Dendra wallet in this tab.</small></span>
+    </button>
+    <button id="chooseWatch" type="button" data-kind="watch">
+      <svg viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+      <span>Watch an address<small>Check a public balance and its activity.</small></span>
+    </button>
+  </div>
 
-      <!-- Step 1 -->
-      <div class="card wcard" id="connectCard">
-        <h3 class="wcard__title"><span class="n">1</span>Create or restore</h3>
-        <div class="narrow">
+          <button type="button" id="resume" class="btn btn--secondary" hidden>Switch wallet</button>
+          <button type="button" class="textAction" id="lockFromHome" hidden>Lock all</button>
+          <p class="safety">Use Keplr without entering recovery words here. A local wallet stays unlocked in this tab until you lock all wallets or leave.</p>
+        </div>
+        <div class="card wcard" id="setupPanel" hidden>
+          <button type="button" class="textAction" id="cancelSetup">&larr; Back to wallets</button>
+          <h2 tabindex="-1" id="setupTitle"></h2>
+          <div id="watchBox" hidden>
+            <p class="hint">Your selected nodes see the public address. This view cannot sign payments.</p>
+            <label for="lookup">View only · Dendra address</label>
+            <input id="lookup" class="mono" autocomplete="off" spellcheck="false" placeholder="dendra1…">
+            <button type="button" class="btn btn--secondary mt12" id="viewAddress">View address</button>
+          </div>
+          <div id="localBox" hidden>
           <p class="caution"><b>Create a fresh wallet here.</b> Never restore 24 words you use anywhere else,
             even for a wallet that is empty today. They control every wallet made from them, on any chain,
             now and later. A web page is no place to type them.</p>
-          <div class="row mt16">
-            <button class="btn btn--primary" type="button" id="btnCreate">Create new wallet</button>
-            <button class="btn btn--secondary" type="button" id="btnImportToggle">Restore from my 24 words</button>
-          </div>
+            <button type="button" class="btn btn--primary mt16" id="btnCreate">Create new wallet</button>
           <div id="importBox" class="hidden">
             <label for="mnemonicIn">Your 24-word recovery phrase (mnemonic)</label>
             <!-- A spell checker uploads what is typed here to a remote service, and an autofill store
@@ -447,39 +490,65 @@
               <button class="btn btn--primary" type="button" id="btnConfirmCreate">I saved it, open the wallet</button>
             </div>
           </div>
-          <!-- Outside the two boxes on purpose: the wipe hides them, so a message placed inside would be
-               hidden by the very event it exists to explain. -->
+          </div>
+        </div>
+        <p role="status" id="accessStatus"></p>
           <p id="seedGone" class="caution mt16 hidden">This page was left, so the phrase it showed was
             cleared. No wallet was opened from it: click “Create new wallet” again, or restore the words
             you wrote down.</p>
-        </div>
       </div>
-
-      <!-- Step 2 -->
-      <div class="card wcard span-2 hidden" id="accountCard">
-        <h3 class="wcard__title"><span class="n">2</span>Your address and balance</h3>
-        <div class="acct">
-          <div class="acct__addr">
-            <p class="lbl">Address</p>
-            <div class="addr" id="address">—</div>
-            <div class="row mt12">
-              <button class="btn btn--secondary btn--small" type="button" id="btnCopyAddr">Copy address</button>
-              <button class="btn btn--quiet btn--small" type="button" id="btnRefresh">Refresh balance</button>
-              <button class="btn btn--quiet btn--small" type="button" id="btnLock">Lock</button>
+      <div id="accountCard" class="hidden">
+        <div class="line identity">
+          <div>
+            <h1 id="walletName" dir="auto"></h1>
+            <div class="row"><p id="accountMode" tabindex="-1"></p>
+              <button type="button" class="textAction" id="renameCurrent">Rename</button>
             </div>
           </div>
-          <div class="acct__bal">
-            <p class="lbl">Balance</p>
-            <!-- Before the first query nothing has been measured: the placeholder must not read as a zero balance. -->
-            <p class="bal"><span id="balDNDR">?</span> <small>DNDR</small></p>
+          <div class="row">
+            <button type="button" class="btn btn--secondary btn--small" id="selectAccount" aria-expanded="false" aria-controls="walletMenu">Switch wallet</button>
+            <button type="button" class="textAction" id="btnLock">Lock all</button>
           </div>
         </div>
-        <p class="hint">The chain counts DNDR to six decimals. “?” means the balance has not been read yet; it
-          does not mean zero. <b>Lock</b> forgets this wallet in this tab.</p>
       </div>
-
+      <div class="wcard card" id="walletMenu" hidden>
+        <div class="line"><h2 tabindex="-1" id="listTitle">Your wallets</h2><button class="textAction" id="closeMenu">Close</button></div>
+        <p class="hint">Saved addresses reopen in read-only mode. To sign again, connect Keplr or restore your local wallet. Lock all ends every session in this tab.</p>
+        <div id="walletList"></div>
+        <div id="editPanel" hidden>
+          <label for="walletAlias">Wallet name (up to 24 characters)</label>
+          <input id="walletAlias" dir="auto" autocomplete="off" spellcheck="false">
+          <label class="saveOption"><input type="checkbox" id="remember"> Remember this name and public address on this device</label>
+          <p class="hint">Use a nickname only. Anyone using this browser can see saved names and addresses. Uncheck and save to forget this entry on reload.</p>
+          <div class="row mt12"><button class="btn btn--primary" id="saveName">Save</button><button class="textAction" id="cancelName">Cancel</button></div>
+        </div>
+        <p role="status" id="nameError"></p>
+        <button id="addWallet" class="btn btn--secondary mt12">+ Add a wallet</button>
+        <button id="endAll" class="textAction">Lock all</button>
+      </div>
+      <div class="wcard card heroBalance" id="portfolio" hidden>
+        <div class="line">
+          <span>Available balance</span>
+          <div class="row"><button id="mask" aria-pressed="false" class="textAction">Hide balance</button>
+          <button class="textAction" id="btnRefresh">Refresh</button></div>
+        </div>
+        <p class="bal"><span id="balDNDR">?</span> <small>DNDR</small></p>
+        <div class="line addressLine">
+          <div class="addr" id="address">-</div>
+          <button type="button" class="textAction" id="btnCopyAddr">Copy address</button>
+        </div>
+        <div class="shortcuts">
+          <button type="button" class="btn btn--secondary" id="receive" aria-controls="receivePanel" aria-expanded="false">&darr; &nbsp; Receive</button>
+          <button type="button" class="btn btn--primary" id="send" aria-controls="sendCard" aria-expanded="false">&uarr; &nbsp; Send</button>
+        </div>
+        <p id="balanceState" role="status"></p>
+        <div id="receivePanel" hidden>
+          <canvas width="222" height="222" id="receiveQR" role="img" aria-label="Receive DNDR at the address above"></canvas><button type="button" id="saveQR" class="btn btn--secondary btn--small">Save QR code</button>
+          <p>Receive DNDR on Dendra only. Compare the entire address before transferring funds.</p>
+        </div>
+      </div>
       <!-- Shown while the chain holds no account for this address, or while that could not be read. -->
-      <div class="card wcard span-2 hidden" id="openCard">
+      <div class="card wcard hidden" id="openCard">
         <h3 class="wcard__title">Your account</h3>
         <p id="openText" aria-live="polite"></p>
         <p class="hint hidden" id="openLimits">The 0.000001 DNDR the service sends does not pay the fee of a
@@ -491,14 +560,21 @@
         <div id="openInfo" aria-live="polite"></div>
       </div>
 
-      <!-- Step 3 -->
-      <div class="card wcard hidden" id="sendCard">
-        <h3 class="wcard__title"><span class="n">3</span>Send DNDR</h3>
+      <div class="card wcard hidden" id="sendCard" hidden>
+        <div class="line"><h2>Send DNDR</h2><button id="closeSend" class="textAction">Close</button></div>
+        <details class="bookV2"><summary>Address book</summary>
+          <div id="contactBook"></div>
+          <label for="contactAlias">Name for the recipient entered below</label>
+          <input id="contactAlias" maxlength="24" autocomplete="off" placeholder="Contact name">
+          <button type="button" class="btn btn--quiet btn--small" id="saveContact">Save current recipient</button>
+          <p class="hint" id="contactNote" role="status">Saved on this device. Anyone using this browser can see saved names and addresses.</p>
+        </details>
         <label for="to">Recipient address (starts with dendra1)</label>
-        <input id="to" class="mono" placeholder="dendra1...">
+        <input id="to" autocomplete="off" spellcheck="false" class="mono" placeholder="dendra1...">
         <div class="fields">
-          <div><label for="amount">Amount (DNDR)</label><input id="amount" inputmode="decimal" placeholder="0.0"></div>
-          <div><label for="memo">Memo (optional)</label><input id="memo" placeholder=""></div>
+          <div><label for="amount">Amount (DNDR)</label><input id="amount" autocomplete="off" inputmode="decimal" placeholder="0.0">
+            <button type="button" class="btn btn--quiet btn--small mt12" id="btnMax">Max after fee</button></div>
+          <div><label for="memo">Memo (optional)</label><input id="memo" autocomplete="off" placeholder="Public on chain"></div>
         </div>
         <p class="hint">The memo is written on the chain: public and permanent. An address sends only DNDR it
           holds, and each transfer also pays a network fee.</p>
@@ -506,15 +582,45 @@
         <p class="hint">The chain-id names the network; this page reads it from the chain endpoint, the
           server it talks to. A transfer is signed for that network only: while it shows “?”, Send is
           refused.</p>
-        <div class="mt16"><button class="btn btn--primary" type="button" id="btnSend">Send</button></div>
+        <div class="mt16"><button class="btn btn--primary" type="button" id="btnSend">Review transfer</button></div>
+        <div id="review" hidden>
+          <h4 class="mt16">Check your transfer</h4>
+          <p class="mono" tabindex="-1" id="summary"></p>
+          <button type="button" class="btn btn--primary mt12" id="confirmSend">Confirm and send</button>
+        </div>
         <div id="sendInfo" aria-live="polite"></div>
+        <div class="row mt12">
+          <button type="button" class="btn btn--quiet btn--small" id="copyTx" hidden>Copy transaction ID</button>
+          <button type="button" class="btn btn--secondary btn--small" id="checkTx" hidden>Check inclusion</button>
+        </div>
       </div>
 
-      <!-- Advanced: the endpoints, the chain-id read, and the read-only network view. Collapsed: the
-           defaults point at the public network, and almost nobody has to change them. -->
+      <div class="card wcard hidden" id="activityCard">
+        <div class="line"><h2>Activity</h2>
+        <div class="row">
+          <label for="activityFilter">Transfers</label>
+          <select id="activityFilter">
+            <option value="all">All</option>
+            <option value="sender">Sent</option>
+            <option value="recipient">Received</option>
+          </select>
+          <button class="btn btn--quiet btn--small" type="button" id="reloadActivity">Refresh</button>
+        </div>
+        </div>
+        <p class="hint" id="activityStatus" role="status"></p>
+        <ol id="activityList"></ol>
+        <button type="button" class="btn btn--secondary btn--small mt12" hidden id="loadMore">Load more</button>
+      </div>
+
+      <!-- Keep node settings outside the normal transfer flow. -->
       <details class="card wcard adv disclosure" id="advanced">
-        <summary>Advanced: network</summary>
-        <p class="hint">Preset to the network chosen at the top of the page. Change these only to use your own node;
+        <summary>Network settings</summary>
+        <p class="chain-line"><label for="netSelect">Network</label>
+          <select id="netSelect"><option value="mainnet" selected>Mainnet</option></select>
+          <span>Chain</span><span class="live live--pill is-reading" id="netLabel">reading the chain-id</span></p>
+        <p class="chain-note">The mainnet started on 1 December 2026, 12:00 UTC.</p>
+
+        <p class="hint">Use a trusted node. It can see the public addresses you query. Change these only to use your own node;
           the account opening is offered only with the preset endpoint.</p>
         <div class="fields">
           <div>
@@ -530,50 +636,35 @@
           <button class="btn btn--secondary" type="button" id="btnPing">Test connection</button>
           <div class="addr net-status" id="netStatus">not tested yet</div>
         </div>
-        <!-- The chain-id is part of what gets signed, and it is not written in this page: it is read from
+        <!-- The chain-id is part of what gets signed. Read it from
              the RPC endpoint above and shown here, so the reader sees which chain a signature is for
              before giving one. "?" means not read; there is no default. -->
         <div class="kv"><span class="muted">Chain-id this page signs for</span><span class="mono" id="chainId">?</span></div>
         <p class="hint">Editing the chain endpoint clears the chain-id until it is read again.</p>
-        <!-- Dendra (read-only network view). Every figure is read when a wallet opens, and on Refresh;
-             a failed read says the figure is unavailable, never a zero or an earlier number. -->
-        <div class="glance hidden" id="dendraCard">
-          <div class="glance__head">
-            <h4>Chain at a glance, live from the query endpoint</h4>
-            <p class="live is-reading" id="glanceLive">reading the query endpoint</p>
-          </div>
-          <div class="stats">
-            <div class="stat"><p class="stat__value" id="supply">...</p><p class="stat__label">Total supply</p></div>
-            <div class="stat"><p class="stat__value" id="miners">...</p><p class="stat__label">Active miners</p></div>
-            <div class="stat"><p class="stat__value" id="vmode">...</p><p class="stat__label">Checking mode · jury quorum</p></div>
-          </div>
-          <p class="hint">Checking mode
-            (<code>verification_mode</code>): at 1, the only value the chain accepts, one miner
-            answers each job, and a sample of jobs is audited by a jury of judges
-            that excludes the miner under audit. Jury quorum
-            (<code>audit_min_quorum</code>): the floor of the jury bar. A verdict needs the larger of this and two thirds of the jury seats voting the same way;
-            0 selects the compiled 4.</p>
-          <div class="row mt12">
-            <button class="btn btn--quiet btn--small" type="button" id="btnNet">Refresh</button>
-            <a class="golink" href="https://explorer.dendranetwork.com/">Full live state in the Explorer</a>
-          </div>
-        </div>
+        <p class="hint"><a href="https://explorer.dendranetwork.com/">View network details in the explorer</a></p>
       </details>
 
     </div>
   </div>
 </section>
 
-<!-- ====== What your wallet sends ======
-     Outside every card and after step 3: before a wallet opens it follows step 1 (steps 2 and 3 are
-     hidden then), and once one is open it stays after the step that signs, without pushing the
-     address card down. The list carries the facts; the drawing repeats them for the eye. -->
-<section class="band band--sand" id="sends" aria-labelledby="h-leaves">
-  <div class="container section">
-    <div class="section-head">
-      <h2 id="h-leaves">What your wallet sends</h2>
-      <p>What leaves this browser tab, and what never does.</p>
-    </div>
+<details class="band band--night" id="help">
+  <summary>Wallet help and privacy</summary>
+  <div class="container">
+    <ul class="walletFacts">
+      <li class="card"><h3>What it holds</h3><p>DNDR, the coin that pays for AI answers on Dendra. This wallet receives and sends it, and nothing else.</p></li>
+      <li class="card"><h3>Local wallets</h3><p>There is no password and no recovery service. The 24 words, your recovery phrase, are the wallet: once this tab is closed or reloaded, they are the only way back into it.</p></li>
+    </ul>
+    <section class="card mt12" aria-labelledby="another-wallet">
+      <h3 id="another-wallet">Add the network</h3>
+      <p>Adding Dendra does not connect an account or move funds. If several extensions are installed, use Connect Keplr to select Keplr.</p>
+      <button class="btn btn--secondary btn--small mt12" type="button" id="suggestChain">Add Dendra</button>
+      <p id="suggestStatus" role="status"></p>
+      <p><a href="./chain-registry/chain.json">Network details</a> · <a href="./chain-registry/assetlist.json">Asset details</a></p>
+    </section>
+
+    <h2 id="h-leaves">What your wallet sends</h2>
+    <p>Keplr signs in the extension. Local wallets sign in this tab. Your selected nodes receive the public address for balance and activity queries.</p>
     <figure class="sends__figure">
       <svg class="dg dg-wide" viewBox="0 0 760 254" width="760" height="254" aria-hidden="true" focusable="false">
         <defs>
@@ -646,15 +737,15 @@
       </svg>
     </figure>
     <ul class="sends__list">
-      <li>Inside this browser tab, the 24 words make the private key, and the key signs each transfer.</li>
-      <li>Only these go to the chain endpoint (RPC): your address, your public key, and each transfer, sent once unsigned to estimate its fee, then signed. None of them is secret.</li>
+      <li>For a local wallet, the 24 words make the private key in this browser tab. Keplr users approve transfers in the extension.</li>
+      <li>Only these go to the chain endpoint (RPC): your address, your public key, and transfer details for fee simulations and the signed transfer after approval. None of them is secret.</li>
       <li>The Dendra chain checks each signature.</li>
       <li>Only if you press “Open my account” on the mainnet, your address also goes to the project's account service. Like any web server it sees your IP address, which it counts toward its daily limit. No key and no cookie are sent.</li>
       <li class="is-never">The 24 words and the private key are never sent.</li>
       <li class="is-note">The Copy button puts the words in your system clipboard, which this page cannot clear.</li>
     </ul>
   </div>
-</section>
+</details>
 
 </main>
 
@@ -736,51 +827,55 @@
     button.disabled = true;
     status.textContent = "Adding Dendra…";
     try {
-      const readRegistry = async name => {
-        const response = await fetch("./chain-registry/" + name + ".json", {redirect: "error", credentials: "omit"});
-        if (!response.ok) throw new Error("Chain registry unavailable");
-        return response.json();
-      };
-      const [chain, assetlist] = await Promise.all([readRegistry("chain"), readRegistry("assetlist")]);
-      const [asset] = assetlist.assets;
-      const [fee] = chain.fees.fee_tokens;
-      const gas = fee.fixed_min_gas_price;
-      if (chain.chain_name !== assetlist.chain_name || fee.denom !== asset.base
-          || chain.staking.staking_tokens[0].denom !== asset.base
-          || !Number.isFinite(gas) || gas <= 0 || gas > Number.MAX_SAFE_INTEGER) {
-        throw new Error("Chain registry details do not agree");
-      }
-      const currency = {
-        coinDenom: asset.symbol,
-        coinMinimalDenom: asset.base,
-        coinDecimals: asset.denom_units.find(unit => unit.denom === asset.display).exponent,
-      };
-      const prefix = chain.bech32_prefix;
-      const [wallet] = wallets;
-      await wallet.experimentalSuggestChain({
-        chainId: chain.chain_id,
-        chainName: chain.pretty_name,
-        rpc: chain.apis.rpc[0].address,
-        rest: chain.apis.rest[0].address,
-        bip44: {coinType: chain.slip44},
-        bech32Config: {
-          bech32PrefixAccAddr: prefix,
-          bech32PrefixAccPub: prefix + "pub",
-          bech32PrefixValAddr: prefix + "valoper",
-          bech32PrefixValPub: prefix + "valoperpub",
-          bech32PrefixConsAddr: prefix + "valcons",
-          bech32PrefixConsPub: prefix + "valconspub",
-        },
-        currencies: [currency],
-        stakeCurrency: currency,
-        feeCurrencies: [{...currency, gasPriceStep: {low: gas, average: gas, high: gas}}],
-      });
+      await button.suggestDendra([...wallets][0]);
       status.textContent = "Dendra was added to your browser wallet.";
     } catch {
       status.textContent = "Dendra was not added. Try again from your browser wallet.";
     } finally {
       button.disabled = false;
     }
+  };
+  button.suggestDendra = async wallet => {
+    const readRegistry = async name => {
+      const response = await fetch("./chain-registry/" + name + ".json", {redirect: "error", credentials: "omit"});
+      if (!response.ok) throw new Error("Chain registry unavailable");
+      return response.json();
+    };
+    const [chain, assetlist] = await Promise.all([readRegistry("chain"), readRegistry("assetlist")]);
+    const [asset] = assetlist.assets;
+    const [fee] = chain.fees.fee_tokens;
+    const gas = fee.fixed_min_gas_price;
+    if (chain.chain_name !== assetlist.chain_name || fee.denom !== asset.base
+        || chain.staking.staking_tokens[0].denom !== asset.base
+        || !Number.isFinite(gas) || gas <= 0 || gas > Number.MAX_SAFE_INTEGER) {
+      throw new Error("Chain registry details do not agree");
+    }
+    const currency = {
+      coinDenom: asset.symbol,
+      coinMinimalDenom: asset.base,
+      coinDecimals: asset.denom_units.find(unit => unit.denom === asset.display).exponent,
+    };
+    const prefix = chain.bech32_prefix;
+    if(chain.chain_id!=="dendra" || prefix!=="dendra" || asset.base!=="udndr" ||
+       currency.coinDecimals!==6 || chain.slip44!==118) throw new Error("Unexpected network");
+    await wallet.experimentalSuggestChain({
+      chainId: chain.chain_id,
+      chainName: chain.pretty_name,
+      rpc: chain.apis.rpc[0].address,
+      rest: chain.apis.rest[0].address,
+      bip44: {coinType: chain.slip44},
+      bech32Config: {
+        bech32PrefixAccAddr: prefix,
+        bech32PrefixAccPub: prefix + "pub",
+        bech32PrefixValAddr: prefix + "valoper",
+        bech32PrefixValPub: prefix + "valoperpub",
+        bech32PrefixConsAddr: prefix + "valcons",
+        bech32PrefixConsPub: prefix + "valconspub",
+      },
+      currencies: [currency],
+      stakeCurrency: currency,
+      feeCurrencies: [{...currency, gasPriceStep: {low: gas, average: gas, high: gas}}],
+    });
   };
 })();
 
@@ -817,7 +912,7 @@ try {
   throw e;
 }
 
-// No chain-id is written here, on purpose. It is part of what gets signed, so a value fixed in the
+// The chain-id on screen always comes from the node. It is part of what gets signed, so a value fixed in the
 // page would keep offering to sign for an old chain after a restart under a new id. The chain-id is
 // read from the configured RPC endpoint and shown before anything is signed (`readChainId`,
 // `showChainId` and `assertChainId` below).
@@ -883,21 +978,13 @@ function openCardView(net, state){
 
 const $ = id => document.getElementById(id);
 const currentNetwork = ()=> NETWORKS[$("netSelect").value] || NETWORKS[DEFAULT_NETWORK];
-let wallet=null, address=null, signer=null;
+let address=null, signer=null;
 
-// proto3 omits a field that holds its zero value, so in the chain's JSON an absent field and a field
-// at zero are the same bytes. Two consequences, applied everywhere below:
-//   - reading defaults to the zero of the type (uint gives 0, repeated gives []): a wallet holding
-//     nothing must read 0, never an error;
-//   - a failed query gets a distinct sentinel, because showing 0 for an unreachable endpoint would
-//     invent a measurement the page never made.
-// The sentinel is never used in arithmetic: it only ever reaches textContent.
 const UNKNOWN = "?";
-const zero = (v, d) => (v === undefined || v === null ? d : v);
 // A non-2xx answer is a failure, not an empty result. Otherwise the REST gateway's JSON error body
 // parses cleanly and every field reads as absent, that is, as zero.
 async function getJSON(url, signal){
-  const r = await fetch(url, {cache:"no-store", signal});
+  const r = await fetch(url, {cache:"no-store", credentials:"omit", referrerPolicy:"no-referrer", signal});
   if(!r.ok) throw new Error("HTTP "+r.status);
   return r.json();
 }
@@ -917,6 +1004,11 @@ function showChainId(id){
   $("sendChain").classList.toggle("is-live", !!shownChainId);
   $("netLabel").textContent = shownChainId ? shownChainId : "chain-id not read";
   $("netLabel").className = shownChainId ? "live live--pill" : "live live--pill is-unavailable";
+  showAccountMode(id);
+}
+function showAccountMode(id){
+  if(address) $("accountMode").textContent=mode+" / "+(pageNet()==="custom" ? "Custom RPC" : currentNetwork().label)+" / "+
+    (id==="dendra" ? id : "Check network");
 }
 // While a read runs and no chain-id is on screen, the badge says so. A chain-id already shown stays
 // until the read answers, since the signing fields keep showing it too.
@@ -947,15 +1039,16 @@ async function refreshChainId(){
   return id;
 }
 // A new endpoint may be another chain: what was shown for the old one stops being shown at once.
-$("rpc").addEventListener("input", ()=>{ showChainId(null); hideAccount(); clearBalance(); });
+$("rpc").addEventListener("input", ()=>{ showChainId(null); hideAccount(); clearBalance(); invalidate(); });
+$("rest").addEventListener("input",()=>{ resetActivity(); invalidate(); });
 // Choosing a network fills both endpoints with its own and forgets what was read on the other one.
 $("netSelect").addEventListener("change", ()=>{
   const net = currentNetwork();
   $("rpc").value = net.rpc; $("rest").value = net.rest;
   showChainId(null); hideAccount(); clearBalance();
-  $("sendInfo").textContent = ""; $("netStatus").textContent = "not tested yet";
+  invalidate(); resetActivity(); renderPending(); $("netStatus").textContent = "not tested yet";
   refreshChainId().catch(()=>{});
-  if(address){ refreshBalance(); refreshAccountState(); refreshNetwork(); }
+  if(address){ refreshBalance(); refreshAccountState(); refreshActivity(); }
 });
 
 // The toast is visual only and leaves after a few seconds. Its text also goes to a live region that
@@ -968,14 +1061,143 @@ function toast(msg, kind=""){
   const sr=$(kind==="err" ? "srAlert" : "srStatus");
   sr.textContent=""; setTimeout(()=>{ sr.textContent=msg; }, 60);
 }
-const toDisplay = micro => (Number(zero(micro,0))/10**CFG.decimals).toLocaleString(undefined,{maximumFractionDigits:6});
-const toMicro   = d => String(Math.round(Number(d)*10**CFG.decimals));
+// An account has a 20-byte payload (32 base32 digits) and a six-digit Bech32 checksum.
+function validAddress(value){
+  if(typeof value !== "string" || value.length !== 45 || !value.startsWith("dendra1")) return false;
+  const alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const prefix = Array.from(CFG.prefix, c=>c.charCodeAt(0));
+  const digits = [...prefix.map(n=>n>>5), 0, ...prefix.map(n=>n&31),
+                  ...Array.from(value.slice(7), c=>alphabet.indexOf(c))];
+  const generators = [0x3b6a57b2,0x26508e6d,0x1ea119fa,0x3d4233dd,0x2a1462b3];
+  let check = 1;
+  for(const digit of digits){
+    if(digit < 0) return false;
+    const top = check >>> 25;
+    check = ((check & 0x1ffffff) << 5) ^ digit;
+    generators.forEach((g,i)=>{ if(top & (1<<i)) check ^= g; });
+  }
+  return check === 1;
+}
+
+// Fixed QR version 3-L, byte mode. One 55-byte data block and 15 parity bytes.
+function addressQR(value){
+  if(!validAddress(value)) throw new Error("Invalid Dendra address");
+  const bits = [];
+  function push(n, width){
+    for(let i=width-1;i>=0;i--) bits.push((n>>i)&1);
+  }
+  push(4,4);
+  push(value.length,8);
+  for(const c of value) push(c.charCodeAt(0),8);
+  push(0,4);
+  const bytes = [];
+  for(let i=0;i<bits.length;i+=8) bytes.push(bits.slice(i,i+8).reduce((a,b)=>a*2+b,0));
+  for(let pad=0;bytes.length<55;pad++) bytes.push(pad%2 ? 17 : 236);
+
+  // Reed-Solomon over GF(256), primitive polynomial x^8+x^4+x^3+x^2+1.
+  function multiply(a,b){
+    let result=0;
+    for(;b;b>>=1){
+      if(b&1) result ^= a;
+      a = (a<<1) ^ (a&128 ? 0x11d : 0);
+    }
+    return result;
+  }
+  let polynomial=[1], root=1;
+  for(let i=0;i<15;i++){
+    const next=[...polynomial,0];
+    polynomial.forEach((v,j)=>{ next[j+1] ^= multiply(v,root); });
+    polynomial=next;
+    root=multiply(root,2);
+  }
+  const remainder=Array(15).fill(0);
+  for(const byte of bytes){
+    const lead=byte ^ remainder.shift();
+    remainder.push(0);
+    polynomial.slice(1).forEach((v,i)=>{ remainder[i] ^= multiply(v,lead); });
+  }
+  bits.length=0;
+  for(const byte of [...bytes,...remainder]) push(byte,8);
+
+  const matrix=Array.from({length:29},()=>Array(29).fill(null));
+  function square(x,y,r,whiteRing){
+    for(let dy=-r;dy<=r;dy++) for(let dx=-r;dx<=r;dx++){
+      const d=Math.max(Math.abs(dx),Math.abs(dy));
+      if(matrix[y+dy] && x+dx>=0 && x+dx<29) matrix[y+dy][x+dx]=d!==whiteRing && d!==4;
+    }
+  }
+  for(let i=0;i<29;i++) matrix[6][i]=matrix[i][6]=i%2===0;
+  square(3,3,4,2);
+  square(25,3,4,2);
+  square(3,25,4,2);
+  square(22,22,2,1);
+  // Format word for level L and mask 0, repeated on opposite sides.
+  for(let i=0;i<15;i++){
+    const bit=!!(0x77c4 & (1<<i));
+    if(i<8) matrix[i<6 ? i : i+1][8]=bit;
+    else matrix[8][i===8 ? 7 : 14-i]=bit;
+    if(i<8) matrix[8][28-i]=bit;
+    else matrix[14+i][8]=bit;
+  }
+  matrix[21][8]=true;
+  let index=0, up=true;
+  for(let x=28;x>0;x-=2){
+    if(x===6) x--;
+    for(let row=0;row<29;row++){
+      const y=up ? 28-row : row;
+      for(const col of [x,x-1]){
+        if(matrix[y][col]!==null) continue;
+        matrix[y][col]=!!bits[index++] !== ((y+col)%2===0);
+      }
+    }
+    up=!up;
+  }
+  return matrix;
+}
+function drawAddress(value){
+  const ctx=$("receiveQR").getContext("2d");
+  ctx.fillStyle="#fff";
+  ctx.fillRect(0,0,222,222);
+  ctx.fillStyle="#000";
+  addressQR(value).forEach((row,y)=>row.forEach((dark,x)=>{
+    if(dark) ctx.fillRect((x+4)*6,(y+4)*6,6,6);
+  }));
+}
+
+const MAX_MICRO=(1n<<256n)-1n;
+function micro(value){
+  if(typeof value!=="string" || !/^[0-9]{1,78}$/.test(value) || BigInt(value)>MAX_MICRO)
+    throw new Error("Invalid DNDR amount.");
+  return BigInt(value);
+}
+function toMicro(value){
+  const parts=/^([0-9]{1,72})(?:[.,]([0-9]{1,6}))?$/.exec(value);
+  if(!parts) throw new Error("Enter DNDR with up to six decimal places.");
+  const amount=micro(parts[1]+(parts[2]||"").padEnd(6,"0"));
+  if(!amount) throw new Error("Enter a positive amount.");
+  return amount;
+}
+function toDisplay(value){
+  const digits=micro(String(value)).toString().padStart(7,"0");
+  const fraction=digits.slice(-6).replace(/0+$/,"");
+  return digits.slice(0,-6)+(fraction ? "."+fraction : "");
+}
+
 // The chain's own messages count in its smallest unit: they are shown in DNDR.
 const inDNDR = text => String(text).replace(new RegExp("([0-9]+)"+CFG.denom+"\\b","g"), (_, n)=> toDisplay(n)+" "+CFG.display);
 
-$("btnImportToggle").onclick = ()=>{ $("importBox").classList.toggle("hidden"); $("createBox").classList.add("hidden"); };
 $("btnCreate").onclick = async ()=>{
-  const w = await DirectSecp256k1HdWallet.generate(24, { prefix:CFG.prefix });
+  const turn=++session;
+  connecting=false;
+  let w;
+  $("btnCreate").disabled=true;
+  try{ w=await DirectSecp256k1HdWallet.generate(24,{prefix:CFG.prefix}); }
+  catch{
+    if(turn===session) toast("Could not create a wallet. Check this browser and try again.","err");
+    return;
+  }finally{ $("btnCreate").disabled=false; }
+  if(turn!==session) return;
+  $("btnCreate").hidden=true;
   $("mnemonicOut").textContent = w.mnemonic;
   $("createBox").classList.remove("hidden"); $("importBox").classList.add("hidden");
   $("seedGone").classList.add("hidden");
@@ -1046,72 +1268,570 @@ addEventListener("pageshow", (e)=>{
   if(hadSeed && e && e.persisted === true) $("seedGone").classList.remove("hidden");
 });
 
-async function openWallet(mnemonic){
-  try{
-    signer = await DirectSecp256k1HdWallet.fromMnemonic(mnemonic, { prefix:CFG.prefix });
-    const [acct] = await signer.getAccounts();
-    address = acct.address;
-    $("address").textContent = address;
-    $("connectCard").classList.add("hidden");
-    ["accountCard","sendCard","dendraCard"].forEach(id=>$(id).classList.remove("hidden"));
-    wipeSeedUI();
-    toast("Wallet opened","ok");
-    // A failed chain-id read needs no toast of its own: it shows as "?" next to the Send button, and
-    // the send path re-reads and explains its refusal.
-    refreshBalance(); refreshAccountState(); refreshNetwork(); refreshChainId().catch(()=>{});
-  }catch(e){
-    // The typed phrase is kept on purpose: a refused import is usually one wrong word. It stays only on
-    // the connect screen the user is looking at; `Lock` empties it, and so does leaving the page.
-    toast("Open failed: "+(e.message||e),"err");
-  }finally{
-    // A generated phrase must not outlive the attempt that consumed it, successful or not.
-    window.__pendingMnemonic = null;
+let session=0, mode=null, connecting=false, balance=null, masked=false, balanceRead=0;
+const mainChain="dendra";
+// Public bookmarks never confer signing rights. Local signers live in this tab only.
+const bookmarksKey="dendra.wallet.bookmarks.v1";
+const profiles=new Map(), unlocked=new Map();
+let editing=null, keplrProvider=null, connectedKeplr=null;
+function checkedName(value,addr){
+  if(typeof value!=="string" || /[\p{Cc}\p{Cf}]/u.test(value)) throw new Error("Enter a visible name.");
+  const name=value.normalize("NFC").trim().replace(/\s+/gu," ");
+  if(!/[^\p{M}\s]/u.test(name) || [...name].length>24) throw new Error("Use 1 to 24 visible characters.");
+  const key=s=>s.normalize("NFKC").toLowerCase();
+  for(const p of profiles.values()){
+    if(p.addr!==addr && key(p.name)===key(name)) throw new Error("That name is already in use.");
+  }
+  return name;
+}
+function readBookmarks(){
+  let list;
+  try{ list=JSON.parse(window.localStorage?.getItem(bookmarksKey) || "[]"); }
+  catch{ return; }
+  if(!Array.isArray(list)) return;
+  for(const item of list){
+    if(!validAddress(item?.addr) || profiles.has(item.addr)) continue;
+    try{
+      const name=checkedName(item.name,item.addr);
+      profiles.set(item.addr,{addr:item.addr,name,saved:true});
+    }catch{ /* Ignore invalid device data. */ }
   }
 }
-// `Lock` is what one clicks when walking away from the machine: it hides the account and empties the
-// seed places through `wipeSeedUI`. It does not reveal `createBox` or `importBox`, so the connect card
-// comes back with its buttons only and no words reappear.
-$("btnLock").onclick = ()=>{
-  signer=null; address=null;
-  ["accountCard","sendCard","dendraCard"].forEach(id=>$(id).classList.add("hidden"));
-  $("connectCard").classList.remove("hidden");
+function rememberWallet(addr,source,kind){
+  if(!profiles.has(addr)){
+    const label=kind==="Read only" ? "Watch" : kind==="Keplr" ? "Keplr" : "Dendra";
+    const names=new Set([...profiles.values()].map(p=>p.name.normalize("NFKC").toLowerCase()));
+    let i=1;
+    while(names.has(label.toLowerCase()+" "+i)) i++;
+    const name=label+" "+i;
+    profiles.set(addr,{addr,name,saved:false});
+  }
+  if(kind==="Local" && source){
+    if(connectedKeplr?.addr===addr) connectedKeplr=null;
+    unlocked.set(addr,source);
+  }
+  if(kind==="Keplr") unlocked.delete(addr);
+  $("walletName").textContent=profiles.get(addr).name;
+}
+function saveProfile(){
+  const p=profiles.get(editing);
+  if(!p) return;
+  let name;
+  try{ name=checkedName($("walletAlias").value,p.addr); }
+  catch(e){ $("nameError").textContent=e.message; return; }
+  const saved=$("remember").checked;
+  if(saved || p.saved){
+    try{
+      const list=[...profiles.values()].filter(x=>x!==p && x.saved).map(x=>({addr:x.addr,name:x.name}));
+      if(saved) list.push({addr:p.addr,name});
+      if(list.length) window.localStorage.setItem(bookmarksKey,JSON.stringify(list));
+      else window.localStorage.removeItem(bookmarksKey);
+    }catch{
+      $("nameError").textContent="Browser storage unavailable. No changes were saved.";
+      return;
+    }
+  }
+  Object.assign(p,{name,saved});
+  if(p.addr===address) $("walletName").textContent=name;
+  drawMenu();
+  $("listTitle").focus();
+}
+function editName(addr){
+  const p=profiles.get(addr);
+  if(!p) return;
+  editing=addr;
+  $("walletAlias").value=p.name;
+  $("remember").checked=p.saved;
+  $("nameError").textContent="";
+  $("editPanel").hidden=false;
+  $("walletList").hidden=$("addWallet").hidden=true;
+  $("walletAlias").focus();
+}
+function clearEditor(){
+  editing=null;
+  $("editPanel").hidden=true;
+  $("walletAlias").value=$("nameError").textContent="";
+  $("remember").checked=false;
+  $("walletList").hidden=$("addWallet").hidden=false;
+}
+function closeMenu(){
+  clearEditor();
+  $("walletList").replaceChildren();
+  $("walletMenu").hidden=true;
+  $("selectAccount").setAttribute("aria-expanded","false");
+  $("resume").hidden=!profiles.size;
+  $("lockFromHome").hidden=!unlocked.size && !connectedKeplr;
+}
+async function selectProfile(addr){
+  if(!profiles.has(addr)) return;
+  if(addr===address && (signer || (!unlocked.has(addr) && connectedKeplr?.addr!==addr))){ closeMenu(); return; }
+  const source=unlocked.get(addr);
+  const extension=connectedKeplr;
+  disconnect();
+  if(!source && extension?.addr===addr){
+    if(extension.provider!==window.keplr){
+      connectedKeplr=null;
+      $("accessStatus").textContent="Keplr changed. Connect again to confirm your address.";
+      return;
+    }
+    const turn=session;
+    connecting=true;
+    $("accessStatus").textContent="Checking the selected account in Keplr.";
+    try{
+      const [current]=await extension.source.getAccounts();
+      if(turn!==session) return;
+      if(current?.address!==addr || window.keplr!==extension.provider) throw new Error();
+      keplrProvider=extension.provider;
+      showWallet(addr,extension.source,"Keplr");
+      refreshAccountState();
+      return;
+    }catch{
+      if(turn!==session) return;
+      connectedKeplr=null;
+      connecting=false;
+      $("accessStatus").textContent="Select this account in Keplr and reconnect, or open it in read-only mode.";
+      return;
+    }
+  }
+  showWallet(addr,source || null,source ? "Local" : "Read only");
+  if(source) refreshAccountState();
+}
+function drawMenu(){
+  clearEditor();
+  $("walletList").replaceChildren();
+  for(const p of profiles.values()){
+    const item=document.createElement("div");
+    item.className="walletItem";
+    const select=document.createElement("button");
+    select.type="button";
+    select.className="accountRow";
+    select.textContent=p.name;
+    select.setAttribute("aria-current",String(address===p.addr));
+    const sub=document.createElement("small");
+    const role=unlocked.has(p.addr) ? "Local" :
+      connectedKeplr?.addr===p.addr ? "Keplr" : "Read only";
+    sub.textContent=role+(p.saved ? " / Saved" : " / This tab")+" / "+p.addr;
+    select.append(sub);
+    select.onclick=()=>selectProfile(p.addr);
+    const edit=document.createElement("button");
+    edit.type="button";
+    edit.className="textAction";
+    edit.textContent="Edit";
+    edit.setAttribute("aria-label","Edit "+p.name);
+    edit.onclick=()=>editName(p.addr);
+    item.append(select,edit);
+    $("walletList").append(item);
+  }
+  $("endAll").hidden=!!address || (!unlocked.size && !connectedKeplr);
+}
+function openMenu(){
+  if(!$("walletMenu").hidden){ closeMenu(); return; }
+  if(connecting){
+    session++;
+    connecting=false;
+    $("connectKeplr").disabled=false;
+    $("accessStatus").textContent="";
+  }
+  drawMenu();
+  $("walletMenu").hidden=false;
+  $("selectAccount").setAttribute("aria-expanded","true");
+  $("listTitle").focus();
+}
+function landing(){
   wipeSeedUI();
-  $("address").textContent = "—";
-  clearBalance(); hideAccount();
-  $("sendInfo").textContent = "";
-  toast("Locked");
+  $("setupPanel").hidden=true;
+  $("landing").hidden=false;
+  $("seedGone").classList.add("hidden");
+  $("accessStatus").textContent="";
+  $("lookup").value="";
+  closeMenu();
+}
+function startPanel(kind){
+  session++;
+  connecting=false;
+  $("connectKeplr").disabled=false;
+  landing();
+  $("landing").hidden=true;
+  $("setupPanel").hidden=false;
+  $("watchBox").hidden=kind!=="watch";
+  $("localBox").hidden=kind==="watch";
+  $("btnCreate").hidden=kind!=="create";
+  $("setupTitle").textContent=kind==="watch" ? "Watch an address" :
+    kind==="create" ? "Create a wallet" : "Import a wallet";
+  if(kind==="restore") $("importBox").classList.remove("hidden");
+  $(kind==="watch" ? "lookup" : "setupTitle").focus();
+}
+function endSession(){
+  connectedKeplr=null;
+  unlocked.clear();
+  profiles.clear();
+  readBookmarks();
+  disconnect();
+  masked=false;
+  showBalance();
+}
+function panel(which){
+  const receive=which==="receive", send=which==="send" && !!signer;
+  $("receivePanel").hidden=!receive;
+  $("sendCard").hidden=!send;
+  $("receive").setAttribute("aria-expanded",String(receive));
+  $("send").setAttribute("aria-expanded",String(send));
+  if(!send && review){
+    invalidate();
+    setSendInfo("");
+  }
+}
+$("receive").onclick=()=>panel($("receivePanel").hidden ? "receive" : "");
+$("send").onclick=()=>{
+  if(!signer || busy) return;
+  panel($("sendCard").hidden ? "send" : "");
+  if(!$("sendCard").hidden) $("to").focus();
 };
-$("btnCopyAddr").onclick = async ()=>{
-  // Same shape as the mnemonic copy: an unawaited promise reports a success the browser never gave.
-  try { await navigator.clipboard.writeText(address); toast("Address copied","ok"); }
-  catch (e) { toast("Copy refused by the browser: select the address and copy it by hand.","err"); }
+$("closeSend").onclick=()=>{ panel(""); $("send").focus(); };
+$("selectAccount").onclick=$("resume").onclick=openMenu;
+$("closeMenu").onclick=()=>{ closeMenu(); $(address ? "selectAccount" : "resume").focus(); };
+$("walletMenu").addEventListener("keydown",event=>{
+  if(event.key==="Escape") $("closeMenu").onclick();
+});
+$("addWallet").onclick=()=>{ disconnect(); $("wallet-h").focus(); };
+$("cancelName").onclick=()=>{ drawMenu(); $("listTitle").focus(); };
+$("renameCurrent").onclick=()=>{
+  if(!address) return;
+  if($("walletMenu").hidden) openMenu();
+  editName(address);
 };
+$("saveName").onclick=saveProfile;
+$("walletAlias").addEventListener("keydown",event=>{ if(event.key==="Enter") saveProfile(); });
+$("chooseWatch").onclick=()=>startPanel("watch");
+$("chooseCreate").onclick=()=>startPanel("create");
+$("btnImportToggle").onclick=()=>startPanel("restore");
+$("cancelSetup").onclick=()=>{ disconnect(); $("wallet-h").focus(); };
+readBookmarks();
+closeMenu();
 
-function clearBalance(){ $("balDNDR").textContent = UNKNOWN; $("balDNDR").classList.remove("is-live"); }
+function showBalance(){
+  $("balDNDR").textContent=masked ? "••••" : balance===null ? UNKNOWN : toDisplay(balance);
+  $("balDNDR").classList.toggle("is-live",balance!==null);
+  $("balanceState").hidden=masked && balance===0n;
+  $("mask").textContent=masked ? "Show balance" : "Hide balance";
+  $("mask").setAttribute("aria-pressed",String(masked));
+}
+$("mask").onclick=()=>{ masked=!masked; showBalance(); renderReview(); };
+function clearBalance(){ $("balanceState").textContent=""; balanceRead++; balance=null; showBalance(); }
+async function readBalance(client,addr){
+  const coin=await client.getBalance(addr,CFG.denom);
+  if(coin?.denom!==CFG.denom) throw new Error("Balance unavailable.");
+  return micro(coin.amount);
+}
 async function refreshBalance(){
   if(!address) return;
-  const addr = address, rpc = rpcURL();
-  // An answer about another wallet or another endpoint is not shown.
-  const stale = ()=> address !== addr || rpcURL() !== rpc;
+  const addr=address, rpc=rpcURL(), turn=++balanceRead;
+  let client;
   try{
-    const c = await StargateClient.connect(rpc);
-    const b = await c.getBalance(addr, CFG.denom); c.disconnect?.();
-    if(stale()) return;
-    // A fresh wallet holds nothing and the chain omits the amount: that is a measured zero.
-    $("balDNDR").textContent = toDisplay(zero(b && b.amount, "0"));
-    $("balDNDR").classList.add("is-live");
-  }catch(e){
-    if(stale()) return;
-    // The previous balance must not survive a failed refresh: a stale number reads as current.
+    client=await StargateClient.connect(rpc);
+    if(await client.getChainId()!==mainChain) throw new Error();
+    const amount=await readBalance(client,addr);
+    if(turn!==balanceRead) return;
+    balance=amount;
+    $("balanceState").textContent=amount===0n ? "No funds yet. Choose Receive to share your address." : "";
+    showBalance();
+  }catch{
+    if(turn!==balanceRead) return;
     clearBalance();
-    toast("Balance unknown (RPC/CORS?): "+inDNDR(e.message||e),"err");
+    $("balanceState").textContent="Balance unavailable. Try Refresh or check network settings.";
+    toast("Balance unavailable. Check your Dendra connection.","err");
+  }finally{ client?.disconnect(); }
+}
+$("btnRefresh").onclick=()=>{ refreshChainId().catch(()=>{}); refreshBalance(); refreshAccountState(); refreshActivity(); };
+
+function showWallet(addr,source,kind){
+  if(!validAddress(addr)) throw new Error("Expected a Dendra account.");
+  session++;
+  connecting=false;
+  landing();
+  rememberWallet(addr,source,kind);
+  signer=source;
+  address=addr;
+  mode=kind;
+  $("address").textContent=addr;
+  showAccountMode(shownChainId);
+  $("connectCard").classList.add("hidden");
+  $("portfolio").hidden=false;
+  $("send").hidden=!signer;
+  panel(signer && pending.has(addr) ? "send" : "");
+  for(const id of ["accountCard","activityCard"]) $(id).classList.remove("hidden");
+  $("sendCard").classList.toggle("hidden",!signer);
+  $("accountMode").focus();
+  try{ drawAddress(addr); $("receiveQR").hidden=false; }
+  catch{ $("receiveQR").hidden=true; }
+  refreshBalance();
+  refreshActivity();
+  refreshChainId().catch(()=>{});
+  renderPending();
+}
+function disconnect(){
+  session++;
+  connecting=false;
+  signer=null;
+  keplrProvider=null;
+  address=null;
+  $("portfolio").hidden=true;
+  $("walletName").textContent=$("balanceState").textContent="";
+  landing();
+  panel("");
+  mode=null;
+  hideAccount();
+  clearBalance();
+  resetDraft();
+  resetActivity();
+  $("activityFilter").value="all";
+  $("address").textContent="—";
+  $("accountMode").textContent="";
+  $("receiveQR").width=222;
+  $("connectCard").classList.remove("hidden");
+  for(const id of ["accountCard","sendCard","activityCard"]) $(id).classList.add("hidden");
+  $("connectKeplr").disabled=false;
+}
+$("btnLock").onclick=$("endAll").onclick=$("lockFromHome").onclick=()=>{
+  endSession();
+  $("wallet-h").focus();
+  toast("All wallets locked. Manage extension permissions in Keplr.");
+};
+addEventListener("pagehide",endSession);
+addEventListener("keplr_keystorechange",()=>{
+  connectedKeplr=null;
+  if(mode!=="Keplr" && !connecting) {
+    $("lockFromHome").hidden=!unlocked.size;
+    if(!$("walletMenu").hidden && !editing) drawMenu();
+    return;
+  }
+  disconnect();
+  $("accessStatus").textContent="Keplr account changed. Connect again to check the address.";
+});
+$("viewAddress").onclick=()=>{
+  const addr=$("lookup").value.trim();
+  if(!validAddress(addr)){
+    $("accessStatus").textContent="Check the full Dendra address and its checksum.";
+    return;
+  }
+  showWallet(addr,null,"Read only");
+};
+$("lookup").addEventListener("keydown",event=>{ if(event.key==="Enter") $("viewAddress").click(); });
+
+$("connectKeplr").onclick=async()=>{
+  closeMenu();
+  const provider=window.keplr;
+  const status=$("accessStatus");
+  if(typeof provider?.enable!=="function" || typeof provider.getOfflineSigner!=="function"){
+    status.textContent="Keplr is unavailable. Unlock the desktop extension, view a public address or use a local wallet.";
+    return;
+  }
+  const turn=++session;
+  connecting=true;
+  $("connectKeplr").disabled=true;
+  status.textContent="Check Keplr for the network and account requests.";
+  try{
+    if(provider.getChainInfosWithoutEndpoints){
+      const chains=await provider.getChainInfosWithoutEndpoints();
+      if(turn!==session) return;
+      if(!chains.some(chain=>chain.chainId===mainChain)) await $("suggestChain").suggestDendra(provider);
+    }
+    if(turn!==session) return;
+    await provider.enable(mainChain);
+    if(turn!==session) return;
+    const source=provider.getOfflineSigner(mainChain,{preferNoSetFee:true,preferNoSetMemo:true});
+    const [account]=await source.getAccounts();
+    if(turn!==session) return;
+    if(typeof source.signDirect!=="function" || window.keplr!==provider ||
+       !validAddress(account?.address)) throw new Error();
+    keplrProvider=provider;
+    connectedKeplr={provider,source,addr:account.address};
+    showWallet(account.address,source,"Keplr");
+    refreshAccountState();
+  }catch{
+    if(turn===session) status.textContent="Keplr did not connect. Unlock it, add Dendra if needed and approve access with a direct signing account.";
+  }finally{
+    if(turn===session) connecting=false;
+    if(!connecting) $("connectKeplr").disabled=false;
+  }
+};
+
+async function openWallet(mnemonic){
+  const turn=++session;
+  connecting=false;
+  try{
+    const source=await DirectSecp256k1HdWallet.fromMnemonic(mnemonic,{prefix:CFG.prefix});
+    const [acct]=await source.getAccounts();
+    if(turn!==session) return;
+    showWallet(acct.address,source,"Local");
+    refreshAccountState();
+    toast("Wallet opened","ok");
+  }catch{
+    if(turn===session) toast("Could not open this wallet. Check the recovery words.","err");
+  }finally{
+    if(turn===session) window.__pendingMnemonic=null;
   }
 }
-$("btnRefresh").onclick = ()=>{ refreshBalance(); refreshAccountState(); };
 
-// A new address has no account on the chain: it cannot sign anything until it has received DNDR. On the mainnet the
-// project's account service sends a new address the smallest amount there is, which opens the account. Whether it
-// exists is read from the chosen endpoint, never assumed.
+async function copyPublic(value,label){
+  try{ await navigator.clipboard.writeText(value); toast(label+" copied","ok"); }
+  catch{ toast("Copy refused by the browser. Select the text to copy it.","err"); }
+}
+$("btnCopyAddr").onclick=()=>copyPublic(address,"Address");
+
+const hashPattern=/^[A-Fa-f0-9]{64}$/;
+function transferRows(tx,owner){
+  if(!Number.isSafeInteger(tx.code) || tx.code<0) throw new Error("Missing transaction outcome");
+  if(tx.code!==0) return [];
+  const time=new Date(tx.timestamp);
+  if(!hashPattern.test(tx.txhash) || !/^[1-9]\d*$/.test(tx.height) || !tx.timestamp ||
+     !Number.isFinite(time.getTime()) || !Array.isArray(tx.events)) throw new Error("Missing transfer data");
+  const rows=[];
+  tx.events.forEach((event,index)=>{
+    if(event.type!=="transfer") return;
+    const fields=new Map(event.attributes.map(a=>[a.key,a.value]));
+    if(fields.size!==event.attributes.length) throw new Error("Ambiguous transfer");
+    const from=fields.get("sender"), to=fields.get("recipient");
+    if(!from || !to) throw new Error("Missing counterparty");
+    if(from!==owner && to!==owner) return;
+    const coins=fields.get("amount").split(",");
+    const coin=coins.find(c=>c.endsWith(CFG.denom) && /^[0-9]+$/.test(c.slice(0,-CFG.denom.length)));
+    if(!coin){
+      if(coins.some(c=>!c || c.endsWith(CFG.denom))) throw new Error("Invalid transfer");
+      return;
+    }
+    const amount=micro(coin.slice(0,-CFG.denom.length));
+    if(!amount) throw new Error("Empty transfer");
+    const direction=from===to ? "Self" : from===owner ? "Sent" : "Received";
+    const hash=tx.txhash.toUpperCase();
+    rows.push({id:hash+"-"+index,hash,height:BigInt(tx.height),time,direction,amount,
+               peer:from===owner ? to : from});
+  });
+  return rows;
+}
+
+// Read each side independently. Keep the unconsumed tail when a page ends mid-block.
+function activityReader(owner,filter,query){
+  const sides=["sender","recipient"].filter(side=>filter==="all" || side===filter)
+    .map(side=>({side,page:1,queue:[],done:false}));
+  let partial=false, successful=false;
+  const seen=new Set();
+  async function fill(s){
+    if(s.queue.length || s.done) return;
+    const params=new URLSearchParams({query:"transfer."+s.side+"='"+owner+"'",order_by:"ORDER_BY_DESC",
+                                      page:String(s.page),limit:"20"});
+    try{
+      const data=await query(params);
+      const txs=data.tx_responses;
+      if(!Array.isArray(txs) || txs.length>20 || Number(data.total)<txs.length || !/^\d+$/.test(data.total) ||
+          (!txs.length && BigInt(data.total)>BigInt((s.page-1)*20))) throw new Error();
+      for(const tx of txs){
+        try{
+          for(const row of transferRows(tx,owner)){
+            if(row.direction==="Self" || row.direction===(s.side==="sender" ? "Sent" : "Received")) s.queue.push(row);
+          }
+        }catch{ partial=true; }
+      }
+      successful=true;
+      if(txs.length<20 && (s.page-1)*20+txs.length<Number(data.total)) partial=true;
+      s.done=s.page*20>=Number(data.total);
+      s.page++;
+    }catch{ partial=true; s.done=true; }
+  }
+  return async()=>{
+    const rows=[];
+    // Bound work even if many indexed transactions failed or moved another coin.
+    for(let round=0;rows.length<20 && round<60;round++){
+      await Promise.all(sides.map(fill));
+      if(sides.some(s=>!s.done && !s.queue.length)) continue;
+      const next=sides.filter(s=>s.queue.length).sort((a,b)=>
+        a.queue[0].height===b.queue[0].height ? 0 : a.queue[0].height>b.queue[0].height ? -1 : 1)[0];
+      if(!next) break;
+      const row=next.queue.shift();
+      if(seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+    }
+    return {rows,partial,successful,more:sides.some(s=>!s.done || s.queue.length>0)};
+  };
+}
+let historyReader=null, historyAbort=null;
+function resetActivity(){
+  historyAbort?.abort();
+  historyReader=null;
+  $("activityList").replaceChildren();
+  $("activityList").scrollTop=0;
+  $("activityStatus").textContent="";
+  $("loadMore").hidden=true;
+}
+function appendTransfer(row){
+  const item=document.createElement("li");
+  const heading=document.createElement("strong");
+  heading.textContent=row.direction+" · "+toDisplay(row.amount)+" DNDR";
+  const date=document.createElement("time");
+  date.dateTime=row.time.toISOString();
+  date.textContent=row.time.toLocaleString(undefined,{year:"numeric",month:"short",day:"numeric",
+    hour:"2-digit",minute:"2-digit",second:"2-digit",timeZoneName:"short"});
+  const peer=document.createElement("div");
+  peer.textContent=(row.direction==="Received" ? "From " : "To ")+row.peer;
+  const hash=document.createElement("div");
+  hash.textContent=row.hash;
+  hash.className=peer.className="mono";
+  const copy=document.createElement("button");
+  copy.type="button";
+  copy.className="btn btn--quiet btn--small";
+  copy.textContent="Copy transaction ID";
+  copy.onclick=()=>copyPublic(row.hash,"Transaction ID");
+  if(row.direction==="Sent") heading.className="sent";
+  const details=document.createElement("details");
+  const label=document.createElement("summary");
+  label.textContent=(row.direction==="Received" ? "From " : "To ")+row.peer.slice(0,13)+"..."+row.peer.slice(-6);
+  const receipt=document.createElement("button"),owner=address;
+  receipt.type="button";receipt.className="btn btn--quiet btn--small";receipt.textContent="Save transfer record";
+  receipt.onclick=()=>downloadReceipt(row,owner);
+  const height=document.createElement("p");height.textContent="Block "+String(row.height);
+  details.append(label,peer,height,hash,copy,receipt);
+  item.append(heading,date,details);
+  $("activityList").append(item);
+}
+async function loadActivity(){
+  const reader=historyReader;
+  if(!reader || $("loadMore").disabled) return;
+  $("activityStatus").textContent="Reading confirmed transfers…";
+  $("loadMore").disabled=true;
+  const result=await reader();
+  if(historyReader!==reader) return;
+  result.rows.forEach(appendTransfer);
+  $("activityStatus").textContent=!result.successful ? "Activity unavailable. Check the query endpoint or try again." :
+    result.partial ? "Partial history. Some transfers could not be read." :
+    !result.more && !$("activityList").childElementCount ? "No confirmed DNDR transfers found in this index." :
+    "Confirmed transfers from the node’s index. Older records may be unavailable.";
+  $("loadMore").hidden=!result.more;
+  $("loadMore").disabled=false;
+}
+async function refreshActivity(){
+  resetActivity();
+  if(!address) return;
+  historyAbort=new AbortController();
+  const controller=historyAbort;
+  const rest=$("rest").value.trim().replace(/\/+$/,"");
+  const read=path=>getJSON(rest+path,AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]));
+  $("activityStatus").textContent="Checking network…";
+  try{
+    const info=await read("/cosmos/base/tendermint/v1beta1/node_info");
+    if(controller.signal.aborted) return;
+    if(info.default_node_info?.network!==mainChain) throw new Error();
+    historyReader=activityReader(address,$("activityFilter").value,params=>read("/cosmos/tx/v1beta1/txs?"+params));
+    $("loadMore").disabled=false;
+    await loadActivity();
+  }catch{
+    if(!controller.signal.aborted) $("activityStatus").textContent="Activity unavailable. Check the Dendra query endpoint.";
+  }
+}
+$("loadMore").onclick=loadActivity;
+$("activityFilter").onchange=refreshActivity;
+$("reloadActivity").onclick=refreshActivity;
+
 // "custom" when the endpoint field no longer holds the preset of the chosen network: no opening is offered there.
 const pageNet = ()=>{ const n = $("netSelect").value; return NETWORKS[n] && rpcURL() === NETWORKS[n].rpc ? n : "custom"; };
 let accountRead = 0;    // the read in flight: an overtaken one is not shown
@@ -1130,7 +1850,7 @@ function showAccount(state){
     : "This address has no account on the chain yet, so it cannot sign anything. Receiving DNDR at this address opens it.";
 }
 async function refreshAccountState(){
-  if(!address) return null;
+  if(!address || !signer) return null;
   const addr = address, rpc = rpcURL(), turn = ++accountRead;
   const state = await readAccountState(url => StargateClient.connect(url), rpc, addr);
   if(turn !== accountRead || address !== addr || rpcURL() !== rpc) return null;
@@ -1142,7 +1862,7 @@ $("openRetry").onclick = ()=>{ setOpenInfo(""); refreshBalance(); refreshAccount
 function waitForRead(){ $("openBtn").classList.add("hidden"); $("openRetry").classList.remove("hidden"); }
 $("openBtn").onclick = async ()=>{
   const net = NETWORKS[pageNet()], gen = accountGen, addr = address;
-  if(!addr || !net || !net.accountService) return;
+  if(!signer || !addr || !net || !net.accountService) return;
   $("openBtn").disabled = true; setOpenInfo("Asking the account service…");
   const r = await requestAccount((url, options)=> fetch(url, options), net.accountService, addr);
   $("openBtn").disabled = false;
@@ -1174,8 +1894,7 @@ function setOpenInfo(text, mono){ setInfo("openInfo", text, mono); }
 // The chain-id is part of what gets signed, so this page signs only for the one on screen; otherwise a
 // swapped endpoint could obtain a valid signature for a chain the user never saw. CosmJS reads the
 // chain-id from the endpoint (`getChainId`, from `node_info.network` in `/status`) and caches it on the
-// client, so the value checked here is the one `sendTokens` signs with. The check runs before
-// `sendTokens`, the last moment when nothing is signed yet. Three refusals, none with a fallback:
+// client. Check it before simulating or signing. Three refusals, none with a fallback:
 //   - unreadable from the endpoint: refused, since unknown is not a match;
 //   - nothing on screen (never read, read failed, or field edited since): the value just read is
 //     shown and this send is refused, so the next press signs for a chain the reader has seen;
@@ -1200,98 +1919,299 @@ async function assertChainId(client, rpc){
   }
   return got;
 }
-// A broadcast that returns is not a transfer that happened. A transaction the node refuses outright
-// throws, but one included in a block and then failed comes back normally with a non-zero `code`.
-// proto3 omits a zero, so an absent `code` would read as success. A `code` that is not a readable
-// number therefore yields the UNKNOWN sentinel, which claims neither success nor failure, and points
-// the reader to the balance and, when there is one, the transaction.
-function reportSend(res){
-  const hash = (res && res.transactionHash) || "";
-  const code = res && res.code;
-  if(typeof code !== "number" || !hash){
-    setSendInfo("Result "+UNKNOWN+": the node answered, but the outcome could not be read. Refresh the balance before sending again.", hash || null);
-    toast("Transfer result "+UNKNOWN,"err");
-    return;
-  }
-  if(code === 0){
-    setSendInfo("Included in a block with code 0. Transaction:", hash);
-    toast("Transaction included (code 0)","ok");
-  }else{
-    const rawLog = (res && res.rawLog) || "";
-    setSendInfo("Failed on chain, code "+code+(rawLog ? " ("+inDNDR(rawLog)+")" : "")+". Transaction:", hash);
-    toast("Transaction failed on chain (code "+code+")","err");
-  }
-  refreshBalance();
+let review=null, busy=false, revision=0;
+const pending=new Map();
+// Public contacts are saved only after an explicit action. Signers never enter this store.
+const contactsKey="dendra.wallet.contacts.v2";
+const contacts=new Map();
+function acceptContact(addr,label){
+  if(!validAddress(addr))throw Error("Check the full Dendra address.");
+  const name=checkedName(label,addr);
+  if(contacts.size>=100&&!contacts.has(addr))throw Error("Address book full.");
+  for(const [a,s] of contacts)if(a!==addr&&s.normalize("NFKC").toLowerCase()===name.normalize("NFKC").toLowerCase())throw Error("Choose a different name.");
+  contacts.set(addr,name);
 }
-$("btnSend").onclick = async ()=>{
-  const to=$("to").value.trim(), amt=$("amount").value.trim(), memo=$("memo").value;
-  if(!to.startsWith("dendra1")) return toast("Recipient must start with dendra1","err");
-  if(!(Number(amt)>0)) return toast("Enter an amount","err");
-  $("btnSend").disabled=true; $("sendInfo").textContent="Signing and broadcasting…";
-  try{
-    const rpc = rpcURL();
-    const client = await SigningStargateClient.connectWithSigner(rpc, signer, { gasPrice: GasPrice.fromString(currentNetwork().gasPrice) });
-    await assertChainId(client, rpc);
-    const res = await client.sendTokens(address, to, [{denom:CFG.denom, amount:toMicro(amt)}], "auto", memo);
-    reportSend(res);
-  }catch(e){
-    // An address that has never received anything has no account on chain, so signing fails before it
-    // can read a sequence number. The library's wording reads as a fault, but it is the normal state of
-    // every new wallet here, so the message names the cause.
-    var raw = (e && e.message) || String(e);
-    var unopened = /does not exist on chain/i.test(raw);
-    var lacking = /insufficient (funds|fee)/i.test(raw);
-    // The toast disappears after a few seconds, so the refusal also stays on screen.
-    setSendInfo(unopened
-      ? "Not sent: this address has no account on the chain yet, so it cannot sign. Receiving DNDR opens it."
-      : lacking
-      ? "Not sent: this address does not hold enough DNDR for the amount and the network fee."
-      : "Not sent: "+inDNDR(raw));
-    toast(unopened ? "Nothing to send yet: this address has no account" : "Send failed", "err");
-    if(unopened) refreshAccountState();
+function showContacts(){
+  const box=$("contactBook");
+  box.replaceChildren();
+  for(const [addr,name] of contacts){
+    const row=document.createElement("div"),title=document.createElement("strong"),key=document.createElement("div");
+    title.textContent=name;key.className="mono";key.textContent=addr;
+    const use=document.createElement("button"),remove=document.createElement("button");
+    use.type=remove.type="button";use.className=remove.className="btn btn--quiet btn--small";
+    use.textContent="Use address";remove.textContent="Remove";
+    use.onclick=()=>{
+      if(!signer||busy||pending.has(address)||!validAddress(addr)||$("to").disabled)return;
+      $("to").value=addr;invalidate();$("to").focus();
+      $("contactNote").textContent="Compare the full address with your recipient before sending.";
+    };
+    remove.onclick=()=>{contacts.delete(addr);storeContacts("Contact removed.");showContacts()};
+    row.append(title,key,use,remove);box.append(row);
   }
-  $("btnSend").disabled=false;
+  if(!contacts.size)box.textContent="No saved addresses.";
+}
+function storeContacts(text){
+  try{
+    if(contacts.size)window.localStorage.setItem(contactsKey,JSON.stringify([...contacts]));
+    else window.localStorage.removeItem(contactsKey);
+    $("contactNote").textContent=text;
+  }catch{$("contactNote").textContent="Change applies to this page only. Browser storage unavailable."}
+}
+try{
+  const saved=JSON.parse(window.localStorage?.getItem(contactsKey)||"[]");
+  if(Array.isArray(saved))for(const item of saved.slice(0,100)){
+    if(Array.isArray(item))try{acceptContact(item[0],item[1])}catch{}
+  }
+}catch{}
+$("saveContact").onclick=()=>{
+  try{
+    acceptContact($("to").value.trim(),$("contactAlias").value);
+    storeContacts("Contact saved in this browser.");$("contactAlias").value="";showContacts();
+  }catch(e){$("contactNote").textContent=e.message}
 };
-
-let networkRead = 0;    // an overtaken read writes nothing
-async function refreshNetwork(){
-  const turn = ++networkRead;
-  const rest = $("rest").value.trim().replace(/\/$/,"");
-  const rpc = rpcURL();
-  // Each figure is written as read, or as unavailable: never a zero for a query that failed, and never
-  // the number of an earlier read. The badge turns cyan only when all three were read.
-  const ids = ["supply", "miners", "vmode"];
-  const badge = $("glanceLive");
-  let failed = 0;
-  const shown = (id, text)=>{ if(turn !== networkRead) return; const el = $(id); el.textContent = text; el.classList.add("stat__value--live"); };
-  const missing = id=>{ if(turn !== networkRead) return; const el = $(id); el.textContent = "unavailable"; el.classList.add("is-unavailable"); failed++; };
-  ids.forEach(id=>{ const el = $(id); el.textContent = "..."; el.classList.remove("stat__value--live", "is-unavailable"); });
-  badge.className = "live is-reading"; badge.textContent = "reading the query endpoint";
-  const signal = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(60000) : undefined;
-  const read = url => getJSON(url, signal);
-  const supply = read(rest+"/cosmos/bank/v1beta1/supply/by_denom?denom="+CFG.denom).then(s=>{
-    shown("supply", toDisplay(zero(s.amount && s.amount.amount, "0"))+" DNDR");
-  }).catch(()=>missing("supply"));
-  const params = read(rest+"/dendra/jobs/v1/params");
-  const mode = params.then(p=>{
-    const par = zero(p.params, {});
-    // The chain can omit a zero mode or quorum.
-    shown("vmode", "mode "+zero(par.verification_mode, 0)+" · quorum "+zero(par.audit_min_quorum, 0));
-  }).catch(()=>missing("vmode"));
-  try{
-    const {activeMinerIds, readMinerIds} = await import("../assets/miner-presence.mjs");
-    const [status, p, ids] = await Promise.all([read(rpc+"/status"), params, readMinerIds(read, rest)]);
-    const present = await activeMinerIds(read, rpc, status.result?.sync_info, p.params, ids);
-    shown("miners", String(present.ids.size));
-  }catch{ missing("miners"); }
-  await Promise.all([supply, mode]);
-  if(turn !== networkRead) return;
-  badge.className = failed ? "live is-unavailable" : "live";
-  badge.textContent = !failed ? "read from the query endpoint"
-    : failed === ids.length ? "the query endpoint did not answer"
-    : failed+" of "+ids.length+" figures unavailable";
+showContacts();
+function downloadReceipt(row,owner){
+  const record={type:"Public transfer record",network:mainChain,account:owner,direction:row.direction,
+    counterparty:row.peer,amount_udndr:String(row.amount),transaction:row.hash,block:String(row.height),
+    event:row.id,timeUTC:row.time.toISOString()};
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(record,null,2)],{type:"application/json"}));
+  a.download="Dendra-"+row.id+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 }
-$("btnNet").onclick = refreshNetwork;
+$("saveQR").onclick=()=>{
+  if(!validAddress(address)||$("receiveQR").hidden)return;
+  const a=document.createElement("a");a.href=$("receiveQR").toDataURL("image/png");
+  a.download="Dendra-"+address+".png";a.click();
+};
+// This tab remembers only unresolved public transaction identifiers and their source accounts.
+const pendingKey="dendra.wallet.inclusion.v2";
+function persistPending(){
+  try{
+    const rows=[...pending.values()].filter(e=>e.chain===mainChain).map(({from,chain,hash})=>({from,chain,hash}));
+    if(rows.length)window.sessionStorage.setItem(pendingKey,JSON.stringify(rows));
+    else window.sessionStorage.removeItem(pendingKey);
+  }catch{}
+}
+try{
+  const list=JSON.parse(window.sessionStorage?.getItem(pendingKey)||"[]");
+  if(Array.isArray(list))for(const entry of list.slice(0,100)){
+    if(entry?.chain!==mainChain||!validAddress(entry.from)||typeof entry.hash!=="string"||!hashPattern.test(entry.hash))continue;
+    pending.set(entry.from,{from:entry.from,chain:mainChain,hash:entry.hash.toUpperCase(),checking:false});
+  }
+}catch{}
+
+const fields=["to","amount","memo"];
+function controls(){
+  const locked=busy || pending.has(address);
+  for(const id of [...fields,"btnMax","btnSend","confirmSend"]) $(id).disabled=locked;
+  $("closeSend").disabled=$("receive").disabled=busy;
+  $("send").disabled=busy || !signer;
+}
+function renderReview(){
+  $("review").hidden=!review;
+  $("summary").textContent=review ? [
+    "Network · "+review.chain+" / "+mode,
+    "From · "+review.from,
+    "To · "+review.to,
+    "Amount · "+toDisplay(review.amount)+" DNDR",
+    "Memo · "+(review.memo || "None"),
+    "Network fee · "+toDisplay(review.cost)+" DNDR",
+    "Balance after · "+(masked ? "••••" : toDisplay(review.after)+" DNDR")
+  ].join("\n") : "";
+  $("confirmSend").textContent=mode==="Keplr" ? "Confirm in Keplr" : "Confirm and send";
+}
+function invalidate(){
+  revision++;
+  review=null;
+  renderReview();
+}
+function resetDraft(){
+  invalidate();
+  busy=false;
+  for(const id of fields) $(id).value="";
+  setSendInfo("");
+  $("copyTx").hidden=$("checkTx").hidden=true;
+  $("copyTx").onclick=null;
+  controls();
+}
+for(const id of fields) $(id).addEventListener("input",()=>{
+  invalidate();
+  if(!pending.has(address)) setSendInfo("");
+});
+function renderPending(){
+  controls();
+  const entry=pending.get(address);
+  if(!entry || !signer) return;
+  panel("send");
+  setSendInfo(entry.checking ? "Checking inclusion…" :
+    "Outcome unknown. Check inclusion before sending again. Keep this ID before leaving the page.",entry.hash);
+  $("checkTx").hidden=false;
+  $("checkTx").disabled=entry.checking;
+  $("copyTx").hidden=false;
+  $("copyTx").onclick=()=>copyPublic(entry.hash,"Transaction ID");
+}
+function reportSend(entry,tx){
+  if(pending.get(entry.from)!==entry) return;
+  const included=tx && typeof tx.hash==="string" && tx.hash.toUpperCase()===entry.hash && Number.isSafeInteger(tx.height) &&
+    tx.height>0 && Number.isSafeInteger(tx.code) && tx.code>=0;
+  entry.checking=false;
+  if(included){ pending.delete(entry.from);persistPending(); }
+  if(address!==entry.from || !signer) return;
+  if(!included) return renderPending();
+  if(tx.code===0) resetDraft();
+  $("checkTx").hidden=true;
+  $("copyTx").hidden=false;
+  $("copyTx").onclick=()=>copyPublic(entry.hash,"Transaction ID");
+  setSendInfo(tx.code===0 ? "Confirmed in block "+tx.height+". Transaction:" :
+    "Failed on chain, code "+tx.code+". Check your balance and review again. Transaction:",entry.hash);
+  controls();
+  refreshBalance();
+  refreshActivity();
+}
+$("checkTx").onclick=async()=>{
+  const entry=pending.get(address);
+  if(!entry || entry.checking || !signer) return;
+  entry.checking=true;
+  renderPending();
+  let client, tx;
+  try{
+    client=await StargateClient.connect(rpcURL());
+    if(await client.getChainId()===entry.chain) tx=await client.getTx(entry.hash);
+  }catch{ /* A failed lookup leaves the outcome open. */ }
+  finally{ client?.disconnect(); reportSend(entry,tx); }
+};
+function message(from,to,amount){
+  return {typeUrl:"/cosmos.bank.v1beta1.MsgSend",value:{fromAddress:from,toAddress:to,
+    amount:[{denom:CFG.denom,amount:String(amount)}]}};
+}
+async function quote(client,from,to,memo,amount,max){
+  const funds=await readBalance(client,from);
+  if(!funds || (!max && amount>funds)) throw new Error("Insufficient DNDR.");
+  // A different amount can change the encoded size. Simulate Max again until the fee fits.
+  let value=max ? 1n : amount;
+  for(let i=0;i<5;i++){
+    const msg=message(from,to,value);
+    const fee=await client.calculateFeeForTransaction(from,[msg],memo,"auto");
+    if(fee?.amount?.length!==1 || fee.amount[0].denom!==CFG.denom || !micro(fee.gas))
+      throw new Error("Network fee unavailable.");
+    const cost=micro(fee.amount[0].amount);
+    if(!cost || cost>=funds) throw new Error("Insufficient DNDR for the network fee.");
+    if(max && (i===0 || value+cost>funds)){ value=funds-cost; continue; }
+    if(value+cost>funds) throw new Error("Leave enough DNDR for the network fee.");
+    return {from,to,memo,amount:value,cost,fee,msg,after:funds-value-cost};
+  }
+  throw new Error("Fee changed. Review again.");
+}
+
+// Compare the signed document with a copy made before the extension prompt.
+function checkedSigner(source,check){
+  return {
+    getAccounts:()=>source.getAccounts(),
+    async signDirect(addr,doc){
+      check();
+      const body=Uint8Array.from(doc.bodyBytes), auth=Uint8Array.from(doc.authInfoBytes);
+      const chain=doc.chainId, account=doc.accountNumber;
+      if(addr!==address || chain!==mainChain) throw new Error("Check the signing account and network.");
+      const result=await source.signDirect(addr,doc);
+      check();
+      if(mode==="Keplr"){
+        const [current]=await source.getAccounts();
+        if(current?.address!==addr) throw new Error("Account changed. Reconnect before sending.");
+      }
+      check();
+      const signed=result.signed;
+      const equal=(a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
+      if(signed.chainId!==chain || String(signed.accountNumber)!==String(account) ||
+         !equal(body,signed.bodyBytes) || !equal(auth,signed.authInfoBytes))
+        throw new Error("The signed details changed. Review the fee and memo again.");
+      return result;
+    }
+  };
+}
+async function send(action){
+  if(!signer || !address || busy || pending.has(address)) return;
+  if(action==="confirm" && !review) return;
+  const approved=review, turn=session, from=address, rpc=rpcURL(), chain=shownChainId, source=signer;
+  const [recipient,input,memo]=fields.map(id=>$(id).value);
+  const to=recipient.trim();
+  invalidate();
+  const version=revision;
+  function check(){
+    if(mode==="Keplr" && window.keplr!==keplrProvider) throw new Error("Reconnect Keplr before sending.");
+    if(session!==turn || revision!==version || rpcURL()!==rpc || shownChainId!==chain ||
+       fields.some((id,i)=>$(id).value!==[recipient,input,memo][i]))
+      throw new Error("Details changed. Review again.");
+  }
+  let client,entry;
+  busy=true;
+  controls();
+  $("copyTx").hidden=true;
+  setSendInfo("Checking account, balance and network fee…");
+  try{
+    if(!validAddress(to)) throw new Error("Check the full Dendra recipient address.");
+    if(/[\u202a-\u202e\u2066-\u2069]/u.test(memo)) throw new Error("Remove directional controls from the memo.");
+    if(from===to) throw new Error("Use a different recipient address.");
+    if(chain!==mainChain) throw new Error("Check the Dendra network in Advanced before sending.");
+    const amount=action==="max" ? null : toMicro(input.trim());
+    const [active]=await source.getAccounts();
+    check();
+    if(active?.address!==from) throw new Error("Account changed. Reconnect before sending.");
+    client=await SigningStargateClient.connectWithSigner(rpc,checkedSigner(source,check),
+      {gasPrice:GasPrice.fromString(currentNetwork().gasPrice)});
+    await assertChainId(client,rpc);
+    check();
+    const next=await quote(client,from,to,memo,amount,action==="max");
+    check();
+    next.chain=chain;
+    next.rpc=rpc;
+    if(action==="max") $("amount").value=toDisplay(next.amount);
+    if(action!=="confirm" || !approved ||
+       ["from","to","memo","amount","cost","chain","rpc"].some(k=>approved[k]!==next[k]) ||
+       approved.fee.gas!==next.fee.gas){
+      review=next;
+      renderReview();
+      setSendInfo(action==="confirm" ? "Details changed. Check the new review." : "Check the details before confirming.");
+      $("summary").focus();
+      return;
+    }
+    setSendInfo(mode==="Keplr" ? "Check and approve in Keplr…" : "Signing…");
+    // CosmJS calls broadcastTx with the final bytes after signing. Compute the receipt
+    // first so even a lost HTTP response can be reconciled with the same ID.
+    const broadcast=client.broadcastTx.bind(client);
+    client.broadcastTx=async(bytes,...args)=>{
+      const digest=await crypto.subtle.digest("SHA-256",bytes);
+      check();
+      const hash=Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,"0")).join("").toUpperCase();
+      entry={hash,from,chain,checking:true};
+      pending.set(from,entry);persistPending();
+      renderPending();
+      return broadcast(bytes,...args);
+    };
+    const result=await client.signAndBroadcast(from,[next.msg],next.fee,memo);
+    if(entry) reportSend(entry,{...result,hash:result?.transactionHash});
+  }catch(e){
+    if(entry){
+      if(Number.isSafeInteger(e.code) && e.code>0 && typeof e.codespace==="string" && typeof e.log==="string"){
+        pending.delete(from);persistPending();
+        if(address===from && signer){
+          $("checkTx").hidden=true;
+          setSendInfo("Rejected by the node, code "+e.code+". Review again.",entry.hash);
+          controls();
+        }
+      }else reportSend(entry,null);
+    }else if(turn===session){
+      setSendInfo("Nothing broadcast. "+(/reject|denied/i.test(e.message) ? "Signature declined. Your draft is here." :
+        /does not exist on chain/i.test(e.message) ? "Receive DNDR first to open this account." :
+        inDNDR(e.message || "Check your network and review again.")));
+    }
+  }finally{
+    client?.disconnect();
+    if(turn===session){ busy=false; controls(); }
+  }
+}
+$("btnMax").onclick=()=>send("max");
+$("btnSend").onclick=()=>send("review");
+$("confirmSend").onclick=()=>send("confirm");
 
 $("btnPing").onclick = async ()=>{
   $("netStatus").textContent="connecting…";
@@ -1303,9 +2223,9 @@ $("btnPing").onclick = async ()=>{
     // here before anyone opens a wallet against this endpoint; if it cannot be read, sending stays refused.
     let id = null, why = "";
     try{ id = await refreshChainId(); }catch(e){ why = (e && e.message) || String(e); }
-    if(id && address){ refreshBalance(); refreshAccountState(); }
+    if(id && address){ refreshBalance(); refreshAccountState(); refreshActivity(); }
     $("netStatus").textContent = id
-      ? "OK · chain-id "+id+" · height "+h+". This page signs for that chain-id."
+      ? "OK · chain-id "+id+" · height "+h+". Signing requires the Dendra chain-id."
       : "reachable · height "+h+" · chain-id "+UNKNOWN+" ("+why+"). Sending is refused until it can be read.";
   }
   catch(e){

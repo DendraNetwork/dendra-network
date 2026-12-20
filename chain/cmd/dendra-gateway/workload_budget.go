@@ -418,11 +418,16 @@ func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, si
 	if err != nil {
 		return err
 	}
-	if signedUntil <= h.Head || signedUntil > m.debitUntil || signedUntil-h.Head > workloadbudget.SettlementBlocks || m.debitUntil < r.Until {
+	window := int64(workloadbudget.SettlementBlocks)
+	if m.retryUntil > 0 {
+		window = workloadbudget.LateSettlementBlocks
+	}
+	if signedUntil <= h.Head || signedUntil > m.debitUntil || signedUntil-h.Head > window || m.debitUntil < r.Until {
 		if signedUntil <= h.Head {
 			return errExpiredSigningHeight
 		}
-		return errors.New("inconsistent private signing height")
+		return fmt.Errorf("inconsistent private signing height: signed until %d, indexed head %d, required at most %d blocks ahead, within debit until %d and not below reserved until %d",
+			signedUntil, h.Head, window, m.debitUntil, r.Until)
 	}
 	if op == "open-job" && r.Day != h.Time.UTC().Format(time.DateOnly) {
 		return errors.New("opening reservation is from an earlier UTC day")
@@ -453,8 +458,22 @@ func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, si
 			opening = m.delivery.Opening
 		}
 		if err != nil || latest < h.Head || latest >= signedUntil || !settlementHistory(h, opening, m.legacy) {
-			return errors.New("late settlement window or indexed opening changed before signing")
+			why := "the indexed opening changed"
+			switch {
+			case err != nil:
+				why = "the head is unreadable: " + err.Error()
+			case latest < h.Head:
+				why = "the head is below the indexed head"
+			case latest >= signedUntil:
+				why = "the head reached the signed timeout"
+			}
+			return fmt.Errorf("late settlement window or indexed opening changed before signing: %s (head %d, indexed head %d, signed until %d); nothing signed",
+				why, latest, h.Head, signedUntil)
 		}
+	}
+	// The signed timeout never passes the height the driver saved before asking.
+	if m.retryUntil > 0 && signedUntil > m.retryUntil {
+		return fmt.Errorf("signed timeout %d above driver authorization %d; nothing signed", signedUntil, m.retryUntil)
 	}
 	r.Calls++
 	r.Until, r.Head, r.Day, r.Spent, r.Today = m.debitUntil, h.Head, h.Time.UTC().Format(time.DateOnly), h.Total, h.Today

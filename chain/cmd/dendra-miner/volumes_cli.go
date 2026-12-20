@@ -21,7 +21,40 @@ func init() {
 // point, so that the engines do not start and fail one pull later. It opens no key, reads no settings and makes no
 // network call.
 func volumesCLI(args []string) int {
-	return checkVolumes(args, os.Stderr)
+	if len(args) < 3 || args[0] != "--model-tools" {
+		return checkVolumes(args, os.Stderr)
+	}
+	if code := checkVolumes(args[2:], os.Stderr); code != 0 {
+		return code
+	}
+	executable, err := os.Executable()
+	if err == nil {
+		err = stageModelFetcher(args[1], executable)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "volumes: cannot install the verified model fetcher:", err)
+		return exitRefused
+	}
+	return 0
+}
+
+// stageModelFetcher passes the image's binary to the initializers without mounting any engine data over it.
+func stageModelFetcher(dir, executable string) error {
+	src, err := os.Open(executable)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.CreateTemp(dir, ".model-tools-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dst.Name())
+	_, err = io.Copy(dst, src)
+	if err := errors.Join(err, dst.Chmod(0o555), dst.Close()); err != nil {
+		return err
+	}
+	return os.Rename(dst.Name(), filepath.Join(dir, "dendra-miner"))
 }
 
 func checkVolumes(dirs []string, stderr io.Writer) int {

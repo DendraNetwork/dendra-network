@@ -56,6 +56,64 @@ func TestSettlementRespectsDeclarationWindow(t *testing.T) {
 	}
 }
 
+// The late window bounds the driver authorization, never the signed timeout:
+// the gateway still signs no later than the height the driver saved.
+func TestLateSettlementWindowBounds(t *testing.T) {
+	const head int64 = 51
+	const late = workloadbudget.LateSettlementBlocks
+	t.Run("reserve", func(t *testing.T) {
+		b := newLateBench(t)
+		b.idx.height = head
+		r := savedSettlementReceipt(t, filepath.Dir(b.root))
+		for _, until := range []int64{head, head + late + 1} {
+			if _, err := b.g.payer.reserveSettlement(b.root, r, until, nil); err == nil {
+				t.Fatalf("reserved a late settlement until %d at indexed head %d", until, head)
+			}
+		}
+		if _, err := b.g.payer.reserveSettlement(b.root, r, head+late, nil); err != nil {
+			t.Fatalf("refused a late settlement until %d at indexed head %d: %v", head+late, head, err)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		b := newLateBench(t)
+		b.cliAt(t, fmt.Sprint(head), nil)
+		r := savedSettlementReceipt(t, filepath.Dir(b.root))
+		m := &txMeter{workloadID: deliveryID, openUntil: r.OpenUntil, debitUntil: r.DebitUntil, primary: r.Miner,
+			retryUntil: head + 3, delivery: &privateDelivery{Model: r.Model, Answer: "42", Opening: r}}
+		if _, until, err := b.g.payer.privateSigningDeadline("settle-semantic", m); err != nil || until != head+3 {
+			t.Fatalf("late deadline at registry %d with authorization %d is %d (%v), want %d", head, head+3, until, err, head+3)
+		}
+		m.retryUntil = 0
+		if _, until, err := b.g.payer.privateSigningDeadline("settle-semantic", m); err != nil || until != head+workloadbudget.SettlementBlocks {
+			t.Fatalf("answer-time deadline at registry %d is %d (%v), want %d", head, until, err, head+workloadbudget.SettlementBlocks)
+		}
+	})
+	t.Run("guard", func(t *testing.T) {
+		b := newLateBench(t)
+		b.idx.height = head
+		r := savedSettlementReceipt(t, filepath.Dir(b.root))
+		reservation, err := b.g.payer.reserveSettlement(b.root, r, head+1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &txMeter{workloadID: deliveryID, openUntil: r.OpenUntil, debitUntil: head + 2, primary: r.Miner,
+			retryUntil: head + 1, reservation: &reservation, delivery: &privateDelivery{Model: r.Model, Answer: "42", Opening: r}}
+		err = b.g.payer.consumeWorkload(m, signerAddress, "settle-semantic", "100", head+2)
+		booked, readErr := readJobReservation(b.root, deliveryID)
+		if err == nil || readErr != nil || booked.Calls != reservation.Calls {
+			t.Fatalf("consumed a signed timeout %d above the driver authorization %d: %v, calls %d -> %d (%v)", head+2, head+1, err, reservation.Calls, booked.Calls, readErr)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprint(head+2)) || !strings.Contains(err.Error(), fmt.Sprint(head+1)) {
+			t.Fatalf("refusal %q does not name the signed timeout %d and the authorization %d", err, head+2, head+1)
+		}
+		// Control: the same reservation consumes at the authorized height.
+		m.retryUntil = head + 2
+		if err := b.g.payer.consumeWorkload(m, signerAddress, "settle-semantic", "100", head+2); err != nil {
+			t.Fatalf("authorized signed timeout %d refused: %v", head+2, err)
+		}
+	})
+}
+
 func TestAcknowledgedSettlementCapsIndexedCalls(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

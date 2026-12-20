@@ -1,0 +1,17 @@
+x-model-import: &model-import
+  type: bind
+  source: "${DENDRA_MODEL_IMPORT:?name the folder containing models/ for this import}"
+  target: /model-import
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-import-service: &import-service
+  environment:
+    DENDRA_MODEL_IMPORT: "${DENDRA_MODEL_IMPORT:?name the folder containing models/ for this import}"
+  volumes:
+    - *model-import
+
+services:
+  model-init: *import-service
+  judge-model-init: *import-service

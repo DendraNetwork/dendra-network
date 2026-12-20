@@ -70,6 +70,133 @@ func TestReadCardsFallsBackFieldByField(t *testing.T) {
 	}
 }
 
+const v100UUID = "GPU-7c3a91e2-04d5-8b6f-2a1c-9e5d3f7b6a40"
+
+// v100Values is what a Tesla V100-SXM2-32GB (driver 580.196.07) prints for CardQuery with
+// --format=csv,noheader,nounits. driver_model.current is "[N/A]" on Linux; the SXM2 module has no
+// separate display output, so the sub-device id is the module's.
+var v100Values = map[string]string{
+	"uuid": v100UUID, "pci.device_id": "0x1DB510DE", "pci.sub_device_id": "0x124910DE", "vbios_version": "88.00.4F.00.01",
+	"driver_version": "580.196.07", "driver_model.current": "[N/A]", "memory.total": "32768", "memory.used": "0",
+	"power.limit": "300.00", "enforced.power.limit": "300.00", "power.default_limit": "300.00", "power.max_limit": "300.00",
+	"clocks.max.graphics": "1530", "clocks.max.memory": "877", "pcie.link.gen.current": "3", "pcie.link.gen.max": "3",
+	"pcie.link.width.current": "16", "pcie.link.width.max": "16", "pci.bus_id": "00000000:1A:00.0", "name": "Tesla V100-SXM2-32GB",
+}
+
+func v100Row(fields []string) string {
+	parts := make([]string, len(fields))
+	for i, f := range fields {
+		parts[i] = v100Values[f]
+	}
+	return strings.Join(parts, ", ") + "\n"
+}
+
+func v100Fields(argv []string) []string {
+	return strings.Split(strings.TrimPrefix(argv[1], "--query-gpu="), ",")
+}
+
+func requireV100Card(t *testing.T, cards []Card, unread ...string) {
+	t.Helper()
+	if len(cards) != 1 {
+		t.Fatalf("%d cards", len(cards))
+	}
+	c := cards[0]
+	skip := map[string]bool{}
+	for _, k := range unread {
+		skip[k] = true
+	}
+	for _, f := range numberFields {
+		got := c.Numbers[f.key]
+		if skip[f.key] {
+			if got != nil {
+				t.Fatalf("%s read as %d though the card cannot give it", f.key, *got)
+			}
+			continue
+		}
+		want := number(value(v100Values[f.field]))
+		if got == nil || *got != *want {
+			t.Fatalf("%s = %v, want %d", f.key, got, *want)
+		}
+	}
+	if c.Text["name"] == nil || *c.Text["name"] != "Tesla V100-SXM2-32GB" || c.Text["vbios"] == nil || *c.Text["vbios"] != "88.00.4F.00.01" ||
+		c.Text["driver"] == nil || *c.Text["driver"] != "580.196.07" || c.Text["driver_model"] != nil || c.PCIBus != "00000000:1a:00.0" {
+		t.Fatalf("text fields: %+v", c)
+	}
+}
+
+// The whole row answers, one field is "[N/A]": every other field is read from that row.
+func TestV100SXM2RowWithNotApplicableField(t *testing.T) {
+	calls := 0
+	run := func(argv []string, _ time.Duration) (int, string, string, error) {
+		calls++
+		return 0, v100Row(v100Fields(argv)), "", nil
+	}
+	state, reason, cards := ReadCards(map[string]string{}, run, t.TempDir())
+	if state != "read" || reason != "" || calls != 1 {
+		t.Fatal(state, reason, calls)
+	}
+	requireV100Card(t, cards)
+}
+
+// A driver may refuse the grouped query in words that do not name the field. Everything the card does support
+// is still read, one field at a time; a field that is refused on its own stays unread.
+func TestV100SXM2GroupedQueryRefusedWithoutNamingTheField(t *testing.T) {
+	run := func(argv []string, _ time.Duration) (int, string, string, error) {
+		fields := v100Fields(argv)
+		switch {
+		case len(fields) > 2:
+			return 2, "", "Unable to complete the query for this device.", nil
+		case fields[1] == "power.default_limit":
+			return 2, "", "Unable to complete the query for this device.", nil
+		}
+		return 0, v100Row(fields), "", nil
+	}
+	state, reason, cards := ReadCards(map[string]string{}, run, t.TempDir())
+	if state != "read" || reason != "" {
+		t.Fatal(state, reason)
+	}
+	requireV100Card(t, cards, "power_default_w")
+}
+
+// A refused field must not turn the whole card into a memory-only reading, whatever the words of the refusal.
+func TestGroupedQueryRefusalNeverKeepsOnlyMemory(t *testing.T) {
+	for _, why := range []string{
+		`Field "power.default_limit" is not a valid field to query.`,
+		"Unable to complete the query for this device.",
+		"", // nvidia-smi exits non-zero and says nothing
+	} {
+		run := func(argv []string, _ time.Duration) (int, string, string, error) {
+			fields := v100Fields(argv)
+			if len(fields) > 2 {
+				return 2, "", why, nil
+			}
+			return 0, v100Row(fields), "", nil
+		}
+		_, _, cards := ReadCards(map[string]string{}, run, t.TempDir())
+		requireV100Card(t, cards)
+	}
+}
+
+// Every optional field refused: the card is still listed, with nothing read, never "no card".
+func TestCardListedWhenEveryOtherFieldIsRefused(t *testing.T) {
+	run := func(argv []string, _ time.Duration) (int, string, string, error) {
+		fields := v100Fields(argv)
+		if len(fields) != 1 {
+			return 2, "", "Unable to complete the query for this device.", nil
+		}
+		return 0, v100Row(fields), "", nil
+	}
+	state, reason, cards := ReadCards(map[string]string{}, run, t.TempDir())
+	if state != "read" || reason != "" || len(cards) != 1 || cards[0].Fingerprint != Fingerprint(v100UUID) {
+		t.Fatal(state, reason, cards)
+	}
+	for k, v := range cards[0].Numbers {
+		if v != nil {
+			t.Fatalf("%s invented as %d", k, *v)
+		}
+	}
+}
+
 func TestReadCardsStates(t *testing.T) {
 	for _, tc := range []struct {
 		err    error

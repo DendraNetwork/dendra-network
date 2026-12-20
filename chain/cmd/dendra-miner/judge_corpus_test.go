@@ -115,7 +115,7 @@ func TestJudgeCorpusBridge(t *testing.T) {
 	var memo judgeMemo
 	r, err := memo.revealed(text(d["job"]), text(d["primary"]), e.model, obj(d["reveal"]), limit, cfg, f)
 	if err != nil {
-		r = judgeResult{Verdict: judgeUnknown, Stage: "judge-error"}
+		r = judgeResult{Verdict: judgeUnknown, Stage: judgeErrorStage(err)}
 	}
 	var v any
 	switch r.Verdict {

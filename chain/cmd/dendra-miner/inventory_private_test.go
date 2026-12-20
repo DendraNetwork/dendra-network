@@ -39,7 +39,7 @@ func TestPrivateMachineReadings(t *testing.T) {
 	}
 	p := readTelemetryProbe(root, time.Now())
 	b, _ := json.Marshal(p.Inventory)
-	for _, want := range []string{`"physical_cores":"1"`, `"ram_free_mib":"2"`, `"wsl":"yes"`, `"power_enforced_w":"32"`, `"pcie_gen_max":"32"`, `"power_default_w":"?"`, `"cuda_driver":"?"`, `"docker_version":"?"`} {
+	for _, want := range []string{`"physical_cores":"1"`, `"ram_free_mib":"2"`, `"ram_available_mib":"3"`, `"wsl":"yes"`, `"power_enforced_w":"32"`, `"pcie_gen_max":"32"`, `"power_default_w":"?"`, `"cuda_driver":"?"`, `"docker_version":"?"`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("missing %s in %s", want, b)
 		}
@@ -94,7 +94,7 @@ func TestDeclaredMachineFields(t *testing.T) {
 	if h.CPU != "Bench CPU" || h.Cores == nil || *h.Cores != 1 || h.RAM == nil || *h.RAM != 8 || h.Kernel != "6.8.4" || h.Distribution != "ubuntu" || h.Release != "24.04" {
 		t.Fatalf("machine inventory: %+v", h)
 	}
-	expected := map[string]string{"physical_cores": "1", "ram_free_mib": "2", "disk_type": "solid-state", "gpu_count": "0", "docker_version": "27.5.0", "toolkit_version": "1.17.6", "dendrad_version": "1.2.3", "image": "registry.invalid/miner", "image_digest": digest, "hiveos": "yes", "cloud_pod": "yes", "wsl": "no", "docker": "yes", "nvidia_toolkit": "yes"}
+	expected := map[string]string{"physical_cores": "1", "ram_free_mib": "2", "ram_available_mib": "3", "disk_type": "solid-state", "gpu_count": "0", "docker_version": "27.5.0", "toolkit_version": "1.17.6", "dendrad_version": "1.2.3", "image": "registry.invalid/miner", "image_digest": digest, "hiveos": "yes", "cloud_pod": "yes", "wsl": "no", "docker": "yes", "nvidia_toolkit": "yes"}
 	total := hw.DiskTotalMiB(root)
 	if total == nil || *total <= 0 {
 		t.Fatal("could not stat fixture volume")

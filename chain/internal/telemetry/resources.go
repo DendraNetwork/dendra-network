@@ -22,7 +22,11 @@ func usageMetric(path, name string, now time.Time, divisor float64) Metric {
 		return unknown
 	}
 	age := now.Sub(st.ModTime())
-	if age < -ClockSkew || age > 15*time.Minute {
+	maxAge := 15 * time.Minute
+	if name == "node_disk_used" {
+		maxAge = 45 * time.Minute
+	}
+	if age < -ClockSkew || age > maxAge {
 		return State(name, "stale")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 101))

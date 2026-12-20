@@ -332,6 +332,9 @@ def test_the_node_kits_ports_are_read_from_its_env_and_a_wrong_one_is_not_guesse
 
 def test_the_defaults_are_the_node_kits_compose_defaults(app):
     A, _kit = app
+    # The published tree carries a generated VERSION at its root and not this kit; anywhere else a missing file is a red.
+    if os.path.isfile(os.path.join(ROOT, "VERSION")) and not os.path.isdir(os.path.dirname(COMPOSE)):
+        pytest.skip("the testnet node kit is not part of the published tree (declared, not passed)")
     with open(COMPOSE, encoding="utf-8") as f:
         text = f.read()
     rpc = re.search(r"[$][{]DENDRA_RPC_BIND:-([0-9.]+)[}]:[$][{]DENDRA_RPC_PORT:-([0-9]+)[}]:26657", text)

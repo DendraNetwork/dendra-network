@@ -171,3 +171,11 @@ p[role=alert] {
 #stake-controls p {
   overflow-wrap: anywhere;
 }
+
+#rig-monitor{margin:1rem 0;padding:1.3rem;background:#10241c;border:1px solid #335244;border-radius:1rem}
+#rig-monitor h2,#rig-values dd{color:#c0fa73}
+#rig-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));gap:1rem}
+#rig-values div{display:block;background:#0b1a14;padding:.75rem;border-radius:.6rem}
+#rig-values dd{margin:0;font-size:1.35rem}
+#rig-monitor button{margin:.5rem .3rem .5rem 0}
+#rig-notice{color:#f9c781}

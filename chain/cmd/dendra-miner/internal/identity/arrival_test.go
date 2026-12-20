@@ -29,6 +29,7 @@ const wallet2 = "dendra1zg69v7ys40x77y352eufp27daufrg4nchjptq5"
 // key's udndr. The files of its directory are its state: account, registered (the stake), payout.
 type arrivalChain struct {
 	required, roleMin, balance string
+	creator                    string
 	account                    bool
 	blockTime                  int64
 	// rampStart and rampEnd, when rampEnd is set, make the chain's ramp of the welcome (entry stake 0): the query
@@ -42,6 +43,9 @@ type arrivalChain struct {
 
 func (ac arrivalChain) start(t *testing.T) string {
 	t.Helper()
+	if ac.creator == "" {
+		ac.creator = address
+	}
 	// add-stake pays a fee (chaincli.WorkMessages does not exempt it): the kit refuses it without a declared price.
 	t.Setenv(chaincli.GasPriceEnv, "0.025udndr")
 	req := `echo '{"required_stake_udndr":"` + ac.required + `","role_min_stake_udndr":"` + ac.roleMin + `","at_time":"'"$at"'","open_phase_active":true}'`
@@ -60,28 +64,71 @@ func (ac arrivalChain) start(t *testing.T) string {
 		req = fmt.Sprintf(`if [ "$at" -le %[1]d ]; then r=0; elif [ "$at" -ge %[2]d ]; then r=%[3]s; else r=$(( %[3]s * (at - %[1]d) / (%[2]d - %[1]d) )); fi
     echo '{"required_stake_udndr":"'"$r"'","role_min_stake_udndr":"%[3]s","at_time":"'"$at"'","open_phase_active":true}'`, rampStart, rampEnd, ac.roleMin)
 	}
-	status := fmt.Sprintf(`echo '{"sync_info":{"latest_block_height":"40","latest_block_time":"%s","catching_up":false}}'`,
+	status := fmt.Sprintf(`catching=false; [ -f "$D/catching-up" ] && catching=true
+    echo '{"sync_info":{"latest_block_height":"'"$(cat "$D/height" 2>/dev/null || echo 40)"'","latest_block_time":"%s","catching_up":'"$catching"'}}'`,
 		time.Unix(ac.blockTime, 0).UTC().Format(time.RFC3339Nano))
 	dir := fake(t, `D=$(dirname "$0")
-at=""; prev=""; stake=""; payout=""; seen=0; n=0
+height=""; at=""; prev=""; stake=""; payout=""; seen=0; n=0
 for a in "$@"; do
+  [ "$prev" = "--height" ] && height="$a"
   [ "$prev" = "--at-time" ] && at="$a"; [ "$prev" = "--payout-address" ] && payout="$a"
   if [ "$seen" = 1 ]; then n=$((n+1)); [ "$n" = 2 ] && second="$a"; [ "$n" = 4 ] && stake="$a"; fi; [ "$a" = "--" ] && seen=1; prev="$a"
 done
 case "$*" in
-  "query jobs get-miner"*) if [ -f "$D/registered" ]; then echo '{"miner":{"miner_id":"dm1x","creator":"`+address+`","operator":"`+address+`","region":"eu","stake":"'"$(cat "$D/registered")"'","payout_address":"'"$(cat "$D/payout" 2>/dev/null)"'"}}'; else echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1; fi ;;
-  "query auth account"*) if [ -f "$D/account" ]; then echo '{"account":{"type":"/cosmos.auth.v1beta1.BaseAccount","value":{"address":"`+address+`","account_number":"7","sequence":"0"}}}'; else echo "Error: rpc error: code = NotFound desc = account `+address+` not found" >&2; exit 1; fi ;;
-  "query jobs required-stake"*) `+req+` ;;
-  "query jobs params"*) echo '{"params":{"min_stake":"20000000","open_phase":{"enabled":true,"ramp_start_time":"`+fmt.Sprint(rampStart)+`","ramp_end_time":"`+fmt.Sprint(rampEnd)+`","end_time":"`+fmt.Sprint(endAt)+`"}}}' ;;
+  "query jobs get-miner"*) [ -f "$D/registry-unread" ] && exit 1
+    if [ -n "$height" ] && [ -f "$D/registry-at" ] && [ "$height" -ne "$(cat "$D/registry-at")" ]; then exit 1; fi
+    case "$*" in
+      *"--height "*) record="$D/registered" ;;
+      *) record="$D/registry-latest-stale"; [ -f "$record" ] || record="$D/registered" ;;
+    esac
+    if [ -f "$record" ]; then echo '{"miner":{"miner_id":"dm1x","creator":"`+ac.creator+`","operator":"`+address+`","region":"eu","stake":"'"$(cat "$record")"'","payout_address":"'"$(cat "$D/payout" 2>/dev/null)"'"}}'; else echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1; fi ;;
+  "query auth account"*) if [ -f "$D/account" ]; then
+    if [ -f "$D/block-add-marker" ]; then mkdir "$(cat "$D/block-add-marker")" || exit 1; fi
+    if [ -f "$D/move-stake-dir" ]; then
+      stake_dir=$(cat "$D/move-stake-dir")
+      mv "$stake_dir" "$stake_dir-away" || exit 1
+    fi
+    seq=$(cat "$D/sequence" 2>/dev/null || echo 0)
+    if [ "$seq" = "omitted" ]; then seq=""; else seq=',"sequence":"'"$seq"'"'; fi
+    echo '{"account":{"type":"/cosmos.auth.v1beta1.BaseAccount","value":{"address":"`+address+`","account_number":"7"'"$seq"'}}}'
+    else echo "Error: rpc error: code = NotFound desc = account `+address+` not found" >&2; exit 1; fi ;;
+  "query jobs required-stake"*) [ -f "$D/role-unread" ] && exit 1; `+req+` ;;
+  "query jobs params"*) [ -f "$D/role-unread" ] && exit 1; echo '{"params":{"min_stake":"20000000","open_phase":{"enabled":true,"ramp_start_time":"`+fmt.Sprint(rampStart)+`","ramp_end_time":"`+fmt.Sprint(rampEnd)+`","end_time":"`+fmt.Sprint(endAt)+`"}}}' ;;
   "status"*) `+status+` ;;
   "query bank balances"*) echo '{"balances":[{"denom":"udndr","amount":"`+ac.balance+`"}]}' ;;
-  "query tx"*) echo '{"txhash":"`+strings.Repeat("AB", 32)+`","height":"41","code":0}' ;;
+  "query tx"*) [ -f "$D/tx-missing" ] && exit 1
+    hash="`+strings.Repeat("AB", 32)+`"
+    if [ -f "$D/query-old-tx-missing" ]; then
+      [ "$3" = "$hash" ] && exit 1
+      hash="`+strings.Repeat("CD", 32)+`"
+    fi
+    height=41; [ -f "$D/tx-height-zero" ] && height=0
+    code=$(cat "$D/tx-code" 2>/dev/null || echo 0)
+    if [ -f "$D/block-add-removal" ]; then
+      marker=$(cat "$D/block-add-removal")
+      rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 1
+    fi
+    echo '{"txhash":"'"$hash"'","height":"'"$height"'","code":'"$code"'}' ;;
   "tx jobs create-miner"*|"tx jobs update-miner"*)
     if [ ! -f "$D/account" ]; then echo "Error: rpc error: code = NotFound desc = account `+address+` not found: key not found" >&2; exit 1; fi
     case "$*" in "tx jobs create-miner"*) echo "$stake" >> "$D/stakes.log"; echo "$stake" > "$D/registered" ;; esac
     [ -n "$payout" ] && printf '%s' "$payout" > "$D/payout"
     echo '{"txhash":"`+strings.Repeat("AB", 32)+`","code":0}' ;;
-  "tx jobs add-stake"*) echo "$second" >> "$D/added.log"; echo $(( $(cat "$D/registered") + second )) > "$D/registered"; echo '{"txhash":"`+strings.Repeat("AB", 32)+`","code":0}' ;;
+  "tx jobs add-stake"*) [ -f "$D/simulate-fail" ] && { echo "Error: rpc unavailable during simulation" >&2; exit 1; }
+    echo "$second" >> "$D/added.log"
+    [ -f "$D/add-refused" ] && { echo '{"txhash":"`+strings.Repeat("AB", 32)+`","code":5,"raw_log":"insufficient funds"}'; exit 0; }
+    [ -f "$D/add-cached" ] && { echo '{"txhash":"`+strings.Repeat("AB", 32)+`","code":19,"codespace":"sdk"}'; exit 0; }
+    if [ -f "$D/sequence-mismatch" ]; then
+      rm "$D/sequence-mismatch"
+      echo 5000000 > "$D/registered"
+      echo '{"txhash":"`+strings.Repeat("AB", 32)+`","code":32,"codespace":"sdk","raw_log":"account sequence mismatch"}'
+      exit 0
+    fi
+    [ -f "$D/lost-add-answer" ] && { echo "timed out waiting for tx to be included in a block" >&2; exit 1; }
+    [ -f "$D/stale-stake" ] || echo $(( $(cat "$D/registered") + second )) > "$D/registered"
+    hash="`+strings.Repeat("AB", 32)+`"
+    [ -f "$D/query-old-tx-missing" ] && hash="`+strings.Repeat("CD", 32)+`"
+    echo '{"txhash":"'"$hash"'","code":0}' ;;
   *) exit 9 ;;
 esac`)
 	if ac.account {

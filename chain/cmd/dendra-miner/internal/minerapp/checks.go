@@ -93,7 +93,7 @@ func (i *installation) reachability(ctx context.Context, t target) (string, erro
 		return "This rig uses a remote RPC. There is no local node peer port to test.", nil
 	case "on":
 		if root.State != "running" {
-			return "", errors.New("start slot 0 to reach the local node")
+			return "", errors.New("start g0 to reach the local node")
 		}
 	default:
 		return "", errors.New("the node install mode could not be read")
@@ -123,7 +123,7 @@ func (i *installation) reachability(ctx context.Context, t target) (string, erro
 	return fmt.Sprintf("%s\nInbound peers: %d. Outbound peers: %d.", reading, in, out), nil
 }
 
-// WritePeerCounts reads the node's RPC inside the installed slot 0 container.
+// WritePeerCounts reads the node's RPC inside the installed g0 container.
 func WritePeerCounts(w io.Writer) error {
 	raw, code, err := wire.NetworkJSON("GET", "http://127.0.0.1:26657/net_info", nil, nil, 4*time.Second, 1<<20)
 	if err != nil || code != 200 {

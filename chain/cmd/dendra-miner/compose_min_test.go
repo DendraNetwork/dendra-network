@@ -168,6 +168,11 @@ func TestMainnetComposeGoPIDBudgets(t *testing.T) {
 		"upnp":             goThreads + 16,
 		"node":             64 + 2*goThreads + 32,
 		"node-observer":    goThreads + 16,
+		"card-net":         8, // The namespace holder runs sh and sleep.
+		"node-rpc-socket":  goThreads + 16,
+		"node-share":       goThreads + 16,
+		// Looking up local interfaces can block a thread for each client.
+		"node-link": goThreads + nodeRPCForwardClients + 16,
 	}
 	dir := filepath.Join(composeRepoRoot(t), "deploy", "mainnet-miner")
 	files, err := filepath.Glob(filepath.Join(dir, "docker-compose*.yml"))
@@ -199,11 +204,12 @@ func TestMainnetComposeGoPIDBudgets(t *testing.T) {
 				if !ok {
 					t.Fatal("classify the service and budget its Go processes")
 				}
-				definesService := name == "docker-compose.yml" || (name == "docker-compose.node.yml" && service != "miner")
+				definesService := name == "docker-compose.yml" || name == "docker-compose.node-share.yml" ||
+					((name == "docker-compose.node.yml" || name == "docker-compose.node-link.yml") && service != "miner")
 				if definesService {
 					seen[service] = true
 				}
-				if got, set := cfg.Environment["GOMAXPROCS"]; definesService || set {
+				if got, set := cfg.Environment["GOMAXPROCS"]; (definesService && service != "card-net") || set {
 					if got == nil {
 						t.Error("missing GOMAXPROCS, want the fixed budget of 4")
 					} else if *got != "4" {

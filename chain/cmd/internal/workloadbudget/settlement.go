@@ -9,6 +9,15 @@ import (
 // SettlementBlocks is the maximum signed lifetime of a private settlement.
 const SettlementBlocks = 2
 
+// LateSettlementBlocks is the window a driver authorizes for a late settlement
+// (X-Dendra-Settlement-Until). The gateway still signs no later than that height.
+// Eight blocks, about 40 s at 5 s a block, cover the head moving during one full
+// signer history snapshot (dendra-gateway budgetSnapshotWithHash), the reads and
+// the dry run. The inclusion wait of dendra-gateway settleMetered (24 polls of at
+// least 2 s) outlasts the window only while blocks stay under 6 s; past that the
+// outcome is unconfirmed and the next turn reconciles it from the journal.
+const LateSettlementBlocks = 8
+
 const DeferredSettlement = "private settlement deferred before signing: "
 
 const AcknowledgedSettlementNotSent = "acknowledged settlement not sent"

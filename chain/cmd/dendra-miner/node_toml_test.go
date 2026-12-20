@@ -15,6 +15,7 @@ moniker = "dendra-kit"
 [rpc]
 # TCP or Unix socket address for the RPC server to listen on
 laddr = "tcp://127.0.0.1:26657"
+unsafe = true
 # pprof listen address (https://golang.org/pkg/net/http/pprof)
 pprof_laddr = "localhost:6060"
 

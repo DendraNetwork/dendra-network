@@ -121,16 +121,37 @@ func TestSharedHandsOutOneWalk(t *testing.T) {
 	if _, _ = s.Pages("other", walk); walks != 4 {
 		t.Fatal("a failed walk dropped the fresh listing it did not replace")
 	}
-	now = now.Add(11 * time.Second)
+	now = now.Add(retryCap)
 	if _, err := s.Pages("node", fails); err == nil {
 		t.Fatal("a failed walk read")
 	}
+	// Past the pause a failure leaves, the next call walks again: the failure was never kept as a listing.
+	now = now.Add(retryCap)
 	if _, err := s.Pages("node", fails); err == nil || walks != 6 {
 		t.Fatalf("a failed walk was kept: %d walks", walks)
 	}
 	var none *Shared
 	if _, _ = none.Pages("node", walk); walks != 7 {
 		t.Fatal("a nil Shared did not walk")
+	}
+}
+
+// The miner builds its Shared as a literal (run_verb.go::runCLI): a failed walk must still pause the next ones for
+// that node, as NewShared does, so a relay or a node down is not walked again by every pass.
+func TestLiteralSharedPausesAfterFailure(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := &Shared{Fresh: 10 * time.Second, Now: func() time.Time { return now }}
+	walks := 0
+	fails := func() ([]wire.Object, error) { walks++; return nil, errors.New("down") }
+	if _, err := s.Pages("node", fails); err == nil || walks != 1 {
+		t.Fatal("a failed walk read")
+	}
+	if _, err := s.Pages("node", fails); err == nil || walks != 1 {
+		t.Fatalf("a failure right after a failure walked again: %d walks", walks)
+	}
+	now = now.Add(retryCap)
+	if _, err := s.Pages("node", fails); err == nil || walks != 2 {
+		t.Fatalf("the pause did not end: %d walks", walks)
 	}
 }
 
@@ -156,5 +177,48 @@ func TestSharedCallersWaitForTheWalkUnderWay(t *testing.T) {
 	wg.Wait()
 	if p := <-got; len(p) != 1 || walks.Load() != 1 {
 		t.Fatalf("a second caller walked on its own: %d walks", walks.Load())
+	}
+}
+
+func TestSharedWalkBacksOffAfterLatePageFailure(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := NewShared()
+	s.Now = func() time.Time { return now }
+	p := &pager{n: 64, fail: map[int]int{49: 6 * Attempts}, cause: "Error: connection reset by peer"}
+	walk := func() ([]wire.Object, error) { return Walk(p.run, "list-job") }
+	for _, delay := range []time.Duration{30, 60, 120, 120, 120, 120} {
+		delay *= time.Second
+		start := now
+		before := len(p.calls)
+		pages, err := s.Pages("public", walk)
+		if pages != nil || err == nil || !strings.Contains(err.Error(), "page 50") || len(p.calls)-before != 49+Attempts {
+			t.Fatalf("failed walk = %d pages, %d calls, error %v", len(pages), len(p.calls)-before, err)
+		}
+		if wait := s.retries["public"].until.Sub(start); wait < delay*4/5 || wait >= delay {
+			t.Fatalf("delay %s has no jitter within [%s, %s)", wait, delay*4/5, delay)
+		}
+		before = len(p.calls)
+		for now = now.Add(4 * time.Second); now.Before(start.Add(delay * 4 / 5)); now = now.Add(4 * time.Second) {
+			pages, err = s.Pages("public", walk)
+			if pages != nil || err == nil || !strings.Contains(err.Error(), "connection reset by peer") || len(p.calls) != before {
+				t.Fatalf("poll after %s ran another walk or lost the failure: %v", now.Sub(start), err)
+			}
+		}
+		now = start.Add(delay)
+	}
+	if pages, err := s.Pages("public", walk); err != nil || len(pages) != p.n {
+		t.Fatalf("recovered walk = %d pages, error %v", len(pages), err)
+	}
+	now = now.Add(time.Minute)
+	p.fail[49] = Attempts
+	if _, err := s.Pages("public", walk); err == nil {
+		t.Fatal("the expired walk hid the failure")
+	}
+	if pages, err := s.Pages("local", walk); err != nil || len(pages) != p.n {
+		t.Fatalf("the public failure prevented a local walk: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	if pages, err := s.Pages("public", walk); err != nil || len(pages) != p.n {
+		t.Fatalf("the successful walk did not reset the public delay: %v", err)
 	}
 }

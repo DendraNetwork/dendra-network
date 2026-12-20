@@ -24,7 +24,7 @@ class CheckedGoTest(unittest.TestCase):
             (root / "go.mod").write_text("module fixture\ngo 1.26.0\n", encoding="utf-8", newline="\n")
             (root / "fixture_test.go").write_text(SOURCE, encoding="utf-8", newline="\n")
             return subprocess.run([sys.executable, str(RUNNER), "--output", str(root / "events.jsonl"), "--", "go", "test", "-json", "-count=1", *flags],
-                                  cwd=root, capture_output=True, text=True, env=dict(os.environ, GOTOOLCHAIN="go1.26.11"))
+                                  cwd=root, capture_output=True, text=True, env=dict(os.environ, GOTOOLCHAIN="go1.26.12"))
 
     def test_passed_test_is_measured(self):
         result = self.run_go("-run", "^TestPass$")
@@ -57,7 +57,7 @@ class CheckedGoTest(unittest.TestCase):
                     "package %s\nimport \"testing\"\nfunc Test%s(t *testing.T) {}\n" % (name, name.upper()),
                     encoding="utf-8", newline="\n")
             return subprocess.run([sys.executable, str(RUNNER), "--output", str(root / "events.jsonl"), "--", "go", "test", "-json", "-count=1", *flags, "./a", "./b"],
-                                  cwd=root, capture_output=True, text=True, env=dict(os.environ, GOTOOLCHAIN="go1.26.11"))
+                                  cwd=root, capture_output=True, text=True, env=dict(os.environ, GOTOOLCHAIN="go1.26.12"))
 
     def test_each_package_running_a_test_is_measured(self):
         result = self.run_go_packages("-run", "^Test(A|B)$")

@@ -602,11 +602,15 @@ func TestExpiredOpeningWaitsForFinalizedBlock(t *testing.T) {
 			if sent, err := w.step(ctx); sent || err != nil || g.calls.Load() != 1 {
 				t.Fatal("released an opening at its last valid height", sent, err)
 			}
+			checkpoint, err := loadState(filepath.Join(dir, "state.json"))
+			if err != nil || checkpoint.Pending != g.jobID.Load() || checkpoint.Reservation != w.cfg.jobMax {
+				t.Fatalf("lost the reserve at the last valid opening height: pending=%q reserve=%d error=%v", checkpoint.Pending, checkpoint.Reservation, err)
+			}
 			head++
 			if sent, err := w.step(ctx); sent || err != nil || g.calls.Load() != 1 {
 				t.Fatal("retried the expired opening during its cooldown", sent, err)
 			}
-			checkpoint, err := loadState(filepath.Join(dir, "state.json"))
+			checkpoint, err = loadState(filepath.Join(dir, "state.json"))
 			if err != nil || checkpoint.Pending != "" || checkpoint.Reservation != 0 {
 				t.Fatal("expired opening still holds a reservation", checkpoint.Pending, err)
 			}

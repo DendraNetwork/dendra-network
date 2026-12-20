@@ -446,6 +446,9 @@
         "ram_free_mib": {
           "$ref": "#/$defs/numberReading"
         },
+        "ram_available_mib": {
+          "$ref": "#/$defs/numberReading"
+        },
         "disk_total_mib": {
           "$ref": "#/$defs/numberReading"
         },

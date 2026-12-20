@@ -10,11 +10,11 @@
 #   docker buildx imagetools inspect <image>:<tag>
 # and replace the tag and the digest together.
 
-FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS build
+FROM golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS build
 
 # The compiler pinned by the `toolchain` directive of chain/go.mod, already in the base above: nothing is
 # downloaded (the reason is written out in docker/Dockerfile.miner).
-ENV GOTOOLCHAIN=go1.26.11
+ENV GOTOOLCHAIN=go1.26.12
 ARG VERSION=dev
 ARG COMMIT=unknown
 

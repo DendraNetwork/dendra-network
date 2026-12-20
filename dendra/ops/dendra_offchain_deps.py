@@ -42,7 +42,7 @@ PIP = re.compile(r"pip(?:[0-9.]+)?")
 SHELL_SEPARATORS = "|&;()<>"
 WORKFLOW_DIRS = {".github/workflows", "public-assets/workflows", "chain/.github/workflows"}
 CHAIN_PATHS = ("chain/", "chain/")
-# Builds reached through Compose in the published tree use the current apt archive.
+# An operator may rebuild long after the live archive has dropped a version.
 OPERATOR_DOCKERFILES = {
     "docker/Dockerfile.chain",
     "docker/Dockerfile.miner-go",
@@ -53,6 +53,10 @@ RELEASE_BASE = "docker/Dockerfile.cloud"
 RELEASE_MINER_MANIFESTS = {
     "deploy/mainnet-miner/docker-compose.yml",
     "deploy/mainnet-miner/docker-compose.node.yml",
+    # Overlays the installer layers on docker-compose.yml for a node shared by the cards of one machine: the same
+    # verified miner image, set by the same installer run.
+    "deploy/mainnet-miner/docker-compose.node-link.yml",
+    "deploy/mainnet-miner/docker-compose.node-share.yml",
     "deploy/mainnet-node/docker-compose.yml",
 }
 RELEASE_TELEMETRY_MANIFEST = "deploy/telemetry/compose.yml"
@@ -79,7 +83,15 @@ OFFICIAL_IMAGE_HISTORY = {
     ("golang", "1.26.10-bookworm"): "7f748edfc3f5318e3b6deb7bc9839d4a6f9d53b2",
     ("golang", "1.26.11-bookworm"): "2d1d058f9dd4c2772834f3c0b3e81c4f599c7ba1",
     ("golang", "1.26.11-trixie"): "9b7822a09b68f225b7a7d0e5ea8f3cef26994a5d",
+    ("golang", "1.26.12-trixie"): "594c4c350dfd7ee00e67213e0019d2e3e1fc5f22",
     ("python", "3.14.10-slim-trixie"): "6974674ed57907a94bd8d53a5b42bd4b0d55e1be",
+    ("python", "3.14.11-slim-trixie"): "3350bd332b4d65df2e747e91de2329f8da6a3c81",
+}
+# Images admitted before MIN_AGE_DAYS for a named security fix (R242), keyed by the exact digest: the same tag
+# rebuilt under another digest stays YOUNG. An entry has no effect once its image is mature; remove it then.
+IMAGE_SECURITY_ALLOWS = {
+    "python:3.14.11-slim-trixie@sha256:4f5e968fa5626f4e8cd05b669f930d985d25643c98017d71e4a013f42c5debe0":
+        "CPython 3.14.11 security fixes, expat included (docs.python.org/release/3.14.11/whatsnew/changelog.html)",
 }
 OLLAMA_NOBLE_DIGEST = "sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551"
 UBUNTU_ARCHIVE = "https://api.launchpad.net/1.0/ubuntu"
@@ -608,6 +620,29 @@ class Inventory:
             line = re.sub(r"^\s*(?:-\s+)?run:\s*", "", raw)
             self.install_line(f"{path}:{number}", path, line)
 
+    def debian_snapshot(self, copied, line):
+        source = copied.get("/etc/apt/sources.list.d/debian.sources")
+        if source != "docker/trixie.sources":
+            return ""
+        prefix = """candidate() { LC_ALL=C apt-cache policy "$1" | sed -n 's/^  Candidate: //p'; } &&"""
+        if not line.startswith(prefix) or not re.match(
+                r"\s*apt-get --error-on=any update &&\s*apt-get install ", line[len(prefix):]):
+            return ""
+        sources = self.read_inside(self.root / source)
+        dates = set(re.findall(r"[0-9]{8}T[0-9]{6}Z", sources))
+        if len(dates) != 1:
+            return ""
+        stamp = dates.pop()
+        expected = []
+        for archive, suites in (("debian", "trixie trixie-updates"), ("debian-security", "trixie-security")):
+            expected.append(f"""Types: deb
+URIs: http://snapshot.debian.org/archive/{archive}/{stamp}/
+Suites: {suites}
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Check-Valid-Until: no""")
+        return stamp if sources.strip() == "\n\n".join(expected) else ""
+
     def install_line(self, where, path, line, copied=None, apt_kind="deb"):
         apt_scope = copied is not None or path in {HOST_TOOL, SITE_TOOL}
         pip_scope = re.search(r"\bpip[0-9.]*\s+install\b|\bollama[.]com/install[.]sh", line)
@@ -619,6 +654,7 @@ class Inventory:
         curl_installer = False
         for token in [*lexer, ";"]:
             if token and all(char in SHELL_SEPARATORS for char in token):
+                installer = words[:]
                 while words and (words[0] in {"{", "if", "then", "do", "else", "exec"}
                                  or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0])):
                     words.pop(0)
@@ -626,8 +662,15 @@ class Inventory:
                     executable = words[0].rsplit("/", 1)[-1]
                     args = words[1:]
                     if curl_installer and executable in {"sh", "bash"}:
-                        self.add(where, "Ollama", "https://ollama.com/install.sh", state="UNPINNED",
-                                 note="installer URL can change")
+                        kit = self.root / "deploy/mainnet-miner/docker-compose.yml"
+                        version = re.fullmatch(r"OLLAMA_VERSION=([0-9]+[.][0-9]+[.][0-9]+)", installer[0])
+                        ref = "ollama/ollama:" + version[1] + "@" + OLLAMA_NOBLE_DIGEST if version else ""
+                        if (ref and installer[1:] == [executable] and kit.is_file()
+                                and f'x-ollama-image: &ollama-image "{ref}"' in self.read_inside(kit).splitlines()):
+                            self.image(where, ref)
+                        else:
+                            self.add(where, "Ollama", "https://ollama.com/install.sh", state="UNPINNED",
+                                     note="the installer must receive the kit version")
                     curl_installer = (
                         token == "|" and executable == "curl" and "https://ollama.com/install.sh" in args
                     )
@@ -638,20 +681,26 @@ class Inventory:
                     if apt_scope and executable == "apt_install":
                         self.apt_command(where, path, args, copied is not None, apt_kind)
                     elif apt_scope and executable in {"apt", "apt-get"} and "install" in args:
-                        self.apt_command(where, path, args[args.index("install") + 1:], copied is not None, apt_kind)
+                        snapshot = self.debian_snapshot(copied, line) if copied and apt_kind == "Debian" else ""
+                        self.apt_command(where, path, args[args.index("install") + 1:], copied is not None, apt_kind, snapshot)
                 words = []
             else:
                 words.append(token)
 
-    def apt_command(self, where, path, words, docker, apt_kind):
+    def apt_command(self, where, path, words, docker, apt_kind, snapshot=""):
         for word in words:
             if word.startswith("-") or word.isdecimal():
                 continue
             name, equals, version = word.partition("=")
             if not docker and (path not in {HOST_TOOL, SITE_TOOL} or name != "caddy"):
                 continue
-            kind = "Debian" if path == HOST_TOOL else "Cloudsmith" if path == SITE_TOOL else apt_kind
+            kind = apt_kind
+            if path == HOST_TOOL or path == SITE_TOOL:
+                kind = "Debian" if path == HOST_TOOL or "--target-release=trixie" in words else "Cloudsmith"
             if path in OPERATOR_DOCKERFILES:
+                if snapshot and version == f"$(candidate {name})":
+                    self.add(where, "Debian snapshot", name, snapshot)
+                    continue
                 if equals:
                     self.add(where, kind, name, version, "REJECTED",
                              "operator builds use a live apt archive that can remove pinned versions")
@@ -677,6 +726,11 @@ class Inventory:
                 else:
                     target = word.split("=", 1)[1] if word.startswith("--") else word[2:]
                 source = copied.get(target) if copied is not None else target
+                if copied is None:
+                    if target == "$MODEA/requirements.txt":
+                        source = "services/requirements.txt"
+                    elif target.startswith("$HOME/dendra/"):
+                        source = target.removeprefix("$HOME/dendra/")
                 file = self.root / source if source else None
                 if file is None or not file.is_file() or not file.resolve().is_relative_to(self.root):
                     self.add(where, "Python", target, state="UNKNOWN", note="cannot locate the installed requirements file")
@@ -801,6 +855,9 @@ class Index:
             return self.container(pin)
         if kind == "Debian":
             return self.debian(name, pin)
+        if kind == "Debian snapshot":
+            # This dates the archive. The base image is checked separately by digest.
+            return datetime.strptime(pin, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc), "snapshot.debian.org"
         if kind == "Ubuntu":
             return self.ubuntu(name, pin)
         if kind == "Cloudsmith":
@@ -1012,7 +1069,35 @@ class Index:
         return max(utc_date(row["uploaded_at"]) for row in rows), url
 
 
-def judge(dependency, index, now, inventory_only):
+def toolchain_security_allows(root):
+    """Toolchain versions the chain policy admits early for a security fix (R242), with their reasons.
+
+    The single source is chain/deps-policy.json, entries of "allow" whose module is "toolchain". A missing or
+    unreadable file admits nothing, so a young Go image stays YOUNG.
+    """
+    try:
+        policy = json.loads((root / "chain/deps-policy.json").read_text(encoding="utf-8"))
+        rows = policy.get("allow", []) if isinstance(policy, dict) else []
+        return {row["version"]: row["reason"] for row in rows if isinstance(row, dict) and row.get("module") == "toolchain"
+                and isinstance(row.get("version"), str) and isinstance(row.get("reason"), str) and row["reason"].strip()}
+    except (OSError, ValueError):
+        return {}
+
+
+def go_image_version(dependency):
+    """The Go release a pin builds with: v1.26.12 for the toolchain go1.26.12 or for the official golang image tagged 1.26.12-trixie."""
+    toolchain = re.fullmatch(r"go([0-9]+\.[0-9]+\.[0-9]+)", dependency.pin)
+    if toolchain:
+        return f"v{toolchain.group(1)}"
+    reference = dependency.pin.partition("@")[0]
+    repository, _, tag = reference.rpartition(":")
+    if repository not in {"golang", "library/golang", "docker.io/library/golang"}:
+        return ""
+    match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-[a-z0-9.]+)?", tag)
+    return f"v{match.group(1)}" if match else ""
+
+
+def judge(dependency, index, now, inventory_only, security_allows=None):
     if dependency.state:
         return dependency.state, dependency.note
     if inventory_only:
@@ -1023,6 +1108,13 @@ def judge(dependency, index, now, inventory_only):
             raise Unverified(f"future publication timestamp from {url}")
         age = now - published
         status = "YOUNG" if age < timedelta(days=MIN_AGE_DAYS) else "MATURE"
+        version = go_image_version(dependency) if status == "YOUNG" else ""
+        if version and version in (security_allows or {}):
+            return "ALLOWED", (f"{age.days} days; security exception of chain/deps-policy.json for toolchain {version}: "
+                               f"{security_allows[version]}; {published.isoformat()} {url}")
+        if status == "YOUNG" and dependency.kind == "image" and dependency.pin in IMAGE_SECURITY_ALLOWS:
+            return "ALLOWED", (f"{age.days} days; security exception for this exact image digest: "
+                               f"{IMAGE_SECURITY_ALLOWS[dependency.pin]}; {published.isoformat()} {url}")
         return status, f"{age.days} days; {published.isoformat()} {url}"
     except Rejected as error:
         return "REJECTED", str(error)
@@ -1068,7 +1160,8 @@ def main(argv=None, *, now=None):
     counts = Counter()
     with ThreadPoolExecutor(max_workers=8) as pool:
         entries = list(scan.entries)
-        results = pool.map(lambda entry: judge(entry, index, now, args.inventory), entries)
+        allows = toolchain_security_allows(args.root.resolve())
+        results = pool.map(lambda entry: judge(entry, index, now, args.inventory, allows), entries)
         for entry, (status, detail) in zip(entries, results):
             counts[status] += 1
             identity = " ".join(part for part in (entry.kind, entry.name, entry.pin) if part)
@@ -1076,10 +1169,10 @@ def main(argv=None, *, now=None):
             print(f"{status:9} {identity} | {detail} | {locations}")
     print("OFFCHAIN_DEPS " + " ".join(f"{key.lower()}={counts[key]}" for key in
                                     ("MATURE", "PINNED", "UNPINNED", "FLOATING", "YOUNG", "REJECTED",
-                                     "UNKNOWN", "INPUT", "DEFERRED", "GENERATED", "LOCAL", "CONTEXT")))
+                                     "UNKNOWN", "INPUT", "DEFERRED", "GENERATED", "LOCAL", "CONTEXT", "ALLOWED")))
     if counts["UNKNOWN"] or counts["INPUT"]:
         return 2
-    return int(bool(counts["UNPINNED"] or counts["YOUNG"] or counts["REJECTED"]))
+    return int(bool(counts["UNPINNED"] or counts["FLOATING"] or counts["YOUNG"] or counts["REJECTED"]))
 
 
 def valid_image_input(name, value):

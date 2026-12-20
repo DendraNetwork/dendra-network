@@ -79,12 +79,112 @@ def planned_stages(repo, source):
     return len(headings)
 
 
+NO_BATTERY = "no battery verdict on the exact commit, or on an ancestor with the same files: "
+
+
 class MissingBattery(ValueError):
     pass
 
 
 class UnusableBattery(ValueError):
     """The recorded run cannot serve as proof. A fresh full run can replace it."""
+
+
+STEERING_LIST = "dendra/ops/steering-files.txt"
+# What `chantier.sh close` writes besides steering files: the sheet and the folder of the chantier (docs/chantiers/<id>.md
+# and <id>/, moved under clos/) and the page of closed chantiers. The mirror publishes none of them, and closing a chantier
+# after its battery must not void that battery. Nothing else of docs/ is here.
+CLOSE_WRITES = ("docs/chantiers/", "docs/CHANTIERS-TERMINES.md")
+
+
+def steering_entries(repo, commit):
+    """The steering list as the commit holds it: one file, or one folder ending in a slash, per line."""
+    listed = subprocess.run(["git", "-C", repo, "show", f"{commit}:{STEERING_LIST}"], capture_output=True)
+    require(listed.returncode == 0, f"{commit} carries no {STEERING_LIST}")
+    entries = [line.rstrip("\r") for line in listed.stdout.decode().splitlines() if line.strip() and not line.startswith("#")]
+    require(entries, f"{STEERING_LIST} of {commit} lists nothing")
+    return entries
+
+
+def unpublished_text(path):
+    """The only places a steering entry may open: docs/, a Markdown file of the root, the list of known flaky benches.
+    An entry such as `dendra/` in the list of the played commit covers nothing more."""
+    return path.startswith("docs/") or re.fullmatch(r"[^/]+\.md", path) is not None or path == "dendra/ops/intermittents.tsv"
+
+
+def named_by_code(repo, commit, paths):
+    """Those of these paths that a code line of the commit names: a bench reads them, so a change there is one that
+    the battery did not play. Comment lines do not count, and neither does a path that a program builds by parts."""
+    if not paths:
+        return []
+    asked = [part for path in paths for part in ("-e", path)]
+    found = subprocess.run(["git", "-C", repo, "grep", "-hIF", *asked, commit, "--", ".", ":(exclude)docs", ":(exclude)*.md"],
+                           capture_output=True)
+    require(found.returncode in (0, 1), f"cannot read which files the code of {commit} names")
+    lines = [line for line in found.stdout.decode(errors="replace").splitlines() if not re.match(r"\s*(#|//|\*)", line)]
+    return [path for path in paths if any(path in line for line in lines)]
+
+
+def steering(entries, path):
+    return any(path.startswith(entry) if entry.endswith("/") else path == entry for entry in entries)
+
+
+def tested_delta(repo, tested, source):
+    """The paths in which a commit that a battery played differs from the source: none when both hold the same
+    files. Refused unless the played commit is the source or one of its ancestors, and every path that differs is a
+    steering file of the played commit or a file that closing a chantier writes (CLOSE_WRITES). The mirror publishes
+    none of them (build_public_repo.sh), so the files that a release carries are the files that the battery played."""
+    require(re.fullmatch("[0-9a-f]{40}", tested) and re.fullmatch("[0-9a-f]{40}", source), "expected two commits")
+    if tested == source:
+        return []
+    kind = subprocess.run(["git", "-C", repo, "cat-file", "-t", tested], capture_output=True, text=True)
+    require(kind.returncode == 0 and kind.stdout.strip() == "commit", f"{tested} is not a commit of {repo}")
+    ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", tested, source], capture_output=True)
+    require(ancestor.returncode == 0, f"{tested} is not an ancestor of {source}")
+    entries = steering_entries(repo, tested) + list(CLOSE_WRITES)
+    diff = subprocess.run(["git", "-C", repo, "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", tested, source],
+                          capture_output=True)
+    require(diff.returncode == 0, f"cannot compare {tested} with {source}")
+    changed = sorted(path for path in diff.stdout.decode().split("\0") if path)
+    outside = [path for path in changed if not (steering(entries, path) and unpublished_text(path))]
+    require(not outside, f"{source} differs from the tested {tested} by files that are neither steering files nor written when a chantier closes: {', '.join(outside[:5])}")
+    read = named_by_code(repo, tested, [path for path in changed if path.startswith("docs/chantiers/")])
+    require(not read, f"the code of {tested} reads files that changed after its battery: {', '.join(read[:5])}")
+    return changed
+
+
+def covers(repo, tested, source):
+    """Whether a battery that played the commit `tested` serves the release of `source`."""
+    if tested is None:
+        return False
+    try:
+        tested_delta(repo, tested, source)
+    except ValueError:
+        return False
+    return True
+
+
+def source_note(repo, verdict, version):
+    """What a receipt records when the battery played another commit than the one the mirror was built from."""
+    lines = [line for line in Path(version).read_text().splitlines() if line.startswith("build_source_commit=")]
+    require(len(lines) == 1 and re.fullmatch("[0-9a-f]{40}", lines[0].split("=", 1)[1]), "VERSION names no single build source")
+    source = lines[0].split("=", 1)[1]
+    require(re.fullmatch("[0-9a-f]{40}", verdict["commit"]), "invalid commit")
+    if verdict["commit"] == source:
+        return None
+    return dict(commit=source, changed=tested_delta(repo, verdict["commit"], source))
+
+
+def check_source(note, tested):
+    require(isinstance(note, dict) and set(note) == {"commit", "changed"}, "invalid source note")
+    require(re.fullmatch("[0-9a-f]{40}", str(note["commit"])) and note["commit"] != tested,
+            "the source note names the tested commit or no commit")
+    changed = note["changed"]
+    require(isinstance(changed, list) and all(isinstance(path, str) and path and "\0" not in path and not path.startswith("/")
+                                              and ".." not in path.split("/") for path in changed)
+            and changed == sorted(set(changed)), "invalid list of steering files in the source note")
+    outside = [path for path in changed if not unpublished_text(path)]
+    require(not outside, "the source note names files that are not steering files: " + ", ".join(outside[:5]))
 
 
 def skipped_benches(run, count):
@@ -118,28 +218,30 @@ def source_battery(repo, source, base, *, preflight=False):
         runs = []
     if not runs:
         raise MissingBattery("no battery verdict under " + base)
-    # Only to learn whether a battery ran on the exact commit: the loop below still refuses, newest first, every run
-    # it has to pass that it cannot identify, so an old run from before the marker existed stops nothing it never reached.
-    if preflight and not any(run_source(run) == source for run in runs):
-        raise MissingBattery(f"no battery verdict on the exact commit {source}")
-    tree = subprocess.check_output(["git", "-C", repo, "rev-parse", source + "^{tree}"], text=True).strip()
+    # A battery serves the source when it played the source itself, or an ancestor with the same files (a wave plays
+    # its own head, then the trunk takes it by a merge commit and steering files move on): tested_delta.
+    # Only to learn whether such a battery ran: the loop below still refuses, newest first, every run it has to pass
+    # that it cannot identify, so an old run from before the marker existed stops nothing it never reached.
+    if preflight and not any(covers(repo, run_source(run), source) for run in runs):
+        raise MissingBattery(NO_BATTERY + source)
     for run in runs:
         path = run / "verdict.txt"
         identity = run_source(run)
         if identity is None:
             raise UnusableBattery(f"cannot identify battery run {run.name} without its source-commit marker")
-        if identity != source:
+        if not covers(repo, identity, source):
             continue
+        tree = subprocess.check_output(["git", "-C", repo, "rev-parse", identity + "^{tree}"], text=True).strip()
         try:
             require(not (run / "early-red.txt").exists(), "runner recorded an early failure")
             if not path.exists() and (run / "partial-verdict.txt").is_file():
                 partial = fields(line.split("=", 1) for line in (run / "partial-verdict.txt").read_text().splitlines())
-                require(partial["commit"] == source and partial["tree"] == tree and partial["ko"] == partial["code"] == partial["missing"] == "0"
+                require(partial["commit"] == identity and partial["tree"] == tree and partial["ko"] == partial["code"] == partial["missing"] == "0"
                         and re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", partial["partial"]), "invalid partial run")
                 continue
             require(path.is_file(), "runner did not finish")
             verdict = fields(line.split("=", 1) for line in path.read_text().splitlines())
-            require(verdict["commit"] == source, "run and verdict identify different commits")
+            require(verdict["commit"] == identity, "run and verdict identify different commits")
             if preflight and re.fullmatch(r"[1-9][0-9]*", verdict.get("sk", "")):
                 skipped_benches(run, int(verdict["sk"]))
             signature = path.with_suffix(".sig")
@@ -147,11 +249,11 @@ def source_battery(repo, source, base, *, preflight=False):
             verdict["attestation"] = base64.b64encode(signature.read_bytes()).decode()
             require(green(verdict) <= datetime.now(timezone.utc), "battery completion is in the future")
             require(verdict["tree"] == tree, "wrong source tree")
-            require(int(verdict["stages"]) == planned_stages(repo, source), "stage count differs from the source plan")
+            require(int(verdict["stages"]) == planned_stages(repo, identity), "stage count differs from the plan of the tested commit")
         except (ValueError, KeyError) as err:
             raise UnusableBattery(f"the newest battery verdict for {source} is not green ({err})") from err
         return verdict
-    raise MissingBattery(f"no battery verdict on the exact commit {source}")
+    raise MissingBattery(NO_BATTERY + source)
 
 
 def battery(repo, seal_path, base, *, preflight=False):
@@ -183,14 +285,18 @@ def validate(receipt, tag, mirror, latest):
     require(type(run["databaseId"]) is int and run["databaseId"] > 0, "missing rehearsal databaseId")
     require(finish <= timestamp(run["startedAt"]) <= timestamp(run["updatedAt"]) <= latest,
             "expected battery completion, rehearsal start, rehearsal completion, then tag")
+    if "source" in receipt:
+        check_source(receipt["source"], receipt["battery"]["commit"])
     return receipt
 
 
-def make(tag, mirror, verdict, runs):
+def make(tag, mirror, verdict, runs, source=None):
     run = next((r for r in runs if r["headSha"] == mirror), None)
     require(run and run["status"] == "completed", "not measured: release.yml has no completed run on this commit")
-    return validate(dict(release=tag, mirror=mirror, battery=decode(verdict), rehearsal=run),
-                    tag, mirror, datetime.now(timezone.utc))
+    receipt = dict(release=tag, mirror=mirror, battery=decode(verdict), rehearsal=run)
+    if source is not None:
+        receipt["source"] = source
+    return validate(receipt, tag, mirror, datetime.now(timezone.utc))
 
 
 class SignerPage(HTMLParser):
@@ -306,7 +412,17 @@ def main():
             print("the battery is still to run")
             sys.exit(3)
     elif mode == "make":
-        result = make(*args, decode(sys.stdin.read()))
+        # make <tag> <mirror> <verdict> [<source note>]: the note is `null` when the battery played the build source.
+        require(len(args) in (3, 4), "make takes a tag, a mirror, a verdict and optionally a source note")
+        result = make(*args[:3], decode(sys.stdin.read()), decode(args[3]) if len(args) == 4 else None)
+    elif mode == "close-paths":
+        # The paths that closing a chantier writes and that a release does not need the battery to have played.
+        require(not args, "close-paths takes no argument")
+        print("\n".join(CLOSE_WRITES))
+        return
+    elif mode == "source":
+        repo, verdict, version = args
+        result = source_note(repo, decode(verdict), version)
     elif mode == "verify":
         tag, mirror, tag_time, version = args
         headers, separator, body = sys.stdin.read().partition("\n\n")
@@ -323,7 +439,13 @@ def main():
         result = validate(decode(lines[0]), tag, mirror, tagged)
         sources = [line for line in Path(version).read_text().splitlines() if line.startswith("build_source_commit=")]
         attested = result["battery"]["commit"]
-        require(sources == ["build_source_commit=" + attested], "receipt names another build source")
+        note = result.get("source")
+        require(sources == ["build_source_commit=" + (attested if note is None else note["commit"])],
+                "receipt names another build source")
+        if note is not None:
+            # The files that the battery did not play are steering files, and a mirror publishes none of them.
+            published = [path for path in note["changed"] if os.path.lexists(Path(version).parent / path)]
+            require(not published, "the mirror publishes files that the battery did not play: " + ", ".join(published))
     elif mode == "archived":
         base, current = args
         receipt = decode(sys.stdin.read())

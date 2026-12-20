@@ -47,6 +47,7 @@ type app struct {
 	client        *http.Client
 	runCmd        func(ctx context.Context, name string, args ...string) ([]byte, error)
 	procRoot      string
+	cgroupRoot    string
 	nodeRoot      string
 	mountInfo     string
 	statfs        func(path string) (diskStat, error)
@@ -66,11 +67,12 @@ func newApp(cfg config, out io.Writer) *app {
 		runCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).Output()
 		},
-		procRoot:  "/proc",
-		nodeRoot:  nodeDiskRoot,
-		mountInfo: "/proc/self/mountinfo",
-		statfs:    statfsPath,
-		out:       out,
+		procRoot:   "/proc",
+		cgroupRoot: "/sys/fs/cgroup",
+		nodeRoot:   nodeDiskRoot,
+		mountInfo:  "/proc/self/mountinfo",
+		statfs:     statfsPath,
+		out:        out,
 	}
 }
 
@@ -135,7 +137,7 @@ func main() {
 		}
 		os.Exit(newApp(nc.appConfig(), os.Stdout).cmdNetwork(nc))
 	}
-	cfg, err := loadConfig(os.Getenv)
+	cfg, err := loadConfigFromEnv(os.LookupEnv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dendra-alert: not run:", err)
 		os.Exit(2)
@@ -198,6 +200,9 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 	if a.cfg.skip["proof"] {
 		st.Slashes = nil // the readings of a check that no longer runs go with it
 	}
+	if a.cfg.skip["memory"] {
+		st.memoryOOM = nil
+	}
 	for _, name := range checkNames {
 		if a.cfg.skip[name] || (a.cfg.mainnet && name == "grading") {
 			continue
@@ -209,6 +214,10 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 			blocks = r
 			view = a.haltView(st)
 		case "memory":
+			if len(a.cfg.memoryTargets) > 0 {
+				out = append(out, a.checkCgroupMemory(ctx, st, view)...)
+				continue
+			}
 			r = a.checkMemory(ctx)
 		case "kit":
 			r = a.checkKit(ctx)
@@ -218,6 +227,11 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 			if a.cfg.mainnet {
 				if a.cfg.skip["blocks"] {
 					blocks = a.checkBlocks(ctx, st)
+					view = a.haltView(st)
+				}
+				if planned, why := a.stopPlanned(view); planned {
+					r = checkResult{paused: true, Note: why}
+					break
 				}
 				r = a.checkEpochPayout(ctx, blocks)
 			} else {
@@ -352,18 +366,16 @@ func (a *app) cmdStatus() int {
 	ctx := context.Background()
 	results := a.evaluate(ctx, &st)
 	for _, nr := range results {
-		switch {
-		case nr.res.Err != nil:
+		if nr.res.Err != nil {
 			fmt.Fprintf(a.out, "%-8s unreadable  %v\n", nr.name, nr.res.Err)
 			bad = true
-		case len(nr.res.Findings) > 0:
-			for _, f := range nr.res.Findings {
-				fmt.Fprintf(a.out, "%-8s firing      %s\n", nr.name, f.Text)
-				fmt.Fprintf(a.out, "%-8s read        %s\n", "", f.Read)
-			}
-			bad = true
-		default:
+		} else if len(nr.res.Findings) == 0 {
 			fmt.Fprintf(a.out, "%-8s ok          %s\n", nr.name, nr.res.Note)
+		}
+		for _, f := range nr.res.Findings {
+			fmt.Fprintf(a.out, "%-8s firing      %s\n", nr.name, f.Text)
+			fmt.Fprintf(a.out, "%-8s read        %s\n", "", f.Read)
+			bad = true
 		}
 	}
 	keys := make([]string, 0, len(st.Alerts))
@@ -401,17 +413,19 @@ func (a *app) cmdStatus() int {
 // peekState reads the state without setting a damaged file aside: status changes nothing.
 func peekState(dir string) (alertState, string, error) {
 	b, err := os.ReadFile(statePath(dir))
-	if os.IsNotExist(err) {
-		return newState(), "", nil
-	}
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return newState(), "", err
 	}
 	st := newState()
-	if err := decodeState(b, &st); err != nil {
-		return newState(), "state.json does not parse (" + err.Error() + "); the next run sets it aside", nil
+	var note string
+	if err == nil {
+		if err := decodeState(b, &st); err != nil {
+			st = newState()
+			note = "state.json does not parse (" + err.Error() + "); the next run sets it aside"
+		}
 	}
-	return st, "", nil
+	note = strings.TrimSpace(note + "\n" + readMemoryState(dir, &st))
+	return st, note, nil
 }
 
 func (a *app) cmdRun() int {
@@ -512,16 +526,25 @@ func (a *app) reconcile(ctx context.Context, hook string, st *alertState, result
 			a.logf("%s: cannot read: %v (%d of %d passes)", nr.name, r.Err, st.Unknown[nr.name], a.cfg.unknownN)
 			if st.Unknown[nr.name] >= a.cfg.unknownN {
 				k := nr.name + "-unreadable"
+				message := fmt.Sprintf("The %s check could not read its source for %d passes in a row.", nr.name, st.Unknown[nr.name])
+				var status httpStatus
+				if errors.As(r.Err, &status) {
+					message += " " + status.Error() + "."
+				}
+				// The local checks read no URL, so their error names the cause without exposing a credential.
+				if nr.name == "memory" || nr.name == "disk" {
+					message += " Cause: " + clean(r.Err.Error(), 300)
+				}
 				firing[k] = finding{Key: k, Fingerprint: "unreadable",
-					Text: fmt.Sprintf("The %s check could not read its source for %d passes in a row: %s", nr.name, st.Unknown[nr.name], clean(r.Err.Error(), 300)),
+					Text: message,
 					Read: "dendra-alert status"}
 			}
 		} else {
 			st.Unknown[nr.name] = 0
 			a.logf("%s: %s", nr.name, firstNonEmpty(r.Note, "ok"))
-			for _, f := range r.Findings {
-				firing[f.Key] = f
-			}
+		}
+		for _, f := range r.Findings {
+			firing[f.Key] = f
 		}
 		keys := make([]string, 0, len(firing))
 		for k := range firing {
@@ -542,12 +565,15 @@ func (a *app) reconcile(ctx context.Context, hook string, st *alertState, result
 			default:
 				continue
 			}
-			if post(fmt.Sprintf("[dendra-alert] %s %s\n%s\nRead: %s", prefix, k, f.Text, f.Read)) {
+			if post(fmt.Sprintf("[dendra-alert] %s %s\n%s\nRead: %s", prefix, k, f.Text, alertRead(nr.name, f.Read))) {
 				if !known {
 					rec = alertRecord{Check: nr.name, Since: now}
 				}
 				rec.Fingerprint, rec.LastSent = f.Fingerprint, now
 				st.Alerts[k] = rec
+				if f.memory != nil {
+					st.memoryOOM[f.memoryKey] = *f.memory
+				}
 				a.logf("%s %s", strings.ToLower(prefix), k)
 			}
 		}
@@ -564,7 +590,7 @@ func (a *app) reconcile(ctx context.Context, hook string, st *alertState, result
 		}
 		sort.Strings(ended)
 		for _, k := range ended {
-			if post(fmt.Sprintf("[dendra-alert] resolved %s\nThe condition no longer holds (%s).", k, firstNonEmpty(r.Note, "read ok"))) {
+			if post(fmt.Sprintf("[dendra-alert] resolved %s\nThe condition no longer holds.", k)) {
 				delete(st.Alerts, k)
 				a.logf("resolved %s", k)
 			}

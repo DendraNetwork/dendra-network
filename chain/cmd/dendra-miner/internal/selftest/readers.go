@@ -342,13 +342,6 @@ var noRedirect = &http.Client{CheckRedirect: func(*http.Request, []*http.Request
 // when nothing answered. A redirect is returned as its own status, never followed; the body is bounded, and
 // the whole answer must arrive within three times the timeout.
 func httpGet(ctx context.Context, url string, headers map[string]string, timeout time.Duration) (int, []byte, error) {
-	return httpGetWith(ctx, noRedirect, url, headers, timeout)
-}
-
-// httpGetWith is httpGet through client: the relay's read, which carries the token, goes through wire.NetworkClient
-// (checks_relay.go::c5Queue), which holds the dialled address to the transport rule and never hands a clear request
-// to the environment's proxy (second review K2).
-func httpGetWith(ctx context.Context, client *http.Client, url string, headers map[string]string, timeout time.Duration) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*timeout)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -358,7 +351,7 @@ func httpGetWith(ctx context.Context, client *http.Client, url string, headers m
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
-	response, err := client.Do(r)
+	response, err := noRedirect.Do(r)
 	if err != nil {
 		return 0, nil, err
 	}

@@ -136,7 +136,7 @@ def fake_relay(monkeypatch):
 class World:
     """A primary with a served job sealed at the relay, and a registry of keyed miners."""
 
-    def __init__(self, fr, n_miners=6):
+    def __init__(self, fr, n_miners=6, versioned=False):
         self.sk, self.pk = crypto.gen_keypair()
         self.keys = {}
         for i in range(n_miners):
@@ -144,16 +144,20 @@ class World:
         self.registry = [{"miner_id": ME, "enc_pubkey": self.pk.hex()}] + [
             {"miner_id": m, "enc_pubkey": pk.hex()} for m, (sk, pk) in self.keys.items()]
         self.fr = fr
-        self.seed(JOB)
+        self.seed(JOB, versioned=versioned)
         self.miners_calls = 0
 
-    def seed(self, job_id, prompt=PROMPT, answer=ANSWER):
+    def seed(self, job_id, prompt=PROMPT, answer=ANSWER, versioned=False):
         """The client's sealed prompt and this primary's sealed answer for `job_id`, at the relay."""
         aad = job_id.encode()
         c_sk, c_pk = crypto.gen_keypair()
         k = crypto.derive_session_key(c_sk, self.pk, info=aad)
-        req = crypto.encrypt(k, prompt.encode(), aad=aad)
-        res = crypto.encrypt(k, answer.encode(), aad=aad)
+        if versioned:
+            req = crypto.encrypt_prompt(k, prompt.encode(), aad=aad)
+        else:
+            req = crypto.encrypt(k, prompt.encode(), aad=aad)
+        answer_aad = b"dendra/answer/v1\x00" + aad + req.nonce if versioned else aad
+        res = crypto.encrypt(k, answer.encode(), aad=answer_aad)
         self.fr.store[f"req/{job_id}__{ME}"] = {"client_eph_pk": c_pk.hex(), "nonce": req.nonce.hex(),
                                                 "ct": req.ct.hex()}
         self.fr.store[f"res/{job_id}__{ME}"] = {"nonce": res.nonce.hex(), "ct": res.ct.hex()}
@@ -315,8 +319,9 @@ def test_the_redo_anchor_is_read_only_when_the_audit_anchor_is_absent():
 
 # === (3) end to end, through the shipped `reveal_disputed_job` ======================================
 
-def test_sealed_to_the_jury_only_and_every_juror_can_open(fake_relay):
-    w = World(fake_relay, n_miners=6)
+@pytest.mark.parametrize("versioned", [False, True], ids=["legacy", "v1"])
+def test_sealed_to_the_jury_only_and_every_juror_can_open(fake_relay, versioned):
+    w = World(fake_relay, n_miners=6, versioned=versioned)
     jury = w.ids()[:3]
     outsiders = w.ids()[3:]
     o = reveal(w, FakeChain((0, ok_json(jury), "")))
@@ -330,6 +335,31 @@ def test_sealed_to_the_jury_only_and_every_juror_can_open(fake_relay):
         assert rv.open_reveal(RELAY_URL, JOB, out, w.keys[out][0], ME) is None, "no copy for an outsider"
         for m in jury:   # and an outsider's key opens no juror's copy
             assert rv.open_reveal(RELAY_URL, JOB, m, w.keys[out][0], ME) is None
+
+
+@pytest.mark.parametrize("size", [8, 13, 16, 128])
+def test_reveal_refuses_nonstandard_request_nonce(fake_relay, size):
+    w = World(fake_relay)
+    mailbox = f"{JOB}__{ME}"
+    req = fake_relay.store[f"req/{mailbox}"]
+    key = crypto.derive_session_key(w.sk, bytes.fromhex(req["client_eph_pk"]), info=JOB.encode())
+    nonce = bytes(range(size))
+    req.update(nonce=nonce.hex(), ct=crypto.AESGCM(key).encrypt(nonce, PROMPT.encode(), JOB.encode()).hex())
+    with pytest.raises(ValueError, match="request nonce"):
+        rw._decrypt_from_relay(RELAY_URL, "req", mailbox, w.sk, None, JOB.encode(), None)
+
+
+def test_reveal_refuses_16_byte_answer_nonce(fake_relay):
+    w = World(fake_relay)
+    mailbox = f"{JOB}__{ME}"
+    req = fake_relay.store[f"req/{mailbox}"]
+    eph = req["client_eph_pk"]
+    key = crypto.derive_session_key(w.sk, bytes.fromhex(eph), info=JOB.encode())
+    nonce = bytes(range(16))
+    ct = crypto.AESGCM(key).encrypt(nonce, ANSWER.encode(), JOB.encode())
+    fake_relay.store[f"res/{mailbox}"] = {"nonce": nonce.hex(), "ct": ct.hex()}
+    with pytest.raises(ValueError, match="answer nonce"):
+        rw._decrypt_from_relay(RELAY_URL, "res", mailbox, w.sk, eph, JOB.encode(), bytes.fromhex(req["nonce"]))
 
 
 @pytest.mark.parametrize("audit,redo,action", [

@@ -198,7 +198,7 @@ is refused, or an address that cannot be bound).
 | Name | Fires when |
 |---|---|
 | `blocks` | the height read from the node's `/status` has not changed for `DENDRA_ALERT_STALL_S` seconds |
-| `memory` | no container runs for the chain service, or `dendrad` holds resident memory plus swap above `DENDRA_ALERT_CHAIN_MEM_MIB` |
+| `memory` | no container runs for the chain service, or `dendrad` holds resident memory plus swap at or above `DENDRA_ALERT_CHAIN_MEM_PERCENT` of its container's memory cap, rounded down to whole MiB. A missing or nonpositive cap, an invalid `GOMEMLIMIT`, or a threshold at or below an active `GOMEMLIMIT` counts as unreadable. |
 | `kit` | inside the lead window before `DENDRA_KIT_DEADLINE`, more proven live nodes than tolerated still declare a kit below `DENDRA_KIT_MIN` |
 | `grading` | a ranked day with sampled answers has no grade, and the owner did not accept it |
 | `payout` | the season payout cron raised its alert file, or wrote nothing to its log for `DENDRA_ALERT_PAYOUT_SILENT_H` hours |
@@ -305,7 +305,7 @@ and when the board was turned off (see below); the next pass posts a new message
 | Height | the node's `/status`, `latest_block_height`, as the `blocks` check read it |
 | Last block | the age of `latest_block_time` against the clock of the pass |
 | Block interval | what the `interval` check measured: seconds per block over its window, the assumed interval and their ratio. Shown only while that check runs |
-| Node memory | resident memory plus swap of `dendrad`, as the `memory` check measured it, and the limit `DENDRA_ALERT_CHAIN_MEM_MIB` (the alert fires from that value) |
+| Node memory | resident memory plus swap of `dendrad` and the alert threshold from the same reading. An unreadable check shows `?`. |
 | Nodes (mainnet: Machines reporting) | capacity `live_nodes` and `verified.live_nodes`; on the mainnet, `live_nodes`, the machines that send their hardware |
 | GPUs proven (mainnet: GPUs reported) | capacity `verified.gpus` and `verified.vram_total_mb`, in GiB |
 | Judges | capacity `verified.judge_roles.active`; on the mainnet, the miners present that hold a judge seat |
@@ -355,7 +355,7 @@ to an absolute path.
 | `DENDRA_ALERT_COMPOSE_PROJECT` | `dendra` | compose project name of the chain host |
 | `DENDRA_ALERT_CHAIN_SERVICE` | `chain` | compose service name of the node |
 | `DENDRA_ALERT_STALL_S` | `900` | seconds the block height may stay still before the blocks alert fires |
-| `DENDRA_ALERT_CHAIN_MEM_MIB` | `2400` | MiB of resident memory plus swap of `dendrad` above which the memory alert fires |
+| `DENDRA_ALERT_CHAIN_MEM_PERCENT` | `90` | whole percentage of the running chain container's memory cap at which the memory alert fires, from `50` to `99` |
 | `DENDRA_ALERT_KIT_LEAD_H` | `72` | hours before `DENDRA_KIT_DEADLINE` from which the adoption check runs |
 | `DENDRA_ALERT_KIT_BELOW_MAX` | `0` | verified live nodes below `DENDRA_KIT_MIN` tolerated before the adoption alert fires |
 | `DENDRA_ALERT_PAYOUT_SILENT_H` | `7` | hours without a line in season-payout.log before the payout cron counts as silent |
@@ -386,6 +386,10 @@ to an absolute path.
 `DENDRA_ALERT_BOARD_DAILY_HOUR_UTC`, read by the binary that posted the summary once per UTC day,
 is no longer read. A settings file that still holds it keeps loading: the line is ignored, and each
 run and the status command print a note asking to remove it.
+
+Each run and the status command print a note if `DENDRA_ALERT_CHAIN_MEM_MIB` is still set. The
+check reads the memory cap and `GOMEMLIMIT` from the running container. An absent `GOMEMLIMIT`
+or the value `off` disables the Go limit.
 
 ## The state directory
 

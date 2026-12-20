@@ -38,7 +38,9 @@ type judgeAudit struct {
 	// screened: the audit reached instruction-in-data; no later attempt of this process
 	// turns it into a vote, the rule of judge_worker.py::AGREED_REFS_STAGES.
 	screened bool
-	vote     judgeTruth
+	// split stays set if the readings leave the memo, so this audit cannot draw new references.
+	split bool
+	vote  judgeTruth
 	// The juries this judge sits on for the job: the audit jury (an unreadable seat counts as one, the
 	// chain refusing a verdict from a seat it does not hold) and the redo jury, which votes only sealed here.
 	onAudit, onRedo bool
@@ -356,7 +358,12 @@ func (w *judgeWorker) judgeEach(slow []judgeObservation, jobs []judgeJob, judge 
 
 func (w *judgeWorker) retry(a *judgeAudit) {
 	a.tries++
-	a.next = time.Now().Add(judgeBackoff(w.options.pause, 30*time.Minute, a.tries-1))
+	limit := 30 * time.Minute
+	if a.split {
+		// A split can still become a valid vote before the sealed abstention is due.
+		limit = judgeSeatRecheckMax
+	}
+	a.next = time.Now().Add(judgeBackoff(w.options.pause, limit, a.tries-1))
 }
 
 func judgeBackoff(base, cap time.Duration, exponent int) time.Duration {
@@ -370,7 +377,7 @@ func judgeBackoff(base, cap time.Duration, exponent int) time.Duration {
 // judgeSeatRecheckMax bounds the delay between two reads of a seat that is not definite (judgeSeatRecheck): a tenth
 // of a sealed jury's commit phase at the mainnet (verdict_commit_blocks, 120 blocks at 5 s in
 // dendra/onchain-staging/mainnet-genesis-table.json), so that a seat found late still leaves most of that phase to
-// seal in. The retry delay of a job grows to 30 minutes (judgeWorker.retry), longer than the whole phase.
+// seal in. It also caps retries after a reference split (judgeWorker.retry).
 const judgeSeatRecheckMax = time.Minute
 
 // judgeSeatRecheck is the delay between two reads of a seat that is not definite: the retry pause, not grown, and
@@ -605,6 +612,11 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 		w.send(o, o.audit.vote, false)
 		return
 	}
+	splitKey := [2]string{o.id, o.primary}
+	if o.audit.split && w.memo.splits[splitKey] == nil {
+		w.abstain(o, judgeSplitUnmatched, judgeReason(judgeSplitUnmatched), false)
+		return
+	}
 	// The engine calls of a judgement (the model's load, then the judgement itself) run beside the sealed duties
 	// (whileEngine); the load notes what it measured on a ledger of its own, taken in once it returns.
 	var load judgeLedger
@@ -632,12 +644,16 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	w.whileEngine(func() {
 		r, err = w.memo.revealed(o.id, o.primary, w.model, o.reveal, limit, cfg, w.engine.calls(&w.chain))
 	})
+	o.audit.split = o.audit.split || r.Split
 	if err != nil {
 		if judgeOOM(err.Error()) {
 			w.engine.noteOOM(&w.ledger)
-			err = judgeHold{"memory-guard", "engine ran out of memory"}
+			if judgeErrorStage(err) != judgeSplitUnmatched {
+				err = judgeHold{"memory-guard", "engine ran out of memory"}
+			}
 		}
-		w.abstain(o, judgeErrorStage(err), err.Error(), true)
+		stage := judgeErrorStage(err)
+		w.abstain(o, stage, err.Error(), judgeRetry(stage))
 		return
 	}
 	w.writeTrace(o, r)
@@ -679,7 +695,7 @@ func (w *judgeWorker) abstain(o judgeObservation, stage, reason string, retry bo
 func judgeRetry(s string) bool {
 	switch s {
 	case "judge-error", "gen-fail", "request-unreadable", "anchor-unreadable", "sc-unreadable", "multiok-unreadable", "legacy-unreadable", "prompt-unreadable", "memory-guard", "memory-settings", "judge-engine-unread",
-		"coherence-unreadable", "relevance-unreadable":
+		"coherence-unreadable", "relevance-unreadable", "context-unreadable":
 		return true
 	}
 	// The stages of the hardening that a later attempt would only repeat are final for this process:
@@ -739,6 +755,10 @@ func judgeReason(s string) string {
 func (w *judgeWorker) missing(o judgeObservation, rollout bool, seen, missing map[string]int) {
 	a := o.audit
 	if a.screened {
+		return
+	}
+	if a.split {
+		w.abstain(o, "no-reveal", "the reveal is unavailable after the references split", true)
 		return
 	}
 	a.misses++

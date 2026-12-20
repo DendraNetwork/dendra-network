@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/hkdf"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 )
 
 // Info is the HKDF domain of a reveal, apart from the client-to-miner channel (reveal_helpers.py::REVEAL_INFO).
@@ -152,57 +153,61 @@ func SealTo(pub string, plaintext []byte) (wire.Object, error) {
 // errNoEnvelope is a relay blob without a ciphertext or without the client's key.
 var errNoEnvelope = errors.New("no envelope")
 
-// Open opens an envelope {client_eph_pk?, nonce, ct} sealed to sk under aad, as the miner sealed it when
-// it served the job (reveal_worker.py::_decrypt_from_relay). An undecodable or unauthenticated envelope is
-// an error, as the Python raises; an absent one is errNoEnvelope.
-func Open(blob wire.Object, sk []byte, ephHex, aad string) (string, string, error) {
-	if blob == nil {
-		return "", "", errNoEnvelope
+// A request supplies the nonce against which its result must authenticate.
+type requestEnvelope wire.Object
+
+func (req requestEnvelope) Open(result wire.Object, sk []byte, ephHex, job string) (string, error) {
+	nonce, err := hex.DecodeString(wire.Text(req["nonce"]))
+	if err != nil || len(nonce) != 12 {
+		return "", errors.New("invalid request nonce")
 	}
+	return openEnvelope(result, sk, ephHex, job, nonce)
+}
+
+// openEnvelope opens the request in the job domain, or its result under the request's
+// authenticated key and nonce. A result cannot supply its own client key.
+func openEnvelope(blob wire.Object, sk []byte, ephHex, job string, promptNonce []byte) (string, error) {
 	if _, has := blob["ct"]; !has {
-		return "", "", errNoEnvelope
-	}
-	if v, has := blob["client_eph_pk"]; has {
-		ephHex = wire.Text(v)
+		return "", errNoEnvelope
 	}
 	if ephHex == "" {
-		return "", "", errNoEnvelope
+		return "", errNoEnvelope
 	}
 	eph, err := hex.DecodeString(ephHex)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	k, err := SessionKey(sk, eph, aad)
+	k, err := SessionKey(sk, eph, job)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer clear(k)
 	nonce, err := hex.DecodeString(wire.Text(blob["nonce"]))
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	ct, err := hex.DecodeString(wire.Text(blob["ct"]))
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	// cryptography's `AESGCM` takes a nonce of 8 to 128 bytes; the miner seals with 12.
-	if len(nonce) < 8 || len(nonce) > 128 {
-		return "", "", errors.New("invalid nonce")
-	}
-	block, err := aes.NewCipher(k)
+	a, err := gcm(k)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	a, err := cipher.NewGCMWithNonceSize(block, len(nonce))
-	if err != nil {
-		return "", "", err
+	var pt []byte
+	if promptNonce == nil {
+		if len(nonce) != a.NonceSize() {
+			return "", errors.New("invalid request nonce")
+		}
+		pt, err = a.Open(nil, nonce, ct, []byte(job))
+	} else {
+		pt, err = seal.OpenAnswerBytes(a, job, promptNonce, seal.Sealed{Nonce: nonce, CT: ct})
 	}
-	pt, err := a.Open(nil, nonce, ct, []byte(aad))
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	defer clear(pt)
-	return strings.ToValidUTF8(string(pt), "\uFFFD"), ephHex, nil
+	return strings.ToValidUTF8(string(pt), "\uFFFD"), nil
 }
 
 // PromptSalt is modea/crypto.py::prompt_salt, the salt of the prompt commitment the daemon anchored.

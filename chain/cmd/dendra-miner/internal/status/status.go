@@ -62,9 +62,14 @@ type Document struct {
 // Board collects the blocks the tasks publish between two writes: the value each block's owner sets, and
 // apart from it the fields the daemon sets into a block (SetField).
 type Board struct {
-	mu     sync.Mutex
-	blocks map[string]any
-	fields map[string]map[string]any
+	mu               sync.Mutex
+	blocks           map[string]any
+	fields           map[string]map[string]any
+	proofHeight      uint64
+	proofEpoch       uint64
+	presenceHeight   uint64
+	presenceBlocks   uint64
+	relayFailedSince time.Time
 }
 
 // NewBoard returns a board where every block is unread, with its reason.

@@ -1,17 +1,20 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdh"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +31,8 @@ const journalName = "pending-commitments.json"
 const legacyJournal = "\x65\x6e\x67\x61\x67\x65\x6d\x65\x6e\x74\x73\x2d\x65\x6e\x2d\x61\x74\x74\x65\x6e\x74\x65\x2e\x6a\x73\x6f\x6e"
 const failuresName = "job-failures.json"
 
+var errCommitEpochUnread = errors.New("commit postponed: the jobs module version could not be read")
+
 type miner struct {
 	id, relay, dir, address, model, whash   string
 	sk, vsk                                 []byte
@@ -36,9 +41,14 @@ type miner struct {
 	kit                                     *uint64
 	kitCLI                                  *bool
 	signer                                  *relay.Signer
+	relayOnce                               sync.Once
+	relayReader                             *relay.Client
 	done                                    map[string]bool
+	settlements                             settlementScan
 	epochApplied, epochUnknown              bool
-	epochAt, weightsAt                      time.Time
+	epochAt, epochConfirmedAt, weightsAt    time.Time
+	epochWait                               time.Duration
+	epochCache                              presence.EpochCache
 	prover                                  *presence.Prover
 	blockTime, blockReadAt, blockMeasuredAt time.Time
 	draining                                atomic.Bool // read by the daemon and the registration tasks
@@ -232,13 +242,17 @@ func (m *miner) fail(d object, key, kind, why string, counted bool, retryData ob
 	}
 	e["counted"] = count
 	pauses := []float64{60, 300, 1800}
-	if kind == "serve" || kind == "fetch" || kind == "anchor" {
+	if kind == "serve" || kind == "fetch" || kind == "anchor" || kind == "deposit" {
 		pauses = []float64{3, 9, 30}
 	}
 	pause := pauses[min(n-1, 2)]
+	if kind == "deposit" {
+		pause += float64(rand.IntN(1000)) / 1000
+	}
 	now := float64(time.Now().UnixMilli()) / 1000
+	next := now + pause
 	e["last_at"] = now
-	e["next_at"] = now + pause
+	e["next_at"] = next
 	e["why"] = why
 	if first == nil {
 		first = object{"at": now, "kind": kind, "why": why}
@@ -254,6 +268,8 @@ func (m *miner) fail(d object, key, kind, why string, counted bool, retryData ob
 		fmt.Fprintf(os.Stderr, "job %s: %s\n", key, why)
 	} else if e["abandoned"] == true {
 		fmt.Fprintf(os.Stderr, "job %s refused after %d counted failures: %s\n", key, count, why)
+	} else if until, ok := uintValue(e["retry_until"]); kind == "deposit" && ok && next*1000 >= float64(until) {
+		fmt.Fprintf(os.Stderr, "job %s: %s (attempt %d, no time left to retry within the gateway wait)\n", key, why, n)
 	} else {
 		fmt.Fprintf(os.Stderr, "job %s: %s (attempt %d, retry in %.0fs)\n", key, why, n, pause)
 	}
@@ -378,6 +394,9 @@ func (m *miner) anchorFailure(key string, e object, tries int) string {
 	for n := 0; n < tries; n++ {
 		// The kit is this process's, never the journal's: a replay after an update declares the new kit.
 		out, err := m.chain.tx("create-commit", []string{key, pc, commit, "infer"}, append(journalFlagsWith(e, answer), presence.CommitKitFlags(m.kit)...))
+		if errors.Is(err, errCommitEpochUnread) {
+			return err.Error()
+		}
 		doc, code, read := transaction(out)
 		switch {
 		case read && code != 0 && !chaincli.InMempoolCache(doc, code):
@@ -440,6 +459,29 @@ func (m *miner) expireDelivery(key string, e, journal, fails object, now time.Ti
 	return true, m.savePending(key, journal, fails)
 }
 
+// Match the default DENDRA_TIMEOUT in chain/cmd/dendra-gateway/main.go::loadConfig.
+const gatewayDefaultWait = 240 * time.Second
+
+// The gateway starts waiting after submission (cmd/dendra-gateway/job.go::waitResults).
+// Its timestamped job IDs give an earlier bound. For opaque IDs, use the miner's first reading,
+// or the computation time of an entry written by a kit that did not record the reading.
+func depositRetryDeadline(key, suffix string, e object) time.Time {
+	stamp, _ := strconv.ParseInt(fmt.Sprint(e["request_seen_at"]), 10, 64)
+	if stamp <= 0 {
+		seconds, _ := strconv.ParseInt(fmt.Sprint(e["ts"]), 10, 64)
+		stamp = seconds * 1000
+	}
+	if parts := gatewayJobMS.FindStringSubmatch(strings.TrimSuffix(key, suffix)); parts != nil {
+		ms, _ := strconv.ParseInt(parts[1], 10, 64)
+		if stamp <= 0 || ms < stamp {
+			stamp = ms
+		}
+	}
+	return time.UnixMilli(stamp).Add(gatewayDefaultWait)
+}
+
+var gatewayJobMS = regexp.MustCompile(`^job([0-9]{13})(?:x[0-9a-f]{8})?$`)
+
 // deliver resumes a computed answer from the journal, including after the request leaves the relay.
 func (m *miner) deliver(key string, e, journal, fails object, responseListed bool) error {
 	fe := obj(fails[key])
@@ -457,7 +499,15 @@ func (m *miner) deliver(key string, e, journal, fails object, responseListed boo
 			deposited = text(body["nonce"]) != "" && text(stored["nonce"]) == text(body["nonce"]) && text(stored["ct"]) == text(body["ct"])
 		}
 	}
-	if !failureDue(fe) {
+	due := failureDue(fe)
+	retrying := text(fe["kind"]) == "deposit" || e["deposit_started"] == true
+	deadline := depositRetryDeadline(key, "__"+m.id, e)
+	if retrying && !due && fe["abandoned"] != true {
+		last, err := strconv.ParseFloat(fmt.Sprint(fe["last_at"]), 64)
+		// Old journals can have a delay of several minutes. Use the new maximum delay.
+		due = err == nil && float64(time.Now().UnixMilli())/1000 >= last+31
+	}
+	if !due {
 		if !deposited {
 			return nil
 		}
@@ -467,14 +517,24 @@ func (m *miner) deliver(key string, e, journal, fails object, responseListed boo
 		}
 	} else {
 		if !deposited {
-			if obj(e["sealed"]) == nil {
+			ctx := context.Background()
+			if retrying {
+				if !time.Now().Before(deadline) {
+					return nil
+				}
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, deadline)
+				defer cancel()
+			}
+			if obj(e["sealed"]) == nil || e["deposit_started"] != true {
 				e["sealed"] = body
+				e["deposit_started"] = true
 				if err := m.savePending(key, journal, fails); err != nil {
 					return err
 				}
 			}
-			if err := m.relayClient().PutResponse(key, body, m.kit, m.relaySigner()); err != nil {
-				m.fail(fails, key, "deposit", err.Error(), false, object{"sealed": body})
+			if err := m.relayClient().PutResponseContext(ctx, key, body, m.kit, m.relaySigner()); err != nil {
+				m.fail(fails, key, "deposit", err.Error(), false, object{"sealed": body, "retry_until": uint64(deadline.UnixMilli())})
 				return nil
 			}
 		}
@@ -606,11 +666,15 @@ func (m *miner) pass() error {
 			continue
 		}
 		m.presence()
+		requestSeenAt := time.Now().UnixMilli()
+		if seen, err := strconv.ParseInt(fmt.Sprint(fe["request_seen_at"]), 10, 64); err == nil && seen > 0 && seen < requestSeenAt {
+			requestSeenAt = seen
+		}
 		req, err := m.relayClient().ReadRequest(key)
 		if err != nil {
 			var observation object
 			if listed[key] {
-				observation = object{"listed_at": time.Now().Unix()}
+				observation = object{"listed_at": time.Now().Unix(), "request_seen_at": requestSeenAt}
 			}
 			m.fail(fails, key, "fetch", err.Error(), false, observation)
 			continue
@@ -628,6 +692,7 @@ func (m *miner) pass() error {
 			continue
 		}
 		e = m.journalEntry(commit, pc, weights, ah)
+		e["request_seen_at"] = requestSeenAt
 		e["sealed"] = body
 		journal[key] = e
 		if err := m.savePending(key, journal, fails); err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/account"
@@ -64,6 +65,7 @@ type Registrar struct {
 	// AutoStake says the kit stakes the required stake of the day out of this machine's balance (the setting
 	// auto_stake, install.sh --no-auto-stake turns it off).
 	AutoStake bool
+	StakeDir  string
 	// Role is the role whose required stake the registration reads: RoleMiner, or RoleBoth for a miner that judges.
 	// "" is RoleMiner.
 	Role string
@@ -85,11 +87,14 @@ type Registrar struct {
 
 	vrfOmissionSaid bool
 	// payeeSaid is the last payee AlignPayout named, so that a line is printed when it changes, not at each reading.
-	payeeSaid string
+	payeeSaid      string
+	nonCreatorSaid string
 	// heldSaid is the stake below which the wallet was last said held, so that the line is printed once per change.
 	heldSaid string
 	// saidState is the last state of the auto-stake that was logged (TopUp).
-	saidState string
+	saidState  string
+	stakeFloor uint64         // last settled add for callers without a stake directory
+	topUp      *StakeAddition // pending top-up for callers without a stake directory
 	// retryAt is the next attempt an answer named (the account service's daily cap); zero is RegisterRetry.
 	retryAt          time.Time
 	savedAccountWait RegistrationDoc
@@ -178,7 +183,7 @@ func (r *Registrar) Attempt() (string, string) {
 			r.vrfOmissionSaid = true
 			logf(r.Log, "[daemon] registering without a VRF key: the chain refuses availability proofs from a miner with no anchored vrf_pubkey.")
 		}
-		out, _ := r.Chain.Tx("create-miner", []string{r.ID, r.Addr, "eu", strconv.FormatInt(stake, 10), r.EncPub}, flags)
+		out, _ := r.Chain.Tx("create-miner", []string{r.ID, r.Addr, NoRegion, strconv.FormatInt(stake, 10), r.EncPub}, flags)
 		r.Chain.Fate(out)
 		r.sleep(2 * time.Second)
 	}
@@ -236,40 +241,75 @@ func (r *Registrar) openAccount() (string, string) {
 	}
 }
 
-// payoutAt is the payout a registration at stake carries: the wallet, or none while AutoStake stakes from this
-// machine's income and the stake is under StakeHold (the chain then pays this machine's key).
+func (r *Registrar) stakePolicy() AutoStakePolicy {
+	return ReadAutoStakePolicy(r.StakeDir).Effective(r.AutoStake)
+}
+
+// payoutAt leaves earnings on this machine's key while auto-stake still needs them.
 func (r *Registrar) payoutAt(stake, roleMin uint64) string {
 	if r.Payout == "" {
 		return ""
 	}
-	if hold := StakeHold(roleMin, r.StakeMax, r.StakeAuto); r.AutoStake && stake < hold {
-		r.sayHeld(hold)
+	policy := r.stakePolicy()
+	if hold := policy.Hold(roleMin, r.StakeMax, r.StakeAuto); stake < hold {
+		r.sayHeld(hold, policy.Mode)
 		return ""
 	}
 	return r.Payout
 }
 
-// alignWhenDue writes the wallet into a registered miner's record (AlignPayout), once its stake reaches StakeHold
-// when AutoStake stakes from this machine's income. A minimum that is not read leaves the record as it is.
 func (r *Registrar) alignWhenDue(rec Registration) {
-	if r.AutoStake && r.Payout != "" {
+	unlock, err := LockStake(r.StakeDir)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	r.alignStakePayout(rec, r.stakePolicy())
+}
+
+// alignStakePayout keeps earnings on the machine while it funds a chosen target and restores the configured wallet
+// when the target is met. A failed stake reading leaves the payee as it is.
+func (r *Registrar) alignStakePayout(rec Registration, policy AutoStakePolicy) {
+	if policy.Mode == AutoStakeTarget && !strings.EqualFold(rec.Creator, r.Addr) {
+		r.sayPayee(rec)
+		line := fmt.Sprintf("[daemon] %s: the chain pays %s and records %s as the creator. This machine's key %s cannot add stake toward the automatic target of %s. The creator can add stake from their own key or choose the wallet the chain pays.",
+			r.ID, rec.Payee(), rec.Creator, r.Addr, dndr(policy.Target))
+		if line != r.nonCreatorSaid {
+			r.nonCreatorSaid = line
+			logf(r.Log, "%s", line)
+		}
+		return
+	}
+	r.nonCreatorSaid = ""
+	if policy.Mode != AutoStakeOff && r.Payout != "" {
 		rs, ok := ReadRoleStake(r.Chain, r.role(), 0)
 		if !ok {
 			r.sayPayee(rec)
 			return
 		}
-		if hold := StakeHold(rs.RoleMin, r.StakeMax, r.StakeAuto); rec.Stake < 0 || uint64(rec.Stake) < hold {
+		if hold := policy.Hold(rs.RoleMin, r.StakeMax, r.StakeAuto); rec.Stake < 0 || uint64(rec.Stake) < hold {
+			if rec.Stake >= 0 && policy.Mode == AutoStakeTarget && strings.EqualFold(rec.Payee(), r.Payout) &&
+				!strings.EqualFold(r.Payout, r.Addr) && !StakeWithdrawalPending(r.StakeDir, rs.At) {
+				r.alignPayout(rec, r.Addr)
+				return
+			}
 			r.sayPayee(rec)
-			r.sayHeld(hold)
+			r.sayHeld(hold, policy.Mode)
 			return
 		}
 	}
 	r.AlignPayout(rec)
 }
 
-func (r *Registrar) sayHeld(hold uint64) {
-	if s := strconv.FormatUint(hold, 10); s != r.heldSaid {
+// sayHeld says once per change why the wallet is not the payout yet. The default (minimum) line is the one the kit has
+// always printed; a chosen target says it holds earnings up to the target.
+func (r *Registrar) sayHeld(hold uint64, mode string) {
+	if s := mode + strconv.FormatUint(hold, 10); s != r.heldSaid {
 		r.heldSaid = s
+		if mode == AutoStakeTarget {
+			logf(r.Log, "[daemon] %s: automatic staking uses the earnings of this machine's key %s up to the chosen target of %s, then pays the wallet %s. The sweep keeps the stake still missing.", r.ID, r.Addr, dndr(hold), r.Payout)
+			return
+		}
 		logf(r.Log, "[daemon] %s: the chain pays this machine's key %s until the miner's stake reaches %s, the minimum of a %s or stake_max when lower: the kit stakes the stake the chain requires each day out of that pay (auto-stake), then writes the wallet %s as the payout. Until then, dendra-miner sweep moves to the wallet what the key holds beyond the stake still missing. install.sh --no-auto-stake pays the wallet from the start and stakes nothing.", r.ID, r.Addr, dndr(hold), r.role(), r.Payout)
 	}
 }

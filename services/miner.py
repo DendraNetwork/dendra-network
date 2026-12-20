@@ -55,6 +55,10 @@ import faucet as faucet_pow
 # The chain id is read (DENDRA_CHAIN_ID, cross-checked against the node), never written
 # here. See modea/chain_id.py for why there is no default.
 NODE = os.environ.get("DENDRA_NODE", "")  # e.g. "tcp://chain:26657" in a container; "" = local node
+# The region every create-miner and update-miner of the kit carries: none, as the Go miner's
+# identity.NoRegion. The kit does not know where a machine is and publishes no location; UpdateMiner keeps
+# the stored region when the message's is empty (x/jobs/keeper/msg_server_miner.go::UpdateMiner).
+NO_REGION = ""
 # Model registry: if set, the miner declares this model_id in its commits (--model-id flag).
 # Required when enforce_model_registry=ON; empty (the default) sends no flag, as before.
 MODEL_ID = os.environ.get("DENDRA_MODEL_ID", "")
@@ -2626,7 +2630,7 @@ def owner_wait(a, addr, owner, mypub, vpk, sleep=time.sleep) -> bool:
         due = time.time() - printed_at >= OWNER_REPRINT_S or not printed_at
         if state == PRESENT and due:
             printed_at = time.time()
-            ok, text = owner_prepare(a.keydir, "update-miner", (a.id, addr, rec["region"] or "eu", "0"), owner, a.id)
+            ok, text = owner_prepare(a.keydir, "update-miner", (a.id, addr, NO_REGION, "0"), owner, a.id)
             print(f"[daemon] OWNER MODE -- {a.id} is registered, but its OPERATOR is {rec['operator'] or '(none)'},\n"
                   f"         and this machine signs as {addr}. The chain refuses every commit and proof this machine\n"
                   f"         would send, so it does not mine. The owner names this machine's key the operator\n"
@@ -2662,7 +2666,7 @@ def owner_wait(a, addr, owner, mypub, vpk, sleep=time.sleep) -> bool:
                     sleep(2)
             # The VRF key is anchored at registration, as a flag: without it the miner can never prove its
             # availability, and the omission is logged, as the self-registering path logs it.
-            ok, text = owner_prepare(a.keydir, "create-miner", (a.id, addr, "eu", stake, mypub), owner, a.id,
+            ok, text = owner_prepare(a.keydir, "create-miner", (a.id, addr, NO_REGION, stake, mypub), owner, a.id,
                                      extra=("--vrf-pubkey", vpk) if vpk else ())
             if not vpk:
                 text += ("\n         Warning: prepared without a VRF key (dendra-vrf not found in this image): this miner will"
@@ -2846,7 +2850,7 @@ def not_registered_line(mid, reason, delay_s) -> str:
             f"{max(0, int(delay_s))} s. It receives no job until then.")
 
 
-def identity_mismatch_text(mid, operator, addr, slot, creator="", region="") -> str:
+def identity_mismatch_text(mid, operator, addr, slot, creator="") -> str:
     """The identity mismatch notice: the chain records another key as the operator of this identity.
 
     A new identifier is not a way out. The chain derives the identifier from the key that registers it
@@ -2874,7 +2878,7 @@ def identity_mismatch_text(mid, operator, addr, slot, creator="", region="") -> 
             f"         {addr}\n"
             f"         -> the chain will refuse every commit (unauthorized). Two ways out:\n"
             f"         (a) the key that registered {mid} ({who}) names this machine's key the operator:\n"
-            f"             dendrad tx jobs update-miner {mid} {addr} {region or '<its region>'} 0 --from <that key>\n"
+            f"             dendrad tx jobs update-miner {mid} {addr} '' 0 --from <that key>\n"
             f"             (a stake of 0 leaves the bond as it is){mine}\n"
             f"         (b) restore the original key of {operator} into {where}.\n"
             f"         A new identifier is not a way out: the chain derives the identifier from the key, so the\n"
@@ -2897,8 +2901,7 @@ def check_operator(mid, addr, slot, said=None):
         if said != "mismatch":
             _st, _rec = registry_record(mid)
             _rec = _rec if _st == PRESENT else {}
-            print(identity_mismatch_text(mid, op, addr, slot, creator=_rec.get("creator", ""),
-                                         region=_rec.get("region", "")), flush=True)
+            print(identity_mismatch_text(mid, op, addr, slot, creator=_rec.get("creator", "")), flush=True)
         return "mismatch"
     if op:
         _status_write(identity_mismatch=None)
@@ -2949,7 +2952,7 @@ def register_attempt(a, addr, mypub, vpk):
             break
         # The X25519 public key is anchored on chain (5th argument), signed by the miner's Cosmos key, so
         # the client encrypts to this key and a relay cannot substitute its own.
-        reg = ["create-miner", a.id, addr, "eu", _stake, mypub]
+        reg = ["create-miner", a.id, addr, NO_REGION, _stake, mypub]
         reg_flags = []
         if vpk:
             reg_flags += ["--vrf-pubkey", vpk]   # vrf_pubkey as a flag (not a 2nd optional positional)

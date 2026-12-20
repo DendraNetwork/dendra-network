@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 )
 
 const deliveryID = "w0123456789abcdef0123456789abcdef"
@@ -645,4 +646,111 @@ func TestPendingJournalGuards(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPendingAnswerAfterUpgrade(t *testing.T) {
+	// The v1.0.5 writer encoded every pendingResult field, including a null DrawTime.
+	const oldPending = `{"Job":"` + deliveryID + `","Model":"bench-text","Primary":"dm1","Beacon":"",
+		"Committee":["dm1"],"Key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","Fee":100,
+		"Input":5,"Limit":64,"OpenUntil":41,"DrawTime":null,"Opening":{"job_id":"` + deliveryID + `"}}`
+	key := make([]byte, 32)
+	promptNonce := bytes.Repeat([]byte{1}, 12)
+	for _, tc := range []struct {
+		name, record                   string
+		versioned, reflected, readable bool
+	}{
+		{"v105_padded", "v105", false, false, true},
+		{"v105_versioned", "v105", true, false, false},
+		{"prior_versioned", "prior", true, false, true},
+		{"prior_reflected", "prior", false, true, false},
+		{"prior_null", "prior_null", false, false, false},
+		{"current_versioned", "current", true, false, true},
+		{"current_null", "current", false, false, false},
+		{"current_field_lost", "current_field_lost", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			root := filepath.Join(home, "workload-receipts")
+			dir := filepath.Join(root, deliveryID)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := storeJournalJSON(root, "budget", reservationBook{Version: 5, Jobs: map[string]signerReservation{}}); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.record {
+			case "current", "current_field_lost":
+				p := pendingResult{Job: deliveryID, Model: "bench-text", Primary: "dm1", Committee: []string{"dm1"},
+					Key: key, Fee: 100, Input: 5, Limit: 64, OpenUntil: 41}
+				if tc.versioned {
+					p.PromptNonce = promptNonce
+				}
+				if err := p.save(home); err != nil {
+					t.Fatal(err)
+				}
+				if tc.record == "current_field_lost" {
+					path := filepath.Join(dir, "reply")
+					raw, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					field := []byte(`"PromptNonce":null,`)
+					if !bytes.Contains(raw, field) {
+						t.Fatal("the current writer did not persist its missing nonce")
+					}
+					raw = bytes.Replace(raw, field, nil, 1)
+					if err := os.WriteFile(path, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			default:
+				pending := oldPending
+				if tc.record == "prior" {
+					pending = `{"PromptNonce":"AQEBAQEBAQEBAQEB",` + oldPending[1:]
+				} else if tc.record == "prior_null" {
+					pending = `{"PromptNonce":null,` + oldPending[1:]
+				}
+				record := struct {
+					workloadReply
+					Pending json.RawMessage `json:"pending"`
+				}{waitingReply(), json.RawMessage(pending)}
+				if err := storeJournalJSON(dir, "reply", record); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			a, err := aesGCM(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer, err := pseudonym.Pad([]byte("forty two"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			nonce := bytes.Repeat([]byte{2}, a.NonceSize())
+			if tc.reflected {
+				nonce = promptNonce
+			}
+			aad := []byte(deliveryID)
+			if tc.versioned {
+				aad = append([]byte("dendra/answer/v1\x00"+deliveryID), promptNonce...)
+			}
+			ct := a.Seal(nil, nonce, answer, aad)
+			g := deliveryGateway(t, home)
+			installSignerIndex(t, g.payer)
+			relay := newRelayClient("http://relay.invalid", "", nil)
+			relay.http.Transport = fixtureTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]string{"nonce": hex.EncodeToString(nonce), "ct": hex.EncodeToString(ct)})
+			}))
+			g.jobs = &networkJobs{cfg: g.cfg, chain: g.payer, relay: relay, logf: t.Logf}
+			reply := deliveryPost(t, g, "/internal/workload/reconcile")
+			if tc.readable {
+				if reply.Code != http.StatusOK || !strings.Contains(reply.Body.String(), `"content":"forty two"`) {
+					t.Fatalf("resume returned %d %s", reply.Code, reply.Body)
+				}
+			} else if reply.Code != http.StatusAccepted || !strings.Contains(reply.Body.String(), "waiting for primary answer") {
+				t.Fatalf("expected to keep waiting, got %d %s", reply.Code, reply.Body)
+			}
+		})
+	}
 }

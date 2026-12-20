@@ -850,12 +850,36 @@ func (w *workload) journalID(ctx context.Context) (string, error) {
 // Other workers must see that reservation even if the request loses its reply.
 func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal int64, path string) (bool, error) {
 	j := s.Active
-	if j == nil || s.jobSlot.declarationInFlight(h.head) || h.indexed.Declared() || !j.GatewayReceipt || j.HTTPStatus != 200 || j.Answer == nil || *j.Answer == "" || j.UnknownBroadcast || j.Interrupted || j.OpeningUnknown {
+	if j == nil {
 		return false, nil
 	}
 	_, eligible := workloadbudget.SettlementAttempts(j.Error, j.Retries)
-	if !eligible || j.OpenUntil <= 1 || j.DebitUntil < j.OpenUntil || h.head <= j.DebitUntil || h.head < j.Stages["commit"].Height || h.head > math.MaxInt64-workloadbudget.SettlementBlocks {
+	// Only a job the late path can still settle says why it waits; other jobs stay silent.
+	candidate := eligible || j.HTTPStatus == http.StatusAccepted || j.Interrupted || j.UnknownBroadcast || workloadbudget.SettlementBroadcast(j.Error)
+	wait := func(gate, format string, args ...any) (bool, error) {
+		if candidate {
+			w.noteLateSettlement(j.JobID, gate, fmt.Sprintf(format, args...))
+		}
 		return false, nil
+	}
+	switch {
+	case s.jobSlot.declarationInFlight(h.head) || h.indexed.Declared():
+		return wait("declaration", "an unserved declaration is in flight or indexed at head %d; no settlement while it can land", h.head)
+	case j.HTTPStatus != 200 || j.Answer == nil || *j.Answer == "":
+		return wait("answer", "gateway reply HTTP %d without the primary answer, required HTTP 200 with an answer; reconcile reads the relay each turn", j.HTTPStatus)
+	case !j.GatewayReceipt || j.UnknownBroadcast || j.Interrupted || j.OpeningUnknown:
+		return wait("receipt", "gateway receipt %t, interrupted %t, unidentified broadcast %t, opening unknown %t, required a receipt with none of them; reconcile reads the gateway journal (debit_until %d)",
+			j.GatewayReceipt, j.Interrupted, j.UnknownBroadcast, j.OpeningUnknown, j.DebitUntil)
+	case !eligible:
+		return wait("outcome", "settlement outcome %q waits for reconcile after block %d", j.Error, j.DebitUntil)
+	case j.OpenUntil <= 1 || j.DebitUntil < j.OpenUntil:
+		return wait("checkpoint", "checkpoint open_until %d and debit_until %d, required 1 < open_until <= debit_until; reconcile the checkpoint", j.OpenUntil, j.DebitUntil)
+	case h.head <= j.DebitUntil:
+		return wait("authorization", "head %d <= debit_until %d; retry after block %d", h.head, j.DebitUntil, j.DebitUntil)
+	case h.head < j.Stages["commit"].Height:
+		return wait("commit stage", "head %d is below the commit stage height %d; retry once the index reaches it", h.head, j.Stages["commit"].Height)
+	case h.head > math.MaxInt64-workloadbudget.LateSettlementBlocks:
+		return wait("head", "head %d leaves no room for a late window of %d blocks", h.head, workloadbudget.LateSettlementBlocks)
 	}
 	if j.OpeningRefused == nil || *j.OpeningRefused {
 		s.SettlementHold = "checkpoint opening refusal must be explicitly false"
@@ -867,11 +891,12 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 	}
 	o := h.indexed.Openings[j.JobID]
 	if o.State != "open" || o.Fee != j.Fee || o.Height > j.OpenUntil || !h.indexed.MatchesUnpaid(j.JobID, j.Hashes, j.OpenUntil, j.Reopenings) {
-		return false, nil
+		return wait("opening", "indexed opening state %q, fee %d, height %d, required open, fee %d, height <= %d and one unpaid opening hash (%d hashes, %d reopenings); retried next turn",
+			o.State, o.Fee, o.Height, j.Fee, j.OpenUntil, len(j.Hashes), len(j.Reopenings))
 	}
 	primary, err := w.assignedPrimaryAt(ctx, j.JobID, h.head)
 	if err != nil {
-		return false, nil
+		return wait("committee", "work committee unreadable at head %d: %v; retried next turn", h.head, err)
 	}
 	if primary != j.MinerID {
 		s.SettlementHold = fmt.Sprintf("checkpoint miner %q differs from first committee seat %q", j.MinerID, primary)
@@ -880,25 +905,32 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 	key := j.JobID + "__" + primary
 	first, ok := w.firstCommitAtOrAfter(ctx, key, h.head)
 	if !ok || first != key {
-		return false, nil
+		return wait("primary commit", "primary commit %s not confirmed at head %d (first indexed %q); retried next turn", key, h.head, first)
 	}
 	budget := *s
 	if err = budget.observe(h.indexed.Time.UTC().Format(time.DateOnly), h); err != nil {
 		return false, err
 	}
-	if w.cfg.gas <= 0 || w.fundsAvailable(&budget, bal, w.cfg.gas) != "" {
-		return false, nil
+	why := "the gas reservation is not above zero"
+	if w.cfg.gas > 0 {
+		why = w.fundsAvailable(&budget, bal, w.cfg.gas)
 	}
-	// Start the two blocks after the refund, draw and commit reads. Carry the
+	if why != "" {
+		return wait("funds", "%s: balance %d, day spent %d of %d, total spent %d of %d, gas %d; retried next turn",
+			why, bal, budget.DaySpent, w.cfg.dayBudget, budget.Spent, w.cfg.total, w.cfg.gas)
+	}
+	// Start the late window after the refund, draw and commit reads. Carry the
 	// budget decision forward only while the same opening and spend are proven.
 	fresh, err := w.debits(ctx, h.indexed.Time.UTC().Format(time.DateOnly), j.JobID)
 	if err != nil {
 		return false, err
 	}
-	if fresh.head < h.head || fresh.head > math.MaxInt64-workloadbudget.SettlementBlocks ||
+	if fresh.head < h.head || fresh.head > math.MaxInt64-workloadbudget.LateSettlementBlocks ||
 		fresh.total != h.total || fresh.today != h.today || fresh.cost != h.cost || !fresh.indexed.MatchesUnpaid(j.JobID, j.Hashes, j.OpenUntil, j.Reopenings) ||
 		fresh.indexed.Openings[j.JobID].Hash != o.Hash {
-		return false, nil
+		return wait("debits", "debits moved during the turn: head %d -> %d, total %d -> %d, today %d -> %d, cost %d -> %d, opening hash %q -> %q, unpaid match %t; retried next turn",
+			h.head, fresh.head, h.total, fresh.total, h.today, fresh.today, h.cost, fresh.cost, o.Hash, fresh.indexed.Openings[j.JobID].Hash,
+			fresh.indexed.MatchesUnpaid(j.JobID, j.Hashes, j.OpenUntil, j.Reopenings))
 	}
 	if err = w.cfg.checkApproval(); err != nil {
 		return false, err
@@ -915,7 +947,7 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 		s.Use[j.Model] = u
 	}
 	s.SettlementGas, s.Reservation = w.cfg.gas, maximum
-	j.DebitUntil = fresh.head + workloadbudget.SettlementBlocks
+	j.DebitUntil = fresh.head + workloadbudget.LateSettlementBlocks
 	if err = saveState(path, *s); err != nil {
 		return false, err
 	}
@@ -929,12 +961,16 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 	until := j.DebitUntil
 	req.Header.Set("X-Dendra-Settlement-Until", strconv.FormatInt(until, 10))
 	w.mu.Unlock()
-	status := 0
+	status, refused := 0, ""
 	res, sendErr := w.http.Do(req)
 	if sendErr == nil {
 		status = res.StatusCode
-		if status == http.StatusOK {
+		switch status {
+		case http.StatusOK:
 			w.decodeReply(j, res)
+		case http.StatusPreconditionFailed, http.StatusUnprocessableEntity:
+		default:
+			refused = gatewayRefusal(res)
 		}
 		res.Body.Close()
 	}
@@ -948,7 +984,10 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 		return false, errors.New("worker reservation changed during settlement")
 	}
 	*s = current
+	// The reply replaces any earlier wait: a hold or a new refusal says why from here on.
+	delete(w.lateWhy, j.JobID)
 	if sendErr != nil {
+		w.noteLateSettlement(j.JobID, "gateway", fmt.Sprintf("gateway unreachable: %v; retry after block %d", sendErr, until))
 		return true, sendErr
 	}
 	switch status {
@@ -959,6 +998,36 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 	case http.StatusOK:
 		s.SettlementHold = ""
 		s.Active = j
+	default:
+		// Each refused request is logged, even when the previous one stopped at the gateway too.
+		w.noteLateSettlement(j.JobID, "gateway", fmt.Sprintf("gateway HTTP %d: %s; retry after block %d", status, refused, until))
 	}
 	return true, nil
+}
+
+// lateWait is why a late settlement was not sent. The gate names the check that
+// stopped it, so a head that moves each turn does not repeat the same line.
+type lateWait struct{ gate, why string }
+
+// noteLateSettlement keeps the latest reason for the status file and logs a line
+// when the gate that stops the job changes. The caller holds w.mu.
+func (w *workload) noteLateSettlement(job, gate, why string) {
+	if w.lateWhy == nil {
+		w.lateWhy = map[string]lateWait{}
+	}
+	if w.lateWhy[job].gate != gate {
+		w.logf("job %s: late settlement not sent: %s", job, why)
+	}
+	w.lateWhy[job] = lateWait{gate, why}
+}
+
+// gatewayRefusal reads the error and reason of a refused settlement, at most 4 KiB.
+func gatewayRefusal(res *http.Response) string {
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4<<10))
+	var reply struct{ Error, Status, Reason string }
+	if json.Unmarshal(raw, &reply) != nil || reply.Error+reply.Status+reply.Reason == "" {
+		return fmt.Sprintf("unreadable reply %q", raw)
+	}
+	parts := slices.DeleteFunc([]string{reply.Error, reply.Status, reply.Reason}, func(part string) bool { return part == "" })
+	return strings.Join(parts, ": ")
 }

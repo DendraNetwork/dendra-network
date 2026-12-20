@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -244,6 +246,35 @@ func TestOverCapBound(t *testing.T) {
 	}
 }
 
+func TestOverCapUsesTheRequestAndKeepsAMinimumMargin(t *testing.T) {
+	t.Setenv("OLLAMA_NUM_PREDICT", "64")
+	t.Setenv("OLLAMA_NUM_PREDICT_MAX", "64")
+	t.Setenv("DENDRA_JUDGE_OVERCAP_MARGIN_PCT", "0")
+	t.Setenv("DENDRA_JUDGE_OVERCAP_MARGIN_MIN", "0")
+	if judgeOverCap(97, 96) || judgeOverCap(112, 96) || !judgeOverCap(113, 96) {
+		t.Fatal("the 96-token request retains 16 tokens of margin")
+	}
+	if judgeOverCap(300, 0) || judgeOverCap(300, -1) {
+		t.Fatal("the rule needs a positive request cap")
+	}
+	if judgeOverCap(math.MinInt, 96) {
+		t.Fatal("an invalid count must not hold the vote")
+	}
+	t.Setenv("DENDRA_JUDGE_OVERCAP_MARGIN_PCT", strconv.Itoa(math.MinInt+28))
+	if !judgeOverCap(113, 96) {
+		t.Fatal("a negative percentage cannot increase the margin")
+	}
+	t.Setenv("DENDRA_JUDGE_OVERCAP_MARGIN_PCT", strconv.Itoa(math.MaxInt))
+	if judgeOverCap(300, 96) {
+		t.Fatal("an overflowing margin must not hold the vote")
+	}
+	t.Setenv("DENDRA_JUDGE_OVERCAP_MARGIN_MIN", strconv.Itoa(math.MaxInt))
+	t.Setenv("DENDRA_JUDGE_OVERCAP_MARGIN_PCT", "25")
+	if judgeOverCap(300, 96) {
+		t.Fatal("the minimum margin must not overflow the threshold")
+	}
+}
+
 func TestAnswerDigestInTheCommit(t *testing.T) {
 	rev := object{"prompt": "q", "answer": "a", "psalt": "s"}
 	qc := digest([]byte("s|q"))
@@ -383,9 +414,9 @@ func TestValidVoteNeedsTwoReadings(t *testing.T) {
 // parts of the fence are pinned together and each on its own.
 func TestJudgeRulesPinned(t *testing.T) {
 	for name, tc := range map[string]struct{ text, sha string }{
-		"coherence":     {judgeCoherenceRules, "5a3d12ec11a0ee89c9da27c58a5312668f6cd5e95da2e6c3f61e3843db675ae1"},
+		"coherence":     {judgeCoherenceRules, "e946a5b5d35951a93b63bc62b1759a867605dc141e8b475369820ef81e2b2881"},
 		"relevance":     {judgeRelevanceRules, "3dfff268cecf348f674f165b13e5cc794066a1198d9e2ad844a7a66241c5b541"},
-		"same":          {judgeSameRules, "5ce0b6152b04f84510c26c7ea7ddd0eb27ec3a84a04e7f7bc04ff81bb7fd0611"},
+		"same":          {judgeSameRules, "234337a3e2ded5fb27cf590736c211ec34e88fccc5cd31927278974c8ba4092b"},
 		"open":          {judgeOpenRules, "f6308ab1ebffcf9766c9c6d795aad63e331b53b2d658c9062dab106d0af0f1d8"},
 		"fence":         {judgeFenceRule + judgeDataReminder, "13891490a2d5c1d4cc52ce9a8942ba165124e12a14bfe97ec285e043eb8507f1"},
 		"fence-rule":    {judgeFenceRule, "5f4f53ecec4576fa9cbdc052c011b2d0e27991661277bae6919a262c2ec949a2"},

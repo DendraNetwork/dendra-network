@@ -20,7 +20,7 @@
     <input type="hidden" name="view" value="{{.View}}">
     <label>Installed identity
       <select name="slot">
-        {{range .Slots}}<option value="{{.}}" {{if eq . $.Slot}}selected{{end}}>Slot {{.}}</option>{{end}}
+        {{range .Slots}}<option value="{{.}}" {{if eq . $.Slot}}selected{{end}}>g{{.}}</option>{{end}}
       </select>
     </label>
     <button>Open</button>
@@ -54,6 +54,19 @@
     <button>Read block</button>
   </form>
   {{end}}
+  {{if eq .View "status"}}
+  <section id="rig-monitor">
+    <h2>Hardware monitor</h2>
+    <p id="rig-stamp"></p>
+    <dl id="rig-values"></dl>
+    <p id="rig-advice"></p>
+    <p id="rig-notice" role="status"></p>
+    <label><input id="rig-auto" type="checkbox" checked> Refresh every 20 seconds</label>
+    <button id="rig-alert" type="button">Enable notifications</button>
+    <button id="rig-export" type="button" disabled>Export to My miner</button>
+    <p>CPU load and package power need two readings. Missing sensors show a dash. The file contains this slot's status and hardware only. Payments remain in Earnings.</p>
+  </section>
+  {{end}}
   {{if .Cards}}
   <ul class="cards" aria-label="Miner summary">
     {{range .Cards}}<li class="card {{.Level}}"><h2>{{.Title}}</h2><p class="word">{{.Word}}</p><p>{{.Text}}</p></li>
@@ -73,6 +86,7 @@
   {{if and (eq .View "stake") .Stake}}
   <section id="stake-controls">
     <h2>Change the stake</h2>
+    {{if .Stake.StakeReadError}}<p>{{.Stake.StakeReadError}}</p>{{else if .Stake.StakeAddPending}}<p>An add-stake is waiting for confirmation or its local record could not be read. Automatic staking is paused. Run "dendra-miner stake clear-pause" in the miner's container to check the pause and see how to resume.</p>{{end}}
     {{if .Stake.CanSign}}
     {{template "unlock"}}
     <p>
@@ -93,6 +107,27 @@
     <p>{{.Stake.Reason}}</p>
     {{end}}
   </section>
+  {{if .Stake.AutoMode}}
+  <section id="auto-stake-controls">
+    <h2>Automatic staking</h2>
+    <form id="auto-stake">
+      <label for="auto-stake-mode">Stake earnings</label>
+      <select id="auto-stake-mode" disabled>
+        <option value="minimum"{{if eq .Stake.AutoMode "minimum"}} selected{{end}}>Up to the chain minimum</option>
+        <option value="target"{{if eq .Stake.AutoMode "target"}} selected{{end}}>Up to a chosen amount</option>
+        <option value="off"{{if eq .Stake.AutoMode "off"}} selected{{end}}>Off</option>
+      </select>
+      <label for="auto-stake-target">Target in DNDR</label>
+      <input id="auto-stake-target" inputmode="decimal" autocomplete="off" maxlength="20" value="{{.Stake.AutoTarget}}" disabled>
+      <button id="save-auto-stake" type="submit" disabled>Save automatic staking</button>
+    </form>
+    <p>A chosen target can go above the chain minimum, up to {{.Stake.AutoCap}} and the installed stake limit. The machine's key can receive earnings until the target is met, then payments go to the configured wallet.</p>
+    <p>Off stops all automatic staking, including keeping up with the chain minimum. Below the required stake, the miner receives no jobs.</p>
+    {{if and .Stake.AutoPaused (not .Stake.StakeAddPending)}}<p>Automatic staking is paused because a local withdrawal is pending or its release time could not be verified. If a withdrawal was sent and never confirmed, run "dendra-miner stake clear-pause" in the miner's container: it reads the chain and shows what it found before it lifts anything.</p>{{end}}
+    {{if .Stake.AutoUnreadable}}<p>Automatic staking is paused because the saved settings could not be read. Nothing is staked until you save a choice below.</p>{{end}}
+    <p id="auto-stake-message" role="status" aria-live="polite"></p>
+  </section>
+  {{end}}
   {{end}}
   {{if eq .View "status"}}
   <section>

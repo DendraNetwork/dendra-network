@@ -41,7 +41,7 @@ func (i *installation) judgeScript() string {
 
 func (i *installation) queueJudge(ctx context.Context, slot int, id, name, role string) (string, error) {
 	if slot != 0 {
-		return "", errors.New("the judge is managed from slot 0")
+		return "", errors.New("the judge is managed from g0")
 	}
 	s := &i.actions[0]
 	s.mu.Lock()
@@ -53,7 +53,7 @@ func (i *installation) queueJudge(ctx context.Context, slot int, id, name, role 
 	defer cancel()
 	t, err := i.target(ctx, slot)
 	if err != nil || t.CID != id || t.Name != name || t.State != "running" {
-		return "", errors.New("start the verified miner in slot 0 before changing the judge")
+		return "", errors.New("start the verified miner on g0 before changing the judge")
 	}
 	if i.judgeScript() == "" {
 		return "", errors.New("the installed kit control could not be found")

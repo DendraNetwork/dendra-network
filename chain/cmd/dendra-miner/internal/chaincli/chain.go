@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,8 @@ import (
 // Chain is one identity's view of the chain through the CLI: reads for everyone, transactions for its ID.
 type Chain struct {
 	Node, ChainID, ID, KeyDir, Backend, Pass, Home string
+	// CommitKit supplies the daemon's kit flags or postpones a commit while its epoch is unread.
+	CommitKit func() ([]string, error)
 }
 
 // NodeFlags points a call at the configured node.
@@ -79,8 +82,8 @@ func (c *Chain) Query(sub string, pos ...string) (wire.Object, error) {
 	return wire.Parse([]byte(out))
 }
 
-// Messages is the closed list of `tx jobs` messages a miner signs. Any other is refused before the CLI
-// runs (security review, G73 section 7: no generic signer).
+// Messages limits Tx and TxRetry to these jobs messages (G73 section 7). The paid settlement has
+// its own entry point, SettleAnswer, to cap the fee and reserve a single broadcast.
 var Messages = map[string]bool{
 	"create-miner": true, "update-miner": true, "rotate-miner-keys": true, "delete-miner": true,
 	"declare-judge": true, "create-commit": true, "prove-availability": true, "adjudicate-dispute": true,
@@ -187,6 +190,13 @@ func (c *Chain) TxRetry(sub string, pos, flags []string, retry func(string) bool
 	}
 	if c.ChainID == "" || strings.Contains(c.ChainID, "/relay-write/") {
 		return "", fmt.Errorf("%w: chain id %q", ErrMessageRefused, c.ChainID)
+	}
+	if sub == "create-commit" && c.CommitKit != nil && !slices.Contains(flags, "--kit-version") {
+		kitFlags, err := c.CommitKit()
+		if err != nil {
+			return "", err
+		}
+		flags = append(slices.Clone(flags), kitFlags...)
 	}
 	price, priceErr := GasPrice(c.ChainID, os.Getenv(GasPriceEnv))
 	pay := !WorkMessages[sub]

@@ -61,7 +61,7 @@ func TestNewcomerOnChain(t *testing.T) {
 		fmt.Printf("KIT_TOPUP %s\n", r.TopUp())
 	case "sweep":
 		var out, errw bytes.Buffer
-		code := sweepWith(chain, e("ADDRESS"), s, e("YES") == "1", &out, &errw)
+		code := sweepWith(chain, e("ADDRESS"), s, identity.AutoStakePolicy{}, e("YES") == "1", &out, &errw)
 		for _, l := range strings.Split(strings.TrimRight(out.String()+errw.String(), "\n"), "\n") {
 			fmt.Printf("KIT_SWEEP_LINE %s\n", l)
 		}

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -43,57 +47,44 @@ func (c *chain) fate(out string) (uint64, bool)     { return c.Fate(out) }
 func (c *chain) matches(key, expected string) bool  { return c.Matches(key, expected) }
 func (c *chain) status() object                     { return c.Status() }
 
+func (m *miner) restoreEpoch(stateDir, chainID string) {
+	m.epochCache = presence.EpochCache{Path: filepath.Join(stateDir, "chain-epoch.json"), ChainID: chainID}
+	version, at := m.epochCache.Read(time.Now())
+	m.epochApplied, m.epochConfirmedAt = version == 15, at
+}
+
 func (m *miner) epochTick() {
 	now := time.Now()
-	period := 600 * time.Second
-	if m.epochUnknown {
-		period = 120 * time.Second
+	period := presence.EpochProbeEvery
+	if m.epochWait > 0 {
+		period = m.epochWait
 	}
-	if !m.epochAt.IsZero() && now.Sub(m.epochAt) < period {
+	if m.epochApplied && !presence.EpochFresh(m.epochConfirmedAt, now) {
+		m.epochApplied, m.epochUnknown = false, true
+	}
+	if !m.epochAt.IsZero() && !now.Before(m.epochAt) && now.Sub(m.epochAt) < period {
 		return
 	}
-	m.epochAt = now
-	m.epochUnknown = true
-	d, err := m.chain.read("query", "upgrade", "applied", "--output", "json", "--", "epoch-15-jurors-are-judges")
-	if err != nil {
+	read, why, _ := presence.ReadEpoch(presence.Reader(cliChain{&m.chain.Chain}))
+	m.epochAt = time.Now()
+	if read == presence.EpochUnknown {
+		m.epochUnknown = !m.epochApplied
+		m.epochWait = min(max(3*time.Second, 2*m.epochWait), presence.EpochRetryEvery)
+		fmt.Fprintf(os.Stderr, "[daemon] Consensus epoch could not be read (%s). Retrying in %s.\n", why, m.epochWait)
 		return
 	}
-	for k := range d {
-		if k != "height" {
-			return
-		}
-	}
-	h, ok := zeroUint(d, "height")
-	if !ok {
-		return
-	}
-	applied := h > 0
-	if !applied {
-		v, err := m.chain.read("query", "upgrade", "module-versions", "--output", "json", "--", "jobs")
-		if err != nil {
-			return
-		}
-		found := false
-		list, _ := v["module_versions"].([]any)
-		for _, row := range list {
-			r := obj(row)
-			if text(r["name"]) == "jobs" {
-				n, ok := zeroUint(r, "version")
-				if !ok {
-					return
-				}
-				applied = n >= 2
-				found = true
-				break
-			}
-		}
-		if !found {
-			return
-		}
-	}
-	m.epochApplied = applied
+	m.epochWait = 0
 	m.epochUnknown = false
+	m.epochApplied, m.epochConfirmedAt = read == presence.EpochApplied, m.epochAt
+	version := uint64(14)
+	if m.epochApplied {
+		version = 15
+	}
+	if err := m.epochCache.Write(version, m.epochConfirmedAt); err != nil {
+		fmt.Fprintln(os.Stderr, "[daemon] Could not save the consensus epoch:", err)
+	}
 }
+
 func (m *miner) proofFlags() []string {
 	if !m.epochApplied || m.kit == nil || *m.kit == 0 {
 		return nil

@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,6 +68,78 @@ func TestGraphicsCensus(t *testing.T) {
 	PCIModels(root, &unknown, nil)
 	if unknown.CardsState != "unavailable" {
 		t.Fatal("malformed PCI class became a measured zero")
+	}
+}
+
+// A model server fills the page cache: MemFree stays tiny while MemAvailable shows the real headroom.
+func TestMemAvailableBesideMemFree(t *testing.T) {
+	read := func(meminfo string) Readings {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "proc"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "proc/meminfo"), []byte(meminfo), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return MachineReadings(root, root, Hardware{})
+	}
+	// 257 GB host: 1.4 GB free, 240 GB reclaimable.
+	r := read("MemTotal:       263000000 kB\nMemFree:         1468006 kB\nMemAvailable:  251658240 kB\n")
+	if r["ram_free_mib"] != "1433" || r["ram_available_mib"] != "245760" {
+		t.Fatalf("free=%q available=%q", r["ram_free_mib"], r["ram_available_mib"])
+	}
+	for name, meminfo := range map[string]string{
+		"absent (kernel before 3.14)": "MemTotal: 8192 kB\nMemFree: 2048 kB\n",
+		"not a number":                "MemFree: 2048 kB\nMemAvailable: lots kB\n",
+		"negative":                    "MemFree: 2048 kB\nMemAvailable: -5 kB\n",
+		"other unit":                  "MemFree: 2048 kB\nMemAvailable: 3072 MB\n",
+	} {
+		r := read(meminfo)
+		if r["ram_available_mib"] != "?" {
+			t.Fatalf("%s: failed read became %q instead of unread", name, r["ram_available_mib"])
+		}
+		if r["ram_free_mib"] != "2" {
+			t.Fatalf("%s: the old field must not depend on the new one: %q", name, r["ram_free_mib"])
+		}
+	}
+	if r := read(""); r["ram_available_mib"] != "?" || r["ram_free_mib"] != "?" {
+		t.Fatalf("empty meminfo: %v", r)
+	}
+}
+
+// The collector admits a report only when every detail key is in the catalogue, so the new field must be there,
+// and a report without it (an older miner) must still be admitted and read back as unread.
+func TestCollectorAdmitsMemAvailable(t *testing.T) {
+	for _, tt := range []struct {
+		details Readings
+		ok      bool
+		want    any
+	}{
+		{Readings{"ram_free_mib": "1433", "ram_available_mib": "245760"}, true, "245760"},
+		{Readings{"ram_free_mib": "1433"}, true, "?"},
+		{Readings{"ram_available_mib": "?"}, true, "?"},
+		{Readings{"ram_available_mib": "-1"}, false, nil},
+		{Readings{"ram_available_mib": "lots"}, false, nil},
+		{Readings{"ram_swap_mib": "1"}, false, nil}, // the catalogue stays closed to fields it does not name
+	} {
+		raw, err := json.Marshal(Payload{Inventory: &Hardware{CardsState: "unavailable", Details: tt.details}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = DecodePayload(raw)
+		if (err == nil) != tt.ok {
+			t.Fatalf("%v: err=%v", tt.details, err)
+		}
+		if !tt.ok {
+			continue
+		}
+		h, err := InventoryView(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := h["details"].(map[string]any)["ram_available_mib"]; got != tt.want {
+			t.Fatalf("%v: view = %v, want %v", tt.details, got, tt.want)
+		}
 	}
 }
 

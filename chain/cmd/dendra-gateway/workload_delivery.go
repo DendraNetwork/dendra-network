@@ -21,12 +21,36 @@ var errWaitingForAnswer = errors.New("waiting for primary answer")
 // Only this mode-0600 journal entry contains the symmetric read key. It is
 // replaced atomically by the accepted answer before any settlement is signed.
 type pendingResult struct {
+	NonceRequired                bool
+	fromV105                     bool
 	Job, Model, Primary, Beacon  string
 	Committee                    []string
 	Key                          []byte
+	PromptNonce                  []byte // the prompt's nonce, to tell the answer from the prompt handed back
 	Fee, Input, Limit, OpenUntil int64
 	DrawTime                     *time.Time
 	Opening                      workloadReceipt
+}
+
+// A v1.0.5 journal has neither nonce field. Later writers always include
+// PromptNonce, even when it is null. NonceRequired also identifies new entries
+// if their PromptNonce field is lost.
+func (p *pendingResult) UnmarshalJSON(data []byte) error {
+	type fields pendingResult
+	var record fields
+	if err := json.Unmarshal(data, &record); err != nil {
+		return err
+	}
+	*p = pendingResult(record)
+	if p.PromptNonce != nil || p.NonceRequired {
+		return nil
+	}
+	var format struct{ PromptNonce, NonceRequired json.RawMessage }
+	if err := json.Unmarshal(data, &format); err != nil {
+		return err
+	}
+	p.fromV105 = format.PromptNonce == nil && format.NonceRequired == nil
+	return nil
 }
 
 type privateJournalEntry struct {
@@ -43,11 +67,15 @@ func (e privateJournalEntry) pendingWindowEnded(id string, head int64) bool {
 func waitingReply() workloadReply {
 	return workloadReply{202, json.RawMessage(`{"status":"waiting for primary answer"}`)}
 }
-func (p *pendingResult) save(home string) error {
-	return storeJournalJSON(filepath.Join(home, "workload-receipts", p.Job), "reply", privateJournalEntry{waitingReply(), p})
+func (p pendingResult) save(home string) error {
+	p.NonceRequired = true
+	return storeJournalJSON(filepath.Join(home, "workload-receipts", p.Job), "reply", privateJournalEntry{waitingReply(), &p})
 }
 func (p *pendingResult) submission() *submission {
-	return &submission{jid: p.Job, committee: []string{p.Primary}, keys: map[string][]byte{p.Primary: p.Key}}
+	return &submission{
+		jid: p.Job, committee: []string{p.Primary}, keys: map[string][]byte{p.Primary: p.Key},
+		promptNonce: map[string][]byte{p.Primary: p.PromptNonce}, fromV105: p.fromV105,
+	}
 }
 
 type privateDelivery struct {

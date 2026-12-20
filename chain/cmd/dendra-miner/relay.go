@@ -7,7 +7,10 @@ import (
 
 // The relay client and its signer live in internal/relay since step 0 of G73.
 
-func (m *miner) relayClient() *relay.Client { return &relay.Client{URL: m.relay, ID: m.id} }
+func (m *miner) relayClient() *relay.Client {
+	m.relayOnce.Do(func() { m.relayReader = &relay.Client{URL: m.relay, ID: m.id} })
+	return m.relayReader
+}
 
 func (m *miner) relaySigner() *relay.Signer {
 	if m.signer == nil {

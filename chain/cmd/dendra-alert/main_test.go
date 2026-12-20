@@ -130,27 +130,36 @@ func newFixture(t *testing.T) *fixture {
 		return diskStat{device: 1, blockSize: 4096, blocks: 1 << 28, free: 1 << 27, avail: 1 << 27}, nil
 	}
 	f.app.procRoot = filepath.Join(f.home, "proc")
+	f.app.cgroupRoot = filepath.Join(f.home, "cgroup")
 	f.app.now = func() time.Time { return f.clock }
-	f.app.runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		key := name + " " + strings.Join(args, " ")
-		for prefix, out := range f.docker {
-			if strings.HasPrefix(key, prefix) {
-				if strings.HasPrefix(out, "ERR:") {
-					return nil, errors.New(out[4:])
-				}
-				return []byte(out), nil
-			}
-		}
-		if strings.HasPrefix(key, "docker ps -a -q --filter label=com.docker.compose.project=dendra-bot") {
-			return nil, nil // the Discord bot is not deployed unless a test says otherwise
-		}
-		return nil, fmt.Errorf("unexpected command %q", key)
-	}
+	f.app.runCmd = f.runDocker
 	if err := os.MkdirAll(f.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(f.dir, "webhook"), []byte(f.hook.URL+"/hook\n"), 0o600)
 	return f
+}
+
+func (f *fixture) runDocker(_ context.Context, name string, args ...string) ([]byte, error) {
+	key := name + " " + strings.Join(args, " ")
+	for prefix, out := range f.docker {
+		if strings.HasPrefix(key, prefix) {
+			if strings.HasPrefix(out, "ERR:") {
+				return nil, errors.New(out[4:])
+			}
+			return []byte(out), nil
+		}
+	}
+	if strings.HasPrefix(key, "docker ps -a -q --filter label=com.docker.compose.project=dendra-bot") {
+		return nil, nil // the Discord bot is not deployed unless a test says otherwise
+	}
+	if strings.HasPrefix(key, memoryJournal) {
+		return nil, nil // the kernel journal is empty unless a test records a kill
+	}
+	if strings.HasPrefix(key, "docker events --filter type=container --filter event=oom ") {
+		return nil, nil // no intermediate Compose container unless a test records one
+	}
+	return nil, fmt.Errorf("unexpected command %q", key)
 }
 
 func (f *fixture) setConfig(m map[string]string) {
@@ -207,6 +216,13 @@ func contains(t *testing.T, what, got, want string) {
 	}
 }
 
+func loadConfig(getenv func(string) string) (config, error) {
+	return loadConfigFromEnv(func(name string) (string, bool) {
+		value := getenv(name)
+		return value, value != ""
+	})
+}
+
 func TestConfigDefaultsAndPrecedence(t *testing.T) {
 	home := t.TempDir()
 	env := map[string]string{"HOME": home}
@@ -214,24 +230,24 @@ func TestConfigDefaultsAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.dir != filepath.Join(home, ".dendra-alert") || c.stallS != 900 || c.memMiB != 2400 || c.unknownN != 3 || c.repeatH != 12 {
+	if c.dir != filepath.Join(home, ".dendra-alert") || c.stallS != 900 || c.memPercent != 90 || c.unknownN != 3 || c.repeatH != 12 {
 		t.Errorf("defaults are not the documented ones: %+v", c)
 	}
 	os.MkdirAll(c.dir, 0o700)
-	os.WriteFile(filepath.Join(c.dir, "settings"), []byte("# comment\nDENDRA_ALERT_STALL_S=120\nDENDRA_ALERT_ACCEPTED_UNGRADED_DAYS=\"0, 1 6\"\nDENDRA_ALERT_SKIP_CHECKS=payout\n"), 0o600)
-	env[setMemMiB] = "3000"
+	os.WriteFile(filepath.Join(c.dir, "settings"), []byte("# comment\nDENDRA_ALERT_STALL_S=120\nDENDRA_ALERT_ACCEPTED_UNGRADED_DAYS=\"0, 1 6\"\nDENDRA_ALERT_SKIP_CHECKS=payout\nDENDRA_ALERT_CHAIN_MEM_PERCENT=88\n"), 0o600)
+	env[setMemPercent] = "95"
 	c, err = loadConfig(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.stallS != 120 || c.memMiB != 3000 || !c.accepted[6] || !c.accepted[0] || !c.skip["payout"] {
+	if c.stallS != 120 || c.memPercent != 95 || !c.accepted[6] || !c.accepted[0] || !c.skip["payout"] {
 		t.Errorf("file and environment were not read in order: %+v", c)
 	}
 }
 
 func TestConfigRefusals(t *testing.T) {
 	bad := []struct{ name, val string }{
-		{setStallS, "0"}, {setStallS, "ten"}, {setMemMiB, "-5"}, {setRepeatH, "0"}, {setUnknownN, "0"},
+		{setStallS, "0"}, {setStallS, "ten"}, {setMemPercent, "-5"}, {setRepeatH, "0"}, {setUnknownN, "0"},
 		{setKitBelowMax, "-1"}, {setAccepted, "3,x"}, {setSkip, "nothing"}, {setRPC, "ftp://x"}, {setEnvFile, "relative/.env"},
 	}
 	for _, b := range bad {
@@ -255,6 +271,42 @@ func TestConfigRefusals(t *testing.T) {
 	}
 	if _, err := parseSettingsFile(setDir + "=/x\n"); err == nil {
 		t.Error("the state directory was accepted inside the settings file")
+	}
+}
+
+func TestMemoryPercentRefusedAtStart(t *testing.T) {
+	for _, value := range []string{"49", "100", "ninety", ""} {
+		t.Run(fmt.Sprintf("%q", value), func(t *testing.T) {
+			env := map[string]string{"HOME": t.TempDir(), setMemPercent: value}
+			_, err := loadConfigFromEnv(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+			if err == nil {
+				t.Fatalf("%s=%q was accepted", setMemPercent, value)
+			}
+			contains(t, "error", err.Error(), setMemPercent)
+		})
+	}
+}
+
+func TestRetiredMemorySettingLogsOnce(t *testing.T) {
+	const old = "DENDRA_ALERT_CHAIN_MEM_MIB"
+	for _, value := range []string{"not a number", ""} {
+		t.Run(fmt.Sprintf("%q", value), func(t *testing.T) {
+			f := newMemoryFixture(t, map[string]string{old: value})
+			var out bytes.Buffer
+			f.app.out = &out
+			if code := f.run(); code != 0 {
+				t.Fatalf("run with the retired setting exited %d: %s", code, &out)
+			}
+			const note = old + " is ignored. The memory alert threshold comes from the container's limit."
+			if strings.Count(out.String(), note) != 1 {
+				t.Errorf("expected one startup note, got %q", out.String())
+			}
+			if r := f.app.checkMemory(context.Background()); r.Err != nil || len(r.Findings) != 0 {
+				t.Errorf("the retired setting changed the reading: %+v", r)
+			} else {
+				contains(t, "note", r.Note, "alert from 1843 MiB")
+			}
+		})
 	}
 }
 
@@ -432,10 +484,155 @@ func dockerFor(f *fixture, ps, inspect string) {
 	}
 }
 
+func chainInspect(memoryBytes int64, env ...string) string {
+	values, _ := json.Marshal(env)
+	return fmt.Sprintf(`[{"State":{"Pid":4242,"Status":"running"},"HostConfig":{"Memory":%d},"Config":{"Env":%s}}]`, memoryBytes, values)
+}
+
+func newMemoryFixture(t *testing.T, settings map[string]string) *fixture {
+	t.Helper()
+	home := t.TempDir()
+	cfg, err := loadConfigFromEnv(func(k string) (string, bool) {
+		if k == "HOME" {
+			return home, true
+		}
+		value, ok := settings[k]
+		return value, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range checkNames {
+		cfg.skip[name] = name != "memory"
+	}
+	f := &fixture{t: t, home: home, dir: cfg.dir, clock: time.Unix(1, 0), app: newApp(cfg, io.Discard), hookCode: 204}
+	f.app.now = func() time.Time { return f.clock }
+	f.app.procRoot = filepath.Join(home, "proc")
+	f.app.runCmd = f.runDocker
+	f.app.allowLoopback = true
+	f.app.client.Transport = boardWorkloadTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && r.URL.Path == "/hook" {
+			var msg struct{ Content string }
+			if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+				return nil, err
+			}
+			if f.hookCode == 204 {
+				f.posted = append(f.posted, msg.Content)
+			}
+			return &http.Response{StatusCode: f.hookCode, Body: http.NoBody}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	if err := os.MkdirAll(f.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "webhook"), []byte("http://127.0.0.1/hook\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dockerFor(f, "abc123\n", chainInspect(2048<<20, "GOMEMLIMIT=1792MiB"))
+	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 1024000 kB\nVmSwap:\t 0 kB\n")
+	return f
+}
+
+func TestMemoryContainerThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name, percent string
+		capMiB, rss   int64
+		env           []string
+		want          string
+		fires         bool
+	}{
+		{"sawtooth", "", 2048, 1761, []string{"GOMEMLIMIT=1792MiB"}, "1843 MiB, 90 % of the 2048 MiB cap", false},
+		{"below", "", 2048, 1842, []string{"GOMEMLIMIT=1792MiB"}, "1843 MiB, 90 % of the 2048 MiB cap", false},
+		{"at", "", 2048, 1843, []string{"GOMEMLIMIT=1792MiB"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"larger node", "", 2688, 2419, []string{"GOMEMLIMIT=2048MiB"}, "2419 MiB, 90 % of the 2688 MiB cap", true},
+		{"validator", "", 1536, 1382, []string{"GOMEMLIMIT=1280MiB"}, "1382 MiB, 90 % of the 1536 MiB cap", true},
+		{"absent", "", 2048, 1843, []string{"OTHER=GOMEMLIMIT=1TiB"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"off", "", 2048, 1843, []string{"GOMEMLIMIT=off"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"empty", "", 2048, 1843, []string{"GOMEMLIMIT="}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"KiB", "", 2048, 1843, []string{"GOMEMLIMIT=1835008KiB"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"GiB", "", 2048, 1843, []string{"GOMEMLIMIT=1GiB"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"TiB", "", 2097152, 1887436, []string{"GOMEMLIMIT=1TiB"}, "1887436 MiB, 90 % of the 2097152 MiB cap", true},
+		{"plain bytes", "", 2048, 1843, []string{"GOMEMLIMIT=1879048192"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"B", "", 2048, 1843, []string{"GOMEMLIMIT=1879048192B"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"fractional MiB", "", 2048, 1843, []string{"GOMEMLIMIT=1932525567B"}, "1843 MiB, 90 % of the 2048 MiB cap", true},
+		{"minimum percent", "50", 2048, 1024, nil, "1024 MiB, 50 % of the 2048 MiB cap", true},
+		{"maximum percent", "99", 2048, 2027, nil, "2027 MiB, 99 % of the 2048 MiB cap", true},
+		{"large cap", "", 1 << 42, 1000, nil, "3958241859993 MiB, 90 % of the 4398046511104 MiB cap", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]string{}
+			if tc.percent != "" {
+				settings[setMemPercent] = tc.percent
+			}
+			f := newMemoryFixture(t, settings)
+			dockerFor(f, "abc123\n", chainInspect(tc.capMiB<<20, tc.env...))
+			writeProc(t, f.app.procRoot, 4242, fmt.Sprintf("VmRSS:\t %d kB\nVmSwap:\t 0 kB\n", tc.rss*1024))
+			r := f.app.checkMemory(context.Background())
+			if r.Err != nil || len(r.Findings) > 1 || (len(r.Findings) == 1) != tc.fires {
+				t.Errorf("unexpected reading at %d MiB: %+v", tc.rss, r)
+			}
+			contains(t, "note", r.Note, "alert from "+tc.want)
+			if tc.fires && len(r.Findings) == 1 {
+				if r.Findings[0].Key != "chain-memory" {
+					t.Errorf("unexpected finding: %+v", r.Findings[0])
+				}
+				contains(t, "finding", r.Findings[0].Text, "alert from "+tc.want)
+				contains(t, "finding", r.Findings[0].Text, fmt.Sprintf("%d MiB in all", tc.rss))
+			}
+		})
+	}
+}
+
+func TestMemoryContainerLimitsUnreadable(t *testing.T) {
+	const validator = 1536 << 20
+	for _, tc := range []struct {
+		name, inspect string
+		want          []string
+	}{
+		{"zero cap", chainInspect(0), []string{"has no memory limit"}},
+		{"missing cap", `[{"State":{"Pid":4242,"Status":"running"},"HostConfig":{},"Config":{"Env":[]}}]`, []string{"has no memory limit"}},
+		{"negative cap", chainInspect(-1), []string{"has no memory limit"}},
+		{"malformed Go limit", chainInspect(validator, "GOMEMLIMIT=1GB"), []string{"GOMEMLIMIT"}},
+		{"overflowing Go limit", chainInspect(validator, "GOMEMLIMIT=16777216TiB"), []string{"GOMEMLIMIT"}},
+		{"Go limit above threshold", chainInspect(validator, "GOMEMLIMIT=1400MiB"), []string{"normal garbage collection", "threshold 1382 MiB", "configured GOMEMLIMIT"}},
+		{"Go limit equals threshold", chainInspect(validator, "GOMEMLIMIT=1382MiB"), []string{"normal garbage collection", "threshold 1382 MiB", "configured GOMEMLIMIT"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMemoryFixture(t, nil)
+			dockerFor(f, "abc123\n", tc.inspect)
+			writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 1000 kB\nVmSwap:\t 0 kB\n")
+			r := f.app.checkMemory(context.Background())
+			if r.Err == nil || len(r.Findings) != 0 {
+				t.Fatalf("expected an unreadable check: %+v", r)
+			}
+			contains(t, "error", r.Err.Error(), "abc123")
+			for _, want := range tc.want {
+				contains(t, "error", r.Err.Error(), want)
+			}
+		})
+	}
+}
+
+func TestLegacyMemoryDoesNotLogGoLimit(t *testing.T) {
+	f := newMemoryFixture(t, map[string]string{setUnknownN: "1"})
+	var out bytes.Buffer
+	f.app.out = &out
+	const marker = "invalid-private-setting"
+	dockerFor(f, "abc123\n", chainInspect(2048<<20, "GOMEMLIMIT="+marker))
+	if code := f.run(); code != 0 || len(f.posted) != 1 {
+		t.Fatalf("expected one unreadable alert, exit %d and %d alerts", code, len(f.posted))
+	}
+	contains(t, "unreadable alert", f.posted[0], "invalid GOMEMLIMIT")
+	if strings.Contains(out.String()+f.posted[0], marker) {
+		t.Fatal("the Go memory setting reached a log or alert")
+	}
+}
+
 func TestMemory(t *testing.T) {
-	f := newFixture(t)
+	f := newMemoryFixture(t, nil)
 	ctx := context.Background()
-	inspect := `[{"State":{"Pid":4242,"Status":"running"}}]`
+	inspect := chainInspect(2688<<20, "GOMEMLIMIT=2048MiB")
 	dockerFor(f, "abc123\n", inspect)
 	writeProc(t, f.app.procRoot, 4242, "Name:\tdendrad\nVmRSS:\t 1048576 kB\nVmSwap:\t 204800 kB\n")
 	r := f.app.checkMemory(ctx)
@@ -443,21 +640,21 @@ func TestMemory(t *testing.T) {
 		t.Fatalf("1024 + 200 MiB is under the limit: %+v", r)
 	}
 	contains(t, "note", r.Note, "1024 MiB resident + 200 MiB in swap = 1224 MiB")
-	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 2097152 kB\nVmSwap:\t 358400 kB\n") // 2048 + 350 = 2398
-	if r := f.app.checkMemory(ctx); len(r.Findings) != 0 {
-		t.Errorf("2398 MiB is under 2400: %+v", r)
+	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 2097152 kB\nVmSwap:\t 378880 kB\n") // 2048 + 370 = 2418
+	if r := f.app.checkMemory(ctx); r.Err != nil || len(r.Findings) != 0 {
+		t.Errorf("2418 MiB is under 2419: %+v", r)
 	}
-	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 2097152 kB\nVmSwap:\t 360448 kB\n") // 2048 + 352 = 2400
+	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 2097152 kB\nVmSwap:\t 379904 kB\n") // 2048 + 371 = 2419
 	r = f.app.checkMemory(ctx)
 	if len(r.Findings) != 1 || r.Findings[0].Key != "chain-memory" {
-		t.Fatalf("2400 MiB must fire: %+v", r)
+		t.Fatalf("2419 MiB must fire: %+v", r)
 	}
 	contains(t, "read", r.Findings[0].Read, "docker stats --no-stream")
 	contains(t, "read", r.Findings[0].Read, "com.docker.compose.service=chain")
 }
 
 func TestMemoryStatesAndUnreadable(t *testing.T) {
-	f := newFixture(t)
+	f := newMemoryFixture(t, nil)
 	ctx := context.Background()
 	dockerFor(f, "", "")
 	if r := f.app.checkMemory(ctx); len(r.Findings) != 1 || r.Findings[0].Key != "chain-down" {
@@ -486,7 +683,7 @@ func TestMemoryStatesAndUnreadable(t *testing.T) {
 	if r := f.app.checkMemory(ctx); len(r.Findings) != 1 || r.Findings[0].Key != "chain-down" {
 		t.Errorf("a restarting container is down: %+v", r)
 	}
-	dockerFor(f, "abc\n", `[{"State":{"Pid":4242,"Status":"running"}}]`)
+	dockerFor(f, "abc\n", chainInspect(2048<<20, "GOMEMLIMIT=1792MiB"))
 	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 1000 kB\n")
 	if r := f.app.checkMemory(ctx); r.Err == nil || len(r.Findings) != 0 {
 		t.Errorf("a missing VmSwap line is unreadable, not zero swap: %+v", r)
@@ -742,10 +939,13 @@ func (f *fixture) run() int {
 
 func (f *fixture) healthy() {
 	f.docker = map[string]string{
-		"docker ps -q":    "abc\n",
-		"docker inspect ": `[{"State":{"Pid":4242,"Status":"running"}}]`,
+		"docker ps -q":       "abc\n",
+		"docker inspect abc": chainInspect(2048<<20, "GOMEMLIMIT=1792MiB"),
+		"docker inspect --format " + memoryInspectFormat + " abc": memoryInspect("abc", 4242, 0, false, nil),
 	}
 	writeProc(f.t, f.app.procRoot, 4242, "VmRSS:\t 1024000 kB\nVmSwap:\t 0 kB\n")
+	writeProcCgroup(f.t, f.app.procRoot, 4242, "node")
+	writeMemoryCgroup(f.t, f, "node", 1000<<20, 2048<<20, 0)
 	f.writeEnv("DENDRA_KIT_MIN=\nDENDRA_KIT_DEADLINE=\n")
 	f.rpc = func() (int, string) {
 		return 200, rpcJSON(fmt.Sprint(100+f.clock.Unix()/5), f.clock.Format(time.RFC3339Nano), false)
@@ -854,6 +1054,359 @@ func TestRunBlocksAndMemoryTogether(t *testing.T) {
 	m := strings.Join(f.messages(), "\n")
 	contains(t, "messages", m, "firing blocks-stalled")
 	contains(t, "messages", m, "firing chain-memory")
+}
+
+func TestMissingMemoryLimitUsesUnknownPasses(t *testing.T) {
+	f := newMemoryFixture(t, map[string]string{setUnknownN: "2"})
+	dockerFor(f, "abc123\n", chainInspect(0))
+	if code := f.run(); code != 0 || len(f.messages()) != 0 {
+		t.Fatalf("first unreadable pass exited %d and posted %q", code, f.messages())
+	}
+	f.advance(5 * time.Minute)
+	if code := f.run(); code != 0 {
+		t.Fatalf("second pass exited %d", code)
+	}
+	m := f.messages()
+	if len(m) != 1 {
+		t.Fatalf("expected one unreadable alert on the second pass: %q", m)
+	}
+	contains(t, "alert", m[0], "firing memory-unreadable")
+	contains(t, "alert", m[0], "abc123 has no memory limit")
+}
+
+const mainnetMemorySettings = "DENDRA_ALERT_NETWORK=mainnet\nDENDRA_ALERT_COMPOSE_PROJECT=dendra-node\nDENDRA_ALERT_CHAIN_SERVICE=node\n"
+
+const accessMemoryInspect = "docker inspect --format " + memoryInspectFormat + " access"
+
+func memoryInspect(id string, pid, restarts int, oom bool, goLimit []string) string {
+	if goLimit == nil {
+		goLimit = []string{}
+	}
+	limits, _ := json.Marshal(goLimit)
+	return fmt.Sprintf(`{"Id":%q,"Pid":%d,"Status":"running","RestartCount":%d,"OOMKilled":%t,"GoMemory":%s}`,
+		id, pid, restarts, oom, limits)
+}
+
+func mainnetMemoryFixture(t *testing.T, extraSettings string) (*fixture, *bytes.Buffer) {
+	t.Helper()
+	f := newMemoryFixture(t, nil)
+	if err := os.WriteFile(filepath.Join(f.dir, "settings"), []byte(mainnetMemorySettings+extraSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(func(k string) string {
+		if k == "HOME" {
+			return f.home
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.skip = f.app.cfg.skip
+	f.app.cfg = cfg
+	f.app.cgroupRoot = filepath.Join(f.home, "cgroup")
+	f.docker = map[string]string{
+		"docker ps -q --filter label=com.docker.compose.project=dendra-node --filter label=com.docker.compose.service=node":      "access\n",
+		"docker ps -q --filter label=com.docker.compose.project=dendra-validator --filter label=com.docker.compose.service=node": "validator\n",
+		accessMemoryInspect: memoryInspect("access", 4242, 0, false, nil),
+		"docker inspect --format " + memoryInspectFormat + " validator": memoryInspect("validator", 4243, 0, false, nil),
+	}
+	writeProcCgroup(t, f.app.procRoot, 4242, "access")
+	writeProcCgroup(t, f.app.procRoot, 4243, "validator")
+	var out bytes.Buffer
+	f.app.out = &out
+	return f, &out
+}
+
+func writeProcCgroup(t *testing.T, root string, pid int, group string) {
+	t.Helper()
+	dir := filepath.Join(root, fmt.Sprint(pid))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte("0::/"+group+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeMemoryCgroup(t *testing.T, f *fixture, path string, anon, cap, kills int64) {
+	t.Helper()
+	dir := filepath.Join(f.app.cgroupRoot, path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for file, value := range map[string]string{
+		"memory.current": fmt.Sprintf("%d\n", cap),
+		"memory.stat":    fmt.Sprintf("anon %d\nfile %d\n", anon, cap-anon),
+		"memory.max":     fmt.Sprintf("%d\n", cap),
+		"memory.events":  fmt.Sprintf("max 375\noom 0\noom_kill %d\n", kills),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(value), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMainnetMemoryOldSettingsIgnoreCache(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 0)
+	if code := f.run(); code != 0 || len(f.posted) != 0 {
+		t.Fatalf("cache-heavy pass exited %d and posted %q", code, f.posted)
+	}
+	contains(t, "memory log", out.String(), "dendra-node/node uses 650 MiB anonymous memory of its 2688 MiB cap")
+}
+
+func TestMainnetMemoryTargetsAlertAboveThreshold(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "DENDRA_ALERT_EXTRA_MEMORY_TARGETS=dendra-validator/node caddy.service\n")
+	writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 0)
+	writeMemoryCgroup(t, f, "validator", 1620<<20, 1792<<20, 0)
+	writeMemoryCgroup(t, f, "system.slice/caddy.service", 72<<20, 80<<20, 0)
+	if code := f.run(); code != 0 || len(f.posted) != 1 {
+		t.Fatalf("expected only the validator above threshold, got exit %d and %q; log %s", code, f.posted, out)
+	}
+	contains(t, "validator alert", f.posted[0], "dendra-validator/node uses 1620 MiB anonymous memory of its 1792 MiB cap")
+	f.advance(time.Minute)
+	writeMemoryCgroup(t, f, "system.slice/caddy.service", (72<<20)+1, 80<<20, 0)
+	if code := f.run(); code != 0 || len(f.posted) != 2 {
+		t.Fatalf("over-threshold pass exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	contains(t, "Caddy alert", f.posted[1], "caddy.service uses 75497473 bytes anonymous memory of its 80 MiB cap")
+	contains(t, "memory alert", f.posted[1], "90%")
+}
+
+func TestMainnetMemoryAlertsOnOOMKillIncrement(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	for i, kills := range []int64{8, 9, 9, 0, 1} {
+		writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, kills)
+		if code := f.run(); code != 0 {
+			t.Fatalf("pass %d exited %d; log %s", i, code, out)
+		}
+		f.advance(time.Minute)
+	}
+	if len(f.posted) != 5 {
+		t.Fatalf("expected two increases, a restart and two resolutions, got %q; log %s", f.posted, out)
+	}
+	contains(t, "initial increase", f.posted[0], "dendra-node/node oom_kill rose from 8 to 9")
+	contains(t, "memory cap", f.posted[0], "2688 MiB cap")
+	contains(t, "unchanged count", f.posted[1], "resolved")
+	contains(t, "counter reset", f.posted[2], "firing memory-restart-dendra-node/node")
+	contains(t, "counter reset", f.posted[2], "dendra-node/node restarted")
+	if strings.Contains(f.posted[2], "OOM") {
+		t.Errorf("the counter reset was called an OOM kill: %s", f.posted[2])
+	}
+	contains(t, "increase after reset", f.posted[3], "dendra-node/node oom_kill rose from 0 to 1")
+	contains(t, "restart resolution", f.posted[4], "resolved memory-restart-dendra-node/node")
+}
+
+func TestMainnetMemoryClassifiesRestartsWithZeroKills(t *testing.T) {
+	for _, cause := range []string{"cgroup inode", "container ID", "restart count", "docker OOM state"} {
+		t.Run(cause, func(t *testing.T) {
+			f, out := mainnetMemoryFixture(t, "")
+			writeProcCgroup(t, f.app.procRoot, 4242, "system.slice/access")
+			writeParentKills(t, f, 7)
+			writeMemoryCgroup(t, f, "system.slice/access", 650<<20, 2688<<20, 0)
+			if code := f.run(); code != 0 || len(f.posted) != 0 {
+				t.Fatalf("first pass exited %d and posted %q; log %s", code, f.posted, out)
+			}
+			id, restarts, oom := "access", 0, false
+			switch cause {
+			case "cgroup inode":
+				dir := filepath.Join(f.app.cgroupRoot, "system.slice/access")
+				if err := os.Rename(dir, dir+".old"); err != nil {
+					t.Fatal(err)
+				}
+				writeMemoryCgroup(t, f, "system.slice/access", 650<<20, 2688<<20, 0)
+			case "container ID":
+				id = "replacement"
+			case "restart count":
+				restarts = 1
+				writeParentKills(t, f, 8)
+				f.docker[memoryJournal] = kernelOOM("system.slice/access")
+			case "docker OOM state":
+				oom = true
+			}
+			f.docker[accessMemoryInspect] = memoryInspect(id, 4242, restarts, oom, nil)
+			if code := f.run(); code != 0 || len(f.posted) != 1 {
+				t.Fatalf("restart pass exited %d and posted %q; log %s", code, f.posted, out)
+			}
+			if cause == "restart count" {
+				contains(t, "OOM alert", f.posted[0], "firing memory-oom-kill-dendra-node/node")
+				contains(t, "OOM alert", f.posted[0], "The kernel journal reported an OOM kill in the watched cgroup.")
+			} else if oom {
+				contains(t, "OOM alert", f.posted[0], "firing memory-oom-kill-dendra-node/node")
+				contains(t, "OOM alert", f.posted[0], "Docker reported an OOM kill")
+			} else {
+				contains(t, "restart alert", f.posted[0], "firing memory-restart-dendra-node/node")
+				contains(t, "restart alert", f.posted[0], "dendra-node/node restarted")
+				if strings.Contains(f.posted[0], "OOM") {
+					t.Errorf("the restart was called an OOM kill: %s", f.posted[0])
+				}
+			}
+			if code := f.run(); code != 0 || len(f.posted) != 2 {
+				t.Fatalf("unchanged pass exited %d and posted %q; log %s", code, f.posted, out)
+			}
+			contains(t, "unchanged restart evidence", f.posted[1], "resolved")
+		})
+	}
+}
+
+func TestMainnetMemoryNamesDockerOOMWhileRestarting(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 0)
+	if code := f.run(); code != 0 || len(f.posted) != 0 {
+		t.Fatalf("first pass exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	f.docker[accessMemoryInspect] = strings.Replace(memoryInspect("access", 0, 1, false, nil), "running", "restarting", 1)
+	if code := f.run(); code != 0 || len(f.posted) != 1 {
+		t.Fatalf("restart pass exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	f.docker[accessMemoryInspect] = strings.Replace(memoryInspect("access", 0, 1, true, nil), "running", "restarting", 1)
+	if code := f.run(); code != 0 || len(f.posted) != 2 {
+		t.Fatalf("OOM pass exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	contains(t, "restart alert", f.posted[1], "dendra-node/node has no running container")
+	contains(t, "restart alert", f.posted[1], "Docker reported an OOM kill")
+}
+
+func TestMainnetMemoryDoesNotDeduplicateKillAfterReset(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	pass := func(kills int64, wantCode, wantPosts int) {
+		t.Helper()
+		writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, kills)
+		if code := f.run(); code != wantCode || len(f.posted) != wantPosts {
+			t.Fatalf("count %d: exit %d and posts %q; log %s", kills, code, f.posted, out)
+		}
+	}
+	pass(0, 0, 0)
+	pass(1, 0, 1)
+	f.hookCode = 500
+	pass(1, 1, 1) // The resolution could not replace the first alert.
+	f.docker[accessMemoryInspect] = memoryInspect("access", 4242, 1, false, nil)
+	pass(0, 1, 1)
+	f.hookCode = 204
+	pass(1, 0, 2)
+	contains(t, "next kill with the same count and timestamp", f.posted[1], "changed memory-oom-kill-dendra-node/node")
+}
+
+func TestMainnetMemoryCommitsOOMBaselineOnlyAfterDelivery(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	pass := func(kills int64, wantCode, wantPosts int, wantBase uint64) {
+		t.Helper()
+		writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, kills)
+		if code := f.run(); code != wantCode || len(f.posted) != wantPosts {
+			t.Fatalf("count %d: exit %d and posts %q; log %s", kills, code, f.posted, out)
+		}
+		st, note, err := loadState(f.dir, f.clock)
+		if got := st.memoryOOM["memory-oom-kill-dendra-node/node"].Kills; err != nil || note != "" || got != wantBase {
+			t.Fatalf("count %d: saved baseline %d, want %d; state load: %q, %v", kills, got, wantBase, note, err)
+		}
+	}
+	pass(8, 0, 0, 8)
+	f.hookCode = 500
+	pass(9, 1, 0, 8)
+	f.hookCode = 204
+	pass(9, 0, 1, 9)
+	contains(t, "retried kill", f.posted[0], "oom_kill rose from 8 to 9")
+	pass(9, 0, 2, 9)
+	contains(t, "delivered baseline", f.posted[1], "resolved")
+}
+
+func TestMainnetMemoryChecksGoLimitWithoutLoggingIt(t *testing.T) {
+	const unique = "2536715059"
+	for _, tc := range []struct {
+		name, limit, want string
+	}{
+		{"below", "2300MiB", "uses 650 MiB"},
+		{"equal", "2536715059B", "normal garbage collection"},
+		{"above", "25367150599B", "normal garbage collection"},
+		{"invalid", "invalid-private-setting", "invalid GOMEMLIMIT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, out := mainnetMemoryFixture(t, "")
+			f.app.cfg.unknownN = 1
+			writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 0)
+			f.docker[accessMemoryInspect] = memoryInspect("access", 4242, 0, false, []string{"GOMEMLIMIT=" + tc.limit})
+			if code := f.run(); code != 0 {
+				t.Fatalf("pass exited %d; log %s", code, out)
+			}
+			contains(t, "memory log", out.String(), tc.want)
+			if tc.name != "below" {
+				if len(f.posted) != 1 {
+					t.Fatalf("expected an unreadable alert, got %q", f.posted)
+				}
+				contains(t, "unreadable alert", f.posted[0], tc.want)
+			}
+			if got := out.String() + strings.Join(f.posted, "\n"); strings.Contains(got, tc.limit) || strings.Contains(got, unique) {
+				t.Fatal("the Go memory setting reached a log or alert")
+			}
+		})
+	}
+}
+
+func TestMainnetMemoryStateReadsAcrossRollback(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	// This is the state schema of the binary before the memory watch.
+	type previousState struct {
+		Blocks  blockState             `json:"blocks"`
+		Halt    *blockState            `json:"halt,omitempty"`
+		Unknown map[string]int         `json:"unknown"`
+		Alerts  map[string]alertRecord `json:"alerts"`
+		Board   *boardState            `json:"board,omitempty"`
+		Slashes []slashSample          `json:"slashes,omitempty"`
+	}
+	old := previousState{Blocks: blockState{Height: 123, Seen: true}, Unknown: map[string]int{"front": 2}}
+	raw, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath(f.dir), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 4)
+	if code := f.run(); code != 0 || len(f.posted) != 0 {
+		t.Fatalf("first pass exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	raw, err = os.ReadFile(statePath(f.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloaded previousState
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&reloaded); err != nil {
+		t.Fatalf("previous binary would set state aside: %v", err)
+	}
+	if reloaded.Blocks != old.Blocks || reloaded.Unknown["front"] != old.Unknown["front"] {
+		t.Fatalf("previous state was lost: %+v", reloaded)
+	}
+}
+
+func TestMainnetMemoryStatusUsesSavedOOMBaseline(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "")
+	writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 4)
+	if code := f.run(); code != 0 || len(f.posted) != 0 {
+		t.Fatalf("first pass exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	writeMemoryCgroup(t, f, "access", 650<<20, 2688<<20, 5)
+	out.Reset()
+	if code := f.app.cmdStatus(); code != 1 || len(f.posted) != 0 {
+		t.Fatalf("status exited %d and posted %q; output %s", code, f.posted, out)
+	}
+	contains(t, "status", out.String(), "dendra-node/node oom_kill rose from 4 to 5")
+	if code := f.run(); code != 0 || len(f.posted) != 1 {
+		t.Fatalf("run after status exited %d and posted %q; log %s", code, f.posted, out)
+	}
+}
+
+func TestMainnetMemoryMissingCaddyIsNotMeasured(t *testing.T) {
+	f, out := mainnetMemoryFixture(t, "DENDRA_ALERT_EXTRA_MEMORY_TARGETS=caddy.service\n")
+	writeMemoryCgroup(t, f, "access", 2500<<20, 2688<<20, 0)
+	if code := f.run(); code != 0 || len(f.posted) != 1 {
+		t.Fatalf("pass with missing Caddy exited %d and posted %q; log %s", code, f.posted, out)
+	}
+	contains(t, "access node alert", f.posted[0], "firing chain-memory")
+	contains(t, "memory log", out.String(), "caddy.service: not measured")
+	contains(t, "memory log", out.String(), "system.slice/caddy.service/memory.max")
 }
 
 func TestUnreadableNeedsSeveralPassesAndKeepsOldAlerts(t *testing.T) {
@@ -1055,5 +1608,8 @@ func TestHelpListsEverySettingWithItsDefault(t *testing.T) {
 	for _, s := range settingDefs {
 		contains(t, "help", b.String(), s.name)
 	}
-	contains(t, "help", b.String(), "2400")
+	contains(t, "help", b.String(), fmt.Sprintf("%-38s 90\n", setMemPercent))
+	if strings.Contains(b.String(), "DENDRA_ALERT_CHAIN_MEM_MIB") {
+		t.Error("help still lists the retired memory setting")
+	}
 }

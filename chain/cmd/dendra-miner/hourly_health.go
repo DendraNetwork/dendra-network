@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"time"
@@ -131,16 +134,20 @@ func postHealthAlert(url string, body []byte) error {
 func runHourlyHealth(ctx context.Context, beat func(), s *config.Settings, network *config.Network, nodes *chaincli.NodeChoice, roles *roleGate,
 	opts selftest.Options, board *status.Board, localNode bool, log func(string)) error {
 	// Let the first capacity round and heartbeat finish before the first check.
-	start := time.NewTimer(2 * time.Minute)
-	defer start.Stop()
-	select {
-	case <-ctx.Done():
-		return nil
-	case <-start.C:
-	}
-	ticks := time.NewTicker(hourlyHealthPeriod)
+	ticks := time.NewTimer(2 * time.Minute)
 	defer ticks.Stop()
+	// Spread the second check by identity, then vary each subsequent interval.
+	const spread = hourlyHealthPeriod / 10
+	hash := sha256.Sum256([]byte(opts.ID))
+	offset := time.Duration(binary.BigEndian.Uint64(hash[:]) % uint64(2*spread+1))
 	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticks.C:
+		}
+		ticks.Reset(hourlyHealthPeriod - spread + offset)
+		offset = time.Duration(rand.Int64N(int64(2*spread) + 1))
 		beat()
 		e := processEnv()
 		e[config.CapacityURLEnv], _ = capacity.RegistryURL(e)
@@ -166,11 +173,6 @@ func runHourlyHealth(ctx context.Context, beat func(), s *config.Settings, netwo
 			}
 		} else {
 			log("hourly health check skipped: another self-test is running")
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticks.C:
 		}
 	}
 }

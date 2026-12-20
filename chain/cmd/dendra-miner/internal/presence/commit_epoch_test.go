@@ -157,3 +157,55 @@ func TestCommitConfigFlagsShareTheEpochReading(t *testing.T) {
 		t.Fatalf("the chain was asked %d times, want twice: a reading of 4 is kept", d.asked)
 	}
 }
+
+func TestCommitEpochExpires(t *testing.T) {
+	d := &chainDouble{answers: []Answer{jobsAt(99), jobsAt(2)}}
+	now := withCommitDoubles(t, d)
+	dir := t.TempDir()
+	RestoreCommitEpoch(dir, "dendra", nil)
+	kit := uint64(9)
+	if flags, ready := CommitKitReading(&kit); !ready || len(flags) == 0 {
+		t.Fatal("missing initial kit flags")
+	}
+	*now = now.Add(time.Hour)
+	if flags, ready := CommitKitReading(&kit); !ready || len(flags) != 0 || d.asked != 2 {
+		t.Errorf("a superseded jobs version survived revalidation: %v, ready %t, reads %d", flags, ready, d.asked)
+	}
+	resetCommitKit()
+	d.answers = []Answer{{}}
+	RestoreCommitEpoch(dir, "dendra", nil)
+	if flags, ready := CommitKitReading(&kit); ready || len(flags) != 0 {
+		t.Fatal("restart brought back the superseded jobs version")
+	}
+}
+
+func TestCommitEpochOfflineExpiry(t *testing.T) {
+	d := &chainDouble{answers: []Answer{jobsAt(99), {}}}
+	now := withCommitDoubles(t, d)
+	dir := t.TempDir()
+	kit := uint64(9)
+	RestoreCommitEpoch(dir, "dendra", nil)
+	if flags, _ := CommitKitReading(&kit); len(flags) == 0 {
+		t.Fatal("missing initial kit flags")
+	}
+	*now = now.Add(59 * time.Minute)
+	resetCommitKit()
+	RestoreCommitEpoch(dir, "dendra", nil)
+	if flags, _ := CommitKitReading(&kit); len(flags) == 0 {
+		t.Fatal("restart lost a recent reading")
+	}
+	*now = now.Add(time.Minute)
+	if _, at := commitKit.cache.Read(*now); !at.IsZero() {
+		t.Error("disk cache accepted an expired reading")
+	}
+	if _, at := commitKit.cache.Read(now.Add(-2 * time.Hour)); !at.IsZero() {
+		t.Error("disk cache accepted a future reading")
+	}
+	for range 2 {
+		if flags, ready := CommitKitReading(&kit); ready || len(flags) != 0 {
+			t.Error("an expired reading allowed signing while offline")
+		}
+		resetCommitKit()
+		RestoreCommitEpoch(dir, "dendra", nil)
+	}
+}

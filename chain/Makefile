@@ -212,7 +212,7 @@ CHAIN_FUZZ_EXECS ?= 500
 
 chain-checks:
 	@rm -rf "$(CHAIN_CHECKS_DIR)/fuzzcache"; mkdir -p "$(CHAIN_CHECKS_DIR)/bin"; \
-	 export GOTOOLCHAIN=go1.26.11; status=0; \
+	 export GOTOOLCHAIN=go1.26.12; status=0; \
 	 step() { name="$$1"; limit="$$2"; shift 2; timeout "$$limit" "$$@" > "$(CHAIN_CHECKS_DIR)/$$name.log" 2>&1; rc=$$?; printf 'chain-checks: %s exit=%s log=%s/%s.log\n' "$$name" "$$rc" "$(CHAIN_CHECKS_DIR)" "$$name"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \
 	 teststep() { name="$$1"; limit="$$2"; shift 2; timeout "$$limit" python3 scripts/go_test_checked.py --output "$(CHAIN_CHECKS_DIR)/$$name.jsonl" -- "$$@" > "$(CHAIN_CHECKS_DIR)/$$name.log" 2>&1; rc=$$?; printf 'chain-checks: %s exit=%s log=%s/%s.log\n' "$$name" "$$rc" "$(CHAIN_CHECKS_DIR)" "$$name"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \
 	 scanner() { tool="$$1"; shift; timeout 300 "$(CHAIN_CHECKS_DIR)/bin/$$tool" "$$@" > "$(CHAIN_CHECKS_DIR)/$$tool.raw" 2> "$(CHAIN_CHECKS_DIR)/$$tool.stderr"; rawrc=$$?; timeout 30 python3 scripts/static_findings_filter.py --tool "$$tool" --root "$(CURDIR)" --accepted ".$$tool-accepted" --input "$(CHAIN_CHECKS_DIR)/$$tool.raw" --scanner-exit "$$rawrc" > "$(CHAIN_CHECKS_DIR)/$$tool.log" 2>&1; rc=$$?; printf 'chain-checks: %s exit=%s scanner_exit=%s log=%s/%s.log\n' "$$tool" "$$rc" "$$rawrc" "$(CHAIN_CHECKS_DIR)" "$$tool"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \

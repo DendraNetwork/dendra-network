@@ -302,7 +302,7 @@ func openParams(timeout uint64) map[string]any {
 func prompt(job string) string { return "Question of " + job + " caf\u00e9" }
 func answer(job string) string { return "Answer of " + job }
 
-func newRig(t *testing.T, jobs []string, members []string, anchored uint64, params map[string]any) *rig {
+func fakeChainRig(t *testing.T) *rig {
 	t.Helper()
 	r := &rig{t: t, dir: t.TempDir(), jurors: map[string]*ecdh.PrivateKey{}}
 	bin := filepath.Join(r.dir, "bin")
@@ -320,15 +320,21 @@ func newRig(t *testing.T, jobs []string, members []string, anchored uint64, para
 	t.Cleanup(func() { chaincli.Use(nil) })
 	r.world = filepath.Join(r.dir, "world.json")
 	t.Setenv("MINER_WORLD", r.world)
+	return r
+}
 
+func newRig(t *testing.T, jobs []string, members []string, anchored uint64, params map[string]any) *rig {
+	t.Helper()
+	r := fakeChainRig(t)
 	primary, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	client, _ := ecdh.X25519().GenerateKey(rand.Reader)
 	r.sk = primary.Bytes()
 	signing := secp256k1.GenPrivKey()
-	r.addr, err = bech32.ConvertAndEncode("dendra", signing.PubKey().Address())
+	addr, err := bech32.ConvertAndEncode("dendra", signing.PubKey().Address())
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.addr = addr
 	r.relay = &fakeRelay{refuseOnce: map[string]bool{}, stored: map[string][]byte{}, posts: map[string]int{}, get: map[string]wire.Object{}}
 	srv := httptest.NewServer(r.relay)
 	t.Cleanup(srv.Close)
@@ -479,6 +485,26 @@ func TestReplacementJurorGetsTheReveal(t *testing.T) {
 		if n := r.relay.postsTo(revealKey("job1", j)); n != 1 {
 			t.Fatalf("%s received %d deposit(s), want exactly 1", j, n)
 		}
+	}
+}
+
+func TestJobDiscoveryDoesNotDependOnLocalHistory(t *testing.T) {
+	r := fakeChainRig(t)
+	x := fakeWorld{Height: 101, Jobs: []map[string]any{
+		{"job_id": "own", "state": "done+paid+optimistic+disputed", "miner_id": primaryID},
+		{"job_id": "foreign", "state": "done+paid+optimistic+disputed", "miner_id": "dm1other"},
+		{"job_id": "uncontested", "state": "done+paid+optimistic", "miner_id": primaryID},
+		{"job_id": "resolved", "state": "done+paid+optimistic+disputed+resolved", "miner_id": primaryID},
+		{"job_id": "bad/path", "state": "done+paid+optimistic+disputed", "miner_id": primaryID},
+	}}
+	if err := saveWorld(r.world, x); err != nil {
+		t.Fatal(err)
+	}
+	w := r.worker(filepath.Join(r.dir, "missing-state.json"))
+	w.NoMarker = true
+	w.Pass(t0)
+	if len(w.state.Jobs) != 1 || w.state.Jobs["own"] == nil || r.read().JuryReads == 0 {
+		t.Fatalf("the walk did not select just the primary's disputed job: %v", w.state.Jobs)
 	}
 }
 

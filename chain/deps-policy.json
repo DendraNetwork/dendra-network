@@ -36,6 +36,7 @@
   ],
   "deny": [],
   "allow": [
-    {"module": "toolchain", "version": "v1.26.11", "reason": "security fix to net/http MaxBytesReader (GO-2026-6859), go.dev/doc/devel/release, released 2026-11-02"}
+    {"module": "toolchain", "version": "v1.26.12", "reason": "security fixes to net/http and mime/multipart (GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052), go.dev/doc/devel/release"},
+    {"module": "golang.org/x/net", "version": "v0.64.0", "reason": "security fix to idna.ToASCII (GO-2026-7051), called by the built dendrad; released 2026-12-08"}
   ]
 }

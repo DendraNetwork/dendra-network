@@ -137,7 +137,7 @@ setsid python3 -EsB /opt/dendra/deploy/mainnet-miner/memtest_run.py --pod /data/
 children+=("$!")
 wait "${children[0]}" || echo "[pod] Card memory unread. Starting the engine." >&2
 children=()
-setsid ollama serve & children+=("$!")
+OLLAMA_NOPRUNE=1 setsid ollama serve & children+=("$!")
 for ((i=0; i<180; i++)); do
     kill -0 "${children[0]}" || exit 1
     if ollama list >/dev/null 2>&1; then break; fi

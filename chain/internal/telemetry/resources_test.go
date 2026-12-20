@@ -33,3 +33,26 @@ func TestRoleResourceReadings(t *testing.T) {
 		t.Fatal("stale disk observation")
 	}
 }
+
+func TestNodeDiskReadingFreshness(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "node-kib")
+	if err := os.WriteFile(file, []byte("8192\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		age       time.Duration
+		wantState string
+	}{
+		{45 * time.Minute, "measured"},
+		{45*time.Minute + time.Second, "stale"},
+	} {
+		got := usageMetric(file, "node_disk_used", st.ModTime().Add(tc.age), 1024)
+		if got.State != tc.wantState {
+			t.Errorf("at age %s, got state %q, want %q", tc.age, got.State, tc.wantState)
+		}
+	}
+}

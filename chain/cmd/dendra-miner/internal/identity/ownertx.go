@@ -380,7 +380,7 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 	switch {
 	case r.State == RegistryPresent && due:
 		w.printedAt = now
-		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "update-miner", []string{w.ID, w.Addr, regionOr(r.Region), "0"}, w.Owner, w.ID, w.alignFlags(), w.Project)
+		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "update-miner", []string{w.ID, w.Addr, NoRegion, "0"}, w.Owner, w.ID, w.alignFlags(), w.Project)
 		w.Prepared = &ok
 		if operatorMatches {
 			logf(w.Log, "[daemon] OWNER MODE -- the wallet setting names %s, and the chain pays %s. Mining waits for the owner to set the payout on chain:\n%s", w.Payout, r.Payee(), text)
@@ -414,7 +414,7 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 			extra = []string{"--vrf-pubkey", w.VRFPub}
 		}
 		extra = append(extra, w.payoutFlags()...)
-		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "create-miner", []string{w.ID, w.Addr, "eu", strconv.FormatInt(stake, 10), w.EncPub}, w.Owner, w.ID, extra, w.Project)
+		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "create-miner", []string{w.ID, w.Addr, NoRegion, strconv.FormatInt(stake, 10), w.EncPub}, w.Owner, w.ID, extra, w.Project)
 		if b, ok := Balance(w.Chain, w.Addr); ok && b == 0 {
 			logf(w.Log, "[daemon] this machine's key %s has no funds, so no account on chain: it cannot sign a commit until it receives some (any amount), by a transfer.", w.Addr)
 		}

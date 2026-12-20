@@ -41,7 +41,7 @@ func Test_seal_padding_hides_prompt_length(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := openResult("job1", key, sub.sealedPrompt) // the same AEAD and the same Unpad
+	opened, err := openResult("job1", key, []byte("not the nonce"), sub.sealedPrompt) // the same AEAD and the same Unpad
 	if err != nil || opened != long {
 		t.Fatalf("a padded prompt did not come back: %v", err)
 	}
@@ -63,7 +63,7 @@ func Test_open_result_strips_a_padded_answer(t *testing.T) {
 		}
 		nonce := make([]byte, aead.NonceSize())
 		ct := aead.Seal(nil, nonce, plain, []byte("job1"))
-		got, err := openResult("job1", key, sealed{nonce: nonce, ct: ct})
+		got, err := openResult("job1", key, []byte("prompt-nonce"), sealed{nonce: nonce, ct: ct})
 		if err != nil || got != "the answer" {
 			t.Errorf("framed=%v: %q %v", framed, got, err)
 		}

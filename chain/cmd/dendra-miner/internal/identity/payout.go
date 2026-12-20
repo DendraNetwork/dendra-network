@@ -24,31 +24,35 @@ func PayeeLine(mid string, rec Registration, addr string) string {
 	}
 }
 
-// AlignPayout writes the wallet into the record when the record holds another payout address (F27): an update-miner that carries --payout-address, the record's own operator and region, and a stake of 0,
+// AlignPayout writes the wallet into the record when the record holds another payout address (F27): an update-miner that carries --payout-address, the record's own operator, no region (NoRegion), and a stake of 0,
 // which asks for no bond change (msg_server_miner.go::UpdateMiner). The chain lets only the Creator change the payout,
 // so it is sent only when this machine's key is the Creator; otherwise the line names the key that can. An empty
 // wallet sends nothing: UpdateMiner keeps a payout that a message leaves empty and cannot clear one. A refusal or an
 // unread answer is logged, and the next reading tries again; the payee is logged once per change.
 func (r *Registrar) AlignPayout(rec Registration) {
+	r.alignPayout(rec, r.Payout)
+}
+
+func (r *Registrar) alignPayout(rec Registration, payout string) {
 	if rec.State != RegistryPresent {
 		return
 	}
-	if r.Payout == "" || strings.EqualFold(rec.PayoutAddress, r.Payout) {
+	if payout == "" || strings.EqualFold(rec.PayoutAddress, payout) {
 		r.sayPayee(rec)
 		return
 	}
 	if !strings.EqualFold(rec.Creator, r.Addr) {
 		r.sayPayee(rec)
 		logf(r.Log, "[daemon] %s: the wallet setting names %s, but the record is the creator %s's: only that key changes the payout (dendrad tx jobs update-miner %s %s %s 0 --payout-address %s --from <that key>).",
-			r.ID, r.Payout, rec.Creator, r.ID, rec.Operator, regionOr(rec.Region), r.Payout)
+			r.ID, r.Payout, rec.Creator, r.ID, rec.Operator, Shell([]string{NoRegion}), payout)
 		return
 	}
 	operator := rec.Operator
 	if operator == "" {
 		operator = r.Addr
 	}
-	logf(r.Log, "[daemon] %s: the chain pays %s and the wallet setting names %s: sending update-miner --payout-address %s.", r.ID, rec.Payee(), r.Payout, r.Payout)
-	out, err := r.Chain.Tx("update-miner", []string{r.ID, operator, regionOr(rec.Region), "0"}, []string{"--payout-address", r.Payout})
+	logf(r.Log, "[daemon] %s: the chain pays %s: sending update-miner --payout-address %s.", r.ID, rec.Payee(), payout)
+	out, err := r.Chain.Tx("update-miner", []string{r.ID, operator, NoRegion, "0"}, []string{"--payout-address", payout})
 	if err != nil {
 		logf(r.Log, "[daemon] %s: the update-miner that writes the wallet was not sent (%v); the chain still pays %s, and the next reading tries again.", r.ID, err, rec.Payee())
 		return
@@ -56,7 +60,7 @@ func (r *Registrar) AlignPayout(rec Registration) {
 	r.Chain.Fate(out)
 	r.sleep(2 * time.Second)
 	after := Registry(r.Chain, r.ID)
-	if after.State == RegistryPresent && strings.EqualFold(after.PayoutAddress, r.Payout) {
+	if after.State == RegistryPresent && strings.EqualFold(after.PayoutAddress, payout) {
 		r.sayPayee(after)
 		return
 	}
@@ -64,7 +68,7 @@ func (r *Registrar) AlignPayout(rec Registration) {
 	if after.State == RegistryPresent {
 		paid = after.Payee()
 	}
-	logf(r.Log, "[daemon] %s: payout not written -- the chain still pays %s, not the wallet %s (%s); the next reading tries again.", r.ID, paid, r.Payout, FirstLine(out))
+	logf(r.Log, "[daemon] %s: payout not written -- the chain still pays %s, not the requested address %s (%s); the next reading tries again.", r.ID, paid, payout, FirstLine(out))
 }
 
 func (r *Registrar) sayPayee(rec Registration) {
@@ -74,9 +78,8 @@ func (r *Registrar) sayPayee(rec Registration) {
 	}
 }
 
-func regionOr(region string) string {
-	if region == "" {
-		return "eu"
-	}
-	return region
-}
+// NoRegion is the region every create-miner and update-miner of the kit carries: none. The kit does not know where a
+// machine is and publishes no location. UpdateMiner keeps the stored region when the message's is empty
+// (x/jobs/keeper/msg_server_miner.go::UpdateMiner), and nothing on chain validates it. It is a positional of the
+// command line, so a command printed for a human shows it as a pair of single quotes (Shell).
+const NoRegion = ""

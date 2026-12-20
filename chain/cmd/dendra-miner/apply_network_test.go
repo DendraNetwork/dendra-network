@@ -1,16 +1,99 @@
 package main
 
 import (
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/capacity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig/netsigtest"
 )
+
+type selftestTransport func(*http.Request) (*http.Response, error)
+
+func (f selftestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func captureMinerStdout(t *testing.T, run func([]string) int, args []string) string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	stdout := os.Stdout
+	os.Stdout = f
+	defer func() { os.Stdout = stdout }()
+	run(args)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestInteractiveSelftestUsesDeclaredReference(t *testing.T) {
+	transport := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	http.DefaultTransport = selftestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://node.invalid/status" {
+			return nil, fmt.Errorf("unexpected selftest request to %s", r.URL)
+		}
+		body := `{"result":{"sync_info":{"catching_up":false,"latest_block_height":"100"}}}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	pointVerbsAt(t, "chain_id=dendra-9\nnode=https://node.invalid\nrelay=https://relay.invalid\n")
+	if err := applyNetwork("selftest"); err != nil {
+		t.Fatal(err)
+	}
+	out := captureMinerStdout(t, selftestCLI, []string{"--only", "C2", "--keydir", t.TempDir()})
+	if !strings.Contains(out, "0 block(s) behind the network") {
+		t.Fatalf("C2 did not measure lag: %s", out)
+	}
+}
+
+func TestInteractiveSelftestUsesCapacityInventory(t *testing.T) {
+	pointVerbsAt(t, "chain_id=dendra-9\nnode=https://node.invalid\nrelay=https://relay.invalid\n")
+	if err := applyNetwork("selftest"); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, capacity.InventoryName), []byte(`{"gpu_count":1,"node_id":"inventory-miner"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	round := filepath.Join(dir, "round.json")
+	now := time.Now().Unix()
+	if err := os.WriteFile(round, []byte(fmt.Sprintf(`{"outcome":"sent","at":%d,"proven":true,"sent_at":%d}`, now, now)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(capacity.StatusFileEnv, round)
+	t.Setenv("DENDRA_SIGN_KEY", "other-name")
+	out := captureMinerStdout(t, selftestCLI, []string{"--only", "C8", "--keydir", dir})
+	if !strings.Contains(out, "inventory-miner: fresh") {
+		t.Fatalf("C8 did not use the installed inventory: %s", out)
+	}
+}
+
+func TestStatusShowsDiskFallbackAndCardLabel(t *testing.T) {
+	t.Setenv("DENDRA_NODE_DISK_FREE_GIB", "32")
+	t.Setenv("DENDRA_NODE_DISK_NEED_GIB", "52")
+	t.Setenv("DENDRA_CARD_LABEL", "g0")
+	out := captureMinerStdout(t, statusCLI, []string{"--file", filepath.Join(t.TempDir(), "unread.json")})
+	for _, word := range []string{"g0", "32 GiB free", "52 GiB needed", "run the installer again"} {
+		if !strings.Contains(out, word) {
+			t.Errorf("status misses %q: %s", word, out)
+		}
+	}
+}
 
 // pointVerbsAt makes applyNetwork read a fabricated settings file and declaration.
 func pointVerbsAt(t *testing.T, declaration string) {
@@ -32,7 +115,7 @@ func pointVerbsAt(t *testing.T, declaration string) {
 	settingsForVerbs, networksForVerbs = conf, nets
 	t.Cleanup(func() {
 		settingsForVerbs, networksForVerbs = oldConf, oldNets
-		verbSettings, verbNodes = nil, nil
+		verbSettings, verbNodes, verbDeclaration = nil, nil, nil
 		chaincli.Choose(nil)
 	})
 	for _, k := range []string{config.ChainIDEnv, config.NodeEnv, config.RelayEnv, config.CapacityURLEnv, config.ConfigURLEnv} {

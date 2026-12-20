@@ -1,7 +1,9 @@
 package presence
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"sync"
@@ -34,9 +36,12 @@ var commitKit struct {
 	cli KitCLI
 	// jobs is the jobs module's version last read on the chain, at jobsAt (zero: never asked); jobsRead tells
 	// whether the last asking, at jobsAt, read a version.
-	jobs     uint64
-	jobsAt   time.Time
-	jobsRead bool
+	jobs                uint64
+	jobsAt, confirmedAt time.Time
+	jobsRead            bool
+	jobsWait            time.Duration
+	cache               EpochCache
+	log                 func(string)
 }
 
 // CommitKitJobsVersion is the jobs module's consensus version from which MsgCreateCommit carries kit_version:
@@ -69,6 +74,18 @@ func resetCommitKit() {
 	commitKit.Lock()
 	defer commitKit.Unlock()
 	commitKit.cli, commitKit.jobs, commitKit.jobsAt, commitKit.jobsRead = KitCLI{}, 0, time.Time{}, false
+	commitKit.confirmedAt = time.Time{}
+	commitKit.jobsWait, commitKit.cache, commitKit.log = 0, EpochCache{}, nil
+}
+
+// RestoreCommitEpoch is called before the daemon starts its workers. The saved version
+// can confirm that a field is supported, while a version below its threshold still needs a fresh read.
+func RestoreCommitEpoch(stateDir, chainID string, log func(string)) {
+	commitKit.Lock()
+	defer commitKit.Unlock()
+	commitKit.cache = EpochCache{Path: filepath.Join(stateDir, "jobs-version.json"), ChainID: chainID}
+	commitKit.log = log
+	commitKit.jobs, commitKit.confirmedAt = commitKit.cache.Read(commitNow())
 }
 
 // CommitConfigJobsVersion is the jobs module's consensus version from which MsgCreateCommit carries config_hash
@@ -79,25 +96,32 @@ const CommitConfigJobsVersion = 4
 
 // commitEpochAllows answers whether the chain runs a jobs module at version from or above, the version from which
 // a field of the commit is read; the caller holds commitKit. The kit flag and the config flag share one reading:
-// a reading at or above from is enough for good, since an epoch never goes back; a reading below, or none (the
-// node did not answer), is asked again EpochRetryEvery after the last asking, and until then the commit goes out
-// without the flag: an unread epoch is never taken as the higher one.
+// a recent reading at or above from allows the field. A lower version is checked again
+// after EpochRetryEvery. After a failed read the retry wait increases up to EpochProbeEvery.
 func commitEpochAllows(from uint64) bool {
+	now := commitNow()
+	if !EpochFresh(commitKit.confirmedAt, now) {
+		commitKit.jobs, commitKit.jobsRead = 0, false
+	}
 	if commitKit.jobs >= from {
 		return true
 	}
-	now := commitNow()
-	if !commitKit.jobsAt.IsZero() && now.Sub(commitKit.jobsAt) < EpochRetryEvery {
+	if !commitKit.jobsAt.IsZero() && !now.Before(commitKit.jobsAt) && now.Sub(commitKit.jobsAt) < max(EpochRetryEvery, commitKit.jobsWait) {
 		return false
 	}
-	commitKit.jobsAt = now
 	v, ok, _ := readJobsVersion(commitChain)
+	commitKit.jobsAt = commitNow()
 	commitKit.jobsRead = ok
 	if !ok {
+		commitKit.jobsWait = min(max(EpochRetryEvery, 2*commitKit.jobsWait), EpochProbeEvery)
 		return false
 	}
-	commitKit.jobs = v
-	return v >= from
+	commitKit.jobsWait = 0
+	commitKit.jobs, commitKit.confirmedAt = v, commitKit.jobsAt
+	if err := commitKit.cache.Write(v, commitKit.confirmedAt); err != nil && commitKit.log != nil {
+		commitKit.log(fmt.Sprintf("[daemon] Could not save the jobs module version: %s", err))
+	}
+	return commitKit.jobs >= from
 }
 
 // commitEpochReadBelow answers whether the chain's jobs module was read below version from at the last asking (made
@@ -111,18 +135,27 @@ func commitEpochReadBelow(from uint64) bool {
 // and above zero, this process's dendrad lists the flag on `tx jobs create-commit`, and the chain's jobs module
 // reads it (CommitKitJobsVersion, G107), none otherwise. An unread kit is never sent as a number.
 func CommitKitFlags(kit *uint64) []string {
+	flags, _ := CommitKitReading(kit)
+	return flags
+}
+
+// CommitKitReading tells the daemon whether an unread chain version should postpone a commit.
+func CommitKitReading(kit *uint64) (flags []string, ready bool) {
 	if kit == nil || *kit == 0 {
-		return nil
+		return nil, true
 	}
 	commitKit.Lock()
 	defer commitKit.Unlock()
 	if commitKit.cli.Run == nil {
 		commitKit.cli = KitCLI{Run: func(args ...string) Answer { return commitHelp(args...) }}
 	}
-	if commitKit.cli.Has([]string{"tx", "jobs"}, "create-commit", "--kit-version") != 1 || !commitEpochAllows(CommitKitJobsVersion) {
-		return nil
+	if commitKit.cli.Has([]string{"tx", "jobs"}, "create-commit", "--kit-version") != 1 {
+		return nil, true
 	}
-	return []string{"--kit-version", strconv.FormatUint(*kit, 10)}
+	if !commitEpochAllows(CommitKitJobsVersion) {
+		return nil, commitKit.jobsRead || commitKit.cache.Path == ""
+	}
+	return []string{"--kit-version", strconv.FormatUint(*kit, 10)}, true
 }
 
 // configHash is the form of a config_hash the chain compares (x/modelregistry/types/model.go::ComputeConfig.Digest,

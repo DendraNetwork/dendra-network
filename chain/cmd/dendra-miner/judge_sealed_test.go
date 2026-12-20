@@ -1,13 +1,19 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"cosmossdk.io/collections"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
@@ -133,6 +139,7 @@ echo "unexpected call: $*" >&2; exit 9
 type sealedFake struct {
 	t     *testing.T
 	state string
+	node  string
 }
 
 func newSealedFake(t *testing.T) *sealedFake {
@@ -142,6 +149,7 @@ func newSealedFake(t *testing.T) *sealedFake {
 	fakeCLI(t, strings.NewReplacer(`"$FAKE_STATE"`, `'`+f.state+`'`, "$FAKE_CID", "dendra-bench").Replace(sealedChain))
 	chaincli.Use(nil)
 	t.Setenv("DENDRA_JUDGE_STATE_FILE", filepath.Join(f.state, "judge-state.json"))
+	f.sealRPC()
 	return f
 }
 
@@ -183,9 +191,150 @@ func (f *sealedFake) clock(round, commitEnd, revealEnd int) {
 }
 
 func (f *sealedFake) worker(dir string) *judgeWorker {
-	w := &judgeWorker{chain: chain{chaincli.Chain{ID: "dm1juror", ChainID: "dendra-bench", Backend: "test"}}, dir: dir,
+	w := &judgeWorker{chain: chain{chaincli.Chain{ID: "dm1juror", ChainID: "dendra-bench", Backend: "test", Node: f.node}}, dir: dir,
 		audits: map[string]*judgeAudit{}, ledger: newJudgeLedger("judge", "test", false)}
 	return w
+}
+
+func (f *sealedFake) sealRPC() {
+	f.t.Helper()
+	f.node = judgeTestHTTP(f.t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/abci_query" || q.Get("path") != `"/store/jobs/key"` || q.Get("height") != f.read("height") {
+			f.t.Errorf("unexpected seal query %s", r.URL)
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+			return
+		}
+		key, err := hex.DecodeString(strings.TrimPrefix(q.Get("data"), "0x"))
+		if err != nil || !strings.HasPrefix(string(key), string(jobstypes.VerdictSealKey)) {
+			f.t.Errorf("unexpected seal key %x: %v", key, err)
+			http.Error(w, "bad key", http.StatusBadRequest)
+			return
+		}
+		codec := collections.PairKeyCodec(collections.StringKey, collections.StringKey)
+		_, seat, err := codec.Decode(key[len(jobstypes.VerdictSealKey):])
+		if err != nil {
+			f.t.Errorf("unreadable seat: %v", err)
+			http.Error(w, "bad seat", http.StatusBadRequest)
+			return
+		}
+		job, jury := seat.K1(), "audit"
+		if base, redo := strings.CutSuffix(job, "__redo"); redo {
+			job, jury = base, "redo"
+		}
+		height := q.Get("height")
+		response := object{"height": height, "key": base64.StdEncoding.EncodeToString(key)}
+		if fields := strings.Fields(f.read("seal-" + job + "-" + jury + "-" + seat.K2())); len(fields) == 2 {
+			round, _ := strconv.ParseUint(fields[0], 10, 64)
+			seal := jobstypes.VerdictSeal{JuryKey: seat.K1(), MinerId: seat.K2(), Round: round, Seal: fields[1], ChainId: "dendra-bench"}
+			if f.read("seal-read") == "wrong-seat" {
+				seal.MinerId = "dm1other"
+			}
+			b, _ := seal.Marshal()
+			response["value"] = base64.StdEncoding.EncodeToString(b)
+		}
+		switch f.read("seal-read") {
+		case "rpc-error":
+			response["code"] = 1
+		case "stale":
+			response["height"] = "1"
+		case "bad-value":
+			response["value"] = "unreadable"
+		case "wrong-key":
+			response["key"] = base64.StdEncoding.EncodeToString([]byte("other"))
+		case "pruned":
+			delete(response, "value")
+			response["log"] = "height pruned"
+		}
+		_ = json.NewEncoder(w).Encode(object{"result": object{"response": response}})
+	})
+}
+
+func TestAnUnconfirmedSealSurvivesRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vote int32
+		read string
+		want string
+	}{
+		{"abstain answer", sealbox.VoteAbstainAnswer, "", "abstain-answer"},
+		{"invalid", sealbox.VoteInvalid, "", ""},
+		{"valid", sealbox.VoteValid, "", "valid"},
+		{"rpc error", sealbox.VoteAbstainAnswer, "rpc-error", "abstain-answer"},
+		{"stale height", sealbox.VoteAbstainAnswer, "stale", "abstain-answer"},
+		{"bad value", sealbox.VoteAbstainAnswer, "bad-value", "abstain-answer"},
+		{"wrong key", sealbox.VoteAbstainAnswer, "wrong-key", "abstain-answer"},
+		{"pruned height", sealbox.VoteAbstainAnswer, "pruned", "abstain-answer"},
+		{"wrong seat", sealbox.VoteAbstainAnswer, "wrong-seat", "abstain-answer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedFake(t)
+			f.set("height", 12)
+			f.jury(false, 10, 1, 20, 30, "dm1juror")
+			f.set("drop-next-seal", 1)
+			dir := t.TempDir()
+			w := f.armedWorker(dir)
+			if _, _, err := w.sendSealedVote(sealedObservation(10, 0), tc.vote, nil); err != nil {
+				t.Fatal(err)
+			}
+			seat := w.seat("job1", sealbox.JuryAudit)
+			before, err := w.sealed.box.Load(seat)
+			if err != nil || before == nil || before.Confirmed != 0 || f.read("seal-job1-audit-dm1juror") != "1 "+before.Seal(1) {
+				t.Fatal("the fixture did not land an unconfirmed seal")
+			}
+			f.set("height", 15)
+			f.set("seal-read", tc.read)
+			w = f.worker(dir)
+			if err := w.sealedDuties(sealedJobs); err != nil {
+				t.Fatal(err)
+			}
+			after, err := w.sealed.box.Load(seat)
+			if err != nil || after == nil || after.Vote != before.Vote || after.Salt != before.Salt {
+				t.Fatal("the judge lost the vote or salt of the chain's seal")
+			}
+			if tc.read != "" && after.Confirmed != 0 {
+				t.Fatal("the judge confirmed a seal from an unreadable answer")
+			}
+			if tc.read == "" && after.Confirmed != 1 {
+				t.Fatal("the judge did not confirm the matching seal")
+			}
+			f.set("seal-read", "")
+			f.set("height", 29)
+			if err := w.sealedDuties(sealedJobs); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.read("revealed-job1-audit-dm1juror"); got != tc.want {
+				t.Fatalf("revealed %q, want %q", got, tc.want)
+			}
+			if log := f.read("tx.log"); strings.Count(log, "seal ") != 1 || (tc.want == "" && strings.Contains(log, "reveal ")) {
+				t.Fatalf("unexpected transactions\n%s", log)
+			}
+		})
+	}
+}
+
+func TestAConflictingSealIsReportedOnceAndLeftAlone(t *testing.T) {
+	f := newSealedFake(t)
+	f.set("height", 12)
+	f.jury(false, 10, 1, 20, 30, "dm1juror")
+	w := f.worker(t.TempDir())
+	seat := w.seat("job1", sealbox.JuryAudit)
+	guardKept(t, w.dir, seat, sealbox.VoteAbstainAnswer, true, false)
+	f.set("seal-job1-audit-dm1juror", "1 "+strings.Repeat("a", 64))
+	log := abstainLog(t, func() {
+		for _, h := range []int{12, 14, 21} {
+			f.set("height", h)
+			if err := w.sealedDuties(sealedJobs); err != nil {
+				t.Fatal(err)
+			}
+			if !w.sealedHeld(sealedObservation(10, 0)) {
+				t.Fatal("a seat with a conflicting seal was opened for judging")
+			}
+		}
+	})
+	if strings.Count(log, "the chain's seal differs from the kept vote and salt") != 1 || f.read("tx.log") != "" {
+		t.Fatalf("unexpected recovery log or transactions\n%s\n%s", log, f.read("tx.log"))
+	}
 }
 
 // armedWorker is worker with the divergence guard armed (DENDRA_JUDGE_DIVERGENCE_SLASH=1), under which an invalid

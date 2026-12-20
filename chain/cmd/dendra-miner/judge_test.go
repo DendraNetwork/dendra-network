@@ -130,6 +130,9 @@ func TestJudgeEquivalenceBridge(t *testing.T) {
 		}
 		v := q[min(i, len(q)-1)]
 		if o := obj(v); o != nil && o["error"] != nil {
+			if stage := text(o["stage"]); stage != "" {
+				return nil, judgeHold{stage, text(o["error"])}
+			}
 			return nil, errors.New(text(o["error"]))
 		}
 		return v, nil
@@ -196,10 +199,15 @@ func TestJudgeEquivalenceBridge(t *testing.T) {
 		cap = &n
 	}
 	var memo judgeMemo
+	var split judgeSplit
 	results := []any{}
 	repeat := 1
 	if n, ok := d["repeat"]; ok {
 		repeat, _ = pythonInt(n)
+	}
+	retry, _ := d["retry"].(bool)
+	if retry {
+		repeat = c.genRetries
 	}
 	for range repeat {
 		var r judgeResult
@@ -217,12 +225,13 @@ func TestJudgeEquivalenceBridge(t *testing.T) {
 			results = append(results, rev)
 			continue
 		case "decide":
+			f.split = &split
 			r, err = judgeDecide(text(d["answer"]), text(d["prompt"]), cap, c, f)
 		default:
 			r, err = memo.revealed("job", "primary", "judge", obj(d["reveal"]), cap, c, f)
 		}
 		if err != nil {
-			r = judgeResult{Verdict: judgeUnknown, Stage: "judge-error", Trace: map[string]any{}}
+			r = judgeResult{Verdict: judgeUnknown, Stage: judgeErrorStage(err), Trace: map[string]any{}}
 		}
 		var v any
 		if r.Verdict == judgeTrue {
@@ -237,6 +246,9 @@ func TestJudgeEquivalenceBridge(t *testing.T) {
 			wire = encoded
 		}
 		results = append(results, object{"verdict": v, "stage": r.Stage, "trace": r.Trace, "encoded": wire})
+		if retry && !judgeRetry(r.Stage) {
+			break
+		}
 	}
 	encoded, err := json.Marshal(object{"results": results, "calls": calls})
 	if err != nil {

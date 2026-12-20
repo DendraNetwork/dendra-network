@@ -1,14 +1,18 @@
 package presence
 
 import (
+	"errors"
 	"fmt"
-	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
 const resumeChallenge = "ab12"
@@ -107,6 +111,65 @@ func results(p *Prover) *[]string {
 	var got []string
 	p.Note = func(_ string, v map[string]any) { got = append(got, fmt.Sprint(v["result"])) }
 	return &got
+}
+
+func TestRestartReportsTheAcceptedPresenceProof(t *testing.T) {
+	f, p, _ := world(t, resumeChallenge, 0, 100, 0, 42)
+	start := time.Unix(10000, 0)
+	p.Once(start, nil)
+	f.answers["query tx "+hash] = Answer{Ran: true, Out: `{"txhash":"` + hash + `","code":0,"height":"42"}`}
+	p = restarted(p)
+	var proofs [][2]uint64
+	p.Accepted = func(epoch, height uint64) { proofs = append(proofs, [2]uint64{epoch, height}) }
+	got := p.Once(start.Add(time.Minute), nil)
+	if got != resumeChallenge || len(f.txs) != 1 || len(proofs) != 1 || proofs[0] != [2]uint64{0, 42} {
+		t.Fatalf("after restart: settled %q, sends %d, proofs %v, receipt %v", got, len(f.txs), proofs, p.record()["state"])
+	}
+}
+
+func TestPendingReceiptKeepsTheLastAcceptedProof(t *testing.T) {
+	f, p, _ := world(t, resumeChallenge, 0, 100, 0, 42)
+	start := time.Unix(10000, 0)
+	p.Once(start, nil)
+	f.answers["query jobs get-avail-challenge"] = Answer{Ran: true, Out: `{"challenge":"cd34","epoch":"1","avail_epoch_blocks":"100"}`}
+	f.answers["status"] = Answer{Ran: true, Out: `{"sync_info":{"latest_block_height":"110"}}`}
+	interrupted(f)
+	p.Once(start.Add(10*time.Minute), nil)
+	p = restarted(p)
+	rec := p.record()
+	if rec["state"] != Pending || field(rec, "last_proven_epoch") != "0" || field(rec, "last_proven_height") != "42" {
+		t.Fatalf("the pending receipt lost the previous accepted proof: %v", rec)
+	}
+	board := status.NewBoard()
+	p.Accepted = board.NotePresenceProof
+	p.ReportStoredProof()
+	warned := func(now time.Time) bool {
+		t.Helper()
+		board.NotePresenceWindow(p.ReadPresenceWindow())
+		board.NoteRelayPoll(0, errors.New("relay transport failed"), now)
+		d, err := board.Document(nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, err := wire.Parse(d.Blocks["jobs"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire.Text(wire.Obj(jobs["relay_poll"])["warning"]) != ""
+	}
+	now := start.Add(11 * time.Minute)
+	if warned(now) || !warned(now.Add(2*time.Minute)) {
+		t.Fatal("the previous accepted proof did not enable the delayed warning after restart")
+	}
+	f.answers["status"] = Answer{Ran: true, Out: `{"sync_info":{"latest_block_height":"200"}}`}
+	if warned(now.Add(3 * time.Minute)) {
+		t.Fatal("the proof still counted after the last block of its window and the next")
+	}
+	f.answers["status"] = Answer{Ran: true, Out: `{"sync_info":{"latest_block_height":"110"}}`}
+	f.answers["query jobs get-avail-challenge"] = Answer{Ran: true, Out: `{"challenge":"cd34","epoch":"1"}`}
+	if warned(now.Add(4 * time.Minute)) {
+		t.Fatal("the warning survived an unavailable window length")
+	}
 }
 
 func TestResendWaitsForTheInclusion(t *testing.T) {

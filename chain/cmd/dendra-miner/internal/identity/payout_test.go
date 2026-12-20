@@ -106,8 +106,8 @@ func TestRegistrationWritesTheWallet(t *testing.T) {
 	}
 }
 
-// A record that pays another account gets one update-miner that writes the wallet, with the record's operator and
-// region and a stake of 0, when this machine's key is its creator.
+// A record that pays another account gets one update-miner that writes the wallet, with the record's operator, no
+// region (the record keeps its own) and a stake of 0, when this machine's key is its creator.
 func TestUpdateMinerWritesTheWallet(t *testing.T) {
 	for _, recorded := range []string{"", "dendra1" + strings.Repeat("x", 38)} {
 		var log bytes.Buffer
@@ -116,7 +116,7 @@ func TestUpdateMinerWritesTheWallet(t *testing.T) {
 			t.Fatal(st)
 		}
 		sent := txCalls(t, dir, "update-miner")
-		if len(sent) != 1 || !strings.Contains(sent[0], " --payout-address "+wallet+" ") || !strings.HasSuffix(sent[0], "-- dm1x "+address+" us 0") {
+		if len(sent) != 1 || !strings.Contains(sent[0], " --payout-address "+wallet+" ") || !strings.HasSuffix(sent[0], "-- dm1x "+address+"  0") {
 			t.Fatalf("recorded %q: update-miner %q", recorded, sent)
 		}
 		if len(txCalls(t, dir, "create-miner")) != 0 {
@@ -238,7 +238,7 @@ esac`)
 		t.Fatalf("got %d transaction commands", len(calls))
 	}
 	for _, call := range calls {
-		if !strings.HasSuffix(call, " eu 10000000 aa") {
+		if !strings.HasSuffix(call, "  10000000 aa") {
 			t.Fatalf("wrong judge bond: %s", call)
 		}
 	}

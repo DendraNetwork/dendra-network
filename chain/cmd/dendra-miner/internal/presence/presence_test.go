@@ -143,7 +143,7 @@ func TestRefusalsSettleOrRetry(t *testing.T) {
 
 func TestRecordedProofOnChainIsNotSentAgain(t *testing.T) {
 	f, p, _ := world(t, "dd44", 0, 100, 0, 42)
-	p.remember([]pair{{"challenge", "dd44"}, {"state", Proven}, {"epoch", int64(0)}, {"height", uint64(42)}, {"txhash", hash}})
+	p.remember("dd44", Proven, pair{"epoch", int64(0)}, pair{"height", uint64(42)}, pair{"txhash", hash})
 	f.answers["query tx "+hash] = Answer{Out: `{"txhash":"` + hash + `","height":"42","code":7}`, Ran: true}
 	p.Once(time.Unix(1000, 0), nil)
 	if len(f.txs) != 1 {

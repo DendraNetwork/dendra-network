@@ -15,6 +15,14 @@ import (
 
 const defaultJudgeModel = "qwen3:30b-a3b-instruct-2507-q4_K_M"
 
+var errJudgeContextFull = judgeHold{"context-full", "the judge's context cannot hold the full input and its reply"}
+var errJudgeContextUnreadable = judgeHold{"context-unreadable", "the judge's context or input token count could not be read"}
+
+type judgeContextOverflow struct{ promptTokens any }
+
+func (e judgeContextOverflow) Error() string { return errJudgeContextFull.Error() }
+func (e judgeContextOverflow) Unwrap() error { return errJudgeContextFull }
+
 type judgeEngine struct {
 	telemetry       *inferenceSamples
 	reference       engine
@@ -31,6 +39,10 @@ type judgeHold struct{ stage, why string }
 func (h judgeHold) Error() string { return h.why }
 
 func judgeErrorStage(err error) string {
+	var split judgeSplitFailed
+	if errors.As(err, &split) {
+		return judgeSplitUnmatched
+	}
 	var h judgeHold
 	if errors.As(err, &h) {
 		return h.stage
@@ -129,6 +141,17 @@ func judgeEngineCall(method, endpoint, path string, payload object, timeout time
 		return nil, errors.New("judge engine request failed")
 	}
 	if status < 200 || status >= 300 {
+		if status == 400 && payload["truncate"] == false {
+			// The engine wraps the runner's error object as JSON text.
+			if outer, err := parse(out); err == nil {
+				if inner, err := parse([]byte(text(outer["error"]))); err == nil {
+					detail := obj(inner["error"])
+					if detail["type"] == "exceed_context_size_error" {
+						return nil, judgeContextOverflow{promptTokens: detail["n_prompt_tokens"]}
+					}
+				}
+			}
+		}
 		if judgeOOM(string(out)) {
 			return nil, errors.New("judge engine out of memory")
 		}
@@ -181,19 +204,34 @@ func (e *judgeEngine) chat(rules string, fields ...judgeField) (judgeTruth, erro
 	if err != nil {
 		return judgeUnknown, err
 	}
-	keep, err := e.guardCall(e.model)
+	keep, loaded, err := e.guardModel(e.model)
 	if err != nil {
 		return judgeUnknown, err
 	}
-	payload := object{"model": e.model, "stream": false, "keep_alive": keep,
-		"messages": []any{object{"role": "system", "content": system}, object{"role": "user", "content": user}},
-		"options":  object{"temperature": 0, "num_predict": intEnv("DENDRA_JUDGE_NUM_PREDICT", 32)}}
-	if e.numCtx > 0 {
-		payload["options"].(object)["num_ctx"] = e.numCtx
+	predict, err := strconv.Atoi(env("DENDRA_JUDGE_NUM_PREDICT", "32"))
+	if err != nil || predict <= 0 {
+		return judgeUnknown, errJudgeContextUnreadable
 	}
+	options := e.loadOptions()
+	options["temperature"], options["num_predict"] = 0, predict
+	payload := object{"model": e.model, "stream": false, "truncate": false, "keep_alive": keep,
+		"messages": []any{object{"role": "system", "content": system}, object{"role": "user", "content": user}},
+		"options":  options}
 	started := time.Now()
 	d, err := judgeEngineCall("POST", e.endpoint, "/api/chat", payload, e.timeout)
 	if err != nil {
+		return judgeUnknown, err
+	}
+	elapsed := time.Since(started)
+	window, loadedWindow := judgeWhole(loaded["context_length"], false)
+	if loaded == nil || (loadedWindow && e.numCtx > 0 && window != uint64(e.numCtx)) {
+		// The call loaded the model, or reloaded it in the context it asks for: read the window of the runner that
+		// answered. The earlier reading stands when the model has left memory since.
+		if row, err := e.loaded(e.model); err == nil && row != nil {
+			window, loadedWindow = judgeWhole(row["context_length"], false)
+		}
+	}
+	if err := judgeCheckContext(d, window, loadedWindow, e.numCtx, uint64(predict)); err != nil {
 		return judgeUnknown, err
 	}
 	msg, exists := d["message"]
@@ -204,19 +242,34 @@ func (e *judgeEngine) chat(rules string, fields ...judgeField) (judgeTruth, erro
 	if !ok {
 		return judgeUnknown, errors.New("judge engine message is not text")
 	}
-	noteEngineSample(e.telemetry, d, time.Since(started))
+	noteEngineSample(e.telemetry, d, elapsed)
 	return judgeReadReply(content), nil
 }
 
-// count is the answer's length in tokens, read on the reference engine: the
-// prompt_eval_count of an embedding of the answer, truncated at the model's context, which is longer than any cap.
-// false means the engine gave no count, and the caller skips the rule.
-func (e *judgeEngine) count(answer string) (int, bool, error) {
-	payload := object{"model": e.reference.Model, "input": answer, "truncate": true}
-	if e.reference.NumCtx > 0 {
-		// The work model on the work engine, as generate loads it: the same context keeps one runner of it.
-		payload["options"] = workContextOptions(e.reference.Model, e.reference.NumCtx)
+func judgeCheckContext(d object, window uint64, loaded bool, requested int, replyTokens uint64) error {
+	tokens, counted := judgeWhole(d["prompt_eval_count"], false)
+	if !counted || !loaded {
+		return errJudgeContextUnreadable
 	}
+	if requested > 0 {
+		window = min(window, uint64(requested))
+	}
+	if tokens > window || replyTokens > window-tokens {
+		return errJudgeContextFull
+	}
+	return nil
+}
+
+// count runs the reference model on the answer without a template and decodes at most one token.
+// The engine reports the full prompt count even when the answer exceeds the window.
+func (e *judgeEngine) count(answer string) (int, bool, error) {
+	options := object{}
+	if e.reference.NumCtx > 0 {
+		options = workContextOptions(e.reference.Model, e.reference.NumCtx)
+	}
+	options["num_predict"] = 1
+	payload := object{"model": e.reference.Model, "prompt": answer, "raw": true, "stream": false,
+		"truncate": false, "options": options}
 	if e.shared {
 		keep, err := e.guardCall(e.reference.Model)
 		if err != nil {
@@ -225,24 +278,28 @@ func (e *judgeEngine) count(answer string) (int, bool, error) {
 		payload["keep_alive"] = keep
 	}
 	started := time.Now()
-	d, err := judgeEngineCall("POST", e.reference.Endpoint, "/api/embed", payload, judgeReferenceTimeout())
+	d, err := judgeEngineCall("POST", e.reference.Endpoint, "/api/generate", payload, judgeReferenceTimeout())
+	value := d["prompt_eval_count"]
 	if err != nil {
+		var overflow judgeContextOverflow
+		if !errors.As(err, &overflow) {
+			return 0, false, nil
+		}
+		value = overflow.promptTokens
+	}
+	n, ok := judgeWhole(value, false)
+	if !ok || n > math.MaxInt {
 		return 0, false, nil
 	}
-	v, exists := d["prompt_eval_count"]
-	if !exists || v == nil {
-		return 0, false, nil
+	if err == nil {
+		e.telemetry.Add("generation", time.Since(started), 0, 0)
 	}
-	n, err := pythonInt(v)
-	if err != nil || n <= 0 {
-		return 0, false, nil
-	}
-	e.telemetry.Add("embedding", time.Since(started), 0, 0)
-	return n, true, nil
+	return int(n), true, nil
 }
 
 var judgeArrow = regexp.MustCompile("[=\uff1d\ufe66][ \t\u00a0\u200b-\u200d\u2060\ufeff]*[>\uff1e\ufe65]|[\u21d2\u27f9]")
 
+// judgeClip normalizes prompt punctuation without dropping any of the field.
 func judgeClip(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if mark, ok := judgeQuoteMarks[r]; ok {
@@ -250,21 +307,8 @@ func judgeClip(s string) string {
 		}
 		return r
 	}, s)
-	s = judgeArrow.ReplaceAllString(s, "->")
-	runes := []rune(s)
-	n := intEnv("DENDRA_JUDGE_MAX_CHARS", 2000)
-	if len(runes) <= n {
-		return s
-	}
-	if n < 0 {
-		n = max(0, len(runes)+n)
-	}
-	// The cut is marked as modea/judge.py::_clip marks it, a space then the bracketed ellipsis: the mark is part
-	// of the prompt the model reads (judge_corpus_bench.py, cases long-answer-clipped and short-max-chars).
-	return string(runes[:n]) + judgeClipMark
+	return judgeArrow.ReplaceAllString(s, "->")
 }
-
-const judgeClipMark = " [\u2026]"
 
 func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (string, error) {
 	n := 0
@@ -272,7 +316,10 @@ func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (st
 		n = *cap
 	}
 	n = judgeEffectiveCap(n)
-	payload := object{"model": e.reference.Model, "prompt": prompt, "stream": false,
+	if n <= 0 {
+		return "", fmt.Errorf("the reference engine output ceiling must be a positive integer: %w", errJudgeContextUnreadable)
+	}
+	payload := object{"model": e.reference.Model, "prompt": prompt, "stream": false, "truncate": false,
 		"options": object{"temperature": temperature, "num_predict": n}}
 	if e.reference.NumCtx > 0 {
 		setWorkContext(payload["options"].(object), e.reference.Model, e.reference.NumCtx)
@@ -288,15 +335,21 @@ func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (st
 	if err != nil {
 		return "", err
 	}
-	for _, key := range []string{"prompt_eval_count", "eval_count"} {
-		if value, exists := d[key]; exists {
-			if value == nil {
-				return "", errors.New("reference token count unreadable")
-			}
-			if _, err := pythonInt(value); err != nil {
-				return "", errors.New("reference token count unreadable")
-			}
-		}
+	models, err := judgeEngineCall("GET", e.reference.Endpoint, "/api/ps", nil, 5*time.Second)
+	if err != nil {
+		return "", errJudgeContextUnreadable
+	}
+	row := judgeListed(models, e.reference.Model)
+	window, loaded := judgeWhole(row["context_length"], false)
+	generated, ok := judgeWhole(d["eval_count"], d["response"] == "")
+	if !ok {
+		return "", errJudgeContextUnreadable
+	}
+	if err := judgeCheckContext(d, window, loaded, e.reference.NumCtx, generated); err != nil {
+		return "", err
+	}
+	if d["done_reason"] == "length" && generated < uint64(n) {
+		return "", errJudgeContextFull
 	}
 	return judgeResponse(d)
 }

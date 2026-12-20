@@ -522,7 +522,6 @@ func firingKeys(st *alertState, results []namedResult, unknown map[string]int, u
 			if !nr.res.paused && unknown[nr.name] >= unknownN {
 				set[nr.name+"-unreadable"] = true
 			}
-			continue
 		}
 		for _, f := range nr.res.Findings {
 			set[f.Key] = true
@@ -645,7 +644,7 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	}
 	add("Node memory", fromCheck("memory", func(r checkResult) string {
 		if r.fig.memRead {
-			return fmt.Sprintf("%s MiB (alert from %s)", thousands(r.fig.memMiB), thousands(int64(a.cfg.memMiB)))
+			return fmt.Sprintf("%s MiB (alert from %s)", thousands(r.fig.memMiB), thousands(r.fig.memThresholdMiB))
 		}
 		for _, f := range r.Findings {
 			if f.Key == "chain-down" {

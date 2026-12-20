@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -147,6 +148,12 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 	dir := filepath.Join(root, id)
 	path := filepath.Join(dir, "reply")
 	failure := func() { g.writeJSON(w, 503, map[string]string{"error": "workload receipt unavailable"}) }
+	// A settle or reconcile refusal keeps its status and error, and adds its cause.
+	refuse := func(step string, err error) {
+		reason := step + ": " + err.Error()
+		g.payer.logf("job %s: %s %s", id, r.URL.Path, reason)
+		g.writeJSON(w, 503, map[string]string{"error": "workload receipt unavailable", "reason": reason})
+	}
 	lock, busy, err := shareWorkloadJournal(root)
 	if err != nil {
 		failure()
@@ -217,18 +224,18 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 		if prior.Pending == nil && (r.URL.Path == "/internal/workload/reconcile" || r.URL.Path == "/internal/workload/settle") {
 			prior.workloadReply, err = g.recoverSettlement(dir, id, prior.workloadReply)
 			if err != nil {
-				failure()
+				refuse("settlement recovery", err)
 				return
 			}
 		}
 		if r.URL.Path == "/internal/workload/settle" {
 			if r.Header.Get("X-Dendra-Gas") != strconv.FormatInt(g.cfg.gasReserve, 10) {
-				failure()
+				refuse("gas reservation", fmt.Errorf("X-Dendra-Gas %q, required %d", r.Header.Get("X-Dendra-Gas"), g.cfg.gasReserve))
 				return
 			}
 			until, err := strconv.ParseInt(r.Header.Get("X-Dendra-Settlement-Until"), 10, 64)
 			if err != nil || until < 1 {
-				failure()
+				refuse("authorization", fmt.Errorf("X-Dendra-Settlement-Until %q, required a height of 1 or more", r.Header.Get("X-Dendra-Settlement-Until")))
 				return
 			}
 			var reply workloadReply
@@ -246,7 +253,7 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err != nil {
-				failure()
+				refuse("settlement", err)
 				return
 			}
 			g.writeJSON(w, reply.Status, reply.Body)
@@ -259,7 +266,7 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 			}
 			reply, err := g.resumeWorkload(r, dir, id, prior.Pending, 0)
 			if err != nil {
-				failure()
+				refuse("resume", err)
 				return
 			}
 			g.writeJSON(w, reply.Status, reply.Body)

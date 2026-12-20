@@ -8,7 +8,7 @@
 #   docker buildx imagetools inspect <image>:<tag>
 # and replace the tag and the digest together. The image-bases guard of the development repository refuses a base
 # without a digest.
-FROM python:3.14.10-slim-trixie@sha256:d712121441a48a45f8452726ccc9fcf7094d8da24ccc2a588bea02fe18d3fb91
+FROM python:3.14.11-slim-trixie@sha256:4f5e968fa5626f4e8cd05b669f930d985d25643c98017d71e4a013f42c5debe0
 
 COPY docker/miner-requirements.txt /tmp/miner-requirements.txt
 RUN pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps \

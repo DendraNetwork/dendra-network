@@ -168,7 +168,7 @@ def mounted(image, kind, profile, helper, work, file_override=None):
             if category == "volume":
                 source = output("volume", "create")
                 stack.callback(docker, "volume", "rm", source)
-                if kind == "ollama" and profile["user"] and target in ("/ollama/.ollama", "/engine-models", "/judge-models"):
+                if kind == "ollama" and profile["user"] and target in ("/ollama/.ollama", "/engine-models", "/judge-models", "/model-store"):
                     # This volume comes from the kit's engine-volumes initializer. Its own unassisted
                     # Docker copy-up and write are checked on the miner image (the volumes command).
                     docker("run", "--rm", "--network", "none", "-v", source + ":/store", HELPER, "chown",
@@ -350,6 +350,13 @@ def smoke(kind, config, cid, targets, profile):
         elif "/data/models/engine" in targets:
             run(*entry, "volumes", "/data/models/engine", "/data/models/judge")
             check_engine_volumes(cid, profile["engine_image"])
+        elif profile.get("runs") == "node-rpc-forward":
+            # The node RPC relay has no flag parser and writes nothing but its socket: an unknown mode must reach
+            # its own refusal (exit 2) as the service's user, without a hardware probe it never runs.
+            result = docker("exec", cid, BIN + "dendra-miner", "node-rpc-forward", "image-check", check=False)
+            if result.returncode != 2:
+                raise ValueError(f"node-rpc-forward did not refuse an unknown mode ({result.returncode}): "
+                                 f"{(result.stderr or result.stdout).strip()}")
         elif profile.get("runs") in READERS:
             # These services read the state or keys they are given and need nothing writable beside them: the
             # binary must execute as the service's user and reach its flag parser.

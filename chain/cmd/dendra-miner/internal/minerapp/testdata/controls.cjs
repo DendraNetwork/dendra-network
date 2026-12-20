@@ -40,7 +40,7 @@ function page(cid) {
     if (!cid) continue;
     await handlers.restart();
     assert.equal(actions.length, 1);
-    assert.match(prompts[0], /Restart miner for slot 1\?/);
+    assert.match(prompts[0], /Restart miner for card g1\?/);
     ctx.accept = true;
     await handlers.restart();
     assert.deepEqual(actions[1].data, {verb:'restart',slot:1,cid,name:'card-b',confirm:true});

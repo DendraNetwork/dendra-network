@@ -1,0 +1,20 @@
+{
+  "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+  "kind": "req",
+  "key": "jobabc123__miner1",
+  "miner_id": "miner1",
+  "body": "{\"client_eph_pk\":\"00\",\"nonce\":\"11\",\"ct\":\"22\",\"max_out\":512}",
+  "height": 1234,
+  "account_number": 7,
+  "sequence": 3,
+  "message_hex": "0000001564656e6472612f72656c61792d77726974652f763100000003726571000000116a6f626162633132335f5f6d696e657231000000066d696e657231883dc43efab84fdf427f251dba20a236a542383bd5e4d3d3f34b5b842532d18600000000000004d2",
+  "carrier": "{\"account_number\":\"7\",\"chain_id\":\"dendra/relay-write/v1\",\"fee\":{\"amount\":[],\"gas\":\"200000\"},\"memo\":\"60eb866f70612cbb0d2c4b3916bc455ce9877aba39679476f0e3165130e217b2\",\"msgs\":[{\"type\":\"cosmos-sdk/MsgSend\",\"value\":{\"amount\":[{\"amount\":\"1\",\"denom\":\"udndr\"}],\"from_address\":\"dendra19rl4cm2hmr8afy4kldpxz3fka4jguq0ax8k3fr\",\"to_address\":\"dendra19rl4cm2hmr8afy4kldpxz3fka4jguq0ax8k3fr\"}}],\"sequence\":\"3\"}",
+  "headers": {
+    "X-Dendra-Acct": "7",
+    "X-Dendra-Height": "1234",
+    "X-Dendra-Miner": "miner1",
+    "X-Dendra-Pubkey": "Ak9OKtmcNNYLm6YoPJQxqEGK+GcyEpYfl6d7Y3f80Fti",
+    "X-Dendra-Seq": "3",
+    "X-Dendra-Sig": "TvMgXk3LuE0kCz3gUyysqaTCTftRRiZoDX96XYydwGF2InxZuXrxEGNmsOhm4xWVd4CViorAUMRBNHgiqQPCXw=="
+  }
+}

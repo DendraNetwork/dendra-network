@@ -16,6 +16,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/reveal"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
@@ -54,6 +55,10 @@ func sessionKey(sk, pk []byte, jid string) ([]byte, error) {
 type jobStageError struct{ stage, reason string }
 
 func (e jobStageError) Error() string { return e.reason }
+
+// Enable v1 writes only when every supported miner, gateway and device rollback can read
+// in-flight v1 answers, including pending gateway deliveries and updates that skip releases.
+const writeAnswerV1 = false
 
 // handle opens one job's request, runs it, and returns the sealed response for the relay, the answer's embedding
 // commitment, its prompt commitment and its answer hash under weights, the weights hash the commit names
@@ -117,7 +122,11 @@ func (m *miner) handle(jid string, req object, weights string) (object, string, 
 	if _, err := rand.Read(n); err != nil {
 		return nil, "", "", "", err
 	}
-	sealed := a.Seal(nil, n, out, []byte(jid))
+	aad := []byte(jid)
+	if writeAnswerV1 {
+		aad = seal.AnswerAAD(jid, k, nonce)
+	}
+	sealed := a.Seal(nil, n, out, aad)
 	return object{"nonce": hex.EncodeToString(n), "ct": hex.EncodeToString(sealed), "in_tok": inTok, "out_tok": outTok}, commit, pcommit, answerHash, nil
 }
 

@@ -1383,7 +1383,7 @@ def submit_job(prompt, fee, relay_url, client="alice", k=None, jid=None, max_out
             print(f"[client] WARNING: {mid} has no on-chain pubkey -> falling back to the relay pubkey (unauthenticated)")
             pub_hex = rp["pub"]
         sub, key = cli.submit(jid, bytes.fromhex(pub_hex), prompt)
-        keys[mid] = key
+        keys[mid] = key, sub.sealed_prompt.nonce
         # The fee is already escrowed on chain when this runs, and this deposit is what hands the sealed
         # prompt to the miner. Its result is checked so that a refused deposit is never reported as a
         # job some miner is working on.
@@ -1429,7 +1429,9 @@ def job_results(jid, committee_ids, keys, relay_url):
         r = relay.get(relay_url, "res", f"{jid}__{mid}")
         if r:
             try:
-                out[mid] = cli.open_result(jid, keys[mid], Sealed(bytes.fromhex(r["nonce"]), bytes.fromhex(r["ct"])))
+                session, prompt_nonce = keys[mid]
+                result = Sealed(bytes.fromhex(r["nonce"]), bytes.fromhex(r["ct"]))
+                out[mid] = cli.open_result(jid, session, result, prompt_nonce)
             except Exception:
                 out[mid] = None
         else:

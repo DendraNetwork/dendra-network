@@ -49,6 +49,7 @@ type gate struct {
 	client   *http.Client
 	budget   int64        // maxHeld; a test lowers it
 	held     atomic.Int64 // bytes of the bodies held now
+	stats    *gateStats
 }
 
 func newGate(upstream string) *gate {
@@ -67,6 +68,7 @@ func newGate(upstream string) *gate {
 			Timeout:       60 * time.Second,
 		},
 		budget: maxHeld,
+		stats:  newGateStats(),
 	}
 }
 
@@ -75,6 +77,7 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/":
 		g.jsonRPC(w, r)
 	case "/websocket":
+		g.stats.refuse(websocketClosed)
 		refuse(w, http.StatusForbidden, nil, "the websocket endpoint is closed")
 	default:
 		g.byPath(w, r)
@@ -85,57 +88,88 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *gate) byPath(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/")
 	if !isAllowed(name) {
+		g.stats.refuse(methodNotAllowed)
 		refuse(w, http.StatusForbidden, nil, "method not allowed: "+name)
 		return
 	}
-	g.readPath(w, r, name)
+	g.readPath(w, r, name, g.stats.methods[name])
 }
 
 // proofRPC is served on the Unix socket only. The public allowlist remains separate.
 func (g *gate) proofRPC(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/gate-stats" {
+		g.serveStats(w)
+		return
+	}
 	switch r.URL.Path {
 	case "/status", "/header", "/block_search", "/block_results", "/tx_search":
-		g.readPath(w, r, strings.TrimPrefix(r.URL.Path, "/"))
+		g.readPath(w, r, strings.TrimPrefix(r.URL.Path, "/"), nil)
 	default:
 		refuse(w, http.StatusForbidden, nil, "method not allowed on the proof socket")
 	}
 }
 
-func (g *gate) readPath(w http.ResponseWriter, r *http.Request, name string) {
+func (g *gate) readPath(w http.ResponseWriter, r *http.Request, name string, counters *methodStats) {
 	if r.Method != http.MethodGet {
+		if counters != nil {
+			g.stats.refuse(wrongHTTPMethod)
+		}
 		refuse(w, http.StatusMethodNotAllowed, nil, "only GET on a method path")
 		return
+	}
+	if counters != nil {
+		g.stats.mu.Lock()
+		counters.Requests++
+		g.stats.mu.Unlock()
 	}
 	u := g.upstream + "/" + name
 	if r.URL.RawQuery != "" {
 		u += "?" + r.URL.RawQuery
 	}
-	g.forward(w, r.Context(), http.MethodGet, u, nil)
+	g.forward(w, r.Context(), http.MethodGet, u, nil, counters)
 }
 
 // jsonRPC serves POST /: one request or a batch, all of it allowed or none of it sent.
 func (g *gate) jsonRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		// GET / would list every route of the node, the closed ones included.
+		g.stats.refuse(wrongHTTPMethod)
 		refuse(w, http.StatusMethodNotAllowed, nil, "JSON-RPC is a POST")
 		return
 	}
 	body, held, err := g.readBody(http.MaxBytesReader(w, r.Body, maxBody))
 	defer g.held.Add(-held)
 	if errors.Is(err, errBusy) {
+		g.stats.refuse(gateBusy)
 		refuse(w, http.StatusServiceUnavailable, nil, "too many bodies at once, try again")
 		return
 	}
 	if err != nil {
+		g.stats.refuse(bodyTooLarge)
 		refuse(w, http.StatusRequestEntityTooLarge, nil, fmt.Sprintf("the body is over %d bytes or unreadable", maxBody))
 		return
 	}
-	out, id, err := filter(body)
+	selection := rpcSelection{refused: invalidRPC}
+	out, id, err := filter(body, &selection)
 	if err != nil {
+		g.stats.refuse(selection.refused)
 		refuse(w, http.StatusForbidden, id, err.Error())
 		return
 	}
-	g.forward(w, r.Context(), http.MethodPost, g.upstream+"/", out)
+	// Each request in a batch counts under its own method. The batch entry records the forward once,
+	// including its time, status and bytes.
+	g.stats.mu.Lock()
+	for _, name := range selection.names[:selection.count] {
+		if counters := g.stats.methods[name]; counters != nil {
+			counters.Requests++
+		}
+	}
+	g.stats.mu.Unlock()
+	counters := g.stats.methods[selection.names[0]]
+	if selection.batch {
+		counters = g.stats.methods["batch"]
+	}
+	g.forward(w, r.Context(), http.MethodPost, g.upstream+"/", out, counters)
 }
 
 var errBusy = errors.New("the gate holds its whole budget of bodies")
@@ -165,7 +199,14 @@ func (g *gate) readBody(r io.Reader) (body []byte, held int64, err error) {
 
 // filter reads a JSON-RPC body the way CometBFT does (an array first, then one object) and returns it re-encoded,
 // or the reason it is refused. One refused request refuses the whole batch: a batch is never sent in part.
-func filter(body []byte) (out []byte, id json.RawMessage, err error) {
+type rpcSelection struct {
+	names   [maxBatch]string
+	count   int
+	batch   bool
+	refused refusalReason
+}
+
+func filter(body []byte, selection *rpcSelection) (out []byte, id json.RawMessage, err error) {
 	var batch []json.RawMessage
 	if json.Unmarshal(body, &batch) == nil {
 		if len(batch) == 0 {
@@ -176,26 +217,30 @@ func filter(body []byte) (out []byte, id json.RawMessage, err error) {
 		}
 		reqs := make([]request, len(batch))
 		for i, raw := range batch {
-			if err := check(raw, &reqs[i]); err != nil {
+			if err := check(raw, &reqs[i], &selection.refused); err != nil {
 				return nil, nil, fmt.Errorf("batch refused whole, request %d: %w", i, err)
 			}
+			selection.names[i] = reqs[i].Method
 		}
+		selection.count, selection.batch = len(reqs), true
 		out, err = json.Marshal(reqs)
 		return out, nil, err
 	}
 	var req request
-	if err := check(body, &req); err != nil {
+	if err := check(body, &req, &selection.refused); err != nil {
 		return nil, req.ID, err
 	}
+	selection.names[0], selection.count = req.Method, 1
 	out, err = json.Marshal(req)
 	return out, nil, err
 }
 
-func check(raw []byte, req *request) error {
+func check(raw []byte, req *request, refused *refusalReason) error {
 	if err := json.Unmarshal(raw, req); err != nil {
 		return errors.New("not a JSON-RPC request")
 	}
 	if !isAllowed(req.Method) {
+		*refused = methodNotAllowed
 		return errors.New("method not allowed: " + req.Method)
 	}
 	return nil
@@ -206,14 +251,22 @@ func isAllowed(method string) bool {
 	return ok
 }
 
-func (g *gate) forward(w http.ResponseWriter, ctx context.Context, method, url string, body []byte) {
+func (g *gate) forward(w http.ResponseWriter, ctx context.Context, method, url string, body []byte, counters *methodStats) {
+	var status int
+	var written int64
+	var nodeFailure bool
+	if counters != nil {
+		start := time.Now()
+		defer func() { g.stats.finish(counters, time.Since(start), status, written, nodeFailure) }()
+	}
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, rd)
 	if err != nil {
-		refuse(w, http.StatusBadRequest, nil, "a request the gate cannot rebuild")
+		status = http.StatusBadRequest
+		written = int64(refuse(w, status, nil, "a request the gate cannot rebuild"))
 		return
 	}
 	if body != nil {
@@ -221,21 +274,27 @@ func (g *gate) forward(w http.ResponseWriter, ctx context.Context, method, url s
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
-		refuse(w, http.StatusBadGateway, nil, "the node does not answer")
+		// A client that left is not a node failure; the reply below is unchanged, only the count differs.
+		if ctx.Err() == nil {
+			status = http.StatusBadGateway
+			nodeFailure = true
+		}
+		written = int64(refuse(w, http.StatusBadGateway, nil, "the node does not answer"))
 		return
 	}
 	defer resp.Body.Close()
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	status = resp.StatusCode
+	w.WriteHeader(status)
+	if written, err = io.Copy(w, resp.Body); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
 
 // refuse answers in JSON-RPC form, so a client reads the reason as it reads any RPC error.
-func refuse(w http.ResponseWriter, code int, id json.RawMessage, why string) {
+func refuse(w http.ResponseWriter, code int, id json.RawMessage, why string) int {
 	if len(id) == 0 || !json.Valid(id) {
 		id = json.RawMessage("null")
 	}
@@ -252,5 +311,6 @@ func refuse(w http.ResponseWriter, code int, id json.RawMessage, why string) {
 	}{Code: -32601, Message: why}})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_, _ = w.Write(b)
+	written, _ := w.Write(b)
+	return written
 }

@@ -28,6 +28,7 @@ func init() { verbs["sweep"] = sweepCLI }
 type sweepInput struct {
 	Wallet, Address, ID   string
 	AutoStake, StakeAuto  bool
+	Policy                identity.AutoStakePolicy
 	StakeMax              uint64
 	Record                identity.Registration
 	Role                  identity.RoleStake
@@ -60,11 +61,12 @@ func sweepPlan(in sweepInput) (uint64, string, int) {
 	}
 	// keep is the stake the auto-stake still adds out of this balance before the wallet is paid (identity.StakeHold).
 	var keep, hold uint64
-	if in.AutoStake && strings.EqualFold(in.Record.Creator, in.Address) {
+	policy := in.Policy.Effective(in.AutoStake)
+	if policy.Mode != identity.AutoStakeOff && strings.EqualFold(in.Record.Creator, in.Address) {
 		if !in.RoleRead {
 			return 0, "the stake the chain requires of this role could not be read: nothing was sent", exitUnproven
 		}
-		hold = identity.StakeHold(in.Role.RoleMin, in.StakeMax, in.StakeAuto)
+		hold = policy.Hold(in.Role.RoleMin, in.StakeMax, in.StakeAuto)
 		if stake := uint64(in.Record.Stake); stake < hold {
 			keep = hold - stake
 		}
@@ -129,19 +131,24 @@ func sweepRun(keydir string, yes bool, w io.Writer) int {
 		pass = kr.Pass
 	}
 	c := &chaincli.Chain{Node: os.Getenv(config.NodeEnv), ChainID: os.Getenv(config.ChainIDEnv), ID: mid, KeyDir: kr.Dir, Backend: kr.Backend, Pass: pass}
-	return sweepWith(c, addr, s, yes, w, os.Stderr)
+	unlock, err := identity.LockStake(keydir)
+	if err != nil {
+		return refuse(exitRefused, err.Error())
+	}
+	defer unlock()
+	return sweepWith(c, addr, s, identity.ReadAutoStakePolicy(keydir), yes, w, os.Stderr)
 }
 
 // sweepWith is the sweep of the identity c.ID, whose key is addr, on the settings s: the readings, the plan, and with
 // yes the transfer. Its refusals go to errw.
-func sweepWith(c *chaincli.Chain, addr string, s *config.Settings, yes bool, w, errw io.Writer) int {
+func sweepWith(c *chaincli.Chain, addr string, s *config.Settings, policy identity.AutoStakePolicy, yes bool, w, errw io.Writer) int {
 	refuse := func(code int, line string) int {
 		fmt.Fprintln(errw, "sweep: "+line)
 		return code
 	}
-	in := sweepInput{Wallet: s.Wallet, Address: addr, ID: c.ID, AutoStake: s.AutoStake, StakeAuto: s.StakeAuto, StakeMax: s.StakeMax}
+	in := sweepInput{Wallet: s.Wallet, Address: addr, ID: c.ID, AutoStake: s.AutoStake, Policy: policy, StakeAuto: s.StakeAuto, StakeMax: s.StakeMax}
 	in.Record = identity.Registry(c, c.ID)
-	if in.AutoStake && in.Record.State == identity.RegistryPresent && strings.EqualFold(in.Record.Creator, addr) {
+	if policy.Effective(s.AutoStake).Mode != identity.AutoStakeOff && in.Record.State == identity.RegistryPresent && strings.EqualFold(in.Record.Creator, addr) {
 		in.Role, in.RoleRead = identity.ReadRoleStake(c, registrationRole(s), 0)
 	}
 	in.Balance, in.BalanceRead = identity.Balance(c, addr)

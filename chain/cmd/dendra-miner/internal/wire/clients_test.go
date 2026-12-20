@@ -10,7 +10,7 @@ import (
 
 // httpSurface is what opens an HTTP exchange or weakens its TLS outside this package, the engines' JSON client
 // (`HTTPJSON`, and main's httpJSON over it) included: it holds no address to the transport rule (second review K3).
-var httpSurface = regexp.MustCompile(`http\.Client\{|http\.DefaultClient|http\.(Get|Post|Head|PostForm)\(|InsecureSkipVerify|RootCAs|http\.DefaultTransport|http\.Transport\{|HTTPJSON\(|httpJSON\(`)
+var httpSurface = regexp.MustCompile(`http\.Client\{|\.CheckRedirect\s*=|http\.DefaultClient|http\.(Get|Post|Head|PostForm)\(|InsecureSkipVerify|RootCAs|http\.DefaultTransport|http\.Transport\{|HTTPJSON\(|httpJSON\(`)
 
 // clientsAllowed are the files of the miner that open an HTTP exchange of their own, and why each is not a
 // network address held to CheckTransport. A new file that opens one turns TestEveryHTTPClientIsNamed red: it

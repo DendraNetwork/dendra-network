@@ -36,6 +36,7 @@ var settingsForVerbs, networksForVerbs = config.DefaultPath, config.NetworkDir
 
 var verbSettings *config.Settings
 var verbNodes *chaincli.NodeChoice
+var verbDeclaration *config.Network
 
 // applyNetwork sets, for every other verb, the environment its readers take the network from, out of the
 // declaration the settings file names (config.NetworkEnv): a `docker exec` of `keys` or `selftest` in the
@@ -59,6 +60,7 @@ func applyNetwork(verb string) error {
 		}
 	}
 	verbSettings = network.Settings
+	verbDeclaration = network.Declaration
 	verbNodes = minerNodes(os.Getenv(config.NodeEnv), network.LocalNode, os.Getenv(config.ChainIDEnv), nil)
 	chaincli.Choose(verbNodes)
 	return nil

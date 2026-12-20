@@ -179,8 +179,8 @@ func (a *app) checkBalances(ctx context.Context) checkResult {
 		if err != nil {
 			notes = append(notes, w.label+" ?")
 			res.Findings = append(res.Findings, finding{Key: key, Fingerprint: "unreadable", Read: read,
-				Text: fmt.Sprintf("The balance of the %s key %s is ?: it cannot be read (%s). The threshold is %s udndr.",
-					w.label, w.addr, clean(err.Error(), 200), bigThousands(w.min))})
+				Text: fmt.Sprintf("The balance of the %s key %s is ?: it cannot be read. The threshold is %s udndr.",
+					w.label, w.addr, bigThousands(w.min))})
 			continue
 		}
 		notes = append(notes, fmt.Sprintf("%s %s udndr (floor %s)", w.label, bigThousands(bal), bigThousands(w.min)))

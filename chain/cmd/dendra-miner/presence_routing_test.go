@@ -169,6 +169,124 @@ func TestDaemonWaitsForUpgradeReading(t *testing.T) {
 	}
 }
 
+func TestDaemonResumesLastEpochAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "dendrad")
+	source := filepath.Join(dir, "upgrade")
+	calls := filepath.Join(dir, "proofs")
+	hash := strings.Repeat("a", 64)
+	fake := fmt.Sprintf(`#!/bin/sh
+case "$1,$2,$3" in
+query,upgrade,applied) cat '%s' ;;
+query,jobs,get-avail-challenge) echo '{"challenge":"bench-challenge","epoch":"7","avail_epoch_blocks":"10"}' ;;
+query,jobs,params) echo '{"params":{"avail_deadline_blocks":"10"}}' ;;
+status,*,*) echo '{"sync_info":{"latest_block_height":"77"}}' ;;
+tx,jobs,prove-availability)
+ if [ "$4" = --help ]; then
+  printf 'Usage:\n  dendrad tx jobs prove-availability [flags]\nFlags:\n  --kit-version uint\n'
+ else
+  echo "$*" >> '%s'
+  echo '{"txhash":"%s"}'
+ fi ;;
+query,tx,*) echo '{"txhash":"%s","height":"78"}' ;;
+*) exit 1 ;;
+esac
+`, source, calls, hash, hash)
+	if err := os.WriteFile(bin, []byte(fake), 0700); err != nil {
+		t.Fatal(err)
+	}
+	chaincli.Use(&chaincli.Runner{Bin: bin})
+	t.Cleanup(func() { chaincli.Use(nil) })
+	newMiner := func() *miner {
+		kit := uint64(9)
+		m := &miner{kit: &kit, chain: chain{Chain: chaincli.Chain{ID: "dm1bench", Node: "https://rpc.invalid", ChainID: "dendra-test"}}}
+		m.restoreEpoch(dir, "dendra-test")
+		m.prover = &presence.Prover{
+			ID: "dm1bench", Dir: t.TempDir(), VSK: make([]byte, 64), Chain: cliChain{&m.chain.Chain},
+			Probe: func() presence.Reading { return presence.Reading{State: presence.Answered} },
+			Prove: func([]byte, []byte) ([]byte, error) { return []byte{1}, nil },
+		}
+		return m
+	}
+	sent := func(want int) {
+		t.Helper()
+		b, err := os.ReadFile(calls)
+		if want == 0 && os.IsNotExist(err) {
+			return
+		}
+		if err != nil || strings.Count(string(b), "\n") != want || strings.Count(string(b), "--kit-version 9") != want {
+			t.Fatalf("expected %d proofs with the kit version, got %q (%v)", want, b, err)
+		}
+	}
+	m := newMiner()
+	m.epochTick()
+	m.presence()
+	sent(0)
+	if !m.epochUnknown || m.epochWait <= 0 {
+		t.Fatal("an absent reading did not pause proofs and schedule a retry")
+	}
+	wait := m.epochWait
+	m.epochAt = time.Now().Add(-wait)
+	m.epochTick()
+	if m.epochWait <= wait {
+		t.Fatal("consecutive failures did not increase the retry wait")
+	}
+	if err := os.WriteFile(source, []byte(`{"height":"10"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.epochAt = time.Now().Add(-m.epochWait)
+	m.epochTick()
+	if m.epochUnknown || !m.epochApplied || m.epochWait != 0 {
+		t.Fatal("the recovered RPC did not clear the pause and retry wait")
+	}
+	m.presence()
+	sent(1)
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	m = newMiner()
+	m.epochTick()
+	m.presence()
+	sent(2)
+	other := &miner{}
+	other.restoreEpoch(dir, "another-chain")
+	other.epochTick()
+	if !other.epochUnknown {
+		t.Fatal("the saved epoch was used for another chain")
+	}
+}
+
+func TestDaemonCommitWaitsForEpochBeforeDendrad(t *testing.T) {
+	dir := t.TempDir()
+	bin, calls := filepath.Join(dir, "dendrad"), filepath.Join(dir, "calls")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$*\" >> '"+calls+"'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	chaincli.Use(&chaincli.Runner{Bin: bin})
+	t.Cleanup(func() { chaincli.Use(nil) })
+	ready := false
+	c := &chaincli.Chain{ID: "dm1bench", ChainID: "dendra-test", CommitKit: func() ([]string, error) {
+		if !ready {
+			return nil, fmt.Errorf("jobs version unread")
+		}
+		return []string{"--kit-version", "9"}, nil
+	}}
+	_, err := c.Tx("create-commit", []string{"bench"}, nil)
+	if err == nil {
+		t.Fatal("an unread jobs version reached the signer")
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatal("dendrad ran before the jobs version was read")
+	}
+	ready = true
+	if _, err := c.Tx("create-commit", []string{"bench"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(calls); err != nil || !strings.Contains(string(b), "--kit-version 9") {
+		t.Fatalf("the commit did not carry its kit version: %s (%v)", b, err)
+	}
+}
+
 func TestPresenceFollowsWorkAdmission(t *testing.T) {
 	attempts := 0
 	m := miner{mainnetWork: true, model: "text-24gb", prover: &presence.Prover{VSK: make([]byte, 64), Allowed: func() (bool, string) {
@@ -185,5 +303,52 @@ func TestPresenceFollowsWorkAdmission(t *testing.T) {
 	m.presence()
 	if attempts != 1 {
 		t.Fatal("verified work lost presence")
+	}
+}
+
+func TestDaemonRevalidatesEpoch(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "dendrad")
+	fake := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(bin, []byte(`#!/bin/sh
+`+body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake(`echo '{"height":"10"}'`)
+	chaincli.Use(&chaincli.Runner{Bin: bin})
+	t.Cleanup(func() { chaincli.Use(nil) })
+	m := &miner{}
+	m.restoreEpoch(dir, "dendra")
+	m.epochTick()
+	if !m.epochApplied {
+		t.Fatal("first reading was lost")
+	}
+	fake(`exit 1`)
+	m.epochConfirmedAt = time.Now().Add(-time.Hour)
+	m.epochAt = m.epochConfirmedAt
+	m.epochTick()
+	if m.epochApplied || !m.epochUnknown {
+		t.Fatal("the offline daemon kept an expired epoch")
+	}
+	m.restoreEpoch(dir, "dendra")
+	if !m.epochApplied {
+		t.Fatal("missing saved epoch before revalidation")
+	}
+	fake(`case "$3" in
+ applied) echo '{}' ;;
+ module-versions) echo '{"module_versions":[{"name":"jobs","version":"1"}]}' ;;
+ *) exit 1 ;;
+ esac`)
+	m.epochAt = time.Now().Add(-time.Hour)
+	m.epochTick()
+	if m.epochApplied || m.epochUnknown {
+		t.Fatal("fresh reading did not correct the saved epoch")
+	}
+	other := &miner{}
+	other.restoreEpoch(dir, "dendra")
+	if other.epochApplied {
+		t.Fatal("restart revived the old epoch")
 	}
 }

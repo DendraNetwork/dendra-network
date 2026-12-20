@@ -80,183 +80,183 @@ func TestDocuments(t *testing.T) {
 			name: "one slot, the sample report",
 			doc:  oneSlotJSON,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_rc{slot="0"} 1`,
-				`dendra_miner_health_checks{slot="0",state="ok"} 5`,
-				`dendra_miner_health_checks{slot="0",state="ko"} 1`,
-				`dendra_miner_health_checks{slot="0",state="unmeasured"} 1`,
-				`dendra_miner_health_check{slot="0",id="C0",name="self-test (C1-C10)"} 0`,
-				`dendra_miner_health_check{slot="0",id="H1",name="containers"} 0`,
-				`dendra_miner_health_check{slot="0",id="H2",name="image"} 0`,
-				`dendra_miner_health_check{slot="0",id="H3",name="chain sync"} 1`,
-				`dendra_miner_health_check{slot="0",id="H4",name="presence"} 0`,
-				`dendra_miner_health_check{slot="0",id="H5",name="schedule"} 0`,
-				`dendra_miner_health_check{slot="0",id="H6",name="GPU pinning"} 2`,
-				`dendra_miner_health_generated_timestamp_seconds{slot="0"} 1792908001`,
-				`dendra_miner_health_schedule_period_seconds{slot="0"} 3600`,
-				`dendra_miner_health_selftest_rc{slot="0"} 0`,
-				`dendra_miner_health_judge_role{slot="0",word="active"} 1`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_rc{slot="g0"} 1`,
+				`dendra_miner_health_checks{slot="g0",state="ok"} 5`,
+				`dendra_miner_health_checks{slot="g0",state="ko"} 1`,
+				`dendra_miner_health_checks{slot="g0",state="unmeasured"} 1`,
+				`dendra_miner_health_check{slot="g0",id="C0",name="self-test (C1-C10)"} 0`,
+				`dendra_miner_health_check{slot="g0",id="H1",name="containers"} 0`,
+				`dendra_miner_health_check{slot="g0",id="H2",name="image"} 0`,
+				`dendra_miner_health_check{slot="g0",id="H3",name="chain sync"} 1`,
+				`dendra_miner_health_check{slot="g0",id="H4",name="presence"} 0`,
+				`dendra_miner_health_check{slot="g0",id="H5",name="schedule"} 0`,
+				`dendra_miner_health_check{slot="g0",id="H6",name="GPU pinning"} 2`,
+				`dendra_miner_health_generated_timestamp_seconds{slot="g0"} 1792908001`,
+				`dendra_miner_health_schedule_period_seconds{slot="g0"} 3600`,
+				`dendra_miner_health_selftest_rc{slot="g0"} 0`,
+				`dendra_miner_health_judge_role{slot="g0",word="active"} 1`,
 			},
 		},
 		{
 			name: "two slots, the sample report",
 			doc:  twoSlotsJSON,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_up{slot="1"} 1`,
-				`dendra_miner_health_rc{slot="0"} 0`,
-				`dendra_miner_health_rc{slot="1"} 2`,
-				`dendra_miner_health_checks{slot="0",state="ok"} 6`,
-				`dendra_miner_health_checks{slot="1",state="ok"} 5`,
-				`dendra_miner_health_checks{slot="1",state="unmeasured"} 1`,
-				`dendra_miner_health_check{slot="0",id="H6",name="GPU pinning"} 0`,
-				`dendra_miner_health_check{slot="1",id="C0",name="self-test \"quick\" (C1-C10)"} 2`,
-				`dendra_miner_health_generated_timestamp_seconds{slot="0"} 1792908002`,
-				`dendra_miner_health_generated_timestamp_seconds{slot="1"} 1792908003`,
-				`dendra_miner_health_schedule_period_seconds{slot="0"} 3600`,
-				`dendra_miner_health_selftest_rc{slot="0"} 0`,
-				`dendra_miner_health_judge_role{slot="0",word="off"} 1`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_up{slot="g1"} 1`,
+				`dendra_miner_health_rc{slot="g0"} 0`,
+				`dendra_miner_health_rc{slot="g1"} 2`,
+				`dendra_miner_health_checks{slot="g0",state="ok"} 6`,
+				`dendra_miner_health_checks{slot="g1",state="ok"} 5`,
+				`dendra_miner_health_checks{slot="g1",state="unmeasured"} 1`,
+				`dendra_miner_health_check{slot="g0",id="H6",name="GPU pinning"} 0`,
+				`dendra_miner_health_check{slot="g1",id="C0",name="self-test \"quick\" (C1-C10)"} 2`,
+				`dendra_miner_health_generated_timestamp_seconds{slot="g0"} 1792908002`,
+				`dendra_miner_health_generated_timestamp_seconds{slot="g1"} 1792908003`,
+				`dendra_miner_health_schedule_period_seconds{slot="g0"} 3600`,
+				`dendra_miner_health_selftest_rc{slot="g0"} 0`,
+				`dendra_miner_health_judge_role{slot="g0",word="off"} 1`,
 			},
 			omit: []string{
 				// the machine summary and the machine rc belong to no slot
-				`dendra_miner_health_checks{slot="0",state="ok"} 11`,
-				`dendra_miner_health_rc{slot="0"} 2`,
+				`dendra_miner_health_checks{slot="g0",state="ok"} 11`,
+				`dendra_miner_health_rc{slot="g0"} 2`,
 				// slot 1 writes selftest_rc null and judge_role null
-				`dendra_miner_health_selftest_rc{slot="1"} 0`,
-				`dendra_miner_health_judge_role{slot="1",word="off"} 1`,
+				`dendra_miner_health_selftest_rc{slot="g1"} 0`,
+				`dendra_miner_health_judge_role{slot="g1",word="off"} 1`,
 			},
 		},
 		{
 			name: "a report with nothing but the rc is slot 0",
 			doc:  `{"rc":0}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_rc{slot="0"} 0`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_rc{slot="g0"} 0`,
 			},
 			omit: []string{
-				`dendra_miner_health_generated_timestamp_seconds{slot="0"} 0`,
-				`dendra_miner_health_schedule_period_seconds{slot="0"} 0`,
-				`dendra_miner_health_selftest_rc{slot="0"} 0`,
-				`dendra_miner_health_checks{slot="0",state="ok"} 0`,
+				`dendra_miner_health_generated_timestamp_seconds{slot="g0"} 0`,
+				`dendra_miner_health_schedule_period_seconds{slot="g0"} 0`,
+				`dendra_miner_health_selftest_rc{slot="g0"} 0`,
+				`dendra_miner_health_checks{slot="g0",state="ok"} 0`,
 			},
 		},
 		{
 			name: "a field of the wrong type is treated as absent",
 			doc:  `{"rc":"1","generated_epoch":"1792908001","schedule_period_s":"3600","selftest_rc":"0","judge_role":"active","summary":{"ok":"5","ko":1},"host":[{"id":"H1","name":"containers","state":"ok"},{"id":1,"name":"a wrong id"},{"id":"H2"}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_checks{slot="0",state="ko"} 1`,
-				`dendra_miner_health_check{slot="0",id="H1",name="containers"} 0`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_checks{slot="g0",state="ko"} 1`,
+				`dendra_miner_health_check{slot="g0",id="H1",name="containers"} 0`,
 			},
 			omit: []string{
-				`dendra_miner_health_rc{slot="0"} 1`,
-				`dendra_miner_health_generated_timestamp_seconds{slot="0"} 1792908001`,
-				`dendra_miner_health_schedule_period_seconds{slot="0"} 3600`,
-				`dendra_miner_health_selftest_rc{slot="0"} 0`,
-				`dendra_miner_health_checks{slot="0",state="ok"} 5`,
+				`dendra_miner_health_rc{slot="g0"} 1`,
+				`dendra_miner_health_generated_timestamp_seconds{slot="g0"} 1792908001`,
+				`dendra_miner_health_schedule_period_seconds{slot="g0"} 3600`,
+				`dendra_miner_health_selftest_rc{slot="g0"} 0`,
+				`dendra_miner_health_checks{slot="g0",state="ok"} 5`,
 				// a check needs both its labels as strings; one without them has no series
-				`dendra_miner_health_check{slot="0",id="H2",name=""} 2`,
-				`dendra_miner_health_check{slot="0",id="1",name="a wrong id"} 2`,
+				`dendra_miner_health_check{slot="g0",id="H2",name=""} 2`,
+				`dendra_miner_health_check{slot="g0",id="1",name="a wrong id"} 2`,
 			},
 		},
 		{
 			name: "null where a number is expected",
 			doc:  `{"slot":0,"rc":null,"generated_epoch":null,"schedule_period_s":null,"selftest_rc":null,"judge_role":null,"summary":null,"host":null}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
+				`dendra_miner_health_up{slot="g0"} 1`,
 			},
 			omit: []string{
-				`dendra_miner_health_rc{slot="0"} 0`,
-				`dendra_miner_health_generated_timestamp_seconds{slot="0"} 0`,
-				`dendra_miner_health_schedule_period_seconds{slot="0"} 0`,
-				`dendra_miner_health_selftest_rc{slot="0"} 0`,
-				`dendra_miner_health_checks{slot="0",state="ok"} 0`,
+				`dendra_miner_health_rc{slot="g0"} 0`,
+				`dendra_miner_health_generated_timestamp_seconds{slot="g0"} 0`,
+				`dendra_miner_health_schedule_period_seconds{slot="g0"} 0`,
+				`dendra_miner_health_selftest_rc{slot="g0"} 0`,
+				`dendra_miner_health_checks{slot="g0",state="ok"} 0`,
 			},
 		},
 		{
 			name: "a name with a double quote, a backslash and a line feed is escaped",
 			doc:  `{"slot":0,"host":[{"id":"Q1","name":"a \"quoted\" \\ name","state":"ko"},{"id":"Q2","name":"two\nlines","state":"ok"}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_check{slot="0",id="Q1",name="a \"quoted\" \\ name"} 1`,
-				`dendra_miner_health_check{slot="0",id="Q2",name="two\nlines"} 0`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_check{slot="g0",id="Q1",name="a \"quoted\" \\ name"} 1`,
+				`dendra_miner_health_check{slot="g0",id="Q2",name="two\nlines"} 0`,
 			},
 		},
 		{
 			name: "a slot of the array is broken while the other one is fine",
 			doc:  `{"slots":[{"slot":0,"rc":2,"doc":null},{"slot":1,"rc":0,"summary":{"ok":1,"ko":0,"unmeasured":0,"checks":1}}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 0`,
-				`dendra_miner_health_up{slot="1"} 1`,
-				`dendra_miner_health_rc{slot="1"} 0`,
-				`dendra_miner_health_checks{slot="1",state="ok"} 1`,
+				`dendra_miner_health_up{slot="g0"} 0`,
+				`dendra_miner_health_up{slot="g1"} 1`,
+				`dendra_miner_health_rc{slot="g1"} 0`,
+				`dendra_miner_health_checks{slot="g1",state="ok"} 1`,
 			},
 			omit: []string{
-				`dendra_miner_health_rc{slot="0"} 2`,
-				`dendra_miner_health_checks{slot="0",state="ko"} 1`,
+				`dendra_miner_health_rc{slot="g0"} 2`,
+				`dendra_miner_health_checks{slot="g0",state="ko"} 1`,
 			},
 		},
 		{
 			name: "the wrapper of the machine run, with its document",
 			doc:  `{"slots":[{"slot":2,"project":"dendra-miner-2","rc":1,"doc":{"slot":2,"rc":0,"summary":{"ok":1,"ko":0,"unmeasured":0,"checks":1},"host":[{"id":"H1","name":"containers","state":"ok"}]}},{"slot":3,"rc":0,"doc":{"rc":0}}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="2"} 1`,
-				`dendra_miner_health_up{slot="3"} 1`,
-				`dendra_miner_health_rc{slot="2"} 0`,
-				`dendra_miner_health_rc{slot="3"} 0`,
-				`dendra_miner_health_checks{slot="2",state="ok"} 1`,
-				`dendra_miner_health_check{slot="2",id="H1",name="containers"} 0`,
+				`dendra_miner_health_up{slot="g2"} 1`,
+				`dendra_miner_health_up{slot="g3"} 1`,
+				`dendra_miner_health_rc{slot="g2"} 0`,
+				`dendra_miner_health_rc{slot="g3"} 0`,
+				`dendra_miner_health_checks{slot="g2",state="ok"} 1`,
+				`dendra_miner_health_check{slot="g2",id="H1",name="containers"} 0`,
 			},
 			omit: []string{
 				// the rc of the wrapper loses against the rc of the document
-				`dendra_miner_health_rc{slot="2"} 1`,
+				`dendra_miner_health_rc{slot="g2"} 1`,
 			},
 		},
 		{
 			name: "the slot of the document wins over the slot of its wrapper, which is the fallback",
 			doc:  `{"slots":[{"slot":9,"doc":{"slot":4,"rc":0}},{"slot":6,"doc":{"rc":1}}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="4"} 1`,
-				`dendra_miner_health_up{slot="6"} 1`,
-				`dendra_miner_health_rc{slot="4"} 0`,
-				`dendra_miner_health_rc{slot="6"} 1`,
+				`dendra_miner_health_up{slot="g4"} 1`,
+				`dendra_miner_health_up{slot="g6"} 1`,
+				`dendra_miner_health_rc{slot="g4"} 0`,
+				`dendra_miner_health_rc{slot="g6"} 1`,
 			},
-			omit: []string{`dendra_miner_health_up{slot="9"} 1`},
+			omit: []string{`dendra_miner_health_up{slot="g9"} 1`},
 		},
 		{
 			name: "a slots element with no slot number anywhere is left out",
 			doc:  `{"slots":["broken",{"rc":0},{"slot":5,"rc":0}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="5"} 1`,
-				`dendra_miner_health_rc{slot="5"} 0`,
+				`dendra_miner_health_up{slot="g5"} 1`,
+				`dendra_miner_health_rc{slot="g5"} 0`,
 			},
 			omit: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_up{slot="0"} 0`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_up{slot="g0"} 0`,
 			},
 		},
 		{
 			name: "a slots field of the wrong type falls back to one slot at the top",
 			doc:  `{"slots":"x","rc":0}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_rc{slot="0"} 0`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_rc{slot="g0"} 0`,
 			},
 		},
 		{
 			name: "an empty slots array serves no slot",
 			doc:  `{"slots":[],"rc":0}`,
 			omit: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_up{slot="0"} 0`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_up{slot="g0"} 0`,
 			},
 		},
 		{
 			name: "a judge role with a null word, no word, or a word of the wrong type has no series",
 			doc:  `{"slots":[{"slot":0,"judge_role":{"word":null}},{"slot":1,"judge_role":{}},{"slot":2,"judge_role":{"word":3}},{"slot":3,"judge_role":[]}]}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_up{slot="3"} 1`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_up{slot="g3"} 1`,
 			},
 			none: []string{"dendra_miner_health_judge_role"},
 		},
@@ -264,34 +264,34 @@ func TestDocuments(t *testing.T) {
 			name: "a check state that is absent, unknown or of the wrong type counts as unmeasured",
 			doc:  `{"slot":0,"host":[{"id":"A","name":"no state"},{"id":"B","name":"odd","state":"weird"},{"id":"C","name":"upper","state":"OK"},{"id":"D","name":"number","state":1},{"id":"E","name":"null","state":null},{"id":"F","name":"named","state":"unmeasured"}]}`,
 			want: []string{
-				`dendra_miner_health_check{slot="0",id="A",name="no state"} 2`,
-				`dendra_miner_health_check{slot="0",id="B",name="odd"} 2`,
-				`dendra_miner_health_check{slot="0",id="C",name="upper"} 2`,
-				`dendra_miner_health_check{slot="0",id="D",name="number"} 2`,
-				`dendra_miner_health_check{slot="0",id="E",name="null"} 2`,
-				`dendra_miner_health_check{slot="0",id="F",name="named"} 2`,
+				`dendra_miner_health_check{slot="g0",id="A",name="no state"} 2`,
+				`dendra_miner_health_check{slot="g0",id="B",name="odd"} 2`,
+				`dendra_miner_health_check{slot="g0",id="C",name="upper"} 2`,
+				`dendra_miner_health_check{slot="g0",id="D",name="number"} 2`,
+				`dendra_miner_health_check{slot="g0",id="E",name="null"} 2`,
+				`dendra_miner_health_check{slot="g0",id="F",name="named"} 2`,
 			},
 		},
 		{
 			name: "a number that does not fit a float64 is treated as absent",
 			doc:  `{"slot":0,"rc":1e999,"generated_epoch":-1e999,"summary":{"ok":1e999,"ko":2}}`,
 			want: []string{
-				`dendra_miner_health_up{slot="0"} 1`,
-				`dendra_miner_health_checks{slot="0",state="ko"} 2`,
+				`dendra_miner_health_up{slot="g0"} 1`,
+				`dendra_miner_health_checks{slot="g0",state="ko"} 2`,
 			},
 			none: []string{
 				"dendra_miner_health_rc",
 				"dendra_miner_health_generated_timestamp_seconds",
 			},
-			omit: []string{`dendra_miner_health_checks{slot="0",state="ok"} 0`},
+			omit: []string{`dendra_miner_health_checks{slot="g0",state="ok"} 0`},
 		},
 		{
 			name: "a check listed twice serves one series, the first entry",
 			doc:  `{"slot":0,"host":[{"id":"H1","name":"containers","state":"ko"},{"id":"H1","name":"containers","state":"ok"}]}`,
 			want: []string{
-				`dendra_miner_health_check{slot="0",id="H1",name="containers"} 1`,
+				`dendra_miner_health_check{slot="g0",id="H1",name="containers"} 1`,
 			},
-			omit: []string{`dendra_miner_health_check{slot="0",id="H1",name="containers"} 0`},
+			omit: []string{`dendra_miner_health_check{slot="g0",id="H1",name="containers"} 0`},
 		},
 	}
 	// The documents without their envelope give the same series: the exporter reads that form too.
@@ -461,7 +461,7 @@ func TestHandler(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); ct != "text/plain; version=0.0.4; charset=utf-8" {
 		t.Errorf("Content-Type = %q", ct)
 	}
-	if !strings.Contains(string(body), `dendra_miner_health_up{slot="0"} 1`) {
+	if !strings.Contains(string(body), `dendra_miner_health_up{slot="g0"} 1`) {
 		t.Errorf("the body holds no up sample:\n%s", body)
 	}
 	checkExposition(t, string(body))
@@ -511,15 +511,15 @@ func TestReadAtEachScrape(t *testing.T) {
 		logf:     func(string, ...any) {},
 	}
 	text := scrape(t, e)
-	if !strings.Contains(text, "\ndendra_miner_health_rc{slot=\"0\"} 0\n") {
+	if !strings.Contains(text, "\ndendra_miner_health_rc{slot=\"g0\"} 0\n") {
 		t.Fatalf("first scrape misses rc 0:\n%s", text)
 	}
 	writeReport(t, dir, "slot0.json", `{"slot":0,"rc":2}`)
 	writeReport(t, dir, "gpu-1.json", `{"slot":1,"rc":1}`)
 	text = scrape(t, e)
 	for _, want := range []string{
-		"\ndendra_miner_health_rc{slot=\"0\"} 2\n",
-		"\ndendra_miner_health_rc{slot=\"1\"} 1\n",
+		"\ndendra_miner_health_rc{slot=\"g0\"} 2\n",
+		"\ndendra_miner_health_rc{slot=\"g1\"} 1\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("second scrape misses %q in:\n%s", strings.TrimSpace(want), text)
@@ -529,7 +529,7 @@ func TestReadAtEachScrape(t *testing.T) {
 		t.Fatal(err)
 	}
 	text = scrape(t, e)
-	if strings.Contains(text, "dendra_miner_health_up{slot=\"0\"}") {
+	if strings.Contains(text, "dendra_miner_health_up{slot=\"g0\"}") {
 		t.Errorf("a removed report still shows:\n%s", text)
 	}
 	if !strings.Contains(text, "\ndendra_miner_health_read_errors_total{file=\""+escapeLabel(first)+"\"} 1\n") {

@@ -1,17 +1,24 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"cosmossdk.io/collections"
+
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
 // Sealed verdicts (consensus epoch 16).
@@ -199,9 +206,8 @@ const (
 	sealedReveal
 	sealedDone
 	sealedExpired
-	// sealedWithheld: an invalid vote an earlier release sealed, not opened while the divergence guard is not armed
-	// (sealedStepOne).
 	sealedWithheld
+	sealedConflict
 )
 
 // sealedNext decides what one seat does now, `latest` being the last committed height. A transaction is
@@ -295,10 +301,7 @@ type sealedClockCache struct {
 	clock    juryClock
 }
 
-// sealedBox opens the records of this judge's seats. While the divergence guard is not armed, the first opening of a
-// process forgets the votes against the answer (invalid, ABSTAIN_ANSWER) that an earlier release wrote for this judge
-// and never saw sealed, so that their seats are judged again. If such a seal had landed all the same, the seat's next
-// seal and its reveal are refused at the simulation, at no cost, and the vote is never opened.
+// sealedBox forgets votes held by the divergence guard only if no broadcast was attempted.
 func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
 	if w.sealed.box == nil {
 		b, err := sealbox.Open(filepath.Join(w.dir, "sealed-verdicts"))
@@ -308,13 +311,13 @@ func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
 		if !w.config.divergenceArmed {
 			n, err := b.Forget(func(r sealbox.Record) bool {
 				return r.Seat.ChainID == w.chain.ChainID && r.Seat.MinerID == w.chain.ID &&
-					(r.Vote == sealbox.VoteInvalid || r.Vote == sealbox.VoteAbstainAnswer) && r.Confirmed == 0 && !r.Revealed
+					w.heldUnconfirmed(r) && len(r.Rounds) == 0
 			})
 			if err != nil {
 				return nil, err
 			}
 			if n > 0 {
-				fmt.Printf("[judge] %s: %d vote(s) against the answer written by an earlier release and not sealed yet are dropped, and judged again\n", w.chain.ID, n)
+				fmt.Printf("[judge] %s: dropped %d unsubmitted vote(s) held by the divergence guard\n", w.chain.ID, n)
 			}
 		}
 		w.sealed.box = b
@@ -322,6 +325,114 @@ func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
 		w.sealed.said = map[sealbox.Seat]sealedStep{}
 	}
 	return w.sealed.box, nil
+}
+
+func (w *judgeWorker) heldUnconfirmed(r sealbox.Record) bool {
+	return !w.config.divergenceArmed && r.Confirmed == 0 && !r.Revealed &&
+		(r.Vote == sealbox.VoteInvalid || r.Vote == sealbox.VoteAbstainAnswer)
+}
+
+// jurySeal reads the commitment from the jobs store (keeper.go::NewKeeper and msg_server_verdict.go::SealVerdict).
+// CometBFT omits an absent value. A store can also report a failed read in the log with code zero.
+func (c *chain) jurySeal(s sealbox.Seat, height int64) (*jobstypes.VerdictSeal, error) {
+	unreadable := errors.New("the seat's seal could not be read from the chain")
+	jury, ok := jobstypes.JuryKeyOf(s.JobID, jobstypes.JuryKind(s.Jury))
+	if !ok || height <= 0 {
+		return nil, unreadable
+	}
+	codec := collections.PairKeyCodec(collections.StringKey, collections.StringKey)
+	key, err := collections.EncodeKeyWithPrefix(jobstypes.VerdictSealKey, codec, collections.Join(jury, s.MinerID))
+	if err != nil {
+		return nil, unreadable
+	}
+	u, err := url.Parse(c.Node)
+	if err != nil || u.Host == "" {
+		return nil, unreadable
+	}
+	if u.Scheme == "tcp" {
+		u.Scheme = "http"
+	}
+	u = u.JoinPath("abci_query")
+	q := u.Query()
+	q.Set("path", `"/store/jobs/key"`)
+	q.Set("data", "0x"+hex.EncodeToString(key))
+	q.Set("height", strconv.FormatInt(height, 10))
+	u.RawQuery = q.Encode()
+	raw, status, err := wire.NetworkJSON("GET", u.String(), nil, nil, chaincli.NodeStatusTimeout, 8192)
+	if err != nil || status != 200 {
+		return nil, unreadable
+	}
+	doc, err := parse(raw)
+	if err != nil || doc["error"] != nil {
+		return nil, unreadable
+	}
+	r := obj(obj(doc["result"])["response"])
+	h, ok := heightValue(r["height"])
+	if !ok || h != height || r["key"] != base64.StdEncoding.EncodeToString(key) {
+		return nil, unreadable
+	}
+	if v, present := r["code"]; present {
+		if code, ok := uintValue(v); !ok || code != 0 {
+			return nil, unreadable
+		}
+	}
+	if log, present := r["log"]; present && log != "" {
+		return nil, unreadable
+	}
+	value := r["value"]
+	if value == nil {
+		return nil, nil
+	}
+	b, err := base64.StdEncoding.DecodeString(text(value))
+	var seal jobstypes.VerdictSeal
+	if err != nil || seal.Unmarshal(b) != nil || seal.JuryKey != jury || seal.MinerId != s.MinerID ||
+		seal.Round == 0 || seal.ChainId == "" || !jobstypes.IsLowerHex(seal.Seal, jobstypes.VerdictSealHexLen) {
+		return nil, unreadable
+	}
+	return &seal, nil
+}
+
+// reconcileSeal checks an attempted seal before it can be retried, revealed or discarded. A false result means
+// this record cannot be used. The conflict stays on disk, so the seat cannot take a new vote at restart.
+func (w *judgeWorker) reconcileSeal(r *sealbox.Record, latest int64) (bool, error) {
+	if w.sealed.said[r.Seat] == sealedConflict {
+		return false, nil
+	}
+	if r.Confirmed != 0 || r.Revealed || len(r.Rounds) == 0 {
+		return true, nil
+	}
+	seal, err := w.chain.jurySeal(r.Seat, latest)
+	if err != nil {
+		return false, err
+	}
+	if seal == nil {
+		if !w.heldUnconfirmed(*r) {
+			return true, nil
+		}
+		if err := w.sealed.box.Remove(r.Seat); err != nil {
+			return false, err
+		}
+		if a := w.audits[r.Seat.JobID]; a != nil {
+			a.done = false
+		}
+		return false, nil
+	}
+	if seal.ChainId != r.Seat.ChainID || seal.Seal != r.Seal(seal.Round) {
+		w.sealed.said[r.Seat] = sealedConflict
+		fmt.Printf("[judge] %s %s jury of %s: the chain's seal differs from the kept vote and salt; the seat cannot be opened\n",
+			w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID)
+		return false, nil
+	}
+	if err := w.sealed.box.NoteRound(r, seal.Round); err != nil {
+		return false, err
+	}
+	if err := w.sealed.box.Confirm(r, seal.Round); err != nil {
+		return false, err
+	}
+	w.ledger.answered(r.Seat.JobID)
+	fmt.Printf("[judge] %s %s jury of %s: found the kept seal on the chain, round %d\n",
+		w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, seal.Round)
+	return true, nil
 }
 
 func (w *judgeWorker) seat(job string, jury int32) sealbox.Seat {
@@ -480,17 +591,23 @@ func sealedClip(s string, n int) string {
 // (x/jobs/keeper/judge.go::seatAnswered), a bounded cost, where the reveal could take the primary's stake for good. An
 // ABSTAIN_ANSWER already sealed is revealed: it can only take the half pay of one job, and the unanswered seat is certain.
 func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
-	if r.Vote == sealbox.VoteInvalid && !w.config.divergenceArmed {
-		if w.sealed.said[r.Seat] != sealedWithheld {
-			w.sealed.said[r.Seat] = sealedWithheld
-			fmt.Printf("[judge] %s %s jury of %s: the invalid vote an earlier release sealed is not revealed: %s\n",
-				w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, judgeReason("divergence-held"))
-		}
+	if w.sealed.said[r.Seat] == sealedConflict {
 		return nil
 	}
 	latest, err := w.chain.latestHeight()
 	if err != nil {
 		return err
+	}
+	if use, err := w.reconcileSeal(r, latest); err != nil || !use {
+		return err
+	}
+	if r.Vote == sealbox.VoteInvalid && !w.config.divergenceArmed {
+		if w.sealed.said[r.Seat] != sealedWithheld {
+			w.sealed.said[r.Seat] = sealedWithheld
+			fmt.Printf("[judge] %s %s jury of %s: the sealed invalid vote is held: %s\n",
+				w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, judgeReason("divergence-held"))
+		}
+		return nil
 	}
 	members, anchored, absent, err := w.chain.juryAnchor(r.Seat.JobID, r.Seat.Jury == sealbox.JuryRedo)
 	if err != nil || absent {
@@ -516,7 +633,7 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 		}
 		status, detail := w.sealedTx("seal-verdict", []string{r.Seat.JobID, r.Seat.MinerID, juryName(r.Seat.Jury),
 			strconv.FormatUint(round, 10), r.Seal(round)}, "this seat has already sealed its verdict")
-		if status == "included" || status == "already" {
+		if status == "included" {
 			if err := w.sealed.box.Confirm(r, round); err != nil {
 				return err
 			}
@@ -526,6 +643,9 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 		}
 		fmt.Printf("[judge] %s: seal round %d %s: %s\n", tag, round, status, detail)
 	case sealedReveal:
+		if r.Confirmed == 0 {
+			return nil // the chain read found no seal to open
+		}
 		for _, n := range r.RevealRounds() {
 			// The reveal sends the vote and the salt the record holds, those its seal was computed from
 			// (Record.Seal). The record does not keep the seal it sent: the chain recomputes it from the pair and
@@ -677,9 +797,27 @@ func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryC
 			}
 			continue
 		}
-		r, err := box.Create(s, v)
+		r, err := box.Load(s)
 		if err != nil {
 			return false, false, err
+		}
+		if r != nil && w.heldUnconfirmed(*r) {
+			use, err := w.reconcileSeal(r, latest)
+			if err != nil {
+				return false, false, err
+			}
+			if !use {
+				r = nil
+			}
+		}
+		if w.sealed.said[s] == sealedConflict {
+			continue
+		}
+		if r == nil {
+			r, err = box.Create(s, v)
+			if err != nil {
+				return false, false, err
+			}
 		}
 		if r.Vote != v && v != sealbox.VoteAbstain && v != sealbox.VoteAbstainAnswer {
 			fmt.Printf("[judge] %s %s jury of %s: keeps the vote it wrote first\n", w.chain.ID, juryName(jury), o.id)

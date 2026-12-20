@@ -122,11 +122,17 @@ func selftestCLI(args []string) int {
 	if *guard {
 		return selftest.GuardFromEnv(env).Decide(os.Stdout, nil)
 	}
-	if verbNodes != nil {
-		opts.PrivateCapacity = env.Get(config.HWReportURLEnv, "") != "" && verbSettings != nil && *capacityURL == ""
+	if verbSettings != nil && verbDeclaration != nil {
+		hourly := hourlyOptions(opts, env, verbDeclaration, nil)
 		if opts.ReferenceRPC == "" {
-			opts.ReferenceRPC = verbNodes.Remote
+			opts.ReferenceRPC = hourly.ReferenceRPC
 		}
+		if opts.NodeID == "" {
+			opts.NodeID, opts.InventoryError = hourly.NodeID, hourly.InventoryError
+		}
+		opts.PrivateCapacity = hourly.PrivateCapacity && opts.CapacityURL == ""
+	}
+	if verbNodes != nil {
 		if opts.CapacityURL == "" {
 			opts.CapacityURL, _ = capacity.RegistryURL(env)
 		}

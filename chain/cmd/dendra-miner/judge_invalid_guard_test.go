@@ -98,9 +98,11 @@ func guardEngine(t *testing.T, request bool) *slowEngine {
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/ps":
-			_, _ = w.Write([]byte(`{"models":[{"name":"judge-model:latest"}]}`))
+			_, _ = w.Write([]byte(`{"models":[{"name":"judge-model:latest","context_length":4096}]}`))
+		case r.URL.Path == "/api/embed":
+			chatModelCannotEmbed(w)
 		case r.URL.Path == "/api/chat":
-			_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"NO"},"done":true}`))
+			_, _ = w.Write([]byte(`{"message":{"role":"assistant","content":"NO"},"prompt_eval_count":608,"done":true}`))
 		case r.URL.Path == "/req/job1__dm1primary" && request:
 			_, _ = w.Write([]byte(`{"max_out": 90}`))
 		default:

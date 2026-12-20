@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,8 @@ type judgeResult struct {
 	// Bound: the judged answer opened the answer digest of the primary's commitment (judgePrompt, match-bound).
 	// Not part of the trace; the sealed abstention reads it (judge_sealed.go::judgeAbstainVote).
 	Bound bool `json:"-"`
+	// Split records a reference split even when the memo has no room to keep it.
+	Split bool `json:"-"`
 }
 
 // The worker supplies guarded model calls here so evidence checks keep their order. compare reads whether a
@@ -49,6 +52,7 @@ type judgeCalls struct {
 	open     func(question string) (judgeTruth, error)
 	count    func(string) (int, bool, error)
 	generate func(string, *int, float64) (string, error)
+	split    *judgeSplit
 }
 
 type judgeConfig struct {
@@ -265,6 +269,9 @@ func judgeAnchor(root string, embed func() (string, error)) (*float64, string) {
 }
 
 func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (judgeResult, error) {
+	if f.split != nil && f.split.started() {
+		return f.split.resume(answer, prompt, cap, c, f)
+	}
 	refs := []string{}
 	result := func(v judgeTruth, stage string) judgeResult {
 		return judgeResult{Verdict: v, Stage: stage, Trace: map[string]any{"stage": stage, "refs": append([]string{}, refs...), "n_gen": len(refs)}}
@@ -337,12 +344,17 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 			return noted(result(judgeUnknown, "relevance-unreadable")), nil
 		}
 	}
+	var contextErr error
 	gen := func() (string, bool) {
 		for i := 0; i < c.genRetries; i++ {
 			out, err := f.generate(prompt, cap, c.temperature)
 			if err == nil {
 				refs = append(refs, out)
 				return out, true
+			}
+			if errors.Is(err, errJudgeContextFull) || errors.Is(err, errJudgeContextUnreadable) {
+				contextErr = err
+				break
 			}
 			if i+1 < c.genRetries {
 				time.Sleep(c.genDelay)
@@ -353,7 +365,7 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 	r1, ok := gen()
 	if !c.selfConsist {
 		if !ok {
-			return noted(result(judgeUnknown, "legacy")), nil
+			return noted(result(judgeUnknown, "legacy")), contextErr
 		}
 		same, err := f.compare(prompt, r1, answer)
 		if err != nil {
@@ -365,11 +377,11 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 		return noted(result(same, "legacy")), nil
 	}
 	if !ok {
-		return noted(result(judgeUnknown, "gen-fail")), nil
+		return noted(result(judgeUnknown, "gen-fail")), contextErr
 	}
 	r2, ok := gen()
 	if !ok {
-		return noted(result(judgeUnknown, "gen-fail")), nil
+		return noted(result(judgeUnknown, "gen-fail")), contextErr
 	}
 	same, err := f.compare(prompt, r1, r2)
 	if err != nil {
@@ -379,7 +391,12 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 		return noted(result(judgeUnknown, "sc-unreadable")), nil
 	}
 	if same == judgeFalse {
-		return noted(result(judgeUnknown, "sc-diverge")), nil
+		split := f.split
+		if split == nil {
+			split = &judgeSplit{}
+		}
+		split.refs, split.notes = refs, notes
+		return split.resume(answer, prompt, cap, c, f)
 	}
 	same, err = f.compare(prompt, r1, answer)
 	if err != nil {
@@ -406,7 +423,7 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 	}
 	r3, ok := gen()
 	if !ok {
-		return noted(result(judgeUnknown, "gen-fail")), nil
+		return noted(result(judgeUnknown, "gen-fail")), contextErr
 	}
 	same, err = f.compare(prompt, r1, r3)
 	if err != nil {
@@ -430,6 +447,9 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 			drawn, unread := 0, false
 			for i := 0; i < c.multiOKSamples; i++ {
 				sample, ok := gen()
+				if contextErr != nil {
+					return fail(contextErr)
+				}
 				if !ok {
 					continue
 				}
@@ -458,8 +478,10 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 }
 
 type judgeMemo struct {
-	values map[string]judgeTruth
-	order  []string
+	values     map[string]judgeTruth
+	order      []string
+	splits     map[[2]string]*judgeSplit
+	splitOrder [][2]string
 }
 
 func (m *judgeMemo) coherent(job, answer, model string, read func(string) (judgeTruth, error)) func(string) (judgeTruth, error) {
@@ -487,6 +509,80 @@ func (m *judgeMemo) coherent(job, answer, model string, read func(string) (judge
 	}
 }
 
+var (
+	judgeMarkdownMarkers = regexp.MustCompile(`^[ \t]*(?:\x60{3,}|~{3,})`)
+	judgeQuoteMarkers    = regexp.MustCompile(`^[ \t]*(?:>[ \t]+)+`)
+	judgeBackticks       = regexp.MustCompile(`\x60+`)
+)
+
+func judgeFenceCloses(line, fence string) bool {
+	line = strings.Trim(line, " \t\r")
+	return strings.HasPrefix(line, fence) && strings.TrimLeft(line, fence[:1]) == ""
+}
+
+func judgeAnswerVisible(answer string) bool {
+	if !strings.ContainsAny(answer, "`~>") {
+		return judgeVisibleText(answer, false)
+	}
+	var fence string
+	var goLabel bool
+	for answer != "" {
+		var line string
+		line, answer, _ = strings.Cut(answer, "\n")
+		if fence != "" {
+			if judgeFenceCloses(line, fence) {
+				fence = ""
+			} else if judgeVisibleText(line, true) {
+				return true
+			}
+			continue
+		}
+		if marker := judgeMarkdownMarkers.FindString(line); marker != "" {
+			opening := strings.TrimLeft(marker, " \t")
+			info := strings.TrimRight(line[len(marker):], " \t\r")
+			next, _, _ := strings.Cut(answer, "\n")
+			// An attached Go label counts as text if the block never closes.
+			attachedGo := info == "go" && answer != "" && !judgeFenceCloses(next, opening)
+			// A backtick fence cannot have a backtick in its info string.
+			backtickInfo := opening[0] == '`' && strings.ContainsRune(info, '`')
+			if !backtickInfo && (attachedGo || (!judgeVisibleText(info, false) && !judgeInlineCodeVisible(info))) {
+				fence = opening
+				goLabel = attachedGo
+				continue
+			}
+		}
+		line = judgeQuoteMarkers.ReplaceAllString(line, "")
+		if judgeVisibleText(line, false) || judgeInlineCodeVisible(line) {
+			return true
+		}
+	}
+	return fence != "" && goLabel
+}
+
+func judgeInlineCodeVisible(line string) bool {
+	// An inline span opens and closes with runs of the same length.
+	start, width := 0, 0
+	for _, marker := range judgeBackticks.FindAllStringIndex(line, -1) {
+		size := marker[1] - marker[0]
+		if width == 0 {
+			start, width = marker[1], size
+		} else if size == width {
+			if judgeVisibleText(line[start:marker[0]], true) {
+				return true
+			}
+			width = 0
+		}
+	}
+	return false
+}
+
+func judgeVisibleText(text string, code bool) bool {
+	return strings.IndexFunc(text, func(r rune) bool {
+		return (unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsSymbol(r) || code && unicode.IsPunct(r)) &&
+			(code || r != '`') && r != '\u2800' && !unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+	}) >= 0
+}
+
 func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int, c judgeConfig, f judgeCalls) (judgeResult, error) {
 	stop := func(stage string) (judgeResult, error) {
 		return judgeResult{Verdict: judgeUnknown, Stage: stage, Trace: map[string]any{}}, nil
@@ -495,6 +591,9 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	prompt, pok := rev["prompt"].(string)
 	if !aok || !pok {
 		return stop("reveal-shape")
+	}
+	if !judgeAnswerVisible(answer) {
+		return stop("answer-blank")
 	}
 	key := job + "__" + primary
 	pm, why, err := judgePrompt(job, primary, rev, func() (object, error) { return f.fields(key) })
@@ -536,6 +635,16 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	if pm == judgeUnknown && why == "unreadable" {
 		return stop("prompt-unreadable")
 	}
+	splitKey := [2]string{job, primary}
+	split := memo.splits[splitKey]
+	if split != nil {
+		if pm == judgeUnknown {
+			return stop("prompt-unverified")
+		}
+		if cap == nil {
+			return stop("request-unreadable")
+		}
+	}
 	f.coherent = memo.coherent(job, answer, model, f.coherent)
 	if cap == nil || pm == judgeUnknown {
 		if c.twoStage {
@@ -561,7 +670,18 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	// valid vote and the benefit of the doubt included, ends at instruction-in-data. The over-cap rule of decision 5
 	// is applied the same way.
 	form := judgeScreen(prompt, answer)
+	input := judgeSplitInput{digest([]byte(prompt)), digest([]byte(answer)), model, *cap}
+	if split == nil {
+		split = &judgeSplit{input: input}
+	} else if split.input != input {
+		return stop("sc-diverge-unmatched")
+	}
+	f.split = split
 	r, err := judgeDecide(answer, prompt, cap, c, f)
+	if split.started() {
+		r.Split = true
+		err = memo.keepSplit(splitKey, split, err)
+	}
 	if err != nil {
 		return r, err
 	}
@@ -581,7 +701,8 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 		}
 		r.Trace["decided"] = r.Stage
 		r.Trace["stage"] = stage
-		return judgeResult{Verdict: judgeUnknown, Stage: stage, Trace: r.Trace, Bound: r.Bound}, nil
+		r.Verdict, r.Stage = judgeUnknown, stage
+		return r, nil
 	}
 	if r.Verdict == judgeUnknown && judgeAmbiguity(r.Stage, c.ambiguityVote) {
 		r.Verdict = judgeTrue

@@ -8,6 +8,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,10 +16,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
@@ -34,6 +38,14 @@ const Domain = "dendra/relay-write/v1"
 // Client reads and writes the relay for one miner identity.
 type Client struct {
 	URL, ID string
+
+	listingMu sync.Mutex
+	listing   struct {
+		url, id, etag string
+		doc           wire.Object
+	}
+	fallbackURL   string
+	recheckSuffix time.Time
 }
 
 // TokenFile is the optional credential in the miner's read-only secrets mount.
@@ -94,39 +106,97 @@ const relayDepositBound = 1 << 20
 // A listing keeps wire.MaxHTTPBody: its size grows with the queue, which the relay does not bound.
 const MaxItem = 2 * relayDepositBound
 
-// Call is every request to the relay (G76): held to the transport rule before it is dialled, so that the
-// token (X-Dendra-Token) and the signed headers never leave unencrypted for a remote host; no redirect
-// followed; at most limit bytes of the answer.
-func Call(method, u string, body []byte, headers map[string]string, timeout time.Duration, limit int64) ([]byte, int, error) {
-	return wire.NetworkJSON(method, u, body, headers, timeout, limit)
+func transportError(prefix, target string, status int, err error) error {
+	if status != 0 && !errors.Is(err, wire.ErrRedirect) {
+		return fmt.Errorf("%s: %s: reading response body (HTTP %d): %w", prefix, target, status, err)
+	}
+	var requestError *url.Error
+	if errors.As(err, &requestError) {
+		err = requestError.Err
+	}
+	return fmt.Errorf("%s: %s: %w", prefix, target, err)
 }
 
-// readRelayObject reports only the operation's outcome. Relay bodies can contain private job data.
-func (c *Client) readRelayObject(path string, limit int64) (wire.Object, int, error) {
-	b, status, err := Call("GET", c.URL+path, nil, Headers(c.URL), 15*time.Second, limit)
+// Relay transport errors report the URL and outcome without printing response data.
+func (c *Client) readRelayObject(ctx context.Context, path string, limit int64, tag *string) (wire.Object, int, error) {
+	target := c.URL + path
+	headers := Headers(c.URL)
+	if tag != nil && *tag != "" {
+		headers["If-None-Match"] = *tag
+	}
+	b, status, responseHeaders, err := call(ctx, "GET", target, nil, headers, 15*time.Second, limit, "")
 	if err != nil {
-		return nil, status, errors.New("relay transport failed")
+		return nil, status, transportError("relay transport failed", target, status, err)
+	}
+	if status == http.StatusNotModified && tag != nil && *tag != "" {
+		return nil, status, nil
 	}
 	if status < 200 || status >= 300 {
-		return nil, status, fmt.Errorf("relay returned HTTP %d", status)
+		return nil, status, fmt.Errorf("%w: %s", fmt.Errorf("relay returned HTTP %d", status), target)
 	}
 	d, err := wire.Parse(b)
 	if err != nil || len(d) == 0 {
 		return nil, status, errors.New("invalid relay JSON object")
 	}
+	if tag != nil {
+		*tag = responseHeaders.Get("ETag")
+	}
 	return d, status, nil
 }
 
 func (c *Client) ReadListing() (wire.Object, error) {
-	suffix := "__" + c.ID
-	d, status, err := c.readRelayObject("/list?suffix="+url.QueryEscape(suffix), wire.MaxHTTPBody)
-	// Older relays may reject the suffix parameter. A busy relay gets one request per poll.
-	if status == 400 || status == 404 || status == 405 {
-		d, _, err = c.readRelayObject("/list", wire.MaxHTTPBody)
+	c.listingMu.Lock()
+	defer c.listingMu.Unlock()
+	// A slow suffix probe and its fallback share the time before pending deposits run.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	path := ListingPath(c.ID)
+	target := c.URL + path
+	if c.fallbackURL != target || !time.Now().Before(c.recheckSuffix) {
+		d, status, err := c.readListing(ctx, path)
+		if !ListingSuffixRefused(status) {
+			if err == nil {
+				c.fallbackURL = ""
+			}
+			return d, err
+		}
+		const retrySuffixAfter = 10 * time.Minute
+		if c.fallbackURL != target {
+			fmt.Fprintf(os.Stderr, "relay refused the miner suffix (HTTP %d): %s. Using /list and retrying the suffix in %s.\n",
+				status, target, retrySuffixAfter)
+		}
+		c.fallbackURL = target
+		c.recheckSuffix = time.Now().Add(retrySuffixAfter)
 	}
+	d, _, err := c.readListing(ctx, "/list")
+	return d, err
+}
+
+func (c *Client) readListing(ctx context.Context, path string) (wire.Object, int, error) {
+	target := c.URL + path
+	tag := ""
+	if c.listing.url == target && c.listing.id == c.ID {
+		tag = c.listing.etag
+	}
+	d, status, err := c.readRelayObject(ctx, path, wire.MaxHTTPBody, &tag)
 	if err != nil {
-		return nil, err
+		return nil, status, err
 	}
+	if status == http.StatusNotModified {
+		return copyListing(c.listing.doc), status, nil
+	}
+	d, err = listingForMiner(d, "__"+c.ID)
+	if err != nil {
+		return nil, status, err
+	}
+	c.listing.url, c.listing.id, c.listing.etag, c.listing.doc = target, c.ID, tag, nil
+	if tag != "" {
+		c.listing.doc = copyListing(d)
+	}
+	return d, status, nil
+}
+
+func listingForMiner(d wire.Object, suffix string) (wire.Object, error) {
 	if _, ok := d["req"].([]any); !ok {
 		return nil, errors.New("missing request queue")
 	}
@@ -139,6 +209,20 @@ func (c *Client) ReadListing() (wire.Object, error) {
 	}
 	return d, nil
 }
+
+func copyListing(d wire.Object) wire.Object {
+	out := make(wire.Object, len(d))
+	for kind, list := range d {
+		out[kind] = slices.Clone(list.([]any))
+	}
+	return out
+}
+
+// ListingPath requests only the queue for id.
+func ListingPath(id string) string { return "/list?suffix=" + url.QueryEscape("__"+id) }
+
+// ListingSuffixRefused identifies relays that may only support the unfiltered route.
+func ListingSuffixRefused(status int) bool { return status == 400 || status == 404 || status == 405 }
 
 func (c *Client) Listing() wire.Object {
 	d, _ := c.ReadListing()
@@ -170,8 +254,10 @@ func OnlyListing(d wire.Object, suffix string) wire.Object {
 // ReadItem distinguishes a missing artifact from a failed read. The relay uses a separate
 // 404 envelope for unknown routes, which can also come from a misconfigured proxy.
 func ReadItem(endpoint, kind, key string) (wire.Object, int) {
-	b, status, err := Call("GET", strings.TrimRight(endpoint, "/")+"/"+kind+"/"+url.PathEscape(key), nil, Headers(endpoint), 10*time.Second, MaxItem)
+	target := strings.TrimRight(endpoint, "/") + "/" + kind + "/" + url.PathEscape(key)
+	b, status, err := Call("GET", target, nil, Headers(endpoint), 10*time.Second, MaxItem)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, transportError("relay transport failed", target, status, err))
 		return nil, 0
 	}
 	doc, err := wire.Parse(b)
@@ -185,8 +271,10 @@ func ReadItem(endpoint, kind, key string) (wire.Object, int) {
 			return doc, 200
 		}
 	case 401, 403:
+		fmt.Fprintf(os.Stderr, "relay returned HTTP %d: %s\n", status, target)
 		return nil, status
 	}
+	fmt.Fprintf(os.Stderr, "relay item unreadable (HTTP %d): %s\n", status, target)
 	return nil, 0
 }
 
@@ -197,7 +285,7 @@ func (c *Client) Get(key string) wire.Object {
 }
 
 func (c *Client) ReadRequest(key string) (wire.Object, error) {
-	d, _, err := c.readRelayObject("/req/"+url.PathEscape(key), MaxItem)
+	d, _, err := c.readRelayObject(context.Background(), "/req/"+url.PathEscape(key), MaxItem, nil)
 	return d, err
 }
 
@@ -208,6 +296,11 @@ func (c *Client) Put(key string, body wire.Object, kit *uint64, s *Signer) bool 
 
 // PutResponse keeps response bodies and signing material out of delivery diagnostics.
 func (c *Client) PutResponse(key string, body wire.Object, kit *uint64, s *Signer) error {
+	return c.PutResponseContext(context.Background(), key, body, kit, s)
+}
+
+// PutResponseContext keeps the deposit inside the caller's delivery window.
+func (c *Client) PutResponseContext(ctx context.Context, key string, body wire.Object, kit *uint64, s *Signer) error {
 	declared := wire.Object{}
 	for k, v := range body {
 		declared[k] = v
@@ -227,12 +320,13 @@ func (c *Client) PutResponse(key string, body wire.Object, kit *uint64, s *Signe
 	for k, v := range signed {
 		h[k] = v
 	}
-	_, status, err := Call("POST", c.URL+"/res/"+url.PathEscape(key), b, h, 30*time.Second, MaxItem)
+	target := c.URL + "/res/" + url.PathEscape(key)
+	_, status, _, err := call(ctx, "POST", target, b, h, 30*time.Second, MaxItem, "")
 	if err != nil {
-		return errors.New("sealed response transport failed")
+		return transportError("sealed response transport failed", target, status, err)
 	}
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("sealed response deposit returned HTTP %d", status)
+		return fmt.Errorf("sealed response deposit returned HTTP %d: %s", status, target)
 	}
 	return nil
 }

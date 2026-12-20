@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"path/filepath"
@@ -199,13 +200,18 @@ func (c *chainClient) privateSigningDeadline(op string, m *txMeter) (head, deadl
 			return 0, 0, errors.New("missing private settlement reservation")
 		}
 		height := answerHeight(c.currentRegistry())
-		if height <= 0 || height > math.MaxInt64-2 {
+		window := int64(workloadbudget.SettlementBlocks)
+		if m.retryUntil > 0 {
+			window = workloadbudget.LateSettlementBlocks
+		}
+		if height <= 0 || height > math.MaxInt64-window {
 			return 0, 0, errors.New(workloadbudget.DeferredSettlement + "missing private settlement height")
 		}
-		deadline = height + workloadbudget.SettlementBlocks
+		deadline = height + window
 		if m.retryUntil > 0 {
 			if height >= m.retryUntil {
-				return 0, 0, errors.New(workloadbudget.DeferredSettlement + "late settlement authorization has expired")
+				return 0, 0, fmt.Errorf("%slate settlement authorization has expired: registry height %d, authorized until %d; the driver re-authorizes after height %d",
+					workloadbudget.DeferredSettlement, height, m.retryUntil, m.retryUntil)
 			}
 			deadline = min(deadline, m.retryUntil)
 		}

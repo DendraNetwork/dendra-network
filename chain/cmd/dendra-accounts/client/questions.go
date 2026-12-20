@@ -24,9 +24,9 @@ const sharedQuestionWindow = 10 * time.Minute
 const questionMark = "\n[ref "
 
 // questionInputTokens bounds the input tokens of any question, mark included. The host build reads it to price the
-// escrow ceiling (workload_exception.sh::quote_inputs), and an update refuses a build whose bound differs from the
-// installed one: it stays at the value the ceiling was approved with. TestRequestsStayWithinTheEscrowBound holds
-// every question under it.
+// escrow ceiling (workload_exception.sh::quote_inputs), and an update whose bound differs from the installed one
+// reprices that ceiling (workload_exception.sh::update_worker): it stays at the value the ceiling was approved with.
+// TestRequestsStayWithinTheEscrowBound holds every question under it.
 const questionInputTokens = 186
 
 // requestFamily is the family recorded with every job: the questions are free requests with no expected answer.

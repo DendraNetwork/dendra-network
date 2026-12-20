@@ -49,17 +49,17 @@ name: release
 # a release may never carry again, and `verify` refuses one of them (a tree without that file is refused too).
 #
 # A rehearsal. Pushing a branch named release-rehearsal/vX.Y.Z runs this workflow on that branch's tree, for the
-# version its name carries: the tree is verified, the binaries, the miner image and the Go miner image are built, and
-# the checksum lists are assembled and kept as an artifact of the run. Nothing is published. The node image and the
-# cloud image are not built (building them pushes them), so on a rehearsal SHA256SUMS lists the archives and the
-# rehearsal's miner-image.txt, miner-go-image.txt, gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt
-# only, and its log says so. Every job that holds a write permission (it creates or
+# version its name carries: the tree is verified, the binaries and images are built, and the checksum lists are
+# kept as an artifact of the run. Nothing is published. The node and cloud images are checked locally.
+# On a rehearsal SHA256SUMS lists the archives and miner-image.txt, miner-go-image.txt,
+# gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt.
+# Every job that holds a write permission (it creates or
 # publishes the release, or pushes an image) carries in its `if:` the same three conditions, true on the push of
 # a v* tag only, so on a rehearsal GitHub never starts it and never mints its token. The jobs below `sums` also
 # name each need with !cancelled(): on a tag the rehearsal's image jobs are skipped, and a plain if would let that
 # skip reach `draft` and every job after it.
-# Rehearsal jobs have read-only permissions. Each miner image is built there by a job of its own, with no registry
-# login. The trigger is a branch push because GitHub reads a workflow_dispatch
+# Rehearsal jobs have read-only permissions and build images without registry login.
+# The trigger is a branch push because GitHub reads a workflow_dispatch
 # trigger only from the copy of the workflow on the default branch.
 
 on:
@@ -148,9 +148,10 @@ jobs:
           tagged="$(git for-each-ref --format='%(taggerdate:unix)' "$ref")"
           git cat-file tag "$ref" | python3 -I .github/release_proof.py verify "$VERSION" "$mirror" "$tagged" VERSION > release-receipt.json
           battery="$(python3 -c 'import json; print(json.dumps(json.load(open("release-receipt.json"))["battery"]))')"
+          note="$(python3 -c 'import json; print(json.dumps(json.load(open("release-receipt.json")).get("source")))')"
           gh run list --workflow release.yml --branch "release-rehearsal/$VERSION" --event push --commit "$mirror" --limit 1 \
             --json headSha,status,conclusion,startedAt,updatedAt,databaseId |
-            python3 -I .github/release_proof.py make "$VERSION" "$mirror" "$battery" | cmp - release-receipt.json
+            python3 -I .github/release_proof.py make "$VERSION" "$mirror" "$battery" "$note" | cmp - release-receipt.json
           echo "tag_object=$(git rev-parse "$ref")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -342,6 +343,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-miner-cloud "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-cloud
           docker tag "$id" "$image:$VERSION"
           docker push "$image:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$image:$VERSION" "$id")"
@@ -637,6 +639,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-miner-go "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-go
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
@@ -714,6 +717,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-miner-go "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-go
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
@@ -806,6 +810,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-gateway "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-gateway
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
@@ -883,6 +888,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-gateway "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-gateway
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
@@ -946,6 +952,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-relay "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-relay
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
@@ -994,6 +1001,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-relay "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-relay
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
@@ -1055,6 +1063,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-rpc-gate "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-rpc-gate
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
@@ -1101,6 +1110,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-rpc-gate "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-rpc-gate
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
@@ -1162,6 +1172,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-accounts "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-accounts
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
@@ -1208,6 +1219,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-accounts "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-accounts
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
@@ -1277,6 +1289,7 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION-$ARCH")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-node "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-node
           docker tag "$id" "$image:$VERSION-$ARCH"
           docker push "$image:$VERSION-$ARCH"
           digest="$(python3 -B .github/release_image_digest.py "$image:$VERSION-$ARCH" "$id")"
@@ -1288,6 +1301,74 @@ jobs:
           name: node-image-${{ matrix.arch }}
           path: node-image/
           if-no-files-found: error
+
+  cloud-image-rehearsal:
+    name: Build and check the cloud image (rehearsal)
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build and check the local Go miner base
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image="rehearsal-not-pushed/dendra-miner-go"
+          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" -f docker/Dockerfile.miner-go -t "$image:$VERSION" .
+          id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
+          [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
+          python3 -B .github/check_image.py dendra-miner-go "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-go
+          echo "MINER_GO_IMAGE=$image:$VERSION" >> "$GITHUB_ENV"
+      - name: Build and check the local cloud image
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="rehearsal-not-pushed/dendra-miner-cloud"
+          docker build --build-arg MINER_GO_IMAGE="$MINER_GO_IMAGE" -f docker/Dockerfile.cloud -t "$image:$VERSION" .
+          id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
+          [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
+          python3 -B .github/check_image.py dendra-miner-cloud "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-cloud
+
+  node-image-rehearsal:
+    name: Build and check the node image (rehearsal, linux/${{ matrix.arch }})
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Read back the local node image
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          image="rehearsal-not-pushed/dendra-node"
+          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" -f docker/Dockerfile.node -t "$image:$VERSION-$ARCH" .
+          plat="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image:$VERSION-$ARCH")"
+          [ "$plat" = "linux/$ARCH" ] || { echo "the $ARCH runner built an image for $plat"; exit 1; }
+          id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION-$ARCH")"
+          [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
+          python3 -B .github/check_image.py dendra-node "$id"
+          bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-node
 
   node-image:
     name: Publish the node image (one reference, two platforms)
@@ -1415,15 +1496,14 @@ jobs:
   # rehearsal keeps as an artifact are the files a release attaches. SHA256SUMS lists the archives,
   # SHA256SUMS.binaries and the image digest files, so the signature of SHA256SUMS covers each of them.
   # On a tag it waits for every job that makes a file of the release, and lists the eight image files. On a
-  # rehearsal the tag-only jobs do not run (the node image and the cloud image are pushed when they are built, and a
-  # rehearsal pushes nothing): its list holds the archives and the rehearsal's miner-image.txt, miner-go-image.txt,
-  # gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt, and its log says so.
+  # rehearsal the node and cloud probes run on local builds. The list holds the archives and the rehearsal's
+  # miner-image.txt, miner-go-image.txt, gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt.
   # Each need is named with !cancelled(): on a tag the rehearsal's image job is skipped and on a rehearsal the
   # tag-only jobs are, and an if with no status function would read those skips and never start this job.
   sums:
     name: Assemble the checksum lists
-    needs: [build, miner-image, miner-image-rehearsal, miner-go-image, miner-go-image-rehearsal, gateway-image, gateway-image-rehearsal, relay-image, relay-image-rehearsal, gate-image, gate-image-rehearsal, accounts-image, accounts-image-rehearsal, node-image, cloud-image, hiveos-package]
-    if: ${{ !cancelled() && needs.build.result == 'success' && ((github.ref_type == 'tag' && needs.miner-image.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success') || (github.ref_type == 'branch' && needs.miner-image-rehearsal.result == 'success' && needs.miner-go-image-rehearsal.result == 'success' && needs.gateway-image-rehearsal.result == 'success' && needs.relay-image-rehearsal.result == 'success' && needs.gate-image-rehearsal.result == 'success' && needs.accounts-image-rehearsal.result == 'success')) }}
+    needs: [build, miner-image, miner-image-rehearsal, miner-go-image, miner-go-image-rehearsal, gateway-image, gateway-image-rehearsal, relay-image, relay-image-rehearsal, gate-image, gate-image-rehearsal, accounts-image, accounts-image-rehearsal, node-image, node-image-rehearsal, cloud-image, cloud-image-rehearsal, hiveos-package]
+    if: ${{ !cancelled() && needs.build.result == 'success' && ((github.ref_type == 'tag' && needs.miner-image.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success') || (github.ref_type == 'branch' && needs.miner-image-rehearsal.result == 'success' && needs.miner-go-image-rehearsal.result == 'success' && needs.gateway-image-rehearsal.result == 'success' && needs.relay-image-rehearsal.result == 'success' && needs.gate-image-rehearsal.result == 'success' && needs.accounts-image-rehearsal.result == 'success' && needs.node-image-rehearsal.result == 'success' && needs.cloud-image-rehearsal.result == 'success')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

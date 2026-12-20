@@ -73,7 +73,11 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 			binary.BigEndian.PutUint64(value[:], 40)
 			fmt.Fprintf(out, `{"result":{"response":{"code":0,"log":"","height":"%d","key":%q,"value":%q}}}`, f.height, base64.StdEncoding.EncodeToString(key), base64.StdEncoding.EncodeToString(value[:]))
 		case strings.HasSuffix(r.URL.Path, "/assigned_committee/"+id):
-			fmt.Fprint(out, `{"members":["miner"]}`)
+			if f.committer != "" {
+				fmt.Fprintf(out, `{"members":["miner",%q]}`, f.committer)
+			} else {
+				fmt.Fprint(out, `{"members":["miner"]}`)
+			}
 		case strings.HasSuffix(r.URL.Path, "/declare"):
 			if r.Header.Get("X-Dendra-Gas") != "1" || r.Header.Get("X-Dendra-Height") != fmt.Sprint(f.height) {
 				t.Fatal("declaration lacks the bounded authorization", r.Header)
@@ -262,6 +266,9 @@ func TestUnservedJobLeavesWorkerWithoutEarlyExpiry(t *testing.T) {
 		leave bool
 	}{
 		{"no_commit", func(*unservedWorkerFixture) {}, true},
+		{"second_seat_only", func(f *unservedWorkerFixture) {
+			f.commit, f.committer = true, "secondary"
+		}, true},
 		{"answered_without_commit", func(f *unservedWorkerFixture) {
 			f.edit(t, func(j *workloadobs.Job) {
 				j.GatewayReceipt, j.HTTPStatus, j.Error = true, 200, workloadbudget.WaitingForPrimary
@@ -296,7 +303,7 @@ func TestUnservedJobLeavesWorkerWithoutEarlyExpiry(t *testing.T) {
 			}
 			s, err := loadState(f.path)
 			if err != nil || s.Pending == f.id || s.Detached[f.id] == nil || f.declarations != 0 {
-				t.Fatalf("the unserved job still holds its worker: %+v %v", s, err)
+				t.Fatalf("the unserved job still holds its worker: pending=%q detached=%t declarations=%d error=%v", s.Pending, s.Detached[f.id] != nil, f.declarations, err)
 			}
 			if s.Detached[f.id].Stages["unserved_observed"].Height != f.height || s.Spent != 101 {
 				t.Fatalf("the escrow left the account: %+v", s)

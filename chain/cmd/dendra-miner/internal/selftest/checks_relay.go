@@ -2,6 +2,7 @@ package selftest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -47,7 +48,7 @@ func pyRepr(v any) string {
 	return fmt.Sprint(v)
 }
 
-// c5Queue is miner_selftest.py::c5_queue: the relay's queue (GET /list) is readable.
+// c5Queue checks the relay's work queue for this miner.
 func c5Queue(ctx context.Context, c *Ctx) Result {
 	id, name := "C5", Names["C5"]
 	relay := strings.TrimRight(c.Env.Get("DENDRA_RELAY", ""), "/")
@@ -60,9 +61,22 @@ func c5Queue(ctx context.Context, c *Ctx) Result {
 		return result(id, name, KO, "the relay address is refused: "+clip(err.Error(), 240),
 			"the relay token and the work queue would cross the network unencrypted", "declare the relay over https")
 	}
-	hdr := relayclient.Headers(relay)
-	code, body, err := httpGetWith(ctx, wire.NetworkClient(3*relayTimeout, nil), relay+"/list", hdr, relayTimeout)
-	if err != nil {
+	body, code, fallback, err := relayclient.ProbeListing(ctx, relay, c.MID, 3*relayTimeout, maxAnswer)
+	if relayclient.ListingSuffixRefused(code) {
+		reason := fmt.Sprintf("GET /list with a miner suffix returned HTTP %d", code)
+		if err != nil {
+			reason += ". " + clip(err.Error(), 240)
+		} else if fallback != 0 {
+			reason += fmt.Sprintf(". HEAD /list returned HTTP %d", fallback)
+		}
+		return result(id, name, Unmeasured, "the relay refused the filtered work queue", reason,
+			"check that the relay and any proxy support the suffix query parameter")
+	}
+	if errors.Is(err, relayclient.ErrUnfilteredListing) {
+		return result(id, name, Unmeasured, "the relay answered with an unfiltered work queue",
+			err.Error(), "check that the proxy forwards the suffix query parameter")
+	}
+	if err != nil && !errors.Is(err, wire.ErrRedirect) {
 		return result(id, name, KO, "the relay "+relay+" did not answer", clip(err.Error(), 240),
 			"this miner learns that a job waits for it only from this queue: check the address, or ask on the network's channel")
 	}

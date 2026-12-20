@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,7 +32,8 @@ type slowEngine struct {
 
 func newSlowEngine(t *testing.T, block string, loaded bool) *slowEngine {
 	e := &slowEngine{entered: make(chan struct{}), gate: make(chan struct{})}
-	var first atomic.Bool
+	var first, listed atomic.Bool
+	listed.Store(loaded)
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == block && first.CompareAndSwap(false, true) {
 			close(e.entered)
@@ -39,15 +41,24 @@ func newSlowEngine(t *testing.T, block string, loaded bool) *slowEngine {
 		}
 		switch r.URL.Path {
 		case "/api/ps":
-			if loaded {
-				_, _ = w.Write([]byte(`{"models":[{"name":"judge-model:latest"}]}`))
+			if listed.Load() {
+				_, _ = w.Write([]byte(`{"models":[{"name":"judge-model:latest","context_length":4096}]}`))
 			} else {
 				_, _ = w.Write([]byte(`{"models":[]}`))
 			}
 		case "/api/generate":
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Model == "judge-model" {
+				listed.Store(true)
+			}
 			_, _ = fmt.Fprintf(w, `{"response": %q, "prompt_eval_count": 3, "eval_count": 5, "done": true}`, redoJurorAnswer)
 		case "/api/embed":
-			_, _ = w.Write([]byte(`{"prompt_eval_count": 7}`))
+			chatModelCannotEmbed(w)
+		case "/api/chat":
+			_, _ = w.Write([]byte(`{"message":{"content":"YES"},"prompt_eval_count":7}`))
 		case "/req/job1__dm1primary":
 			_, _ = w.Write([]byte(`{"max_out": 90}`))
 		default:
@@ -87,6 +98,7 @@ func duringTheCall(t *testing.T, f *sealedFake, e *slowEngine, to, after int, wa
 func (f *sealedFake) slowWorker(e *slowEngine, dir string) *judgeWorker {
 	w := f.worker(dir)
 	w.relay = e.srv.URL
+	w.config = defaultJudgeConfig() // the stages the kit runs, whose chat calls reach the judge's engine
 	w.engine.endpoint, w.engine.model, w.engine.timeout = e.srv.URL, "judge-model", 30*time.Second
 	w.engine.reference = engine{Name: "ollama", Endpoint: e.srv.URL, Model: "work-model", EmbedMode: "hash"}
 	w.sealed.every = 10 * time.Millisecond
@@ -116,6 +128,26 @@ func TestSealedRevealIsNotMissedBehindASlowReexecution(t *testing.T) {
 	}
 }
 
+// judgeRoom gives the judge room to load its model: the daemon's memory decision, and the memory beside the warm cache.
+func judgeRoom(t *testing.T) {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "proc"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "proc", "meminfo"), []byte("MemAvailable: 8388608 kB\nActive(file): 1048576 kB\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DENDRA_MEMWATCH_PROC_ROOT", root)
+	old := judgeMemoryChannel
+	t.Cleanup(func() { judgeMemoryChannel = old })
+	judgeMemoryChannel = &judgeseat.Memory{}
+	if err := judgeMemoryChannel.Publish(map[string]any{"at": time.Now().Unix(), "mode": "on-demand",
+		"footprint_mb": int64(100), "footprint_source": "declared"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The judge judges a job's audit seat on an open jury, its model's load or its judgement slow, while the reveal
 // phase of its sealed redo seat on the same job opens and closes: the reveal is not missed, and what the load
 // measured reaches the judge's ledger.
@@ -123,27 +155,12 @@ func TestSealedRevealIsNotMissedBehindASlowJudgement(t *testing.T) {
 	for _, k := range []struct {
 		name, block string
 		loaded      bool
-	}{{"load", "/api/generate", false}, {"judgement", "/api/embed", true}} {
+	}{{"load", "/api/generate", false}, {"judgement", "/api/chat", true}} {
 		t.Run(k.name, func(t *testing.T) {
 			f, _ := redoWorld(t)
 			t.Setenv("DENDRA_STATUS_FILE", filepath.Join(t.TempDir(), "status.json"))
 			if !k.loaded {
-				// Room for the load: the daemon's memory decision, and the memory beside the warm cache.
-				root := t.TempDir()
-				if err := os.MkdirAll(filepath.Join(root, "proc"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(root, "proc", "meminfo"), []byte("MemAvailable: 8388608 kB\nActive(file): 1048576 kB\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				t.Setenv("DENDRA_MEMWATCH_PROC_ROOT", root)
-				old := judgeMemoryChannel
-				t.Cleanup(func() { judgeMemoryChannel = old })
-				judgeMemoryChannel = &judgeseat.Memory{}
-				if err := judgeMemoryChannel.Publish(map[string]any{"at": time.Now().Unix(), "mode": "on-demand",
-					"footprint_mb": int64(100), "footprint_source": "declared"}); err != nil {
-					t.Fatal(err)
-				}
+				judgeRoom(t)
 			}
 			f.set("height", 10)
 			f.set("jury-0", `{"members":["dm1juror"],"anchored_height":"8"}`)

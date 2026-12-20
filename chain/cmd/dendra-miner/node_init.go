@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -157,6 +158,7 @@ func prepareNodeHome(h *nodeHome) error {
 		{"p2p", "pex", tomlBool(true)},
 		{"p2p", "persistent_peers", str(strings.Join(persistent, ","))},
 		{"rpc", "laddr", str(nodeRPC)},
+		{"rpc", "unsafe", tomlBool(false)},
 		// No profiler: the SDK's template listens on localhost:6060, which every process of the node's network
 		// namespace reaches, and its heap dumps carry the node's p2p key (review A F3).
 		{"rpc", "pprof_laddr", str("")},
@@ -417,6 +419,21 @@ func nodeInitCLI(args []string) int {
 		recordStartupRefusal(err)
 		fmt.Fprintln(os.Stderr, "node-init refused: network:", err)
 		return exitRefused
+	}
+	// CometBFT's PEX reactor asks for more addresses as soon as a seed replies.
+	// A full node used as a persistent contact should take the ordinary PEX path.
+	if len(n.PersistentPeers) == 0 {
+		n.PersistentPeers, n.Seeds = n.Seeds, nil
+	} else {
+		persistentIDs := make(map[string]bool, len(n.PersistentPeers))
+		for _, peer := range n.PersistentPeers {
+			id, _, _ := strings.Cut(peer, "@")
+			persistentIDs[id] = true
+		}
+		n.Seeds = slices.DeleteFunc(n.Seeds, func(seed string) bool {
+			id, _, _ := strings.Cut(seed, "@")
+			return persistentIDs[id]
+		})
 	}
 	h := &nodeHome{home: *home, network: n, getenv: os.Getenv, get: httpsGet(trustTimeout),
 		replayFloor: func() (uint64, error) { return imageReplayFloor(n.Node) }, initHome: dendradInit, out: os.Stdout}

@@ -151,6 +151,7 @@ func TestNodeInitPreparesAFreshHome(t *testing.T) {
 		`allow_duplicate_ip = false`,
 		`persistent_peers = "`+niSeedA+","+niSeedB+`"`,
 		`laddr = "tcp://127.0.0.1:26657"`,
+		`unsafe = false`,
 		`pprof_laddr = ""`,
 		`laddr = "tcp://0.0.0.0:26656"`,
 		"[statesync]\nenable = true",
@@ -547,6 +548,21 @@ func TestNodeInitCLIStartsTheNode(t *testing.T) {
 	if rc := nodeInitCLI(append(args, "--then-start")); rc != exitStopped || !strings.HasSuffix(strings.Join(gotArgv, " "), "--min-snapshot-height 200") {
 		t.Fatal("the snapshot floor did not reach dendrad")
 	}
+	t.Run("seed-only declaration keeps persistent bootstrap", func(t *testing.T) {
+		has(t, w.read("config.toml"), `seeds = ""`, `persistent_peers = "`+niSeedA+","+niSeedB+`"`)
+	})
+	t.Run("a persistent identity takes precedence over its seed address", func(t *testing.T) {
+		persistent := strings.SplitN(niSeedA, "@", 2)[0] + "@alternate.example:26656"
+		file := filepath.Join(networks, "mainnet.conf")
+		if err := os.WriteFile(file, []byte(decl+"persistent_peers="+persistent+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		netsigtest.Sign(t, networks, "mainnet")
+		if rc := nodeInitCLI(append(args, "--then-start")); rc != exitStopped {
+			t.Fatalf("exit %d", rc)
+		}
+		has(t, w.read("config.toml"), `seeds = "`+niSeedB+`"`, `persistent_peers = "`+persistent+`"`)
+	})
 	for _, bad := range [][]string{
 		{"--config", conf, "--networks", networks},
 		{"--config", conf, "--networks", networks, "--home", "relative/node"},

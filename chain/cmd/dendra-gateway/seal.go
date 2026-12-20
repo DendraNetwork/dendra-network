@@ -1,23 +1,14 @@
 package main
 
 import (
-	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
-	"fmt"
 
-	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 )
 
-// Sealing of a request for one miner, and the opening of the miner's answer.
-//
-// One ephemeral X25519 key per job (forward secrecy), an ECDH with the miner's on-chain
-// encryption key, a session key derived with HKDF-SHA256 (info = the job id), and
-// AES-256-GCM with the job id as associated data. The session key stays on the gateway side
-// and opens the answer; nothing but ciphertext ever reaches the relay.
+// Sealing of a request for one miner, and the opening of the miner's answer. The scheme lives in
+// cmd/internal/seal, shared with the device client; this file keeps the gateway's own names over
+// it (see that package for the key agreement and for the padding frame).
 
 // sealed is one AES-256-GCM ciphertext with its nonce.
 type sealed struct {
@@ -32,33 +23,11 @@ type sealedSubmission struct {
 	clientCommit string // hash of the encrypted request, the on-chain commitment
 }
 
-// hkdfSha256Key derives a 32-byte key per RFC 5869 with an empty salt, which the
-// specification defines as a salt of hash-size zeros. Written with the standard library so
-// the key agreement pulls no extra module; the test file pins it against the published vector.
-func hkdfSha256Key(secret, info []byte) []byte {
-	extract := hmac.New(sha256.New, make([]byte, sha256.Size)) // the zero salt of hash size
-	extract.Write(secret)
-	prk := extract.Sum(nil)
-	out := make([]byte, 0, 32)
-	var t []byte
-	for i := byte(1); len(out) < 32; i++ {
-		mac := hmac.New(sha256.New, prk)
-		mac.Write(t)
-		mac.Write(info)
-		mac.Write([]byte{i})
-		t = mac.Sum(nil)
-		out = append(out, t...)
-	}
-	return out[:32]
-}
+// hkdfSha256Key derives a 32-byte key per RFC 5869 with an empty salt; the test file pins it
+// against the published vector.
+func hkdfSha256Key(secret, info []byte) []byte { return seal.HKDFSHA256Key(secret, info) }
 
-func aesGCM(key []byte) (cipher.AEAD, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(block)
-}
+func aesGCM(key []byte) (cipher.AEAD, error) { return seal.AESGCM(key) }
 
 // sealPrompt seals the prompt to one miner and returns the submission and the session key.
 func sealPrompt(jobID string, minerPub []byte, prompt string) (*sealedSubmission, []byte, error) {
@@ -71,61 +40,28 @@ func sealPrompt(jobID string, minerPub []byte, prompt string) (*sealedSubmission
 // not, refuses the padded text as invalid UTF-8. The option is therefore off unless the operator
 // sets DENDRA_SEAL_PAD=1 for a committee of miners known to strip.
 func sealPromptPadded(jobID string, minerPub []byte, prompt string, pad bool) (*sealedSubmission, []byte, error) {
-	if len(minerPub) != 32 {
-		return nil, nil, fmt.Errorf("miner public key of %d bytes, 32 expected", len(minerPub))
-	}
-	curve := ecdh.X25519()
-	eph, err := curve.GenerateKey(rand.Reader)
+	sub, key, err := seal.PromptPadded(jobID, minerPub, prompt, pad)
 	if err != nil {
 		return nil, nil, err
 	}
-	peer, err := curve.NewPublicKey(minerPub)
-	if err != nil {
-		return nil, nil, fmt.Errorf("miner public key is not a valid X25519 point: %w", err)
-	}
-	shared, err := eph.ECDH(peer)
-	if err != nil {
-		return nil, nil, err
-	}
-	key := hkdfSha256Key(shared, []byte(jobID))
-	aead, err := aesGCM(key)
-	if err != nil {
-		return nil, nil, err
-	}
-	nonce := make([]byte, aead.NonceSize()) // 12 bytes for GCM
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, nil, err
-	}
-	plain := []byte(prompt)
-	if pad {
-		if plain, err = pseudonym.Pad(plain); err != nil {
-			return nil, nil, err
-		}
-	}
-	ct := aead.Seal(nil, nonce, plain, []byte(jobID))
-	digest := sha256.Sum256(append(append([]byte{}, nonce...), ct...))
 	return &sealedSubmission{
-		clientEphPK:  eph.PublicKey().Bytes(),
-		sealedPrompt: sealed{nonce: nonce, ct: ct},
-		clientCommit: fmt.Sprintf("%x", digest),
+		clientEphPK:  sub.ClientEphPK,
+		sealedPrompt: sealed{nonce: sub.SealedPrompt.Nonce, ct: sub.SealedPrompt.CT},
+		clientCommit: sub.ClientCommit,
 	}, key, nil
 }
 
-// openResult opens one sealed answer with the session key of its job.
-func openResult(jobID string, key []byte, s sealed) (string, error) {
-	aead, err := aesGCM(key)
-	if err != nil {
-		return "", err
+// openResult opens one sealed answer with the session key of its job. The nonce of the prompt it
+// answers is required: an answer that reuses it is the prompt handed back by the relay. An answer
+// the miner padded (the same frame as the prompt's) is stripped, and an unpadded one, which is
+// every answer of a miner that does not pad yet, comes back as it is.
+func openResult(jobID string, key, promptNonce []byte, s sealed) (string, error) {
+	return seal.OpenAnswer(jobID, key, promptNonce, seal.Sealed{Nonce: s.nonce, CT: s.ct})
+}
+
+func (sub *submission) openResult(member string, result sealed) (string, error) {
+	if sub.fromV105 {
+		return seal.Open(sub.jid, sub.keys[member], seal.Sealed{Nonce: result.nonce, CT: result.ct})
 	}
-	pt, err := aead.Open(nil, s.nonce, s.ct, []byte(jobID))
-	if err != nil {
-		return "", err
-	}
-	// An answer the miner padded (the same frame as the prompt's) is stripped; an unpadded answer,
-	// which is every answer of a miner that does not pad yet, comes back as it is.
-	pt, err = pseudonym.Unpad(pt)
-	if err != nil {
-		return "", err
-	}
-	return string(pt), nil
+	return openResult(sub.jid, sub.keys[member], sub.promptNonce[member], result)
 }

@@ -454,3 +454,21 @@ func TestWithdrawnApproval(t *testing.T) {
 		t.Fatal("spent after withdrawal")
 	}
 }
+
+func TestApprovalWithdrawnBeforeDispatch(t *testing.T) {
+	w, g, _ := stepSetup(t, "10000", goodAnswer, 200)
+	put := w.put
+	w.put = func(ctx context.Context, j *workloadobs.Job) error {
+		if err := put(ctx, j); err != nil {
+			return err
+		}
+		return os.Remove(w.cfg.approvalPath)
+	}
+	sent, err := w.step(context.Background())
+	if sent || g.calls.Load() != 0 {
+		t.Fatal("spent after withdrawal during admission")
+	}
+	if !os.IsNotExist(err) {
+		t.Fatalf("dispatch did not report withdrawn approval: %v", err)
+	}
+}

@@ -48,7 +48,11 @@ func newLoadEngine(t *testing.T) (*loadEngine, string) {
 			e.mu.Lock()
 			e.opts[r.URL.Path] = append(e.opts[r.URL.Path], d.Options)
 			e.mu.Unlock()
-			_, _ = io.WriteString(w, `{"response":"","load_duration":1000,"prompt_eval_count":3,"embeddings":[[0.1]]}`)
+			if r.URL.Path == "/api/embed" {
+				chatModelCannotEmbed(w)
+				return
+			}
+			_, _ = io.WriteString(w, `{"response":"","load_duration":1000,"prompt_eval_count":3}`)
 		default:
 			w.WriteHeader(404)
 		}
@@ -79,8 +83,7 @@ func (e *loadEngine) numCtx(t *testing.T, path string) []any {
 	return out
 }
 
-// The judge's load and unload carry the judge record's context, and the count embed the work record's on the
-// work model.
+// The judge's load and unload carry the judge record's context, and the raw count carries the work record's context.
 func TestJudgeLoadsWithTheRecordContext(t *testing.T) {
 	eng, url := newLoadEngine(t)
 	t.Setenv("DENDRA_JUDGE_ENDPOINT", url)
@@ -91,16 +94,16 @@ func TestJudgeLoadsWithTheRecordContext(t *testing.T) {
 	if err := e.beforeAudit(&l); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.count("an answer"); err != nil {
-		t.Fatal(err)
+	if n, ok, err := e.count("an answer"); err != nil || !ok || n != 3 {
+		t.Fatalf("count: %d, %t, %v", n, ok, err)
 	}
 	e.reference.Endpoint = "http://127.0.0.1:9" // a judge on its own engine unloads its model after the pass
 	e.afterPass()
-	if got := eng.numCtx(t, "/api/generate"); len(got) != 2 || got[0] != 8192.0 || got[1] != 8192.0 {
-		t.Fatalf("load and unload num_ctx %v, want the judge record's 8192", got)
+	if got := eng.numCtx(t, "/api/generate"); len(got) != 3 || got[0] != 8192.0 || got[1] != 2048.0 || got[2] != 8192.0 {
+		t.Fatalf("load, count and unload num_ctx %v, want 8192, 2048, 8192", got)
 	}
-	if got := eng.numCtx(t, "/api/embed"); len(got) != 1 || got[0] != 2048.0 {
-		t.Fatalf("count num_ctx %v, want the work record's 2048", got)
+	if got := eng.numCtx(t, "/api/embed"); len(got) != 0 {
+		t.Fatalf("unexpected embedding requests: %v", got)
 	}
 }
 

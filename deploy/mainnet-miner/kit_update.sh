@@ -133,7 +133,7 @@ wait_for_jury(){
         unmeasured "cannot read the pending judge change"
       case "$prior" in on) ;; off) return 0 ;; *) unmeasured "invalid pending judge change" ;; esac ;;
   esac
-  local node rc ticket lock="$CHAINDIR/dendra-miner.conf.jury-lock"
+  local node rc ticket diagnostics line lock="$CHAINDIR/dendra-miner.conf.jury-lock"
   [[ ! -L "$lock" && ( ! -e "$lock" || -f "$lock" ) ]] || unmeasured "invalid judge update lock file"
   if ! [[ /proc/self/fd/8 -ef "$lock" ]]; then
     unset JURY_UPDATE_TICKET
@@ -149,8 +149,14 @@ wait_for_jury(){
   fi
   node="$(sed -n 's/^node=//p' "$CHAINDIR/dendra-miner.conf" | head -1)"
   [ -n "$node" ] || node="$(sed -n 's/^node=//p' "$REPO/deploy/networks/$NET.conf" | head -1)"
-  python3 - "$NET" "$CHAIN" "$node" "${1:-180}" "$ticket" "${JURY_IMAGE:-}" "$CHAINDIR/.jury-drain" <<'PY'
+  # Capture the final reasons for the kit log. Keep the older judge's drain notice live on fd 3, or drop it when the
+  # kit runs with its output closed: the wait itself must still run.
+  rc=3 diagnostics=""
+  if { : >&1; } 2>/dev/null; then exec 3>&1; else exec 3>/dev/null; fi
+  {
+    diagnostics="$(python3 - "$NET" "$CHAIN" "$node" "${1:-180}" "$ticket" "${JURY_IMAGE:-}" "$CHAINDIR/.jury-drain" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import io
 import json
@@ -164,16 +170,73 @@ import time
 
 network, chain, node, seconds, ticket, image, marker = sys.argv[1:]
 deadline = time.monotonic() + int(seconds)
+reasons = {}
+
+class DeadlineReached(Exception):
+    pass
+
+class CheckFailure(Exception):
+    def __init__(self, result):
+        super().__init__(result)
+        self.result = result
+
+def shown(value):
+    return repr(value)[:160] if type(value) in (str, int, float, bool, type(None)) else type(value).__name__
+
+def fields(value):
+    return f"fields {repr(sorted(value))[:160]}" if isinstance(value, dict) else shown(value)
+
+@contextmanager
+def check(name, required, next_step, address=""):
+    def fail(value, result=3):
+        observed = f"{address} ({value})" if address else value
+        # Record errors from concurrent committee reads even if another read stops the scan first.
+        reasons[name] = f"read {observed}; required {required}. {next_step}."
+        raise CheckFailure(result)
+
+    try:
+        yield fail
+    except DeadlineReached:
+        fail("no result before the deadline cut this attempt")
+    except subprocess.TimeoutExpired as error:
+        fail(f"no response (timed out after {error.timeout:g} seconds)")
+    except subprocess.CalledProcessError as error:
+        fail(f"Docker command exit {error.returncode}")
+    except KeyError as error:
+        fail(f"missing field {shown(error.args[0])}")
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError, tarfile.TarError) as error:
+        fail(f"unreadable result ({type(error).__name__})")
+
+def update_ticket():
+    return check("update ticket", shown(ticket), "Let the judge acknowledge this update and retry")
+
+def node_address():
+    # RPC URLs can contain credentials. Show only the scheme and host with its port.
+    scheme, sep, rest = node.partition("://")
+    if not sep:
+        scheme, rest = "", node
+    at = rest.rfind("@")
+    end = min([i for i in (rest.find(mark) for mark in "/?#") if i >= 0] or [len(rest)])
+    # An "@" after a "/", "?" or "#" leaves no safe cut: either the credentials hold one of them unencoded or the
+    # path does, and any part shown could be a secret.
+    if at > end:
+        return "a node address whose credentials cannot be told apart from its host (percent-encode them)"
+    return shown((scheme + "://" if scheme else "") + rest[at + 1:end])
 
 def docker(*args, missing=False, send=None, binary=False):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError()
-    r = subprocess.run(["docker", *args], input=send, capture_output=True, timeout=min(remaining, 15))
+        raise DeadlineReached()
+    try:
+        r = subprocess.run(["docker", *args], input=send, capture_output=True, timeout=min(remaining, 15))
+    except subprocess.TimeoutExpired:
+        if remaining <= 15:
+            raise DeadlineReached() from None
+        raise
     if r.returncode:
         if missing and missing in r.stderr.decode(errors="replace"):
             return None
-        raise ValueError("the container or node did not answer")
+        raise subprocess.CalledProcessError(r.returncode, "docker")
     return r.stdout if binary else r.stdout.decode().strip()
 
 # The drain request of the running miner, or None when there is none.
@@ -194,7 +257,8 @@ def ask_older_judge(container):
     global deadline
     mounts = json.loads(docker("inspect", "--format", "{{json .Mounts}}", container))
     if any(m["Destination"] == "/data/config/jury-lock" for m in mounts):
-        raise ValueError("the judge has not confirmed this update")
+        with update_ticket() as fail:
+            fail("no acknowledgement of the current ticket")
     if not image:
         sys.exit(4)
     volume, = [m["Name"] for m in mounts if m["Destination"] == "/data/keys" and m["Type"] == "volume"]
@@ -218,86 +282,131 @@ def ask_older_judge(container):
         entry.size, entry.mode, entry.uid, entry.gid, entry.mtime = 64, 0o644, 65532, 65532, int(time.time()) - 1
         archive.addfile(entry, io.BytesIO(request.encode()))
     docker("cp", "-", container + ":/data/keys", send=body.getvalue())
-    print("[kit-update] the installed judge was asked to leave the jury draw before the update.", flush=True)
+    with os.fdopen(3, "w", closefd=False) as notice:
+        print("[kit-update] the installed judge was asked to leave the jury draw before the update.", file=notice)
 
 # The height of the confirmed withdrawal, and the time the chain must have passed for it to count.
 def withdrawal(judge, container):
     if "update_hold" in judge:
-        hold = judge["update_hold"]
-        if hold["ticket"] != ticket:
-            raise ValueError("the judge has not confirmed this update")
+        with update_ticket() as fail:
+            hold = judge["update_hold"]
+            if hold["ticket"] != ticket:
+                fail(shown(hold["ticket"]))
         return hold["height"], 0
 
     # Older judges acknowledge a drain in their status.
     # Check that the request still exists and predates the confirmed withdrawal.
-    entry = drain_request(container)
-    if entry is None:
-        ask_older_judge(container)
-        raise ValueError("the older judge has not read the request yet")
-    note = judge["judge_declaration"]
-    if note["draining"] is not True or note["state"] != "not_declared" or entry.mtime >= note["at"]:
-        raise ValueError("the older judge must finish its drain before updating")
-    if note["sent"] == "false":
-        return note["height"], 0
-    if note["sent"] is not None:
-        raise ValueError("the older judge is still declaring itself")
+    with check("older judge drain request", "a readable drain request for the running judge",
+               "Check the miner container and use the kit installer if it needs to request a drain") as fail:
+        entry = drain_request(container)
+        if entry is None:
+            ask_older_judge(container)
+            fail("no drain request in the miner before this attempt")
+    with check("older judge withdrawal", f"draining=True, state='not_declared', and a status time after {entry.mtime}",
+               "Let the older judge finish withdrawing and retry") as fail:
+        note = judge["judge_declaration"]
+        if note["draining"] is not True or note["state"] != "not_declared" or entry.mtime >= note["at"]:
+            fail(f"draining={shown(note.get('draining'))}, state={shown(note.get('state'))}, time={shown(note.get('at'))}")
+    with check("older judge declaration", "sent='false' or unset", "Let the older judge confirm its withdrawal and retry") as fail:
+        if note["sent"] == "false":
+            return note["height"], 0
+        if note["sent"] is not None:
+            fail(f"sent={shown(note['sent'])}")
     # It read no declaration on the chain, so it sent nothing and names no height. A declaration it sent
     # before the drain may still be on its way: leave it a minute of blocks.
     return 1, note["at"] + 60
 
-def has_seat():
-    container = docker("ps", "-q", "--filter", "label=com.docker.compose.project=dendra-miner-"+network,
-                       "--filter", "label=com.docker.compose.service=miner",
-                       "--filter", "label=com.docker.compose.oneoff=False")
-    if not container:
-        raise ValueError("the miner is stopped")
-    if len(container.split()) != 1:
-        raise ValueError("ambiguous miner container")
+def check_jury():
+    with check("miner container", "1 running miner container", "Start the installed miner and make sure only one container matches") as fail:
+        container = docker("ps", "-q", "--filter", "label=com.docker.compose.project=dendra-miner-"+network,
+                           "--filter", "label=com.docker.compose.service=miner",
+                           "--filter", "label=com.docker.compose.oneoff=False")
+        count = len(container.split())
+        if count != 1:
+            fail(f"{count} running containers")
+
     def read(*args, missing=False):
         raw = docker("exec", container, *args, missing=missing)
         return None if raw is None else json.loads(raw)
-    blocks = read("dendra-miner", "status", "--json")["blocks"]
-    mid = blocks["identity"]["id"]
-    withdrawn, settled = withdrawal(blocks["judge"], container)
-    if type(withdrawn) is not int or withdrawn <= 0:
-        raise ValueError("unreadable withdrawal height")
-    status = read("dendrad", "status", "--node", node)
-    sync = status["sync_info"]
-    if (not isinstance(mid, str) or not mid.startswith("dm1") or status["node_info"]["network"] != chain
-            or sync.get("catching_up") is not False or int(sync["latest_block_height"]) < withdrawn):
-        raise ValueError("the identity or chain tip could not be confirmed")
-    stamp = sync["latest_block_time"].replace("Z", "+00:00")
-    # Python before 3.11 accepts microseconds but not CometBFT's nanoseconds.
-    stamp = re.sub(r"[.]([0-9]+)", lambda match: "." + match[1][:6].ljust(6, "0"), stamp)
-    block_time = datetime.fromisoformat(stamp)
-    if abs((datetime.now(timezone.utc) - block_time).total_seconds()) > 120:
-        raise ValueError("the node is behind the chain tip")
-    if min(block_time.timestamp(), time.time()) < settled:
-        raise ValueError("an earlier declaration may still land")
+
+    with check("judge status", "readable judge status from dendra-miner status --json", "Check whether the miner is responding"):
+        blocks = read("dendra-miner", "status", "--json")["blocks"]
+        mid = blocks["identity"]["id"]
+    with check("withdrawal height", "a positive withdrawal height", "Check the judge's withdrawal status and retry") as fail:
+        withdrawn, settled = withdrawal(blocks["judge"], container)
+        if type(withdrawn) is not int or withdrawn <= 0:
+            fail(shown(withdrawn))
+    with check("configured node address", "a node that answers dendrad status",
+               "Check node= in dendra-miner.conf and retry", node_address()):
+        status = read("dendrad", "status", "--node", node)
+    with check("judge identity", "an identity starting with dm1", "Check the installed miner identity") as fail:
+        if not isinstance(mid, str) or not mid.startswith("dm1"):
+            fail(shown(mid))
+    with check("chain id", shown(chain), "Point the miner at the expected chain and retry") as fail:
+        network_read = status["node_info"]["network"]
+        if network_read != chain:
+            fail(shown(network_read))
+    with check("node sync", "catching_up=False", "Wait for the node to finish syncing or check its status") as fail:
+        sync = status["sync_info"]
+        catching_up = sync["catching_up"]
+        if catching_up is not False:
+            fail(f"catching_up={shown(catching_up)}")
+    with check("node height", f"at least {withdrawn}", "Wait for the node to reach the withdrawal height and retry") as fail:
+        raw_height = sync["latest_block_height"]
+        try:
+            height = int(raw_height)
+        except (ValueError, TypeError):
+            fail(shown(raw_height))
+        if height < withdrawn:
+            fail(str(height))
+    max_lag = 120
+    with check("block time", f"within {max_lag} seconds of the host clock",
+               "Check the host clock and the node's latest block") as fail:
+        raw_stamp = sync["latest_block_time"]
+        try:
+            stamp = raw_stamp.replace("Z", "+00:00")
+            # Python before 3.11 accepts microseconds but not CometBFT's nanoseconds.
+            stamp = re.sub(r"[.]([0-9]+)", lambda match: "." + match[1][:6].ljust(6, "0"), stamp)
+            block_time = datetime.fromisoformat(stamp)
+            lag = (datetime.now(timezone.utc) - block_time).total_seconds()
+        except (AttributeError, ValueError, TypeError):
+            fail(shown(raw_stamp))
+        if abs(lag) > max_lag:
+            fail(f"{shown(raw_stamp)} (host clock minus block time: {lag:+.3f} seconds)")
+    with check("earlier declaration", f"chain and host time both at least {settled} (Unix seconds)",
+               "Wait for newer blocks and retry") as fail:
+        tip_or_now = min(block_time.timestamp(), time.time())
+        if tip_or_now < settled:
+            fail(f"earliest chain or host time {tip_or_now:.3f} (Unix seconds)")
     flags = ["--output", "json", "--node", node, "--height", str(sync["latest_block_height"])]
-    declaration = read("dendrad", "query", "jobs", "miner-judge", *flags, "--", mid)
-    if not isinstance(declaration, dict) or set(declaration) - {"declared", "declared_height", "last_verdict_height", "missed_draws"}:
-        raise ValueError("unreadable judge declaration")
-    if "declared" in declaration and type(declaration["declared"]) is not bool:
-        raise ValueError("unreadable judge declaration flag")
-    if declaration.get("declared", False) is not False:
-        return True
+    with check("on-chain judge declaration", "a readable declaration with declared=False",
+               "Wait for the withdrawal to appear on chain and check the node's judge query") as fail:
+        declaration = read("dendrad", "query", "jobs", "miner-judge", *flags, "--", mid)
+        if not isinstance(declaration, dict) or set(declaration) - {"declared", "declared_height", "last_verdict_height", "missed_draws"}:
+            fail(fields(declaration))
+        if "declared" in declaration and type(declaration["declared"]) is not bool:
+            fail(f"declared={shown(declaration['declared'])}")
+        if declaration.get("declared", False) is not False:
+            fail("declared=True", 2)
+
     def holds_job(job):
         state = job["state"].split("+")
         if "disputed" not in state or "resolved" in state:
             return False
         for kind in ([], ["--redo"]):
-            jury = read("dendrad", "query", "jobs", "audit-committee", *kind, *flags, "--", job["job_id"],
-                        missing="rpc error: code = NotFound desc = no jury anchored for this job")
-            if jury is None:
-                continue
-            if not isinstance(jury, dict) or not jury or set(jury) - {"members", "anchored_height"}:
-                raise ValueError("unreadable jury")
-            members = jury["members"]
-            if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
-                raise ValueError("unreadable jury members")
-            if mid in members:
-                return True
+            with check("appeal committee" if kind else "audit committee", f"a readable committee for job {shown(job.get('job_id'))}",
+                       "Check the node's audit committee query and retry") as fail:
+                jury = read("dendrad", "query", "jobs", "audit-committee", *kind, *flags, "--", job["job_id"],
+                            missing="rpc error: code = NotFound desc = no jury anchored for this job")
+                if jury is None:
+                    continue
+                if not isinstance(jury, dict) or not jury or set(jury) - {"members", "anchored_height"}:
+                    fail(fields(jury))
+                members = jury["members"]
+                if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+                    fail(f"invalid members ({shown(members)})")
+                if mid in members:
+                    return True
         return False
 
     page = []
@@ -305,36 +414,49 @@ def has_seat():
     workers = 8
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
-            doc = read("dendrad", "query", "jobs", "list-job", "--page-limit", "500", *page, *flags)
-            if not isinstance(doc, dict) or not doc or set(doc) - {"job", "pagination"}:
-                raise ValueError("unreadable job page")
-            rows = doc.get("job", [])
-            if not isinstance(rows, list):
-                raise ValueError("unreadable jobs")
-            # Avoid starting every remaining query after finding an open seat.
-            for start in range(0, len(rows), workers):
-                if any(pool.map(holds_job, rows[start:start + workers])):
-                    return True
-            key = doc.get("pagination", {}).get("next_key")
-            if key is None or key == "":
-                return False
-            if not isinstance(key, str) or key in seen:
-                raise ValueError("unreadable job cursor")
+            with check("jobs page", "a jobs page with job or pagination fields", "Check the node's jobs query and retry") as fail:
+                doc = read("dendrad", "query", "jobs", "list-job", "--page-limit", "500", *page, *flags)
+                if not isinstance(doc, dict) or not doc or set(doc) - {"job", "pagination"}:
+                    fail(fields(doc))
+                rows = doc.get("job", [])
+                if not isinstance(rows, list):
+                    fail(f"invalid job list ({shown(rows)})")
+                # Avoid starting every remaining query after finding an open seat.
+                for start in range(0, len(rows), workers):
+                    if any(pool.map(holds_job, rows[start:start + workers])):
+                        with check("open jury seats", "0 open seats", "Let the judge finish its open seats and retry") as seat_failed:
+                            seat_failed("at least 1 open seat (an audit or appeal seat is still open)", 2)
+            with check("jobs page cursor", "an unused page key or the end of the list", "Check the node's jobs pagination and retry") as fail:
+                key = doc.get("pagination", {}).get("next_key")
+                if key is None or key == "":
+                    return
+                if not isinstance(key, str) or key in seen:
+                    fail(shown(key))
             seen.add(key)
             page = ["--page-key", key]
 
 result = 3
 while time.monotonic() < deadline:
     try:
-        if not has_seat():
-            sys.exit(0)
-        result = 2
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, tarfile.TarError):
-        result = 3
+        check_jury()
+    except CheckFailure as failure:
+        result = failure.result
+    else:
+        sys.exit(0)
     time.sleep(min(5, max(0, deadline - time.monotonic())))
+for name, reason in reasons.items():
+    print(f"[kit-update] {name}: {reason}")
+if not reasons:
+    print(f"[kit-update] jury wait: read {seconds} seconds for the wait; required time for at least one attempt. Retry the update.")
 sys.exit(result)
 PY
-  rc=$?
+    )"
+    rc=$?
+  }
+  exec 3>&-
+  if [ -n "$diagnostics" ]; then
+    while IFS= read -r line; do say "$line"; done <<< "$diagnostics"
+  fi
   case "$rc" in
     0) export JURY_UPDATE_TICKET="$ticket"; return 0 ;;
     4) # Only an installer holds the verified image this takes, and it waits for the judge itself.
@@ -346,14 +468,14 @@ PY
          say "[kit-update] the running judge predates this updater and cannot be held; the rollback goes on without."
          return 0
        fi
-       unmeasured "the running judge predates this updater and has not left the jury draw" ;;
-    2) refuse "an audit or appeal seat is still open; the running judge will finish it before a later update" ;;
+       unmeasured "older judge drain: read no installer image; required a verified image to request and release the drain. Run the kit installer." ;;
+    2) refuse "the jury drain is still in progress" ;;
     *) # A rollback that waited on a judge it cannot read would leave a miner that does not run on the candidate.
        if [ "${ROLLING_BACK:-0}" = 1 ]; then
          say "[kit-update] the judge's withdrawal and seats could not be confirmed; the rollback goes on without."
          return 0
        fi
-       unmeasured "the judge's withdrawal and seats could not be confirmed before the deadline" ;;
+       unmeasured "the jury drain wait ended before all checks passed" ;;
   esac
 }
 
@@ -389,8 +511,13 @@ run_install(){
   export DENDRA_LAN_PEERS="${DENDRA_LAN_PEERS:-$(kitval DENDRA_LAN_PEERS)}"
   export DENDRA_P2P_RELAY="${DENDRA_P2P_RELAY:-$(kitval DENDRA_P2P_RELAY)}"
   export DENDRA_WAN_PORT="${DENDRA_WAN_PORT:-$(kitval DENDRA_WAN_PORT)}"
-  export DENDRA_WINDOWS_PORT_FORWARD="${DENDRA_WINDOWS_PORT_FORWARD:-$(kitval DENDRA_WINDOWS_PORT_FORWARD)}"
-  export DENDRA_EXTERNAL_ADDRESS="${DENDRA_EXTERNAL_ADDRESS:-$(kitval DENDRA_EXTERNAL_ADDRESS)}"
+  if [ "${rollback_network:-0}" = 1 ]; then
+    export DENDRA_WINDOWS_PORT_FORWARD="$rollback_windows"
+    export DENDRA_EXTERNAL_ADDRESS="$rollback_external"
+  else
+    export DENDRA_WINDOWS_PORT_FORWARD="${DENDRA_WINDOWS_PORT_FORWARD:-$(kitval DENDRA_WINDOWS_PORT_FORWARD)}"
+    export DENDRA_EXTERNAL_ADDRESS="${DENDRA_EXTERNAL_ADDRESS:-$(kitval DENDRA_EXTERNAL_ADDRESS)}"
+  fi
   if [ "$MODE" = cron ]; then
     ( cd "$REPO" && DENDRA_KIT_UPDATE_CRON=1 bash deploy/mainnet-miner/install.sh "$@" --yes ); rc=$?
   elif [ "${quiet_shared_visit:-0}" = 1 ]; then
@@ -451,7 +578,7 @@ retry_judge_model(){
 }
 
 rollback(){ # Record recovery and return failure after an unsuccessful installer replay.
-  local rc out probe expected
+  local rc out probe expected rollback_windows rollback_external rollback_network=1
   if [ "${CROSS_EPOCH:-0}" = 1 ]; then
     failed "$1. The node has already migrated. Keeping the signed successor checkout and the pending installer replay."
   fi
@@ -561,13 +688,29 @@ verify_candidate(){
 pending_value(){ sed -n "s/^$1=//p" <<< "$pending" | head -1; }
 
 write_pending(){
-  local tmp
+  local tmp saved windows external
+  if [ "$1" = rollback ]; then
+    saved="$(awk '/^(windows_port_forward|external_address)=/ {print}' "$PENDING")" || return 1
+  fi
+  if [ -n "${saved:-}" ]; then
+    [[ $saved == windows_port_forward=*$'\n'external_address=* ]] || return 1
+    windows="${saved%%$'\n'*}"; windows="${windows#*=}"
+    external="${saved#*$'\n'}"; external="${external#*=}"
+    [[ $external != *$'\n'* ]] || return 1
+  else
+    windows="$(set -o pipefail; kitval DENDRA_WINDOWS_PORT_FORWARD)" || return 1
+    external="$(set -o pipefail; kitval DENDRA_EXTERNAL_ADDRESS)" || return 1
+  fi
   tmp="$(mktemp "$CHAINDIR/.kit-update.XXXXXX")" || return 1
-  if ! printf 'candidate=%s\ncandidate_commit=%s\nfrom=%s\nbranch=%s\noriginal_args=%s\nphase=%s\nwritten=%s\n' \
-    "$CAND" "$CAND_COMMIT" "$HEAD_NOW" "$BRANCH_NOW" "$RERUN" "$1" "$(ts)" > "$tmp" ||
+  if ! printf 'candidate=%s\ncandidate_commit=%s\nfrom=%s\nbranch=%s\noriginal_args=%s\nphase=%s\nwritten=%s\nwindows_port_forward=%s\nexternal_address=%s\n' \
+    "$CAND" "$CAND_COMMIT" "$HEAD_NOW" "$BRANCH_NOW" "$RERUN" "$1" "$(ts)" "$windows" "$external" > "$tmp" ||
     ! mv -fT -- "$tmp" "$PENDING"; then
     rm -f -- "$tmp"
     return 1
+  fi
+  if [ "$1" = rollback ]; then
+    rollback_windows="$windows"
+    rollback_external="$external"
   fi
 }
 
@@ -796,7 +939,7 @@ main(){
     wait_for_jury "" "${6:-}"
     return 0
   fi
-  unset JURY_UPDATE_TICKET JURY_IMAGE DENDRA_KIT_RECHECK_JUDGE
+  unset JURY_UPDATE_TICKET JURY_IMAGE DENDRA_KIT_RECHECK_JUDGE ROLLING_BACK rollback_network
   local package_tag="" package_clone=""
   if [ "${1:-}" = --hive-release ]; then
     [ "$#" = 3 ] && [[ $2 =~ $RELEASE_TAG_RE && $3 = /* ]] || refuse "the package must name its release and installed clone"

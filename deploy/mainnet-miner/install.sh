@@ -57,7 +57,7 @@
 #                disk, the kit checks and uses the project's public RPC.
 #   --no-upnp    the node asks the router for no port (TCP 26656): it reaches its peers but receives none
 #   --gpus       select mainnet cards by index (0,2) or NVIDIA UUID. Multiple cards default to all.
-#                The first slot keeps the existing miner. Each additional slot registers and stakes separately.
+#                Card g0 keeps the existing miner. Each additional card registers and stakes separately.
 #   --replace-card old,new    bind the slot of an absent NVIDIA UUID to an unused replacement UUID
 #   --no-gpu     install the CPU judge without giving a card to the engine. The judge needs enough system RAM.
 #   --image      <ref>@sha256:<64 hex>, testnet only: an image built from this tree, not verified by a release
@@ -445,6 +445,201 @@ installed_setting(){
     }' "$1"
 }
 
+model_source_refusal(){
+  local source="$1" key="$2" reading="$3" expected="$4"
+  shift 4
+  if [ "$source" = environment ]; then
+    printf '%s in the environment reads %s; expected %s. Correct or unset %s, then rerun the installer.\n' \
+      "$key" "$reading" "$expected" "$key" >&2
+    return 2
+  else
+    printf '%s in %s reads %s; expected %s. Edit %s to correct or clear %s, then rerun the installer.\n' \
+      "$key" "$ROOT_ENV" "$reading" "$expected" "$ROOT_ENV" "$key" >&2
+  fi
+  if [ "$#" -gt 0 ]; then printf '# Refused model setting: %s\n' "$@"; fi
+}
+
+model_source_bounds(){
+  local rules="$REPO/chain/cmd/dendra-miner/internal/modelfetch/fetch.go"
+  [ -r "$rules" ] || rules="$REPO/chain/cmd/dendra-miner/internal/modelfetch/fetch.go"
+  awk '
+    $1 == "maxModelMirrors" || $1 == "minSourceTimeoutSeconds" || $1 == "maxSourceTimeoutHours" {
+      if (++count[$1] == 1 && NF == 3 && $2 == "=" && $3 ~ /^[1-9][0-9]*$/) value[$1]=$3
+    }
+    END {
+      split("maxModelMirrors minSourceTimeoutSeconds maxSourceTimeoutHours", names)
+      for (i=1; i<=3; i++)
+        if (count[names[i]] != 1 || !value[names[i]]) exit 1
+      print value[names[1]], value[names[2]], value[names[3]]
+    }' "$rules" 2>/dev/null
+}
+
+model_source_validate(){
+  python3 -I - "$1" "$2" "$3" "$4" 3<<< "$5" <<'PYMODEL'
+import ipaddress
+import re
+import sys
+from decimal import Decimal
+from urllib.parse import urlsplit
+
+key, maximum, minimum_seconds, maximum_hours = sys.argv[1:]
+with open(3) as value_file:
+    value = value_file.read()[:-1]
+
+if key == "DENDRA_MODEL_MIRRORS":
+    mirrors = value.split()
+    if len(mirrors) > int(maximum):
+        print(f"{len(mirrors)} entries (URLs masked)")
+        sys.exit(1)
+    for position, mirror in enumerate(mirrors, 1):
+        valid_authority = False
+        try:
+            url = urlsplit(mirror)
+            valid_authority = (
+                url.hostname and "@" not in url.netloc and
+                re.fullmatch(r"(?:\[[0-9a-fA-F:.]+(?:%25[A-Za-z0-9._~-]+)?\]|[A-Za-z0-9._-]+)(?::[0-9]*)?", url.netloc)
+            )
+            if not valid_authority or "?" in mirror or "#" in mirror or re.search(r"%(?![0-9a-fA-F]{2})", url.path):
+                raise ValueError
+            if url.scheme == "https":
+                continue
+            if url.scheme == "http" and ipaddress.ip_address(url.hostname.replace("%25", "%", 1)).is_loopback:
+                continue
+        except ValueError:
+            pass
+        label = f"{url.scheme}://{url.netloc}" if valid_authority and url.scheme in ("http", "https") else "URL masked"
+        print(f"entry {position} ({label})")
+        sys.exit(1)
+else:
+    units = {"h": 3600, "m": 60, "s": 1, "ms": Decimal(".001"),
+             "us": Decimal(".000001"), "µs": Decimal(".000001"),
+             "μs": Decimal(".000001"), "ns": Decimal(".000000001")}
+    part = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ms|us|µs|μs|ns|h|m|s)")
+    text = value[1:] if value.startswith("+") else value
+    if part.sub("", text) or len(text) > 1024:
+        sys.exit(1)
+    nanos = sum(int(Decimal(number) * units[unit] * 10**9) for number, unit in part.findall(text))
+    if not int(minimum_seconds) * 10**9 <= nanos <= int(maximum_hours) * 3600 * 10**9:
+        sys.exit(1)
+PYMODEL
+}
+
+model_source_settings(){
+  local key value resolved reading raw line count layout bounds maximum minimum_seconds maximum_hours source failed=0
+  local -a record keep
+  for key in DENDRA_MODEL_MIRRORS DENDRA_MODEL_IMPORT DENDRA_MODEL_SOURCE_TIMEOUT; do
+    source="file"; record=(); keep=()
+    if [[ -v $key ]]; then source=environment; fi
+    if [[ -e "$ROOT_ENV" || -L "$ROOT_ENV" ]]; then
+      raw="$(awk -v key="$key" '
+        {
+          original=$0
+          comment=sub(/^# Refused model setting: /, "")
+          sub(/^[[:blank:]]*(export[[:blank:]]+)?/, "")
+        }
+        $0 ~ ("^" key "[[:blank:]]*=") {
+          lines=lines "\n" original
+          if (comment) next
+          count++
+          if (index($0, key "=") != 1 || substr($0, length(key)+2, 1) ~ /[[:blank:]]/) spaced=1
+          value=substr($0, index($0, "=")+1)
+        }
+        END { printf "%d %d\n%s%s", count, spaced, value, lines }' "$ROOT_ENV" 2>/dev/null)" || {
+        model_source_refusal file "$key" "unreadable" "a readable settings file"
+        return 2
+      }
+      mapfile -t record <<< "$raw"
+      if [ "${1:-}" = retain ]; then
+        for line in "${record[@]:2}"; do
+          case "$line" in
+            '# Refused model setting: '*) printf '%s\n' "$line" ;;
+            *) keep+=("$line") ;;
+          esac
+        done
+      fi
+    fi
+    if [ "$source" = environment ]; then
+      value="${!key}"
+    elif [ "${#record[@]}" -ne 0 ]; then
+      read -r count layout <<< "${record[0]}"
+      if (( count > 1 )); then
+        model_source_refusal "$source" "$key" "$count assignments" "one assignment" "${keep[@]}"
+        failed=1; continue
+      fi
+      if (( layout )); then
+        model_source_refusal "$source" "$key" "spaces around =" "KEY=value without spaces around =" "${keep[@]}"
+        failed=1; continue
+      fi
+      [ "$count" != 0 ] || continue
+      value="${record[1]}"
+    else
+      continue
+    fi
+    value="${value%$'\r'}"
+    value="${value%"${value##*[! ]}"}"
+    if [[ $value = '"'*'"' || $value = "'"*"'" ]]; then
+      value="${value:1:-1}"
+    fi
+    [ -n "$value" ] || continue
+    if [ "$key" = DENDRA_MODEL_MIRRORS ]; then reading="URL list (masked)"
+    else printf -v reading '%q' "$value"; fi
+    case "$value" in
+      *[[:cntrl:]]*|*'$'*|*'#'*|*'"'*|*"'"*|*\\*)
+        model_source_refusal "$source" "$key" "$reading" "a plain value without comments or substitutions" "${keep[@]}" || return 2
+        failed=1; continue ;;
+    esac
+    if [ "$key" = DENDRA_MODEL_IMPORT ]; then
+      while [[ $value = ?*/ ]]; do value="${value%/}"; done
+      if [[ $value != /* || $value = / ]]; then
+        model_source_refusal "$source" "$key" "$reading" "an absolute import folder other than /" "${keep[@]}" || return 2
+        failed=1; continue
+      fi
+      if ! resolved="$(realpath -e -- "$value" 2>/dev/null)"; then
+        if [ "$source" = environment ]; then
+          model_source_refusal "$source" "$key" "$reading" "an existing readable directory" || return 2
+        else
+          printf 'Skipping unavailable model import folder %s. Expected an existing readable directory. Reconnect it, set DENDRA_MODEL_IMPORT= again in %s, and rerun the installer.\n' "$value" "$ROOT_ENV" >&2
+          if [ "${#keep[@]}" -gt 0 ]; then printf '# Refused model setting: %s\n' "${keep[@]}"; fi
+        fi
+        continue
+      fi
+      if [[ $value != "$resolved" || ! -d $value ]]; then
+        printf -v resolved '%q' "$resolved"
+        model_source_refusal "$source" "$key" "$reading" "a directory with a canonical path ($resolved) and no symlinks" "${keep[@]}" || return 2
+        failed=1; continue
+      fi
+    else
+      if ! bounds="$(model_source_bounds)"; then
+        model_source_refusal "$source" "$key" "$reading" "model source bounds readable from the release source" "${keep[@]}" || return 2
+        failed=1; continue
+      fi
+      read -r maximum minimum_seconds maximum_hours <<< "$bounds"
+      if ! resolved="$(model_source_validate "$key" "$maximum" "$minimum_seconds" "$maximum_hours" "$value" 2>/dev/null)"; then
+        if [ "$key" = DENDRA_MODEL_MIRRORS ]; then
+          model_source_refusal "$source" "$key" "${resolved:-$reading}" "at most $maximum HTTPS or literal loopback HTTP URLs without credentials, query or fragment" "${keep[@]}" || return 2
+        else
+          model_source_refusal "$source" "$key" "$reading" "a duration from ${minimum_seconds}s through ${maximum_hours}h" "${keep[@]}" || return 2
+        fi
+        failed=1; continue
+      fi
+    fi
+    printf '%s=%s\n' "$key" "$value"
+  done
+  return "$failed"
+}
+
+write_judge_profile(){
+  printf 'DENDRA_JUDGE_CPU_PCT=%s\n' "$JUDGE_PCT"
+  printf 'DENDRA_JUDGE_CPUS=%s\n' "$JUDGE_CPUS"
+  printf 'DENDRA_JUDGE_MEMORY=%sm\n' "$JUDGE_AVAILABLE"
+  printf 'COMPOSE_PROFILES=judge\n'
+}
+
+# Keep refused file assignments as comments so Compose skips them. An invalid override stops the install.
+model_source_settings_for_install(){
+  model_source_settings "$@" || [ "$?" = 1 ]
+}
+
 # put_file <path> <mode>: the content is read from the standard input; written aside and moved into place.
 put_file(){
   local t
@@ -640,15 +835,26 @@ fi
 compose(){
   local drop=() v files=(-f "$KITDIR/docker-compose.yml")
   [ "$NETWORK" != mainnet ] || files+=(-f "$KITDIR/docker-compose.app.yml")
+  if [ "$1" = import-run ]; then
+    shift
+    set -- run --rm -T "$@"
+    files+=(-f "$KITDIR/docker-compose.model-import.yml")
+  fi
   for v in $(compgen -e); do
     case "$v" in DENDRA_*|COMPOSE_*) drop+=(-u "$v") ;; esac
   done
   # The node of this machine (service node of this project, volumes dendra-<network>-*: deploy/uninstall.sh).
   [ "$NODE_MODE" != on ] || files+=(-f "$NODE_COMPOSE")
+  case "${NODE_RPC_MODE:-}" in
+    share|link) files+=(-f "$KITDIR/docker-compose.node-$NODE_RPC_MODE.yml") ;;
+  esac
   # The card for the engine (docker-compose.gpu.yml), when this run saw it handed to a container (check_gpu above).
   [ "$GPU_ON" != 1 ] || files+=(-f "$GPU_COMPOSE")
   [ -z "$MEMORY_COMPOSE" ] || files+=(-f "$MEMORY_COMPOSE")
   [ "$CPU_JUDGE" = 0 ] || files+=(-f "$KITDIR/docker-compose.cpu.yml")
+  if [ "$NETWORK" = mainnet ] && [ -n "${CHAINDIR:-}" ] && [ -f "$CHAINDIR/.model-disk.yml" ]; then
+    files+=(-f "$CHAINDIR/.model-disk.yml")
+  fi
   if [ "$IMAGE_FROM" = release ]; then
     files+=(-f "$UPD/verified-images.yml")
   fi
@@ -661,9 +867,11 @@ compose(){
 # recreated, since the node and the work engine keep their installed settings.
 judge_recheck_project(){
   PROJECT="dendra-miner-$NETWORK"
+  CHAINDIR="$ROOT_DIR"
   ENVF="$ROOT_ENV"; CONF="$ROOT_DIR/dendra-miner.conf"
   NODE_MODE="$(installed_setting "$ENVF" DENDRA_NODE_MODE)" || return 1
   case "$NODE_MODE" in on|off) ;; *) return 1 ;; esac
+  NODE_RPC_MODE="$(installed_setting "$ENVF" DENDRA_NODE_RPC_MODE)" || return 1
   NODE_COMPOSE="$KITDIR/docker-compose.node.yml"
   [ "$(installed_setting "$ENVF" DENDRA_GPU)" = on ] || return 1
   GPU_ON=1; CPU_JUDGE=0; IMAGE_FROM=installed
@@ -714,6 +922,7 @@ recheck_judge(){
   judge_recheck_project || fail "cannot read the installed project for the judge change"
   image="$(installed_setting "$ENVF" DENDRA_MINER_GO_IMAGE)" &&
     [ -n "$image" ] && [ "$image" = "$(cat "$ROOT_DIR/miner-image")" ] || fail "the miner image differs from the signed installation receipt"
+  write_model_disk 0
   staged="$(umask 077; mktemp -d "$ROOT_DIR/.judge-recheck.XXXXXX")" || fail "cannot save the installed judge settings"
   if ! cp -- "$ENVF" "$staged/env" || ! cp -- "$CONF" "$staged/conf" ||
      ! mv -T -- "$staged" "$JUDGE_RECOVERY"; then
@@ -728,8 +937,7 @@ recheck_judge(){
   # Verify the model before replacing the running miner or its settings.
   {
     sed -E '/^(COMPOSE_PROFILES|DENDRA_JUDGE_(CPUS|MEMORY|CPU_PCT))=/d' "$ENVF"
-    printf 'COMPOSE_PROFILES=judge\nDENDRA_JUDGE_CPUS=%s\nDENDRA_JUDGE_MEMORY=%sm\nDENDRA_JUDGE_CPU_PCT=%s\n' \
-      "$JUDGE_CPUS" "$JUDGE_AVAILABLE" "$JUDGE_PCT"
+    write_judge_profile
   } | put_file "$JUDGE_RECOVERY/candidate" 0600 || fail "cannot prepare the judge profile"
   (
     # shellcheck disable=SC2030 # only this preparation reads the candidate settings
@@ -879,9 +1087,11 @@ NODE_COMPOSE="$KITDIR/docker-compose.node.yml"
 WPF="${DENDRA_WINDOWS_PORT_FORWARD:-}"
 EXT="${DENDRA_EXTERNAL_ADDRESS:-}"
 # v1.0.0 replays the install without forwarding the Windows variables.
-if [ -r "$DIR/$CHAIN/.kit-update.pending" ] && [ -r "$DIR/$CHAIN/.env" ]; then
-  [ -n "$WPF" ] || WPF="$(sed -n 's/^DENDRA_WINDOWS_PORT_FORWARD=//p' "$DIR/$CHAIN/.env" | head -1)"
-  [ -n "$EXT" ] || EXT="$(sed -n 's/^DENDRA_EXTERNAL_ADDRESS=//p' "$DIR/$CHAIN/.env" | head -1)"
+if [ -f "$DIR/$CHAIN/.kit-update.pending" ]; then
+  [ -v DENDRA_WINDOWS_PORT_FORWARD ] || WPF="$(sed -n 's/^DENDRA_WINDOWS_PORT_FORWARD=//p' "$DIR/$CHAIN/.env")" ||
+    refuse "cannot read the saved Windows forwarding mode"
+  [ -v DENDRA_EXTERNAL_ADDRESS ] || EXT="$(sed -n 's/^DENDRA_EXTERNAL_ADDRESS=//p' "$DIR/$CHAIN/.env")" ||
+    refuse "cannot read the saved external address"
 fi
 case "$WPF" in ''|nat|mirrored) ;; *) refuse "DENDRA_WINDOWS_PORT_FORWARD is '${WPF//[^A-Za-z0-9._-]/?}', not nat or mirrored" ;; esac
 if [ -n "$EXT" ]; then
@@ -1203,9 +1413,28 @@ measure_disk(){
 
 # Resolve both plugin roots from the effective configuration of the running daemon.
 containerd_paths(){
-  local driver="$1" pid arg config=/etc/containerd/config.toml root="" dump
+  local driver="$1" docker_root="$2" pids pid paths found=""
+  pids="$(pgrep -x containerd 2>/dev/null)" || return 1
+  if [[ $pids =~ ^[0-9]+$ ]]; then
+    containerd_process_paths "$driver" "$pids" ""
+    return
+  fi
+  # A Docker-managed daemon stores its data below the Docker root, even when
+  # another containerd daemon is running on the host.
+  while IFS= read -r pid; do
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    if paths="$(containerd_process_paths "$driver" "$pid" "${docker_root%/}/containerd/daemon")"; then
+      [ -z "$found" ] || return 1
+      found="$paths"
+    fi
+  done <<< "$pids"
+  [ -n "$found" ] || return 1
+  printf '%s\n' "$found"
+}
+
+containerd_process_paths(){
+  local driver="$1" pid="$2" managed_root="$3" arg config=/etc/containerd/config.toml root="" dump
   local -a args=()
-  pid="$(pgrep -x containerd 2>/dev/null)" && [[ $pid =~ ^[0-9]+$ ]] || return 1
   mapfile -d '' -t args < "/proc/$pid/cmdline" 2>/dev/null && [ "${#args[@]}" -gt 0 ] || return 1
   set -- "${args[@]:1}"
   while [ "$#" -gt 0 ]; do
@@ -1219,19 +1448,23 @@ containerd_paths(){
     esac
   done
   [[ $config == /* ]] || return 1
+  [[ -z $managed_root || $config == */containerd/containerd.toml ]] || return 1
   if [ "$config" != /etc/containerd/config.toml ] || [ -e "$config" ]; then [ -r "$config" ] || return 1; fi
   dump="$(containerd --config "$config" config dump 2>/dev/null)" || return 1
   # containerd emits normalized TOML. Both v1 and v2 quote the plugin table name.
   python3 -c '
 import os, re, sys
-driver, root, override = sys.argv[1:]
+driver, root, override, managed_root = sys.argv[1:]
 config = sys.stdin.read()
 def setting(section, key):
     match = re.search(r"(?m)^\s*" + key + r"""\s*=\s*(["\x27])([^"\x27\\\n]*)\1\s*$""", section)
     if match is None:
         sys.exit(1)
     return match[2]
-root = override or root or setting(config.split("[", 1)[0], "root")
+root = root or setting(config.split("[", 1)[0], "root")
+if managed_root and os.path.normpath(root) != managed_root:
+    sys.exit(1)
+root = override or root
 plugin = "io.containerd.snapshotter.v1." + driver
 match = re.search(r"""(?m)^\s*\[plugins\.(["\x27])""" + re.escape(plugin) + r"""\1\][ \t]*$([^\[]*)""", config)
 proxy = r"""(?m)^\s*\[proxy_plugins\.(?:["\x27])?""" + re.escape(driver) + r"""(?:["\x27])?\]"""
@@ -1242,7 +1475,7 @@ if not all(os.path.isabs(p) and "\n" not in p for p in (root, snapshot)):
     sys.exit(1)
 print(root)
 print(snapshot)
-' "$driver" "$root" "$CONTAINERD_ROOT" <<< "$dump"
+' "$driver" "$root" "$CONTAINERD_ROOT" "$managed_root" <<< "$dump"
 }
 
 read_windows_drive(){ # <the setting that names the drive>
@@ -1335,7 +1568,7 @@ print("containerd" if types else "classic")
       image_root="$CONTAINERD_ROOT"; snapshot="$SNAPSHOTTER_ROOT"
     else
       DISK_PATH="the containerd content and snapshotter roots (set DENDRA_CONTAINERD_ROOT and DENDRA_CONTAINERD_SNAPSHOTTER_ROOT if discovery is unavailable)"
-      roots="$(containerd_paths "$driver")" || return 1
+      roots="$(containerd_paths "$driver" "$root")" || return 1
       image_root="${roots%$'\n'*}"; snapshot="${SNAPSHOTTER_ROOT:-${roots#*$'\n'}}"
     fi
     for store in "$image_root" "$image_root/io.containerd.content.v1.content" "$image_root/io.containerd.content.v1.content/ingest" \
@@ -1598,8 +1831,31 @@ disk_unknown(){
   say "  free disk        ? under $DISK_PATH. Applying this plan requires a disk reading"
 }
 
+node_disk_reserve(){
+  local path=cmd/dendra-miner/internal/modelfetch/blob.go
+  local rules="$REPO/chain/$path"
+  [ -r "$rules" ] || rules="$REPO/chain/$path"
+  awk '
+    $1 == "const" && $2 == "modelDiskReserveGiB" {
+      count++
+      if (NF == 4 && $3 == "=" && $4 ~ /^[1-9][0-9]?[0-9]?$/) reserve=$4
+    }
+    END { if (count != 1 || !reserve) exit 1; print reserve }
+  ' "$rules" 2>/dev/null
+}
+
+write_model_disk(){
+  local work_node_disk="${WORK_NODE_DISKS[$1]:-separate}"
+  [ "$CPU_JUDGE" = 0 ] || work_node_disk="$JUDGE_NODE_DISK"
+  printf 'services:\n  model-init:\n    environment:\n      DENDRA_MODEL_NODE_DISK: %s\n  judge-model-init:\n    environment:\n      DENDRA_MODEL_NODE_DISK: %s\n' \
+    "$work_node_disk" "$JUDGE_NODE_DISK" |
+    put_file "$CHAINDIR/.model-disk.yml" 0600 || fail "cannot record which model volumes share the local node disk"
+}
+
 check_mainnet_disk(){
   local gib=$((1024 ** 3)) models=() model class card explicit slot scope
+  local node_reserve=0
+  WORK_NODE_DISKS=(); JUDGE_NODE_DISK=separate
   MIN_DISK_GB="$(disk_setting DENDRA_MIN_DISK_GB "${DENDRA_MIN_DISK_GB:-}")" ||
     refuse "the saved disk floors could not be read (?)"
   for explicit in "$MIN_DISK_GB" "$MIN_DISK_GB_JUDGE"; do
@@ -1618,7 +1874,7 @@ check_mainnet_disk(){
   fi
   local root device root_device node_device docker_endpoint volumes default_floor=12 docker_desktop=0
   local -A available=() labels=() required=() image_disks=()
-  local -a stores=() costs=() services=() scopes=() tags=() model_devices=()
+  local -a stores=() costs=() services=() scopes=() tags=() model_devices=() work_slots=()
   if ! read_mainnet_disk; then
     disk_unknown; return
   fi
@@ -1638,6 +1894,7 @@ check_mainnet_disk(){
     [ "$slot" = 0 ] || scope="$scope-g$slot"
     stores+=("dendra-$scope-ollama-models"); costs+=("${class%gb}")
     services+=(ollama); scopes+=("$scope"); tags+=("$model")
+    work_slots[${#stores[@]}-1]="$slot"
   done
   if [ -n "$explicit" ] && (( explicit > default_floor )); then
     required[$root_device]=$((required[$root_device] + explicit - default_floor))
@@ -1660,7 +1917,21 @@ check_mainnet_disk(){
   node_device="$root_device"
   if [ "$NODE_MODE" = on ]; then
     volume_disk "dendra-$NETWORK-node-data" || { disk_unknown; return; }
+    node_reserve="$(node_disk_reserve)" ||
+      refuse "the local node disk reserve could not be read (?). Use an intact release clone, then rerun the installer."
     node_device="$device"
+    if [ "${#models[@]}" = 0 ] && [ "$GPU_STATE" = seen ]; then
+      volume_disk "dendra-$NETWORK-ollama-models" || { disk_unknown; return; }
+      if [ "$device" = "$node_device" ]; then WORK_NODE_DISKS[0]=shared; fi
+    fi
+    for slot in "${!stores[@]}"; do
+      [ "${model_devices[$slot]}" = "$node_device" ] || continue
+      if [ "${services[$slot]}" = ollama-cpu ]; then
+        JUDGE_NODE_DISK=shared
+      else
+        WORK_NODE_DISKS[${work_slots[$slot]}]=shared
+      fi
+    done
   fi
 
   # Verify cached models only where they could affect the decision. On WSL
@@ -1673,9 +1944,9 @@ check_mainnet_disk(){
     for slot in "${!stores[@]}"; do
       device="${model_devices[$slot]}"
       reserve="${required[$device]}"
-      if [ "$NODE_MODE" = on ] && [ "$device" = "$node_device" ]; then reserve=$((reserve + 20)); fi
+      if [ "$device" = "$node_device" ]; then reserve=$((reserve + node_reserve)); fi
       if (( available[$device] >= reserve * gib )) &&
-         { [ -z "$WSL_DISK_PATH" ] || (( WSL_DISK_BYTES >= (total + 20) * gib )); }; then continue; fi
+         { [ -z "$WSL_DISK_PATH" ] || (( WSL_DISK_BYTES >= (total + node_reserve) * gib )); }; then continue; fi
       if cached_model_store "${scopes[$slot]}" "${services[$slot]}" "${tags[$slot]}"; then
         cost="${costs[$slot]}"
         if [ "$device" = "$root_device" ] && [ "${services[$slot]}" = ollama ] && [ "${scopes[$slot]}" = "$NETWORK" ]; then
@@ -1691,31 +1962,38 @@ check_mainnet_disk(){
   for device in "${!required[@]}"; do
     reserve="${required[$device]}"; total=$((total + reserve))
     if (( available[$device] == 0 )); then
-      refuse "no free disk space under ${labels[$device]}"
+      refuse "no free disk space under ${labels[$device]} (0 bytes free, $((reserve * gib)) bytes needed). Free space there, then rerun the installer."
     fi
     if (( available[$device] < reserve * gib )); then
-      refuse "free disk under ${labels[$device]} is below the $reserve GiB floor for the selected models and kit ($((available[$device] / gib)) GiB free)"
+      refuse "free disk under ${labels[$device]} is below the $reserve GiB floor for the selected models and kit (${available[$device]} bytes free). Free space there, then rerun the installer."
     fi
   done
   if [ -n "$WSL_DISK_PATH" ] && (( WSL_DISK_BYTES < total * gib )); then
-    refuse "free disk on the Windows drive $WSL_DISK_PATH is below the $total GiB floor for the selected models and kit"
+    refuse "free disk on the Windows drive $WSL_DISK_PATH is below the $total GiB floor for the selected models and kit ($WSL_DISK_BYTES bytes free). Free space there, then rerun the installer."
   fi
   [ "$NODE_MODE" = on ] || return 0
-  local node_floor=$((${required[$node_device]:-0} + 20)) bytes="${available[$node_device]}" where="${labels[$node_device]}"
-  if [ -n "$WSL_DISK_PATH" ] && (( WSL_DISK_BYTES < (total + 20) * gib )); then
-    bytes="$WSL_DISK_BYTES"; where="the Windows drive $WSL_DISK_PATH"; node_floor=$((total + 20))
+  local node_floor=$((${required[$node_device]:-0} + node_reserve)) bytes="${available[$node_device]}" where="${labels[$node_device]}"
+  if [ -n "$WSL_DISK_PATH" ] && (( WSL_DISK_BYTES < (total + node_reserve) * gib )); then
+    bytes="$WSL_DISK_BYTES"; where="the Windows drive $WSL_DISK_PATH"; node_floor=$((total + node_reserve))
   fi
   if (( bytes < node_floor * gib )); then
     if [ "$JUDGE_RECHECK" = 1 ]; then
-      refuse "$node_floor GiB are needed under $where to keep the local node"
+      refuse "$node_floor GiB are needed under $where to keep the local node ($bytes bytes free). Free space there, then rerun the installer."
     fi
-    # A governed pin needs its running node even when the remaining disk falls below the initial node budget.
-    if [ "$NODE_PIN_RECORDED" = 1 ] && [ "$UPDATE_REPLAY" = 1 ]; then return 0; fi
-    if [ -n "$shared_reason" ] && [ -f "$ROOT_ENV" ] && [ "$(installed_setting "$ROOT_ENV" DENDRA_NODE_MODE)" = on ]; then return 0; fi
+    # Keep the installed node, but require the same reserve as model-init on volumes that share its disk.
+    if { [ "$NODE_PIN_RECORDED" = 1 ] && [ "$UPDATE_REPLAY" = 1 ]; } ||
+       { [ -n "$shared_reason" ] && [ -f "$ROOT_ENV" ] && [ "$(installed_setting "$ROOT_ENV" DENDRA_NODE_MODE)" = on ]; }; then
+      if [ "$JUDGE_NODE_DISK" = shared ] || [ "${#WORK_NODE_DISKS[@]}" -gt 0 ]; then
+        refuse "free disk under $where is below the budget for the local node and models ($bytes bytes free, $((node_floor * gib)) bytes needed). Free space there, then rerun the installer."
+      fi
+      return 0
+    fi
     NODE_MODE=off; DISK_REMOTE=1; UPNP=off; UPNP_WHY="no node on this machine"
-    NODE_WHY="$((bytes / gib)) GiB free under $where, below the $node_floor GiB needed with a local node"
+    WORK_NODE_DISKS=(); JUDGE_NODE_DISK=separate
+    NODE_DISK_FREE_GIB=$((bytes / gib)); NODE_DISK_NEED_GIB="$node_floor"
+    NODE_WHY="$NODE_DISK_FREE_GIB GiB free under $where, below the $NODE_DISK_NEED_GIB GiB needed with a local node"
     [ "$JUDGE" != on ] || NODE_WHY="$NODE_WHY, so the judge comes first"
-    NODE_WHY="$NODE_WHY. The miner uses the project's public RPC at $D_node."
+    NODE_WHY="$NODE_WHY. Free space to reach $NODE_DISK_NEED_GIB GiB and run the installer again to restore the node. Mining uses the project's public RPC at $D_node."
   fi
 }
 
@@ -1760,7 +2038,7 @@ identity_settings(){
   if [ "$SLOT" != 0 ]; then
     SUFFIX="-g$SLOT"; CHAINDIR="$ROOT_DIR/gpu/$SLOT"; PROJECT="$PROJECT$SUFFIX"
     if [ -L "$ROOT_DIR/gpu" ] || [ -L "$CHAINDIR" ]; then refuse "the directory of card slot $SLOT is a symbolic link"; fi
-    JUDGE=off; NODE_MODE=off; NODE_WHY="the first slot manages the node"; UPNP=off; UPNP_WHY="$NODE_WHY"
+    JUDGE=off; NODE_MODE=off; NODE_WHY="g0 manages the node"; UPNP=off; UPNP_WHY="$NODE_WHY"
   fi
   SEC="$CHAINDIR/secrets"
   PF="$SEC/keyring-passphrase"
@@ -1848,6 +2126,13 @@ identity_settings(){
     [[ $MINER_ID =~ ^m-[0-9a-f]{10}(-g[0-9]+)?$ ]] || fail "the derived miner key name is malformed"
   fi
 
+  MODEL_SOURCE_SETTINGS=""; MODEL_SOURCE_RECORDS=""
+  if [ "$NETWORK" = mainnet ]; then
+    MODEL_SOURCE_RECORDS="$(model_source_settings_for_install retain)" ||
+      refuse "correct the model source settings reported above, then rerun the installer."
+    MODEL_SOURCE_SETTINGS="$(sed '/^#/d' <<< "$MODEL_SOURCE_RECORDS")"
+  fi
+
   # The judge's settings an operator writes in this .env (the compose file passes them to the judge from it,
   # docker-compose.yml, service miner): every run rewrites the file and keeps them. A value is kept only in the plain form
   # a compose .env carries unquoted (letters, digits and ._-, at most 32 characters); its meaning is the judge's to read.
@@ -1905,6 +2190,7 @@ CRON_UNIT=""
 
 show_plan(){
   say "Plan: the Go miner for network $NETWORK"
+  if [ "$NETWORK" = mainnet ]; then say "  card slot        g$SLOT"; fi
   say "  chain id         $CHAIN (declaration: $DECL)"
   say "  relay            $D_relay"
   say "  model            $MODEL"
@@ -2112,7 +2398,7 @@ if [ -n "$SLOT_CARDS" ]; then
   for slot in "${!SLOT_UUIDS[@]}"; do
     card="${SLOT_UUIDS[slot]}"
     if [ "${SLOT_MODELS[$card]}" = absent ]; then
-      say "Slot $slot is paused because card $card is unavailable."
+      say "Card g$slot is paused because $card is unavailable."
       continue
     fi
     plan_identity "$slot"
@@ -2121,7 +2407,7 @@ if [ -n "$SLOT_CARDS" ]; then
     class="${SLOT_MODELS[$card]#text-}"; model_gib=$((model_gib + ${class%gb}))
   done
   if [ "$UPDATE_REPLAY" = 0 ] && [ -n "$requested_stake" ] && [ "${#SLOT_UUIDS[@]}" -gt 1 ]; then
-    say "Slot 0 carries the machine stake cap. Automatic staking is off on every other slot."
+    say "Card g0 carries the machine stake cap. Automatic staking is off on every other slot."
   fi
   say "$active_slots card slots need $model_gib GiB of model storage before cache credits and a RAM budget of $slot_ram MiB."
 fi
@@ -2166,10 +2452,16 @@ fi
 # An earlier updater may already have checked out this installer. Keep descriptor
 # 8 in the installer so a withdrawal remains in force through Compose and its pulls.
 hold_installed_judge(){
-  [ -f "$CHAINDIR/.kit-update.pending" ] || [ "$moving_shared:${DENDRA_CARD_VISIT:-}" = 1:1 ] || return 0
-  local profiles
+  local profiles running
+  [ -e "$ENVF" ] || [ -L "$ENVF" ] || return 0
   profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$ENVF")" || refuse "cannot read the installed profiles"
   case ",$profiles," in *,judge,*) ;; *) [ -e "$CHAINDIR/.judge-recheck.pending" ] || return 0 ;; esac
+  if [ ! -f "$CHAINDIR/.kit-update.pending" ] && [ "$moving_shared:${DENDRA_CARD_VISIT:-}" != 1:1 ]; then
+    running="$(docker ps -q --filter "label=com.docker.compose.project=dendra-miner-$NETWORK" \
+      --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False)" ||
+      refuse "Docker could not confirm whether the installed judge is running"
+    [ -n "$running" ] || return 0
+  fi
   if ! [[ /proc/self/fd/8 -ef "$CONF.jury-lock" ]]; then
     unset JURY_UPDATE_TICKET
     [[ ! -L "$CONF.jury-lock" && ( ! -e "$CONF.jury-lock" || -f "$CONF.jury-lock" ) ]] || refuse "invalid judge update lock file"
@@ -2756,6 +3048,21 @@ fi
 hold_installed_judge
 
 apply_identity(){
+  local NODE_RPC_MODE="" node_services=() remove_orphans=()
+  if [ "$NETWORK" = mainnet ]; then
+    if [ "$SLOT:$NODE_MODE" = 0:on ] && [ "${#SLOT_UUIDS[@]}" -gt 1 ]; then
+      NODE_RPC_MODE=share
+    elif [ "$SLOT" != 0 ] && [ "$(installed_setting "$ROOT_ENV" DENDRA_NODE_RPC_MODE)" = share ]; then
+      if docker network inspect dendra-mainnet-noderpc >/dev/null 2>&1; then
+        NODE_RPC_MODE="link"
+      else
+        say "The shared node network is unavailable. Card g$SLOT will use the public RPC. Run the installer again after g0 starts to restore sharing."
+      fi
+    fi
+    if [ -n "$NODE_RPC_MODE" ] && [ ! -r "$KITDIR/docker-compose.node-$NODE_RPC_MODE.yml" ]; then
+      fail "the local RPC Compose file for g$SLOT is missing. Use a complete release clone and run the installer again."
+    fi
+  fi
   UPNPDIR="$CHAINDIR/upnp"
   ( umask 022; mkdir -p "$CHAINDIR/windows" ) || fail "cannot create $CHAINDIR"
   lock_kit_update
@@ -2835,8 +3142,7 @@ apply_identity(){
     [ "$DISK_REMOTE" = 1 ] || [ -z "$NODE" ] || printf 'node=%s\n' "$NODE"
     [ -z "$OWNER" ] || printf 'owner=%s\n' "$OWNER"
     write_staking_settings
-    # The node of this machine, in the miner's network namespace (network_mode: service:node), on its loopback.
-    [ "$NODE_MODE" != on ] || printf 'local_node=tcp://127.0.0.1:26657\n'
+    if [ "$NODE_MODE" = on ] || [ "$NODE_RPC_MODE" = link ]; then printf 'local_node=tcp://127.0.0.1:26657\n'; fi
   } | put_file "$CONF" 0644 mounted || fail "cannot write $CONF"
 
   # Keep the mounted lock inode across replays for every miner.
@@ -2922,16 +3228,18 @@ apply_identity(){
     printf 'DENDRA_CONFIG_REVISION=%s\n' "$config_revision"
     printf 'DENDRA_MINER_CONF=%s\n' "$CONF"
     printf 'DENDRA_SECRETS_DIR=%s\n' "$SEC"
-    if [ "$JUDGE" = on ]; then
-      printf 'DENDRA_JUDGE_CPU_PCT=%s\n' "$JUDGE_PCT"
-      printf 'COMPOSE_PROFILES=judge\nDENDRA_JUDGE_CPUS=%s\nDENDRA_JUDGE_MEMORY=%sm\n' "$JUDGE_CPUS" "$JUDGE_AVAILABLE"
-    fi
+    [ "$JUDGE" != on ] || write_judge_profile
     printf 'DENDRA_CAPACITY_INPUT=%s\nDENDRA_CAPACITY_REV=%s\n' "$CAPACITY_INPUT" "$CAPACITY_REV"
     [ -z "$RENTED" ] || printf 'DENDRA_RENTED_HOST=1\n'
     printf 'DENDRA_P2P_PORT=%s\nDENDRA_WAN_PORT=%s\n' "$HOST_PORT" "$WAN_PORT"
     [ -z "$LAN_PEERS" ] || printf 'DENDRA_LAN_PEERS=%s\n' "$LAN_PEERS"
     [ "$RELAYED" != on ] || printf 'DENDRA_P2P_RELAY=on\n'
     printf 'DENDRA_NODE_MODE=%s\n' "$NODE_MODE"
+    if [ "$NETWORK" = mainnet ]; then printf 'DENDRA_CARD_SLOT=%s\n' "$SLOT"; fi
+    if [ -n "$NODE_RPC_MODE" ]; then printf 'DENDRA_NODE_RPC_MODE=%s\n' "$NODE_RPC_MODE"; fi
+    if [ "$SLOT:$DISK_REMOTE" = 0:1 ]; then
+      printf 'DENDRA_NODE_DISK_FREE_GIB=%s\nDENDRA_NODE_DISK_NEED_GIB=%s\n' "$NODE_DISK_FREE_GIB" "$NODE_DISK_NEED_GIB"
+    fi
     printf 'DENDRA_UPNP=%s\n' "$UPNP"
     printf 'DENDRA_UPNP_DIR=%s\n' "$UPNPDIR"
     # What this run decided about the card (on: docker-compose.gpu.yml is in every compose call; off: --no-gpu; none: no card
@@ -2947,9 +3255,12 @@ apply_identity(){
     [ -z "$EXT" ] || printf 'DENDRA_EXTERNAL_ADDRESS=%s\n' "$EXT"
     [ -z "$WSL_DISK_PATH" ] || wsl_disk_probe "$WSL_DISK_PATH"
     printf 'DENDRA_INSTALL_ARGS=%s\n' "${IARGS[*]}"
+    [ -z "$MODEL_SOURCE_RECORDS" ] || printf '%s\n' "$MODEL_SOURCE_RECORDS"
     printf '%s' "$JUDGE_KEPT"
   } | put_file "$ENVF" 0600 || fail "cannot write $ENVF"
   say "[ok] wrote $CONF and $ENVF"
+
+  [ "$NETWORK" != mainnet ] || write_model_disk "$SLOT"
 
   MEMORY_COMPOSE=""
   if [ -f "$KITDIR/docker-compose.memory.yml" ]; then
@@ -2981,6 +3292,15 @@ apply_identity(){
   if [ "$SLOT:$INSTALLED_JUDGE:$JUDGE" = 0:on:off ]; then
     remove_judge_services || fail "cannot stop and remove the previous judge services"
   fi
+  if [[ $'\n'$MODEL_SOURCE_SETTINGS == *$'\n'DENDRA_MODEL_IMPORT=?* ]]; then
+    local import_services=() service
+    [ "$primary_paused:$SLOT" = 1:0 ] || import_services+=(model-init)
+    [ "$JUDGE" != on ] || import_services+=(judge-model-init)
+    for service in "${import_services[@]}"; do
+      compose import-run "$service" ||
+        say "The import for $service failed. See the model source messages and rerun the installer to retry the import."
+    done
+  fi
   if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ] && [ -f "$CHAINDIR/.work-model-paused" ]; then
     compose up -d --no-build ollama && compose up --no-deps --exit-code-from model-init model-init ||
       fail "Cannot finish the paused model pull. Run this installer again."
@@ -2988,9 +3308,15 @@ apply_identity(){
   # --remove-orphans: a reinstall with the node off (--no-node, or the judge first) removes the node's container that an
   # earlier install started, since its compose file is no longer given; its volumes are kept.
   if [ "$primary_paused:$SLOT" = 1:0 ]; then
-    if [ "$NODE_MODE" = on ]; then compose up -d --no-build node node-observer upnp || fail "cannot start the local node"; fi
+    if [ "$NODE_MODE" = on ]; then
+      node_services=(node node-observer upnp)
+      [ "${NODE_RPC_MODE:-}" != share ] || node_services+=(node-share)
+      compose up -d --no-build "${node_services[@]}" || fail "cannot start the local node"
+    fi
     if [ "$JUDGE" = on ]; then compose up -d --no-build judge-model-init || fail "cannot start the CPU judge engine"; fi
-    compose up -d --no-build --no-deps miner || fail "cannot start the primary miner"
+    remove_orphans=()
+    [ "${DISK_REMOTE:-}" != 1 ] || remove_orphans=(--remove-orphans)
+    compose up -d --no-build --no-deps "${remove_orphans[@]}" miner || fail "cannot start the primary miner"
   else
     compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
   fi
@@ -3040,7 +3366,8 @@ apply_identity(){
     [ ! -e "$CHAINDIR/.model-retirement" ] || say "[i] retired models are kept until the new model is ready; the next update or install checks again."
   fi
 
-  say "[ok] the miner of network $NETWORK is started: project $PROJECT"
+  say "[ok] the miner of network $NETWORK is started on g$SLOT: project $PROJECT"
+  if [ "$SLOT:$DISK_REMOTE" = 0:1 ]; then say "The full node on g0 is off: $NODE_WHY"; fi
   if [ "$GPU_ON" = 1 ]; then
     say "The card goes to the engine. Check it from the container: docker compose -p $PROJECT exec ollama nvidia-smi -L"
   fi
@@ -3121,7 +3448,11 @@ for slot in "${!SLOT_UUIDS[@]}"; do
     fi
     if [ "$card_visit" = 1 ] && [ -e "$slotdir/.env" ] && ! slot_waiting "$ROOT_DIR" "$slot" "$card"; then
       project=dendra-miner-mainnet; [ "$slot" = 0 ] || project="$project-g$slot"
-      card_engine_failed "$project" "$card" || continue
+      # The first secondary needs the primary to start the share before its own project joins.
+      if [ "$slot:$NODE_MODE" != 0:on ] || [ "${#SLOT_UUIDS[@]}" -le 1 ] ||
+         [ "$(installed_setting "$ROOT_ENV" DENDRA_NODE_RPC_MODE)" = share ]; then
+        card_engine_failed "$project" "$card" || continue
+      fi
     fi
     printf '%s\n' "$card" | put_file "$ROOT_DIR/.card-slot-$slot.pending" 0600 || fail "cannot record the pending startup of slot $slot"
   fi

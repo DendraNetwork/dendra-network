@@ -343,7 +343,10 @@ func TestJudgeCallsImposeTheContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/ps":
-			_, _ = io.WriteString(w, `{"models":[{"name":"judge-1:latest"},{"name":"work-model:latest"}]}`)
+			_, _ = io.WriteString(w, `{"models":[{"name":"judge-1:latest","context_length":4096},{"name":"work-model:latest","context_length":2048}]}`)
+			return
+		case "/api/embed":
+			chatModelCannotEmbed(w)
 			return
 		case "/api/chat", "/api/generate":
 			var d struct {

@@ -272,7 +272,7 @@ func labels(pairs ...string) string {
 func render(slots []slotSeries, readErrs map[string]int64) string {
 	ordered := append([]slotSeries(nil), slots...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].slot < ordered[j].slot })
-	slotLabel := func(i int) string { return strconv.Itoa(i) }
+	slotLabel := func(i int) string { return "g" + strconv.Itoa(i) }
 
 	var b strings.Builder
 	header := func(keyword, name, text string) {

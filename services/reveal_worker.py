@@ -7,8 +7,8 @@ Run by a miner alongside `miner.py` (same --id/--keydir). Loop:
      and decide (`reveal_helpers.decide_reveal`): seal to that jury, or seal nothing now -- jury
      unreadable, not anchored yet, empty, or a human dispute -- and read it again later;
   3. fetch from the relay the sealed prompt (`req/<jid>__<me>`) and my sealed answer (`res/<jid>__<me>`);
-  4. Re-decrypt them with my X25519 key (same ECDH+AAD as handle_job: info = job_id) -- the cleartext
-     is never re-read from disk, only re-derived in RAM long enough to re-seal;
+  4. Open the request with the job id as associated data, then use its key and nonce to open
+     the answer in either domain. The cleartext stays in memory until it is sealed for the jury.
   5. Re-seal (prompt + answer) to each anchored juror and post `reveal/<jid>__<juror>__<me>`. The key is
      the one the juror anchored on-chain; for a juror that anchored none, the key cached at the relay
      (`pub/<mid>`), which the relay serves without proof of who wrote it (`reveal_helpers.committee_pubs`).
@@ -367,18 +367,22 @@ def is_disputed(state: str) -> bool:
     return "disputed" in markers and "resolved" not in markers
 
 
-def _decrypt_from_relay(relay_url, kind, key, sk, eph_pk_hex, aad):
+def _decrypt_from_relay(relay_url, kind, key, sk, eph_pk_hex, aad, prompt_nonce):
     """Re-decrypts an envelope {client_eph_pk?,nonce,ct} stored at the relay with my X25519 key."""
     blob = relay.get(relay_url, kind, key)
     if not blob or "ct" not in blob:
         return None
-    eph_hex = blob.get("client_eph_pk", eph_pk_hex)
+    eph_hex = blob.get("client_eph_pk") if kind == "req" else eph_pk_hex
     if not eph_hex:
         return None
     k = crypto.derive_session_key(sk, bytes.fromhex(eph_hex), info=aad)
     try:
-        pt = crypto.decrypt(k, Sealed(bytes.fromhex(blob["nonce"]), bytes.fromhex(blob["ct"])), aad=aad)
-        return pt.decode("utf-8", "replace"), eph_hex
+        sealed = Sealed(bytes.fromhex(blob["nonce"]), bytes.fromhex(blob["ct"]))
+        if kind == "req":
+            pt = crypto.decrypt_request(k, sealed, aad=aad)
+        else:
+            pt = crypto.decrypt_answer(k, sealed, job=aad, prompt_nonce=prompt_nonce)
+        return pt.decode("utf-8", "replace"), eph_hex, sealed.nonce
     finally:
         crypto.zeroize(bytearray(k))
 
@@ -430,17 +434,17 @@ def reveal_disputed_job(my_id, relay_url, sk, job_id, *, node_args=None, runner=
     # Either way the reveal is impossible: the jurors find nothing to judge, and the primary is not paid
     # for a job it served -- or is slashed, where jurors vote a missing reveal invalid. So the cause is
     # named: an unreadable relay must not look like "nothing to do".
-    pr = _decrypt_from_relay(relay_url, "req", relay_key, sk, None, aad)
+    pr = _decrypt_from_relay(relay_url, "req", relay_key, sk, None, aad, None)
     if not pr:
         return Outcome(REQ_UNREADABLE, 0, (), (), f"req/{relay_key} unreadable at the relay (absent, or no 'ct')",
                        plan)
-    prompt, client_eph = pr
-    # my answer (res): sealed by me with the same session key (same client eph + aad)
-    rr = _decrypt_from_relay(relay_url, "res", relay_key, sk, client_eph, aad)
+    prompt, client_eph, prompt_nonce = pr
+    # The authenticated request supplies both the peer key and the prompt nonce for the answer.
+    rr = _decrypt_from_relay(relay_url, "res", relay_key, sk, client_eph, aad, prompt_nonce)
     if not rr:
         return Outcome(RES_UNREADABLE, 0, (), (), f"res/{relay_key} unreadable at the relay (absent, or no 'ct')",
                        plan)
-    answer, _ = rr
+    answer, _, _ = rr
     mi = miners_fn()
     if mi is None:
         return Outcome(REGISTRY_UNREADABLE, 0, (), (), "list-miner unreadable: the jurors' anchored keys are unknown",

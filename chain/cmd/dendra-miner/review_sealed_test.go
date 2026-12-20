@@ -270,7 +270,7 @@ func TestRelReplacementSeatPlacedDuringALongJudgement(t *testing.T) {
 {"type":"audit_requested","attributes":[{"key":"job_id","value":"job2"},{"key":"committee","value":"dm1a,dm1mute"},{"key":"round","value":"1"},{"key":"commit_end","value":"20"},{"key":"reveal_end","value":"30"}]}]}`)
 	f.set("jury-job2-0", `{"members":["dm1a","dm1mute"],"anchored_height":"10"}`)
 	jobs := []judgeJob{{id: "job1", primary: "dm1primary", disputed: true}, {id: "job2", primary: "dm1primary", disputed: true}}
-	e := newSlowEngine(t, "/api/embed", true)
+	e := newSlowEngine(t, "/api/chat", true)
 	w := f.slowWorker(e, t.TempDir())
 	a1, a2 := &judgeAudit{}, &judgeAudit{}
 	w.audits["job1"], w.audits["job2"] = a1, a2

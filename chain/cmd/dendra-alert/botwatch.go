@@ -67,10 +67,16 @@ func (a *app) checkBot(ctx context.Context) checkResult {
 		} `json:"State"`
 	}
 	if err := json.Unmarshal(out, &insp); err != nil || len(insp) != 1 || insp[0].RestartCount == nil || insp[0].State == nil ||
-		insp[0].State.Status == nil || insp[0].State.ExitCode == nil || insp[0].State.OOMKilled == nil {
+		insp[0].State.Status == nil || *insp[0].State.Status == "" || insp[0].State.ExitCode == nil || insp[0].State.OOMKilled == nil {
 		return checkResult{Err: errors.New("docker inspect gave no RestartCount, State.Status, State.ExitCode and State.OOMKilled for the bot's container")}
 	}
 	restarts, state := *insp[0].RestartCount, insp[0].State
+	if !knownContainerState(*state.Status) {
+		return checkResult{Findings: []finding{{
+			Key: "bot-unreadable", Fingerprint: "unreadable",
+			Text: "Docker reported an unrecognized state for the Discord bot.", Read: read,
+		}}}
+	}
 	if *state.Status != "running" {
 		why := ""
 		if *state.OOMKilled {
@@ -79,7 +85,7 @@ func (a *app) checkBot(ctx context.Context) checkResult {
 		return checkResult{Findings: []finding{{
 			Key: "bot-down", Fingerprint: "down",
 			Text: fmt.Sprintf("The Discord bot is %s (exit code %d%s, %d restarts). Its filter of recovery phrases, tickets and journal are off.",
-				clean(*state.Status, 30), *state.ExitCode, why, restarts),
+				*state.Status, *state.ExitCode, why, restarts),
 			Read: read,
 		}}}
 	}

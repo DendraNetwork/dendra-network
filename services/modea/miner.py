@@ -250,7 +250,7 @@ class Miner:
         key = crypto.derive_session_key(self._sk, client_eph_pk, info=aad)
         # decrypt returns immutable bytes, i.e. a transient Python copy; it is moved at once into a
         # locked, zeroisable buffer.
-        transient = crypto.decrypt(key, sealed_prompt, aad=aad)
+        transient = crypto.decrypt_request(key, sealed_prompt, aad=aad)
         out_bytes = b""
         guard = ConfidentialGuard() if self.hardened else nullcontext()
         try:
@@ -269,6 +269,7 @@ class Miner:
                 # this salted digest does.
                 prompt_commit = crypto.prompt_commitment(
                     crypto.prompt_salt(self._sk, job_id), prompt)
+                # A rolled-back primary must still be able to reveal this answer.
                 sealed_result = crypto.encrypt(key, out_bytes, aad=aad)
                 result_commit = hashlib.sha256(
                     sealed_result.nonce + sealed_result.ct).hexdigest()

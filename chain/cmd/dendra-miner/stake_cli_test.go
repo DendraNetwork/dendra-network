@@ -139,16 +139,24 @@ func newFakeStakeNode(t *testing.T, creator string, stake, balance uint64) *fake
 	write("dendrad", fmt.Sprintf(`#!/bin/sh
 D='%s'
 read stake bal < "$D/state"
+height=$(cat "$D/height" 2>/dev/null || echo 90)
 case "$1,$2,$3" in
- status,*,*) echo '{"node_info":{"network":"dendra-bench"},"sync_info":{"latest_block_height":"90","latest_block_time":"2031-01-01T00:00:00Z","catching_up":false}}' ;;
- query,jobs,get-miner) echo "{\"miner\":{\"creator\":\"%s\",\"operator\":\"%s\",\"stake\":\"$stake\"}}" ;;
- query,jobs,required-stake) echo '{"at_time":"1924992000","required_stake_udndr":"400000000","role_min_stake_udndr":"1000000000"}' ;;
- query,jobs,params) echo '{"params":{"min_stake":"1000000000","stake":{"unbonding_seconds":"1209600","max_unbonding_entries":"3"}}}' ;;
+ status,*,*) echo '{"node_info":{"network":"dendra-bench"},"sync_info":{"latest_block_height":"'"$height"'","latest_block_time":"2031-01-01T00:00:00Z","catching_up":false}}' ;;
+ query,jobs,get-miner)
+   case "$*" in *"--height "*) [ -f "$D/pinned-unread" ] && exit 1 ;; esac
+   echo "{\"miner\":{\"creator\":\"%s\",\"operator\":\"%s\",\"stake\":\"$stake\"}}" ;;
+ query,auth,account)
+   [ -f "$D/seq-unread" ] && { echo '{"account":{}}'; exit 0; }
+   echo '{"account":{"address":"%s","account_number":"9","sequence":"4"}}' ;;
+ query,jobs,required-stake) [ -f "$D/norole" ] && { echo "boom" >&2; exit 1; }; echo '{"at_time":"1924992000","required_stake_udndr":"400000000","role_min_stake_udndr":"1000000000"}' ;;
+ query,jobs,params) [ -f "$D/norole" ] && { echo "boom" >&2; exit 1; }; echo '{"params":{"min_stake":"1000000000","stake":{"unbonding_seconds":"1209600","max_unbonding_entries":"3"}}}' ;;
  query,bank,balances) echo "{\"balances\":[{\"denom\":\"udndr\",\"amount\":\"$bal\"}]}" ;;
  tx,jobs,add-stake|tx,jobs,unbond-stake)
    echo "$*" >> "$D/tx.log"
+   if [ -f "$D/tx-first-reply" ]; then cat "$D/tx-first-reply" && rm "$D/tx-first-reply"; exit $?; fi
    [ -f "$D/txfail" ] && { echo "boom" >&2; exit 1; }
    [ -f "$D/refuse" ] && { echo '{"txhash":"%s","code":5,"raw_log":"insufficient funds"}'; exit 0; }
+   [ -f "$D/txcached" ] && { echo '{"txhash":"%s","code":19,"codespace":"sdk"}'; exit 0; }
    case "$3" in
     add-stake) stake=$((stake + $(echo "$*" | sed 's/.*-- [^ ]* \([0-9]*\)$/\1/'))) ;;
     unbond-stake) stake=$((stake - $(echo "$*" | sed 's/.*-- [^ ]* \([0-9]*\)$/\1/'))) ;;
@@ -156,11 +164,13 @@ case "$1,$2,$3" in
    echo "$stake $bal" > "$D/state"
    echo '{"txhash":"%s","code":0}' ;;
  query,tx,*)
+   [ -f "$D/txmissing" ] && { echo "Error: tx not found" >&2; exit 1; }
+   [ -f "$D/txcode5" ] && { echo '{"txhash":"%s","height":"91","code":5}'; exit 0; }
    if [ -f "$D/hang" ]; then n=0; while [ ! -f "$D/release" ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; fi
    echo '{"txhash":"%s","height":"91","code":0,"events":[{"type":"stake_unbonding","attributes":[{"key":"miner_id","value":"dm1bench"},{"key":"completion_time","value":"1926201600"}]}]}' ;;
  *) echo "unexpected command: $*" >&2; exit 1 ;;
 esac
-`, dir, creator, creator, stakeHash, stakeHash, stakeHash), 0o700)
+`, dir, creator, creator, creator, stakeHash, stakeHash, stakeHash, stakeHash, stakeHash), 0o700)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv(chaincli.GasPriceEnv, "0.01udndr")
 	chaincli.Use(nil)

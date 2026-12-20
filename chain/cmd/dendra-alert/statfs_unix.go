@@ -4,8 +4,21 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"syscall"
 )
+
+func memoryGroupInode(group *os.Root) (uint64, error) {
+	info, err := group.Stat(".")
+	if err != nil {
+		return 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Ino == 0 {
+		return 0, fmt.Errorf("%s has no cgroup inode", group.Name())
+	}
+	return uint64(st.Ino), nil
+}
 
 // statfsPath reads the file system that holds path.
 func statfsPath(path string) (diskStat, error) {

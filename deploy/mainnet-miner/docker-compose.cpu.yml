@@ -6,6 +6,7 @@ services:
     environment:
       OLLAMA_HOST: "http://ollama-cpu:11434"
       DENDRA_CPU_JUDGE: "1"
+      DENDRA_MODEL_VOLUME: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-judge-models
     volumes:
       - "ollama-judge-models:/engine-models"
   miner:

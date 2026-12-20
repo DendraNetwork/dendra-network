@@ -8,19 +8,50 @@ A lightweight wallet for Dendra's mainnet.
 install, but the page must be **served over HTTP** rather than opened as a `file://`, because a browser
 refuses the module import otherwise. The site publishes it at `https://app.dendranetwork.com/wallet/`, and the page takes its stylesheet
 and fonts from the site (`../assets/dendra.css`, `../fonts/`). Served from `wallet/web/` alone, the wallet
-works the same, without its styles. It signs and broadcasts locally: **your keys never leave the browser tab**, and
-the page makes no third-party request at all.
+works without the shared styles. Use HTTPS in production. The local wallet signs in the tab.
+The extension wallet holds its own keys and prompts for each signature. Viewing a public address requires no signer.
 
-Features:
-- Create a new wallet (24-word mnemonic) or import an existing one.
-- Show your `dendra1…` address and DNDR balance.
-- Send DNDR (MsgSend, signed client-side, broadcast to the public RPC).
-- Open the account of a new address.
-- Read-only network view: total supply, registered miners, verification mode.
+## Wallet V1
 
-Configuration (under *Advanced*): the **RPC** and **REST** endpoints. The mainnet defaults point at the
-project's gateway (`https://api.dendranetwork.com/rpc` and `/rest`). The chain-id is read from the chain
-endpoint before signing.
+### Accounts
+
+Choose Create, the browser extension option, Import or Watch. To add another account, choose Switch wallet and
+Add a wallet. A switch clears the draft, approval, QR and history. Unlocked local accounts stay in memory
+until Lock all, page exit or reload. Lock all drops all local signers and the connection in this tab.
+Manage extension permissions separately in the extension. An extension account change requires a fresh connection.
+A watch view cannot send or open an account. Always check the full address and access mode.
+
+Rename changes the label in this tab. The optional checkbox saves only a nickname and a public address in
+browser storage under dendra.wallet.bookmarks.v1. Anyone using that browser profile or scripts on the same origin
+can see those bookmarks. Avoid personal information in labels. Uncheck and save to remove a bookmark.
+After reload, choose Switch wallet to view a saved address. Connect the extension or restore a local wallet to sign.
+Saved names do not identify a signer. Only use recovery words dedicated to this Dendra wallet.
+Concurrent edits in different tabs may replace each other. Use one tab when editing bookmarks.
+
+### Payments and history
+
+- Create or restore a local wallet, connect a desktop extension wallet account with direct signing, or view a public address.
+- Compare the full address before sharing it. The QR encodes the plain Bech32 address and is drawn locally.
+- Show or mask the DNDR balance. Only signing accounts can request the opening credit.
+- Review the amount, public memo, fee and remaining balance before confirming. Max simulates the transfer
+  with a fee reserve. A changed fee, amount, balance or recipient requires another review.
+- Keep the transaction ID. If the result is unknown, check inclusion before trying again. The page blocks
+  repeats for the same address while the outcome is unresolved in this document. Reloading or closing
+  the tab clears that record. Check the original ID independently before retrying after a reload.
+- Browse confirmed transfers in groups of 20. Both RPC and REST nodes receive the public address.
+  Activity needs the REST node info route and indexed transaction searches for transfer.sender and
+  transfer.recipient. Bank events can include network fees. History is neither a payout report nor
+  a complete ledger on a pruned node.
+- Use Network settings to view the chain ID and change nodes. A custom node receives your queries. Check its
+  operator before use. Signing requires the mainnet chain ID shown by the page and verified again by RPC.
+
+From the repository root, run `node wallet/tests/wallet.test.mjs` with Node 22 or later. These offline tests
+use synthetic responses and a stub signer. They also exercise the bundled fee calculator and transaction
+encoder. Before release, check direct signing and rejection in the desktop extension wallet with a disposable account.
+Switch accounts during approval. Rehearse a confirmed transfer, a refused transfer and recovery after a
+lost response on an isolated network. Verify the balance, node identity, both transaction indexes, fee
+calculation and receipt lookup on the intended gateway. Scan the address QR with an independent wallet.
+Verify the deployed script policy for both wallet paths. No trading or mining dashboard is included.
 
 ## Use another wallet
 

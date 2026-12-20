@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,8 +28,9 @@ const (
 	setPayoutDir   = "DENDRA_ALERT_PAYOUT_DIR"
 	setProject     = "DENDRA_ALERT_COMPOSE_PROJECT"
 	setService     = "DENDRA_ALERT_CHAIN_SERVICE"
+	setExtraMemory = "DENDRA_ALERT_EXTRA_MEMORY_TARGETS"
 	setStallS      = "DENDRA_ALERT_STALL_S"
-	setMemMiB      = "DENDRA_ALERT_CHAIN_MEM_MIB"
+	setMemPercent  = "DENDRA_ALERT_CHAIN_MEM_PERCENT"
 	setKitLeadH    = "DENDRA_ALERT_KIT_LEAD_H"
 	setKitBelowMax = "DENDRA_ALERT_KIT_BELOW_MAX"
 	setSilentH     = "DENDRA_ALERT_PAYOUT_SILENT_H"
@@ -55,6 +57,8 @@ const (
 // maxSlashWindowH bounds the window of the slash burst alert: the samples it keeps live in state.json.
 const maxSlashWindowH = 48
 
+var systemMemoryUnit = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service$`)
+
 var settingDefs = []setting{
 	{setNetwork, "testnet", "host monitoring profile: testnet or mainnet"},
 	{setExpectedServices, "", "expected Compose project/service pairs separated by spaces"},
@@ -71,8 +75,10 @@ var settingDefs = []setting{
 	{setPayoutDir, "{home}/.dendra-season-payout", "directory of the season payout cron (season-payout.alert, season-payout.log)"},
 	{setProject, "dendra", "compose project name of the chain host"},
 	{setService, "chain", "compose service name of the node"},
+	{setExtraMemory, "", "extra memory targets separated by spaces: Compose project/service pairs or systemd services in system.slice"},
 	{setStallS, "900", "seconds the block height may stay still before the blocks alert fires"},
-	{setMemMiB, "2400", "MiB of resident memory plus swap of dendrad above which the memory alert fires"},
+	// checks.go::checkMemoryTarget applies this percentage to the cgroup cap, and checks.go::checkMemory applies it to the testnet container cap.
+	{setMemPercent, "90", "memory cap percentage for alerts (50 to 99): anonymous memory on cgroup targets, node resident memory plus swap on testnet without extra targets"},
 	{setKitLeadH, "72", "hours before DENDRA_KIT_DEADLINE from which the adoption check runs"},
 	{setKitBelowMax, "0", "verified live nodes below DENDRA_KIT_MIN tolerated before the adoption alert fires"},
 	{setSilentH, "7", "hours without a line in season-payout.log before the payout cron counts as silent"},
@@ -104,11 +110,10 @@ var settingDefs = []setting{
 	{setFrontURL, "", "absolute https:// URL of the public front that the front check reads (a CometBFT /status, in practice https://api.dendranetwork.com/rpc/status); empty leaves the check off"},
 }
 
-// retiredSettings are names an earlier binary read, each with the setting that replaced it. A
-// settings file that still holds one keeps loading: the line is ignored and every run logs a note,
-// so a stale line never stops the alerts.
+// Every run logs a note for each retired setting it ignores.
 var retiredSettings = map[string]string{
-	"DENDRA_ALERT_BOARD_DAILY_HOUR_UTC": setBoardEvery,
+	"DENDRA_ALERT_BOARD_DAILY_HOUR_UTC": "is no longer read (" + setBoardEvery + " replaced it); remove its line",
+	"DENDRA_ALERT_CHAIN_MEM_MIB":        "is ignored. The memory alert threshold comes from the container's limit.",
 }
 
 var checkNames = []string{"blocks", "memory", "kit", "grading", "payout", "bot", "proof", "interval", "balance", "disk", "front"}
@@ -129,6 +134,7 @@ type config struct {
 	payoutDir      string
 	project        string
 	service        string
+	memoryTargets  []string
 	botProject     string
 	botService     string
 	botExpected    bool  // the bot must be on this host: its absence, or a health check it lacks, is a finding
@@ -140,7 +146,7 @@ type config struct {
 	slashWinH      int
 	intervalBlocks int
 	stallS         int
-	memMiB         int
+	memPercent     int
 	kitLeadH       int
 	kitBelow       int
 	silentH        int
@@ -207,14 +213,17 @@ func parseSettingsFile(text string) (map[string]string, error) {
 	return out, sc.Err()
 }
 
-func loadConfig(getenv func(string) string) (config, error) {
+func loadConfigFromEnv(lookupEnv func(string) (string, bool)) (config, error) {
 	var c config
-	home, err := resolveHome(getenv)
+	home, err := resolveHome(func(name string) string {
+		value, _ := lookupEnv(name)
+		return value
+	})
 	if err != nil {
 		return c, err
 	}
 	c.home = home
-	dir := getenv(setDir)
+	dir, _ := lookupEnv(setDir)
 	if dir == "" {
 		dir = filepath.Join(home, ".dendra-alert")
 	}
@@ -239,14 +248,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 	sort.Strings(retired)
 	for _, old := range retired {
 		_, inFile := c.fromFile[old]
-		if inFile || getenv(old) != "" {
+		_, inEnv := lookupEnv(old)
+		if inFile || inEnv {
 			delete(c.fromFile, old)
-			c.notes = append(c.notes, fmt.Sprintf("settings: %s is no longer read (%s replaced it); remove its line",
+			c.notes = append(c.notes, fmt.Sprintf("settings: %s %s",
 				old, retiredSettings[old]))
 		}
 	}
 	get := func(name string) string {
-		if v := getenv(name); v != "" {
+		if v, present := lookupEnv(name); v != "" || (present && name == setMemPercent) {
 			return v
 		}
 		if v, ok := c.fromFile[name]; ok {
@@ -317,14 +327,27 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if c.project == "" || c.service == "" {
 		return c, fmt.Errorf("%s and %s must not be empty", setProject, setService)
 	}
+	extraMemory := strings.Fields(get(setExtraMemory))
+	if c.mainnet || len(extraMemory) > 0 {
+		primary := c.project + "/" + c.service
+		c.memoryTargets = []string{primary}
+		seen := map[string]bool{primary: true}
+		for _, target := range extraMemory {
+			if seen[target] || (!composeService.MatchString(target) && !systemMemoryUnit.MatchString(target)) {
+				return c, fmt.Errorf("%s expects distinct Compose project/service pairs or systemd services (read %q)", setExtraMemory, target)
+			}
+			seen[target] = true
+			c.memoryTargets = append(c.memoryTargets, target)
+		}
+	}
 	if c.botProject == "" || c.botService == "" {
 		return c, fmt.Errorf("%s and %s must not be empty", setBotProject, setBotService)
 	}
 	if c.stallS, err = atLeast(setStallS, 1); err != nil {
 		return c, err
 	}
-	if c.memMiB, err = atLeast(setMemMiB, 1); err != nil {
-		return c, err
+	if c.memPercent, err = atLeast(setMemPercent, 50); err != nil || c.memPercent > 99 {
+		return c, fmt.Errorf("%s must be a whole number from 50 to 99 (read %q)", setMemPercent, get(setMemPercent))
 	}
 	if c.kitLeadH, err = atLeast(setKitLeadH, 1); err != nil {
 		return c, err

@@ -254,9 +254,10 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 	case "judge-on", "judge-off":
 		return i.queueJudge(ctx, slot, id, name, strings.TrimPrefix(verb, "judge-"))
 	case "start", "stop", "restart", "gpu-on", "gpu-off", "health-check", "machine-test", "reachability-test":
-	case "stake-add-plan", "stake-add", "stake-withdraw-plan", "stake-withdraw":
 	default:
-		return "", errUnavailable
+		if !isStakeVerb(verb) {
+			return "", errUnavailable
+		}
 	}
 	s := &i.actions[slot]
 	s.mu.Lock()
@@ -327,8 +328,7 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 	if err != nil || t.CID != id || t.Name != name {
 		return "", errUnavailable
 	}
-	switch verb {
-	case "stake-add-plan", "stake-add", "stake-withdraw-plan", "stake-withdraw":
+	if isStakeVerb(verb) {
 		if t.CID == "" || t.State != "running" {
 			return "", errors.New("start the miner before you change its stake")
 		}
@@ -340,6 +340,8 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 			s.mu.Unlock()
 		}
 		return out, err
+	}
+	switch verb {
 	case "health-check", "machine-test":
 		return i.selfTest(ctx, t, verb)
 	case "reachability-test":

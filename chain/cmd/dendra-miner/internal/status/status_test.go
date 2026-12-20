@@ -3,6 +3,7 @@ package status
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,61 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
 )
+
+func TestRelayPollWarnsOnlyAfterAnOutageWithProvenPresence(t *testing.T) {
+	b := NewBoard()
+	path := filepath.Join(t.TempDir(), "status.json")
+	start := time.Unix(10000, 0)
+	errRelay := errors.New("relay returned HTTP 503")
+	poll := func(after time.Duration, err error, wantWarning bool) {
+		t.Helper()
+		now := start.Add(after)
+		b.NoteRelayPoll(0, err, now)
+		d, err := b.Document(nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = Write(path, d); err != nil {
+			t.Fatal(err)
+		}
+		d, err = Read(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var jobs struct {
+			RelayPoll struct {
+				Error, Warning string
+				Requests       *int
+			} `json:"relay_poll"`
+		}
+		if err := json.Unmarshal(d.Blocks["jobs"], &jobs); err != nil {
+			t.Fatal(err)
+		}
+		r := jobs.RelayPoll
+		if (r.Warning != "") != wantWarning || wantWarning && (!bytes.Contains([]byte(r.Warning), []byte("HTTP 503")) ||
+			!bytes.Contains([]byte(r.Warning), []byte("assigned jobs")) || !bytes.Contains([]byte(r.Warning), []byte("try again"))) {
+			t.Fatalf("relay status at %s: %+v", after, r)
+		}
+		if r.Error == "" && (r.Requests == nil || *r.Requests != 0) {
+			t.Fatalf("a successful empty queue needs a request count: %+v", r)
+		}
+	}
+	for _, seconds := range []int{0, 60, 120} {
+		poll(time.Duration(seconds)*time.Second, errRelay, false)
+	}
+	// A broadcast without recorded inclusion is insufficient evidence.
+	_ = b.Set("presence", map[string]any{"result": "inclusion unverified", "at": start.Add(120 * time.Second).Unix()})
+	poll(121*time.Second, errRelay, false)
+	_ = b.Set("presence", map[string]any{"result": "proven", "at": start.Add(122 * time.Second).Unix(), "height": uint64(42)})
+	b.NotePresenceWindow(42, 100)
+	b.NotePresenceProof(0, 42)
+	poll(122*time.Second, errRelay, true)
+	_ = b.Set("presence", map[string]any{"result": "skipped", "at": start.Add(123 * time.Second).Unix()})
+	poll(123*time.Second, errRelay, true)
+	poll(124*time.Second, nil, false)
+	poll(125*time.Second, errRelay, false)
+	poll(244*time.Second, errRelay, false) // no intervening reading
+}
 
 func compact(t *testing.T, raw json.RawMessage) string {
 	t.Helper()

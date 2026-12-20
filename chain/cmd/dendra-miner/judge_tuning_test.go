@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
@@ -23,8 +22,7 @@ var reloadingOptions = []string{"num_ctx", "num_batch", "num_gpu", "main_gpu", "
 	"vocab_only", "use_mmap", "use_mlock", "num_thread"}
 
 // recordingEngine is a fake Ollama that does what matters to a miner: it keeps one runner per model, counts a reload
-// each time a request to the model names other runner options than the loaded ones, and refuses an embedding longer
-// than the prompt batch it was given (as the physical batch does).
+// each time a request to the model names other runner options than the loaded ones.
 type recordingEngine struct {
 	mu      sync.Mutex
 	runners map[string]string // model -> the runner options it is loaded with
@@ -49,12 +47,24 @@ func runnerOf(options map[string]any) string {
 }
 
 func (f *recordingEngine) handler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/ps" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		var rows []object
+		for model, requests := range f.seen {
+			rows = append(rows, object{"name": model, "context_length": requests[len(requests)-1]["num_ctx"]})
+		}
+		_ = json.NewEncoder(w).Encode(object{"models": rows})
+		return
+	}
 	b, _ := io.ReadAll(r.Body)
 	var body struct {
-		Model   string         `json:"model"`
-		Input   string         `json:"input"`
-		Think   bool           `json:"think"`
-		Options map[string]any `json:"options"`
+		Model    string         `json:"model"`
+		Prompt   string         `json:"prompt"`
+		Raw      bool           `json:"raw"`
+		Truncate *bool          `json:"truncate"`
+		Think    bool           `json:"think"`
+		Options  map[string]any `json:"options"`
 	}
 	_ = json.Unmarshal(b, &body)
 	f.mu.Lock()
@@ -68,13 +78,20 @@ func (f *recordingEngine) handler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	switch r.URL.Path {
 	case "/api/embed":
-		n := len(strings.Fields(body.Input))
-		if batch, ok := body.Options["num_batch"].(float64); ok && float64(n) > batch {
-			http.Error(w, "input is too large to process. increase the physical batch size", http.StatusInternalServerError)
+		chatModelCannotEmbed(w)
+	case "/api/generate":
+		if body.Raw {
+			n := len(strings.Fields(body.Prompt)) + 1
+			if window, ok := body.Options["num_ctx"].(float64); ok && n > int(window) {
+				if body.Truncate != nil && !*body.Truncate {
+					judgeContextError(w, n, int(window), "exceed_context_size_error")
+					return
+				}
+				n = int(window)
+			}
+			_, _ = fmt.Fprintf(w, `{"prompt_eval_count": %d}`, n)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"prompt_eval_count": %d}`, n)
-	case "/api/generate":
 		if body.Think {
 			http.Error(w, "this model does not reason", http.StatusBadRequest)
 			return
@@ -97,21 +114,20 @@ func installWorkTuning(t *testing.T) {
 // probe, the judge's reference generation, its token count and the redo's reference. The tuning is on all of them.
 func TestEveryRequestToTheWorkModelKeepsOneRunner(t *testing.T) {
 	f := newRecordingEngine()
-	srv := httptest.NewServer(http.HandlerFunc(f.handler))
-	defer srv.Close()
+	endpoint := judgeTestHTTP(t, f.handler)
 	installWorkTuning(t)
-	work := engine{Name: "ollama", Endpoint: srv.URL, Model: "work", NumCtx: 4096}
+	work := engine{Name: "ollama", Endpoint: endpoint, Model: "work", NumCtx: 4096}
 	if !work.Load() {
 		t.Fatal("load")
 	}
 	if _, _, _, err := work.Answer("a question", 64, 5*time.Second); err != nil { // reasoning refused, then the fall back
 		t.Fatal(err)
 	}
-	probe := presence.Generator{Endpoint: srv.URL, Model: "work", Context: func() int { return work.NumCtx }}
+	probe := presence.Generator{Endpoint: endpoint, Model: "work", Context: func() int { return work.NumCtx }}
 	if _, err := probe.Generate("probe", 16, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	j := &judgeEngine{endpoint: srv.URL, model: "judge-1", numCtx: 8192, reference: work}
+	j := &judgeEngine{endpoint: endpoint, model: "judge-1", numCtx: 8192, reference: work}
 	if _, ok, err := j.count("an answer of a few words"); err != nil || !ok {
 		t.Fatalf("count: %v %v", ok, err)
 	}
@@ -123,7 +139,7 @@ func TestEveryRequestToTheWorkModelKeepsOneRunner(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.paths["/api/embed"] != 1 || f.paths["/api/generate"] != 6 {
+	if f.paths["/api/embed"] != 0 || f.paths["/api/generate"] != 7 {
 		t.Fatalf("the bench did not reach every request: %v", f.paths)
 	}
 	if len(f.reloads["work"]) != 0 {
@@ -136,15 +152,12 @@ func TestEveryRequestToTheWorkModelKeepsOneRunner(t *testing.T) {
 	}
 }
 
-// The judge counts the tokens of an answer with an embedding on the reference engine. The count must be the same
-// number from one judge to the next, tuned or not, for answers of 1 token to well past the 2048 of the cap rule: a
-// tuning that bounded the engine's batch would make a judge skip the rule on a long answer that another applies.
+// The judge must count the same number of tokens with and without tuning, including answers that exceed the window.
 func TestTheJudgesTokenCountIsIdenticalWithAndWithoutTheTuning(t *testing.T) {
 	f := newRecordingEngine()
-	srv := httptest.NewServer(http.HandlerFunc(f.handler))
-	defer srv.Close()
-	j := &judgeEngine{endpoint: srv.URL, model: "judge-1", numCtx: 8192,
-		reference: engine{Name: "ollama", Endpoint: srv.URL, Model: "work", NumCtx: 4096}}
+	endpoint := judgeTestHTTP(t, f.handler)
+	j := &judgeEngine{endpoint: endpoint, model: "judge-1", numCtx: 8192,
+		reference: engine{Name: "ollama", Endpoint: endpoint, Model: "work", NumCtx: 4096}}
 	lengths := []int{1, 2, 3, 7, 64, 255, 256, 257, 511, 512, 513, 1000, 1024, 2047, 2048, 2049, 3000, 4096}
 	count := func() map[int]string {
 		out := map[int]string{}
@@ -158,7 +171,7 @@ func TestTheJudgesTokenCountIsIdenticalWithAndWithoutTheTuning(t *testing.T) {
 	installWorkTuning(t)
 	tuned := count()
 	for _, n := range lengths {
-		if plain[n] != tuned[n] || plain[n] != fmt.Sprint(n, true, nil) {
+		if plain[n] != tuned[n] || plain[n] != fmt.Sprint(n+1, true, nil) {
 			t.Errorf("%d tokens: plain %s, tuned %s", n, plain[n], tuned[n])
 		}
 	}
@@ -168,14 +181,13 @@ func TestTheJudgesTokenCountIsIdenticalWithAndWithoutTheTuning(t *testing.T) {
 // loop.go) neither: only the model the tuning was measured on is tuned.
 func TestAnotherModelAtTheSameContextTakesNoTuning(t *testing.T) {
 	f := newRecordingEngine()
-	srv := httptest.NewServer(http.HandlerFunc(f.handler))
-	defer srv.Close()
+	endpoint := judgeTestHTTP(t, f.handler)
 	installWorkTuning(t)
-	other := engine{Name: "ollama", Endpoint: srv.URL, Model: "judge-model", NumCtx: 4096}
+	other := engine{Name: "ollama", Endpoint: endpoint, Model: "judge-model", NumCtx: 4096}
 	if _, _, _, err := other.Generate("p", 16, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	j := &judgeEngine{endpoint: srv.URL, model: "judge-1", numCtx: 8192, reference: other}
+	j := &judgeEngine{endpoint: endpoint, model: "judge-1", numCtx: 8192, reference: other}
 	if _, ok, err := j.count("an answer"); err != nil || !ok {
 		t.Fatalf("count: %v %v", ok, err)
 	}

@@ -462,10 +462,22 @@ func runCLI(args []string) int {
 	// kit_cli, predates_plan).
 	note := noteInto(board)
 	m.prover = m.newProver(note)
+	m.prover.Accepted = board.NotePresenceProof
+	m.prover.ReportStoredProof()
 	if n.ChainID == "dendra" && !s.CPUJudgeOnly() {
 		m.cardNote = func(reason string) { _ = board.SetField("work_model", "message", reason) }
 	}
 	log := func(line string) { fmt.Println(line) }
+	m.restoreEpoch(filepath.Dir(*statusPath), chainID)
+	presence.RestoreCommitEpoch(filepath.Dir(*statusPath), chainID, log)
+	commitKit := func() ([]string, error) {
+		flags, ready := presence.CommitKitReading(m.kit)
+		if !ready {
+			return nil, errCommitEpochUnread
+		}
+		return flags, nil
+	}
+	m.chain.CommitKit = commitKit
 	_ = board.Set("kit", map[string]any{"version": m.kit})
 	_ = board.Set("confinement", confinement)
 	judgeNote := map[string]any{"setting": s.Judge}
@@ -476,14 +488,14 @@ func runCLI(args []string) int {
 	// A journal the daemon cannot read or write is jobs.journal_error until a read or a write of the same
 	// kind succeeds (miner.py::_clear_journal_error); C9 of the self-test reads it.
 	m.failureNote = func(f object) { _ = board.SetField("jobs", "last_failure", f) }
+	var presenceReadAt time.Time
 	m.listingNote = func(requests int, err error) {
-		reading := map[string]any{"at": time.Now().Unix()}
-		if err != nil {
-			reading["error"] = err.Error()
-		} else {
-			reading["requests"] = requests
+		now := time.Now()
+		if err != nil && now.Sub(presenceReadAt) >= presence.CheckEvery {
+			board.NotePresenceWindow(m.prover.ReadPresenceWindow())
+			presenceReadAt = time.Now()
 		}
-		_ = board.SetField("jobs", "relay_poll", reading)
+		board.NoteRelayPoll(requests, err, now)
 	}
 	journalHeld := ""
 	m.journalNote = func(kind string, e *journalError) {
@@ -519,14 +531,15 @@ func runCLI(args []string) int {
 		}
 		return status.Write(*statusPath, d)
 	}
+	ownsLocalNode := local != "" && s.Slot == 0
 	tasks := []supervise.Task{
 		{Name: "peer-status", Run: func(ctx context.Context, beat func()) error {
-			return every(ctx, beat, time.Minute, func() { _ = board.Set("p2p", readMeshStatus("/data/mesh/status.json", local != "", time.Now())) })
+			return every(ctx, beat, time.Minute, func() { _ = board.Set("p2p", readMeshStatus("/data/mesh/status.json", ownsLocalNode, time.Now())) })
 		}},
 		{Name: "hourly-health", Run: func(ctx context.Context, beat func()) error {
 			opts := selftest.Options{ID: m.id, Keydir: *keydir, StatusPath: *statusPath,
 				HeightWait: 30 * time.Second, Deadline: hourlyHealthPeriod / 2}
-			return runHourlyHealth(ctx, beat, s, n, nodes, roles, opts, board, local != "", log)
+			return runHourlyHealth(ctx, beat, s, n, nodes, roles, opts, board, ownsLocalNode, log)
 		}},
 		{Name: "daemon", Core: true, Watchdog: daemonWatchdog, Run: func(ctx context.Context, beat func()) error {
 			for {
@@ -566,9 +579,12 @@ func runCLI(args []string) int {
 			}
 		}},
 	}
-	// The judge and the reveal worker both read the whole job listing every pass: one walk serves both
-	// (internal/jobwalk.Shared), where each used to walk its pages on its own.
+	// Share the job listing between settlement, the judge and the reveal worker.
 	walks := &jobwalk.Shared{Fresh: jobwalk.FreshDefault}
+	m.settlements.walks = walks
+	if m.mainnetWork {
+		tasks = append(tasks, settlementTask(m))
+	}
 	// The reveal is owed for every job the miner served: entrypoint-services.sh starts reveal_worker.py by
 	// default (DENDRA_MINER_REVEAL=1), with its default poll and epoch, and so does `run`.
 	tasks = append(tasks, supervise.Task{Name: "reveal", Run: func(ctx context.Context, beat func()) error {
@@ -577,6 +593,7 @@ func runCLI(args []string) int {
 			return fmt.Errorf("reveal startup: %w", err)
 		}
 		defer clear(w.SK)
+		w.Chain.CommitKit = commitKit
 		// G127: the reveal state lives beside the state document, in the data volume, so that a restart
 		// between a dispute and its reveal neither seals a juror twice nor loses an epoch's marker; each round
 		// is the reveal block of `status --json`.
@@ -592,7 +609,7 @@ func runCLI(args []string) int {
 	// task keeps the stake at the stake the chain requires (identity.Registrar.TopUp).
 	if op.Owner == "" {
 		r := &identity.Registrar{Chain: op.Chain, ID: op.ID, Addr: op.Address, EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub,
-			Payout: payout, StakeMax: s.StakeMax, StakeAuto: s.StakeAuto, AutoStake: s.AutoStake, Role: registrationRole(s),
+			Payout: payout, StakeMax: s.StakeMax, StakeAuto: s.StakeAuto, AutoStake: s.AutoStake, StakeDir: *keydir, Role: registrationRole(s),
 			Log: os.Stderr, Accounts: &account.Client{URL: n.AccountURL},
 			Attest: cardattest.Open(environment(), op.Chain, op.Address, *keydir)}
 		// The last auto-stake state and what it left missing (identity.Shortfall, null when nothing is), so that each
@@ -677,7 +694,7 @@ func runCLI(args []string) int {
 			cardEngine: m.engine.Name == "ollama" && pairedEngine,
 			source:     "miner_settings", version: m.kit, samples: m.engine.Telemetry, chainRPC: node, healthFile: hourlyHealthPath(*statusPath)}
 		tasks = append(tasks, telemetryTask(n, *keydir, telemetry.Miner, operatorProof(&m.chain.Chain, m.address, *keydir), probe.collect, log))
-		if hasLocalTelemetryNode(local, n.Node) && os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR") != "" {
+		if ownsLocalNode && hasLocalTelemetryNode(local, n.Node) && os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR") != "" {
 			tasks = append(tasks, supervise.Task{Name: "node-enrollment", Run: func(ctx context.Context, beat func()) error {
 				beat()
 				enrollLocalObserver(ctx, n, *keydir, operatorProof(&m.chain.Chain, m.address, *keydir))
@@ -730,7 +747,7 @@ func runCLI(args []string) int {
 	// reads only the file it writes in DENDRA_HW_DIR. Its last round is the hardware block.
 	tasks = append(tasks, supervise.Task{Name: "hardware", Run: func(ctx context.Context, beat func()) error {
 		env := environment()
-		env["DENDRA_NODE_ENABLED"] = strconv.FormatBool(local != "")
+		env["DENDRA_NODE_ENABLED"] = strconv.FormatBool(ownsLocalNode)
 		snd := hwsend.Open(m.id, *keydir, &m.chain.Chain, m.address, env, log)
 		if n.ChainID == "dendra" && !s.CPUJudgeOnly() {
 			snd.Deps.WorkPolicy = func() (string, string) { return models.ProcessGate().WorkReport(m.model) }
@@ -801,6 +818,7 @@ func runCLI(args []string) int {
 			return fmt.Errorf("judge startup: %w", err)
 		}
 		defer clear(w.sk)
+		w.chain.CommitKit = commitKit
 		w.walks = walks
 		judge.Started(w.model)
 		defer judge.Stopped()
@@ -881,6 +899,15 @@ func statusCLI(args []string) int {
 	}
 	delivery := telemetry.ReadDelivery(env("DENDRA_TELEMETRY_STATUS_DIR", os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR")))
 	observations := map[string]json.RawMessage{}
+	if card := os.Getenv("DENDRA_CARD_LABEL"); card != "" {
+		observations["card"], _ = json.Marshal(map[string]string{"label": card})
+	}
+	free, freeErr := strconv.ParseUint(os.Getenv("DENDRA_NODE_DISK_FREE_GIB"), 10, 64)
+	need, needErr := strconv.ParseUint(os.Getenv("DENDRA_NODE_DISK_NEED_GIB"), 10, 64)
+	if freeErr == nil && needErr == nil && free < need {
+		message := fmt.Sprintf("Full node on g0 is off: %d GiB free, %d GiB needed. Free space on the node's disk and run the installer again. Mining uses the project's public RPC.", free, need)
+		observations["local_node_budget"], _ = json.Marshal(map[string]any{"free_gib": free, "needed_gib": need, "message": message})
+	}
 	if len(delivery) > 0 {
 		observations["telemetry"], _ = json.Marshal(delivery)
 	}
@@ -907,7 +934,11 @@ func statusCLI(args []string) int {
 		}
 	}
 	if err != nil {
-		b, _ := json.Marshal(map[string]any{"schema": status.Schema, "unread": err.Error()})
+		unread := map[string]any{"schema": status.Schema, "unread": err.Error()}
+		if len(observations) > 0 {
+			unread["blocks"] = observations
+		}
+		b, _ := json.Marshal(unread)
 		fmt.Println(string(b))
 		return exitUnproven
 	}

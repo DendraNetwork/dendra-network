@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// The auto-stake (R273, R275): once registered, the kit keeps the miner's own stake at the stake the chain requires of
-// its role, out of this machine's balance, up to the role's minimum. The work draw leaves out an identity whose stake
+// By default the kit keeps the miner's own stake at the stake the chain requires of its role,
+// out of this machine's balance. The work draw leaves out an identity whose stake
 // is under the stake required at the block (x/jobs/keeper/committee.go::drawEligibleAt): from day 30 the required
 // stake rises each day, and a conviction can take a stake under it at any time. The chain pays this machine's key
 // while the stake is under the role's minimum (Registrar.payoutAt), so the income of the welcome is what is staked.
@@ -30,6 +30,8 @@ const (
 	OutBy     = "by"     // the stake holds now, and is under the stake the chain will require at By
 	OutUnread = "unread" // the stake required at the latest block was not read
 )
+
+const addStakeMessage = "add-stake"
 
 // Shortfall is what the last pass of the auto-stake left missing of the stake read ahead, for the state document's
 // registration block (auto_stake_shortfall): the udndr missing, whether the miner is out of the draws now or before By,
@@ -57,6 +59,9 @@ const (
 	TopUpNotRead      = "unread"         // the registry, the required stake or the balance was not read
 	TopUpUnregistered = "unregistered"   // the miner is not in the registry yet
 	TopUpRefused      = "refused"        // the add-stake was sent and the record does not show it
+	TopUpPending      = "withdrawal_pending"
+	TopUpAddPending   = "topup_pending" // an earlier add-stake has an unknown outcome
+	TopUpPolicyUnread = "policy_unread" // the saved settings could not be read: nothing is staked until they are saved again
 )
 
 // StakeHold is the stake this machine's key works toward when it created the miner and the auto-stake runs (R278): the
@@ -72,16 +77,38 @@ func StakeHold(roleMin, stakeMax uint64, stakeAuto bool) uint64 {
 
 // TopUp is one pass of the auto-stake: it reads the record and the stake the chain will require ahead (TopUpAhead,
 // from the start of the welcome's ramp while it is ahead), and sends one add-stake of what is missing, within the
-// balance less FeeReserve and within stake_max, never past the role's minimum. With AutoStake off it sends nothing.
-// What stays missing is kept in Shortfall and said once per change of state: how much, and whether the miner is out
-// of the draws now or will be before the time read.
+// balance less FeeReserve and within stake_max. A chosen target can raise the goal.
+// Shortfall tracks the chain requirement even when the chosen target is higher.
 func (r *Registrar) TopUp() string {
 	r.Shortfall = nil
-	rec := Registry(r.Chain, r.ID)
+	unlock, err := LockStake(r.StakeDir)
+	if err != nil {
+		return TopUpNotRead
+	}
+	defer unlock()
+	policy := r.stakePolicy()
+	if policy.Mode == AutoStakeUnreadable {
+		return r.said(TopUpPolicyUnread, "[daemon] "+r.ID+": auto-stake is paused: its saved settings could not be read, so no stake is added. Save the automatic staking settings again from the app (or dendra-miner stake auto-stake minimum|off|target <udndr>) to resume.")
+	}
+	add := r.topUp
+	if r.StakeDir != "" {
+		add = readStakeAdd(r.StakeDir)
+	}
+	settledAt, pending := add.resolve(r.Chain, r.StakeDir, r.Addr)
+	if pending {
+		return r.sayTopUpPending(add)
+	}
+	r.topUp = nil
+	if r.StakeDir == "" {
+		r.stakeFloor = max(r.stakeFloor, settledAt)
+		settledAt = r.stakeFloor
+	}
+	rec := RegistryAfterStakeAdd(r.Chain, r.ID, r.StakeDir, settledAt)
 	switch rec.State {
 	case RegistryAbsent:
 		return TopUpUnregistered
 	case RegistryUnread:
+		logf(r.Log, "[daemon] %s: automatic staking is paused. %s", r.ID, rec.Why)
 		return TopUpNotRead
 	}
 	now, ok := BlockTime(r.Chain)
@@ -105,24 +132,47 @@ func (r *Registrar) TopUp() string {
 		return TopUpNotRead
 	}
 	stake := uint64(rec.Stake)
-	target := min(rs.Required, rs.RoleMin)
+	required := min(rs.Required, rs.RoleMin)
+	if required > AutoStakeTargetCap {
+		return TopUpNotRead
+	}
+	target := max(required, policy.Target)
 	if stake >= target {
-		if !r.AutoStake {
+		if policy.Mode == AutoStakeOff {
 			return r.said(TopUpOff, "")
 		}
 		return r.said(TopUpHeld, "")
 	}
 	missing := target - stake
-	need := "the chain will require a stake of " + dndr(target) + " of a " + r.role() + " at " + utc(at)
-	if !r.AutoStake {
-		return r.said(TopUpBelow, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+": "+r.short(now, at, ramp, stake, target)+" Auto-stake is off (auto_stake=off): add "+dndr(missing)+" yourself (dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <the miner's creator>).")
+	need := "the chain will require a stake of " + dndr(required) + " of a " + r.role() + " at " + utc(at)
+	if target > required {
+		need = "the chosen auto-stake target is " + dndr(target)
+	}
+	short := func(held uint64) string {
+		if held >= required {
+			return ""
+		}
+		return r.short(now, at, ramp, held, required)
+	}
+	if policy.Mode == AutoStakeOff {
+		return r.said(TopUpBelow, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+": "+short(stake)+" Auto-stake is off (auto_stake=off): add "+dndr(missing)+" yourself (dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <the miner's creator>).")
 	}
 	if !strings.EqualFold(rec.Creator, r.Addr) {
-		return r.said(TopUpNotCreator, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+", but its creator is "+rec.Creator+", not this machine's key: only that key adds stake (dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <that key>). "+r.short(now, at, ramp, stake, target))
+		return r.said(TopUpNotCreator, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+", but its creator is "+rec.Creator+", not this machine's key: only that key adds stake (dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <that key>). "+short(stake))
+	}
+	// An unconfirmed withdrawal is read back from the chain by its hash before the pause is judged: a proof lifts the pause.
+	switch ResolveStakeWithdrawal(r.Chain, r.StakeDir) {
+	case WithdrawalRecorded:
+		logf(r.Log, "[daemon] %s: the chain shows the unconfirmed withdrawal executed: it is now in the withdrawal list and the pause follows its release time.", r.ID)
+	case WithdrawalNotExecuted:
+		logf(r.Log, "[daemon] %s: the chain shows the unconfirmed withdrawal failed: nothing was unbonded and the pause is lifted.", r.ID)
+	}
+	if StakeWithdrawalPending(r.StakeDir, now) {
+		return r.said(TopUpPending, "[daemon] "+r.ID+": auto-stake is paused while a withdrawal is pending, its release time is unknown, or its send is not confirmed (dendra-miner stake clear-pause reads it and lifts the pause on request). "+short(stake))
 	}
 	if !r.StakeAuto {
 		if stake >= r.StakeMax {
-			return r.said(TopUpCapped, "[daemon] "+r.ID+": "+need+", above stake_max "+dndr(r.StakeMax)+": nothing is added. "+r.short(now, at, ramp, stake, target)+" Raise stake_max (install.sh --stake-max) to complete it.")
+			return r.said(TopUpCapped, "[daemon] "+r.ID+": "+need+", above stake_max "+dndr(r.StakeMax)+": nothing is added. "+short(stake)+" Raise stake_max (install.sh --stake-max) to complete it.")
 		}
 		missing = min(missing, r.StakeMax-stake)
 	}
@@ -131,23 +181,66 @@ func (r *Registrar) TopUp() string {
 		return TopUpNotRead
 	}
 	if uint64(b) <= FeeReserve {
-		return r.said(TopUpUnfunded, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+"; this machine's key "+r.Addr+" holds "+dndr(b)+", less than the fees it keeps: nothing is added. "+r.short(now, at, ramp, stake, target)+" Its income, or a transfer to that address, completes the stake.")
+		return r.said(TopUpUnfunded, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+"; this machine's key "+r.Addr+" holds "+dndr(b)+", less than the fees it keeps: nothing is added. "+short(stake)+" Its income, or a transfer to that address, completes the stake.")
 	}
 	amount := min(missing, uint64(b)-FeeReserve)
-	logf(r.Log, "[daemon] %s: auto-stake: %s, the miner holds %s: adding %s out of this machine's balance (%s).", r.ID, need, dndr(stake), dndr(amount), dndr(b))
-	out, err := r.Chain.Tx("add-stake", []string{r.ID, strconv.FormatUint(amount, 10)}, nil)
+	add, err = BeginStakeAdd(r.Chain, r.StakeDir, r.Addr, amount)
 	if err != nil {
+		return r.said(TopUpNotRead, "[daemon] "+r.ID+": could not prepare the add-stake: "+err.Error()+". Nothing was sent.")
+	}
+	if r.StakeDir == "" {
+		r.topUp = add
+	}
+	logf(r.Log, "[daemon] %s: auto-stake: %s, the miner holds %s: adding %s out of this machine's balance (%s).", r.ID, need, dndr(stake), dndr(amount), dndr(b))
+	result := add.Send(r.Chain, r.StakeDir, addStakeMessage)
+	clear := func() bool {
+		if err := EndStakeAdd(r.StakeDir, result.Height); err != nil {
+			logf(r.Log, "[daemon] %s: could not settle the add-stake marker: %v", r.ID, err)
+			return false
+		}
+		if r.StakeDir == "" {
+			r.stakeFloor = max(r.stakeFloor, result.Height)
+		}
+		r.topUp = nil
+		return true
+	}
+	if result.Refused {
+		clear()
 		r.saidState = ""
-		logf(r.Log, "[daemon] %s: the add-stake was not sent (%v); the next pass tries again.", r.ID, err)
-		r.short(now, at, ramp, stake, target)
+		why := FirstLine(result.Output)
+		if result.Err != nil {
+			why = result.Err.Error()
+		}
+		logf(r.Log, "[daemon] %s: the add-stake was refused before inclusion (%s); the next pass reads the stake again.", r.ID, why)
+		short(stake)
 		return TopUpRefused
 	}
-	r.Chain.Fate(out)
+	height := result.Height
+	if height == 0 {
+		short(stake)
+		return r.sayTopUpPending(add)
+	}
+	if !result.Executed {
+		if !clear() {
+			return r.sayTopUpPending(add)
+		}
+		short(stake)
+		logf(r.Log, "[daemon] %s: the add-stake failed at height %d; the next pass reads the stake again.", r.ID, height)
+		return TopUpRefused
+	}
 	r.sleep(2 * time.Second)
+	// Keep the marker while the latest view still lacks the add. Confirm at or beyond
+	// inclusion before using the registry for payout or releasing the marker.
 	after := Registry(r.Chain, r.ID)
 	if after.State == RegistryPresent && after.Stake >= rec.Stake+int64(amount) {
+		after = RegistryAfterStakeAdd(r.Chain, r.ID, r.StakeDir, max(height, settledAt))
+	}
+	if after.State == RegistryPresent && after.Stake >= rec.Stake+int64(amount) {
+		if !clear() {
+			return r.sayTopUpPending(add)
+		}
 		logf(r.Log, "[daemon] %s: auto-stake: the miner's stake is now %s.", r.ID, dndr(after.Stake))
-		r.alignWhenDue(after)
+		r.alignStakePayout(after, policy)
 		// Short of the stake read for want of balance; up to stake_max is what was asked, and the next pass says it
 		// capped.
 		goal := target
@@ -155,15 +248,19 @@ func (r *Registrar) TopUp() string {
 			goal = min(goal, r.StakeMax)
 		}
 		if held := uint64(after.Stake); held < goal {
-			return r.said(TopUpUnfunded, "[daemon] "+r.ID+": "+need+"; this machine's balance covered "+dndr(amount)+" of it. "+r.short(now, at, ramp, held, target)+" Its income, or a transfer to "+r.Addr+", completes the stake.")
+			return r.said(TopUpUnfunded, "[daemon] "+r.ID+": "+need+"; this machine's balance covered "+dndr(amount)+" of it. "+short(held)+" Its income, or a transfer to "+r.Addr+", completes the stake.")
 		}
 		r.saidState = ""
 		return TopUpStaked
 	}
 	r.saidState = ""
-	logf(r.Log, "[daemon] %s: stake not added -- the record still shows %s (%s); the next pass tries again.", r.ID, dndr(stake), FirstLine(out))
-	r.short(now, at, ramp, stake, target)
+	logf(r.Log, "[daemon] %s: the add-stake was recorded at height %d, but the registry did not confirm the expected stake of %s. The next pass checks the transaction and reads the stake again.", r.ID, height, dndr(rec.Stake+int64(amount)))
+	short(stake)
 	return TopUpRefused
+}
+
+func (r *Registrar) sayTopUpPending(add *StakeAddition) string {
+	return r.said(TopUpAddPending, "[daemon] "+r.ID+": automatic staking is paused. "+add.pauseReason(r.Chain, r.StakeDir))
 }
 
 // short keeps in Shortfall what a stake of held leaves missing of target, read for at, and answers the sentence the
@@ -192,10 +289,14 @@ func utc(t int64) string {
 	return time.Unix(t, 0).UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
-// said prints line once per change of state, and answers the state.
+// said logs a change of state or a change in the reason an add is paused.
 func (r *Registrar) said(state, line string) string {
-	if state != r.saidState {
-		r.saidState = state
+	key := state
+	if state == TopUpAddPending {
+		key = line
+	}
+	if key != r.saidState {
+		r.saidState = key
 		if line != "" {
 			logf(r.Log, "%s", line)
 		}

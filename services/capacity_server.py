@@ -128,6 +128,54 @@ def store_unavailable(e) -> str:
     return line
 
 
+# Only read the local metrics gauge. A missing exporter leaves the peer count unknown.
+_PEER_LOCK = threading.Lock()
+_PEER_UNTIL = 0.0
+_PEER_VALUE = None
+
+
+def _peer_gauge(text):
+    rows = []
+    for line in text.splitlines():
+        if not _re.match(r"^(?:[a-zA-Z_][a-zA-Z0-9_]*_)?p2p_peers(?:\{|[ \t])", line):
+            continue
+        match = _re.fullmatch(r'[\w]+(?:\{[^}]*\})?[ \t]+([0-9]{1,9})(?:\.0+)?[ \t]*', line)
+        if not match:
+            return None
+        rows.append(int(match[1]))
+    return rows[0] if len(rows) == 1 else None
+
+
+def _reference_peers():
+    """Publish a single node's connection count when the operator enables its metrics."""
+    global _PEER_UNTIL, _PEER_VALUE
+    port = os.environ.get("DENDRA_LOCAL_PEER_METRICS_PORT", "")
+    if not _re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        return None
+    with _PEER_LOCK:
+        if time.monotonic() < _PEER_UNTIL:
+            return _PEER_VALUE
+        from http.client import HTTPConnection, HTTPException
+        conn = HTTPConnection("127.0.0.1", int(port), timeout=1)
+        value = None
+        try:
+            conn.request("GET", "/metrics", headers={"Accept": "text/plain"})
+            response = conn.getresponse()
+            if response.status == 200:
+                data = response.read(4194305)
+                if len(data) <= 4194304:
+                    value = _peer_gauge(data.decode("utf-8"))
+        except (OSError, HTTPException, UnicodeError):
+            pass
+        finally:
+            conn.close()
+        _PEER_VALUE = value
+        _PEER_UNTIL = time.monotonic() + 30
+        return value
+
+
+
+
 def capacity_view(chain):
     """(200, the aggregate), or (HTTP status, error body) when it cannot be served. A store that cannot be read
     and an aggregation that raises are two answers: only the first is the store's, and its log line tells the
@@ -1509,6 +1557,9 @@ class Handler(BaseHTTPRequestHandler):
             code, agg = capacity_view(chain)
             if code != 200:
                 return self._send(code, agg)
+            peers = _reference_peers()
+            if peers is not None:
+                agg["reference_peers"] = peers
             self._send(200, json.dumps(agg).encode())
         elif path == "/metrics":
             chain = onchain_block()

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,4 +167,83 @@ func TestSettlementLiveness(t *testing.T) {
 		settlementTurn(t, g, idx, dir, 22404)
 		requireSettlement(t, dir)
 	})
+}
+
+// The driver read head 22400 and authorizes a late window from it. Every head
+// read then finds a new block, as the reservation snapshot, the signing snapshot
+// and the last check did on W4, and the registry follows the chain.
+func TestLateSettlementSignsWhileHeadAdvances(t *testing.T) {
+	const driverHead int64 = 22400
+	g, idx, dir := livenessGateway(t, 0, workloadbudget.DeferredSettlement+"a new signer reservation is needed", 18350, 18565)
+	ledger := filepath.Join(dir, "ledger")
+	idx.height = driverHead
+	if err := os.WriteFile(ledger+".head", []byte(fmt.Sprint(driverHead)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	transport := g.payer.http.Transport
+	g.payer.http.Transport = signerTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/blocks/latest") {
+			idx.height++
+			if err := os.WriteFile(ledger+".head", []byte(fmt.Sprint(idx.height)), 0600); err != nil {
+				return nil, err
+			}
+		}
+		return transport.RoundTrip(r)
+	})
+	until := driverHead + workloadbudget.LateSettlementBlocks
+	w := deliveryRequest(t, g, "/internal/workload/settle", until)
+	r := savedSettlementReceipt(t, dir)
+	signed, _ := os.ReadFile(ledger)
+	t.Logf("head %d -> %d, until %d: HTTP %d, debit_until %d, ledger %q, message %q", driverHead, idx.height, until, w.Code, r.DebitUntil, signed, r.Message)
+	if w.Code != 200 {
+		t.Fatalf("late settlement returned HTTP %d: %s", w.Code, w.Body)
+	}
+	requireSettlement(t, dir)
+	if idx.height-driverHead < 3 {
+		t.Fatalf("the head advanced %d blocks during the request; the bench needs at least 3", idx.height-driverHead)
+	}
+	if r.DebitUntil < driverHead || r.DebitUntil > until {
+		t.Fatalf("signed timeout %d is outside the driver authorization %d..%d", r.DebitUntil, driverHead, until)
+	}
+}
+
+// A refusal before signing names the values it read and keeps the job retriable.
+func TestLateSettlementRefusalNamesValues(t *testing.T) {
+	const head int64 = 22400
+	g, idx, dir := livenessGateway(t, 0, workloadbudget.DeferredSettlement+"a new signer reservation is needed", 18350, 18565)
+	ledger := filepath.Join(dir, "ledger")
+	idx.height = head
+	if err := os.WriteFile(ledger+".head", []byte(fmt.Sprint(head)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	g.payer.logf = func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) }
+	before := savedSettlementReceipt(t, dir)
+	w := deliveryRequest(t, g, "/internal/workload/settle", head)
+	var body struct{ Error, Reason string }
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("HTTP %d %s; log %q", w.Code, w.Body, logs.String())
+	if w.Code != 503 || body.Error != "workload receipt unavailable" {
+		t.Fatalf("refusal changed its status or error: %d %s", w.Code, w.Body)
+	}
+	for _, want := range []string{"until 22400", "indexed head 22400", fmt.Sprintf("22400 < until <= %d", head+workloadbudget.LateSettlementBlocks)} {
+		if !strings.Contains(body.Reason, want) {
+			t.Fatalf("refusal reason %q does not name %q", body.Reason, want)
+		}
+	}
+	if !strings.Contains(logs.String(), body.Reason) {
+		t.Fatalf("gateway log %q does not carry the refusal %q", logs.String(), body.Reason)
+	}
+	if raw, _ := os.ReadFile(ledger); string(raw) != "open-job\n" {
+		t.Fatalf("refused settlement signed: ledger %q", raw)
+	}
+	after := savedSettlementReceipt(t, dir)
+	if after.Message != before.Message || after.Retries == nil || *after.Retries != *before.Retries || after.DebitUntil != before.DebitUntil {
+		t.Fatalf("refusal changed the stored receipt: %+v -> %+v", before, after)
+	}
+	if _, can := workloadbudget.SettlementAttempts(after.Message, after.Retries); !can {
+		t.Fatalf("refused settlement is no longer retriable: %+v", after)
+	}
 }

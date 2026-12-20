@@ -64,6 +64,7 @@ var fixtureKey = map[string]string{"@type": "/cosmos.crypto.secp256k1.PubKey", "
 // Each row describes the committed debits of the same key. Incoming transfers do not change them.
 func TestBudgetAdmission(t *testing.T) {
 	at := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	const lastDebit = 4000
 	cases := []struct {
 		name, day     string
 		closed, today int64
@@ -93,10 +94,11 @@ func TestBudgetAdmission(t *testing.T) {
 			stateDay := at.Format("2006-01-02")
 			s := map[string]any{"version": 2, "address": testAddress, "day": c.day, "spent_udndr": 0, "day_spent_udndr": 0, "pending": "", "questions": 0, "next": 0, "day_start_udndr": 30000000, "day_carried_udndr": 0, "last_udndr": 30000000}
 			if c.name == "last_debit_at_midnight" {
-				s["spent_udndr"] = c.closed - 1000
+				s["spent_udndr"] = c.closed - lastDebit
 			}
 			raw, _ := json.Marshal(s)
-			if err := os.WriteFile(filepath.Join(cfg.dataDir, "state.json"), raw, 0600); err != nil {
+			path := filepath.Join(cfg.dataDir, "state.json")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
 			if c.locked {
@@ -113,7 +115,7 @@ func TestBudgetAdmission(t *testing.T) {
 			amounts := []int64{c.closed, c.today}
 			times := []string{"2026-12-01T10:00:00Z", stateDay + "T00:01:00Z"}
 			if c.name == "last_debit_at_midnight" {
-				amounts = []int64{c.closed - 1000, 1000}
+				amounts = []int64{c.closed - lastDebit, lastDebit}
 				times[1] = "2026-12-01T23:59:59Z"
 			}
 			if c.name == "offset_into_today" {
@@ -170,6 +172,12 @@ func TestBudgetAdmission(t *testing.T) {
 			}
 			if err != nil && !c.locked && c.name != "clock_rollback" {
 				t.Fatalf("invalid fixture: %v", err)
+			}
+			if c.name == "last_debit_at_midnight" {
+				checkpoint, err := loadState(path)
+				if err != nil || checkpoint.Day != stateDay || checkpoint.Spent != c.closed || checkpoint.DaySpent != 0 {
+					t.Fatalf("incorrect debit totals after midnight: day=%s lifetime=%d today=%d error=%v", checkpoint.Day, checkpoint.Spent, checkpoint.DaySpent, err)
+				}
 			}
 		})
 	}

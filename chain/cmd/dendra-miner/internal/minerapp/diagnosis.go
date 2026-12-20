@@ -80,7 +80,7 @@ func (i *installation) earningPanel(ctx context.Context, t target, d, h map[stri
 		g.add("Next step", "Check the router's forwarding rule for the node peer port.")
 	case item(blocks, "judge", "role") == "off":
 		g.add("Judge", "Judging is off. This slot cannot earn judge rewards.")
-		g.add("Next step", "Turn the judge on for slot 0 if you want to judge on this rig.")
+		g.add("Next step", "Turn the judge on for g0 if you want to judge on this rig.")
 	default:
 		g.add("Next step", "Open Earnings to check recorded payments.")
 	}

@@ -19,6 +19,152 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.6
+
+
+`kit_version` moves from 9 to 10; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A
+`v1.0.2`, `v1.0.3`, `v1.0.4` or `v1.0.5` kit with a scheduled daily update takes it automatically. For `v1.0.0` or
+`v1.0.1`, run `bash deploy/mainnet-miner/kit_update.sh` once. On HiveOS, install the release package.
+
+### The miner kit
+
+- **Models can come from mirrors you name, or from a folder on the machine.** The model initializer now fetches the
+  pinned model files itself, resumes a download that stopped, and checks every file against the pins of the signed kit
+  before the model is served. Three optional settings go in the kit's `.env`: `DENDRA_MODEL_MIRRORS` (up to 8 HTTPS
+  addresses, or http on the loopback address, tried as sources), `DENDRA_MODEL_IMPORT` (an absolute folder that holds
+  `models/`, mounted read-only and imported once by the installer) and `DENDRA_MODEL_SOURCE_TIMEOUT` (from 1 second to
+  168 hours, 24 hours when empty). The installer refuses a bad value and says which key, what it read and what it
+  expects; a refused line stays in the file as a comment. Behind a proxy, a failed download names `HTTPS_PROXY` and
+  `NO_PROXY`. The engines start with `OLLAMA_NOPRUNE=1`, so they leave the fetched files alone.
+- **The installer keeps a disk reserve for the local node when the models share its disk.** It reads the reserve from
+  the fetcher (20 GiB), adds it to the models' floor on that disk, and refuses when the disk is below it. Every disk
+  refusal now gives the bytes free and says to free space and rerun the installer.
+- **The installer finds Docker's own containerd when another containerd runs on the host.** It used to stop at the
+  first one it saw and could measure the wrong disk. It now accepts only the process whose configuration sits under
+  Docker's root, and refuses when it cannot tell which one that is.
+- **The miner settles the answers it served that the client left open.** One hour after its commitment (720 blocks), a
+  job still open is settled by the miner, at most one settlement per pass. It runs on the mainnet kit only, while the
+  chain verifies by jury, and never for a job this miner did not serve. The fees it pays are capped at 0.01 DNDR in any
+  sliding hour, the signing key keeps a small reserve, and a refusal that costs nothing frees the budget for the next
+  job. A miner whose key holds too little to cover the fee leaves the job open.
+- **The Stake page sets automatic staking per slot.** Choose "Up to the chain minimum", "Up to a chosen amount" or "Off",
+  and save. Without a saved choice the one made at install time stands. The same choice runs in the miner's container:
+  `dendra-miner stake auto-stake minimum`, `off` or `target <amount>`. The stake added never goes above the chosen
+  target or the miner's `stake_max`, and never takes the key below its fee reserve. A withdrawal plan says when it
+  lowers the target to the stake left, or turns automatic staking off because that stake is under the role's minimum.
+- **An addition of stake whose outcome is unknown pauses automatic staking until the chain answers.** The kit writes a
+  marker before it sends, and after a restart it looks for the transaction in a block, its signed expiry, or an
+  advance of the account's sequence before it adds again. An unreadable setting or marker also pauses it. `dendra-miner
+  stake read` shows the pause and its cause, and `dendra-miner stake clear-pause` lifts it, asking first.
+- **The judge reads the whole answer.** It no longer cuts an answer at 2000 characters before the model reads it, and it
+  asks the engine to refuse an input that does not fit rather than cut it.
+- **The judge compares an answer's length with the job's own output limit.** The answer is counted whole, in tokens, on
+  the reference model, and judged too long only when it passes that limit by more than the margin. The judge's own
+  local ceiling on generation no longer decides it, so a long answer inside its job's limit is no longer read as
+  oversized.
+- **The judge abstains when the engine's context cannot hold the input and the reply.** The reference, the answer and
+  the reply token budget are checked against the window the engine really loaded. If they do not fit, or the window or
+  the count cannot be read, the judge abstains with the stage `context-full` or `context-unreadable`; the second is tried
+  again, the first is final. An answer that shows nothing readable, such as empty or only code fences and spaces,
+  abstains before any model call, with the stage `answer-blank`.
+- **The judge no longer gives up when its two reference answers disagree.** It compares the answer with each of them. If
+  both match, the answer gets the benefit of the doubt; if only one matches, the judge draws a third reference and
+  needs the answer to match it too; in every other case it abstains. A comparison that failed is tried again, with
+  the wait between attempts held to one minute.
+- **The judge accepts short exact lists and translations worded another way.** A correct answer that is only a list
+  of values, such as the divisors of a number or the names asked for, no longer reads as incoherent, and a correct
+  translation that does not use the reference's wording is no longer read as different. Tried again on the hard
+  honest answers and the attacks of the calibration set, every attack is still caught.
+- **A vote against the answer is held back, not sent, while the judge cannot confirm it.** When the divergence guard is
+  not armed, an invalid vote that was sealed but never confirmed on the chain is dropped and judged again, and one the
+  chain cannot be asked about is not posted. A seal the judge tried to send is compared with the seal the chain holds
+  before it is retried or revealed; when they differ, the seat is left alone and the log says so.
+- **A judge update that waits for the jury says why when it gives up.** At the end of the wait the update log lists each
+  check that failed, with the value it read, the value it needed and the gesture to make, for example the node's sync
+  state, its block time against the host clock, or an open seat.
+- **A rollback keeps the Windows forwarding mode and the external address.** The update marker now records both before
+  the update starts, and the installer of a failed release replays them, so the previous release comes back with the
+  network settings it had.
+- **The status page shows the rig.** CPU temperature, CPU load and package power (from the host's sensors, when
+  readable), GPU load, temperature and power, and memory refresh every 20 seconds without reloading. A "Reading
+  unavailable" notice appears when a check fails, browser notifications can be turned on for a stopped container or two
+  failed checks, and the reading can be saved as a JSON file.
+- **The miner asks the relay only for its own part of the queue.** The queue check in the self-test and the listing
+  read ask for the miner's slice instead of the whole queue, so a long queue no longer fails the check with a 5 MiB
+  read. If the relay does not understand the request, the check answers "not measured" rather than failing. A relay
+  that refuses the filtered request is read in full, and the refusal is remembered for ten minutes before the filtered
+  request is tried again.
+- **Relay calls reuse one connection and recover when it freezes.** The miner keeps a single client for the relay.
+  After 15 seconds without data it sends a keep-alive ping and waits 10 seconds for the answer, then reconnects. A
+  frozen connection no longer blocks the next reads.
+- **A relay error names the address and the cause.** A failed read now says which URL was called and why: name
+  lookup, connection refused, a redirect, an HTTP 503, or a timeout, whether it came while waiting for the headers
+  or in the middle of the body.
+- **Relay reads have time limits that fit the transfer.** A body whose length the relay announces may take as long
+  as 20 KiB per second needs, up to 120 seconds. One listing pass, probe included, is held to 30 seconds. A response
+  with no announced length keeps the short initial limit.
+- **A result the gateway refused is retried quickly, and not after the gateway has given up.** Retries come at 3, 9
+  and 30 seconds, each with less than a second of jitter. They stop when the gateway's own wait ends (240 seconds by
+  default), including a request still in flight at that moment.
+- **Hourly health checks no longer start in step.** The first check runs two minutes after the start. After that, the
+  checks of different miners are spread over the hour, and each wait is drawn between 54 and 66 minutes.
+- **The miner backs off when reading the job list fails.** After a failed pass it waits 24 to 30 seconds, then 48 to
+  60, then 96 to 120, per node, and starts again from the first page. A success resets the wait.
+- **The status page warns when the relay queue cannot be read.** After two minutes of failed reads, while the miner's
+  presence proof was accepted within the last hour, the status, the app and the relay webhook alert show the cause and
+  what to do. A single successful read clears the warning, even when the queue is empty. After a restart the miner
+  picks up its last accepted proof, so the warning does not go quiet.
+- **Extra cards on a multi-card rig can read the first card's node.** Card g0 keeps the local node. The other cards
+  reach its RPC through an internal Docker bridge with no published port, on the fixed private range `10.214.57.0/27`,
+  which must be free on the machine. A card uses that node only when it is on the right chain, not catching up, at a
+  positive height and with a recent head; otherwise it falls back to the public RPC. If the bridge is missing when a
+  card is installed, that card starts without the link, and installing again restores it.
+- **The kit shows when the disk forces the public RPC.** When the disk cannot hold the node besides the models, the
+  miner prints the measured space, the threshold and the gesture after it starts, and `status` shows the same block.
+  Card names now start at g0 in the plan, the status, the app and the telemetry series; existing project, folder and
+  volume names are unchanged.
+- **Epoch readings stay valid for one hour.** The miner writes its epoch reading and its jobs version next to the
+  status, reads them again after a restart, and retries with growing waits when the RPC is down. A reading older than
+  one hour, or dated in the future, confirms nothing: after it expires offline the miner waits for a new reading before
+  it sends presence proofs or commits.
+- **The interactive self-test uses the same settings as the hourly check.** It reads the declared reference for the
+  C2 check even without a local node, and the capacity inventory for C8.
+- **The private machine telemetry reports available memory and every GPU field the card supports.** `ram_available_mib`
+  (from `MemAvailable`) now travels beside the free-memory figure, and a field that cannot be read stays "unknown"
+  instead of being guessed. When `nvidia-smi` refuses the grouped request, the kit reads the fields one by one, so
+  one refused field no longer blanks power, PCIe, clocks and driver data for the card. The data stays private to the
+  host and the collector.
+
+### The device client
+
+- **`dendra-device` asks the network one question from a machine that is not a miner.** `dendra-device init` makes the
+  key (24 words shown once, on a terminal only, and a key file sealed under your passphrase), `address` prints the
+  address to fund, `price` reads what a question costs and spends nothing, and `ask --max-dndr N` asks it. The question
+  is read from standard input or `--prompt-file`; given as an argument it works, with a warning that other users can
+  see it. `import` restores a key from its 24 words. The network comes from `--network mainnet|testnet` or
+  `--info-url`, and the chain id it declares is checked against the node before anything is spent.
+- **A question never costs more than the bound you give.** `--max-dndr` is required and covers the escrow and every fee,
+  settlement included; the command refuses to sign past it, refuses before spending when the balance cannot cover the
+  worst case, and prints DNDR only. It seals the question to the key the chosen miner anchored on the chain, writes a
+  journal before each spend, and stops at once if the journal cannot be written. If a send may or may not have landed,
+  the next run looks the escrow up by transaction and account sequence before it opens another. An answer is shown only
+  after it opens under the session key and the miner's commitment holds; a reply that is just the question handed
+  back is refused.
+
+### The wallet
+
+- **The wallet page connects to a browser extension wallet, restores a local wallet, or watches an address.** A watched address can show
+  its balance and transfers but cannot send. A transfer shows its amount, public memo, fee and balance left for
+  review, blocks a repeat for the same address while its result is unknown, and gives the transaction ID. History
+  loads 20 transfers at a time. You can keep a nickname and a public address as a bookmark in the browser, and "Lock
+  all" drops every signer in the tab.
+
+### The network services
+
+- **The explorer says when audits are suspended.** The parameters and the proof section of the explorer show the
+  suspension, and the published proof no longer prints the placeholder quorum. In the app's chat, the answer states
+  it too, and admission decisions are unchanged.
+
 ## v1.0.5
 
 `kit_version` moves from 8 to 9; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A

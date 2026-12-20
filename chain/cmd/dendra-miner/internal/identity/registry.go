@@ -45,6 +45,7 @@ func (r Registration) Payee() string {
 // pyInt is Python's int(x or 0) on a field of a JSON record: an integer, or digits in a string, with
 // surrounding whitespace allowed as Python allows it.
 func pyInt(v any) (int64, bool) {
+	var s string
 	switch x := v.(type) {
 	case nil:
 		return 0, true
@@ -54,16 +55,20 @@ func pyInt(v any) (int64, bool) {
 		}
 		return 0, true
 	case json.Number:
-		n, err := strconv.ParseInt(string(x), 10, 64)
-		return n, err == nil
+		s = string(x)
 	case string:
 		if x == "" {
 			return 0, true
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(strings.ReplaceAll(x, "_", "")), 10, 64)
-		return n, err == nil
+		s = strings.TrimSpace(strings.ReplaceAll(x, "_", ""))
+	default:
+		return 0, false
 	}
-	return 0, false
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func pyStr(v any) string {
@@ -142,7 +147,7 @@ func RegistryAt(c *chaincli.Chain, mid string, height uint64) Registration {
 
 // IdentityMismatchText is the notice of a chain that records another key as the operator of mid
 // (miner.py::identity_mismatch_text).
-func IdentityMismatchText(mid, operator, addr, slot, creator, region string) string {
+func IdentityMismatchText(mid, operator, addr, slot, creator string) string {
 	s := strings.TrimSpace(slot)
 	var where string
 	switch {
@@ -161,9 +166,7 @@ func IdentityMismatchText(mid, operator, addr, slot, creator, region string) str
 	if creator != "" && strings.EqualFold(creator, addr) {
 		mine = "\n             That creator is this machine's key: this machine can sign it."
 	}
-	if region == "" {
-		region = "<its region>"
-	}
+	region := Shell([]string{NoRegion})
 	return fmt.Sprintf("[daemon] IDENTITY MISMATCH: '%s' is registered on-chain for the operator\n         %s\n         but this machine signs with\n         %s\n         -> the chain will refuse every commit (unauthorized). Two ways out:\n         (a) the key that registered %s (%s) names this machine's key the operator:\n             dendrad tx jobs update-miner %s %s %s 0 --from <that key>\n             (a stake of 0 leaves the bond as it is)%s\n         (b) restore the original key of %s into %s.\n         A new identifier is not a way out: the chain derives the identifier from the key, so the\n         key in %s keeps '%s'.",
 		mid, operator, addr, mid, who, mid, addr, region, mine, operator, where, where, mid)
 }
@@ -178,7 +181,7 @@ func CheckOperator(r Registration, mid, addr, slot, said string, log io.Writer) 
 	}
 	if !strings.EqualFold(r.Operator, addr) {
 		if said != "mismatch" {
-			logf(log, "%s", IdentityMismatchText(mid, r.Operator, addr, slot, r.Creator, r.Region))
+			logf(log, "%s", IdentityMismatchText(mid, r.Operator, addr, slot, r.Creator))
 		}
 		return "mismatch", map[string]string{"operator": r.Operator, "address": addr}, true
 	}

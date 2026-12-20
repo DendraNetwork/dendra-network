@@ -1,12 +1,15 @@
 package wire
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -86,6 +89,72 @@ func NetworkClient(timeout time.Duration, base http.RoundTripper) *http.Client {
 		base = t
 	}
 	return &http.Client{Timeout: timeout, CheckRedirect: noRedirect, Transport: checked{base}}
+}
+
+// ErrDownloadProxy identifies a failure before a model request reaches its source.
+var ErrDownloadProxy = errors.New("model source proxy connection failed. Check HTTPS_PROXY and NO_PROXY in the shell or Docker proxy settings for a reachable proxy")
+
+// DownloadProxyStatusError reports the proxy's status without exposing its address or response text.
+type DownloadProxyStatusError struct{ StatusCode int }
+
+func (e DownloadProxyStatusError) Error() string {
+	gesture := "check that the proxy can reach the model source"
+	if e.StatusCode == http.StatusProxyAuthRequired {
+		gesture = "check proxy authentication"
+	}
+	return fmt.Sprintf("model source proxy returned HTTP status %d. Expected HTTP status 200. Review HTTPS_PROXY and NO_PROXY in the shell or Docker proxy settings and %s", e.StatusCode, gesture)
+}
+
+func (DownloadProxyStatusError) Unwrap() error { return ErrDownloadProxy }
+
+// NetworkDownloadClient leaves transfer deadlines to the request context.
+func NetworkDownloadClient() *http.Client {
+	dial := &net.Dialer{Timeout: 15 * time.Second}
+	transport := &http.Transport{
+		Proxy: tlsOnlyProxy, DialContext: dial.DialContext, TLSHandshakeTimeout: 15 * time.Second,
+		ForceAttemptHTTP2: true, DisableCompression: true, ResponseHeaderTimeout: 30 * time.Second,
+		OnProxyConnectResponse: downloadProxyResponse,
+	}
+	return NetworkClient(0, downloadTransport{transport})
+}
+
+type downloadTransport struct{ base *http.Transport }
+type downloadTunnelKey struct{}
+
+func (t downloadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxy, err := t.base.Proxy(req)
+	if err != nil {
+		return nil, errors.Join(ErrDownloadProxy, err)
+	}
+	if proxy == nil {
+		return t.base.RoundTrip(req)
+	}
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { connected.Store(false) },
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	}
+	if proxy.Scheme == "socks5" || proxy.Scheme == "socks5h" {
+		// SOCKS has no HTTP CONNECT response. TLS starts once its tunnel is ready.
+		trace.TLSHandshakeStart = func() { connected.Store(true) }
+	}
+	ctx := context.WithValue(req.Context(), downloadTunnelKey{}, &connected)
+	req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	resp, err := t.base.RoundTrip(req)
+	if err != nil && req.Context().Err() == nil && !connected.Load() && !errors.Is(err, ErrDownloadProxy) {
+		return nil, errors.Join(ErrDownloadProxy, err)
+	}
+	return resp, err
+}
+
+func downloadProxyResponse(ctx context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+	if resp.StatusCode != http.StatusOK {
+		return DownloadProxyStatusError{StatusCode: resp.StatusCode}
+	}
+	if connected, ok := ctx.Value(downloadTunnelKey{}).(*atomic.Bool); ok {
+		connected.Store(true)
+	}
+	return nil
 }
 
 // tlsOnlyProxy is the proxy of the environment (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) for https only. A request in

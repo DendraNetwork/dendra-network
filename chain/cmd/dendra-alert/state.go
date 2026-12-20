@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -24,7 +25,33 @@ type alertState struct {
 	// Out of the file while there are none (the proof check is skipped, or has read nothing yet), so that a
 	// state written then reads with a binary older than that check.
 	Slashes []slashSample `json:"slashes,omitempty"`
+	// Memory baselines have their own file so older binaries can still read state.json.
+	memoryOOM map[string]memoryBaseline
 }
+
+type memoryBaseline struct {
+	Kills          uint64      `json:"kills"`
+	Inode          uint64      `json:"inode"`
+	Container      string      `json:"container,omitempty"`
+	Restarts       uint64      `json:"restarts,omitempty"`
+	OOMKilled      bool        `json:"oom_killed,omitempty"`
+	Sequence       uint64      `json:"sequence"`
+	RestartPending bool        `json:"restart_pending,omitempty"`
+	RestartKills   *uint64     `json:"restart_kills,omitempty"`
+	OOMPending     bool        `json:"oom_pending,omitempty"`
+	DownOOM        string      `json:"down_oom,omitempty"`
+	DownDelivered  string      `json:"down_delivered,omitempty"`
+	StartedAt      string      `json:"started_at,omitempty"`
+	Group          string      `json:"group,omitempty"`
+	ObservedAt     int64       `json:"observed_at_us,omitempty"`
+	JournalOOM     bool        `json:"journal_oom,omitempty"`
+	Plan           *blockState `json:"plan,omitempty"`
+}
+
+const (
+	memoryStateFile  = "memory-oom.json"
+	memoryBackupFile = "memory-oom-backup.json"
+)
 
 // slashSample is the slash counters of the proof feed as one snapshot of it held them. At is the time the feed
 // built that snapshot, not the time of the pass, so that a snapshot it kept for hours is dated when its figures
@@ -73,27 +100,61 @@ func newState() alertState {
 
 func statePath(dir string) string { return filepath.Join(dir, "state.json") }
 
-// loadState reads state.json. A missing file is the first pass. A file that does not parse is set
-// aside under a new name and the pass starts from an empty state, so that a damaged file cannot stop
-// every later alert; the second result says so.
+// loadState reads state.json and the independent memory baselines. If state.json does not parse,
+// the pass sets it aside and reports that in the second result.
 func loadState(dir string, now time.Time) (alertState, string, error) {
 	p := statePath(dir)
 	b, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return newState(), "", nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return newState(), "", fmt.Errorf("cannot read %s: %w", p, err)
 	}
 	st := newState()
-	if err := decodeState(b, &st); err != nil {
-		aside := fmt.Sprintf("%s.bad-%d", p, now.Unix())
-		if rerr := os.Rename(p, aside); rerr != nil {
-			return newState(), "", fmt.Errorf("%s does not parse (%v) and cannot be set aside: %w", p, err, rerr)
+	var note string
+	if err == nil {
+		if err := decodeState(b, &st); err != nil {
+			aside := fmt.Sprintf("%s.bad-%d", p, now.Unix())
+			if rerr := os.Rename(p, aside); rerr != nil {
+				return newState(), "", fmt.Errorf("%s does not parse (%v) and cannot be set aside: %w", p, err, rerr)
+			}
+			st = newState()
+			note = fmt.Sprintf("%s did not parse (%v); set aside as %s", p, err, filepath.Base(aside))
 		}
-		return newState(), fmt.Sprintf("%s did not parse (%v); set aside as %s", p, err, filepath.Base(aside)), nil
 	}
-	return st, "", nil
+	note = strings.TrimSpace(note + "\n" + readMemoryState(dir, &st))
+	return st, note, nil
+}
+
+func readMemoryState(dir string, st *alertState) string {
+	baselines, err := readMemoryBaselines(filepath.Join(dir, memoryStateFile))
+	if err == nil {
+		st.memoryOOM = baselines
+		return ""
+	}
+	backup, backupErr := readMemoryBaselines(filepath.Join(dir, memoryBackupFile))
+	if backupErr == nil {
+		st.memoryOOM = backup
+		return fmt.Sprintf("%s is unavailable (%v); using the backup memory baselines", memoryStateFile, err)
+	}
+	if errors.Is(err, os.ErrNotExist) && errors.Is(backupErr, os.ErrNotExist) {
+		return ""
+	}
+	return fmt.Sprintf("%s is unavailable (%v) and the backup could not be read (%v); establishing new memory baselines",
+		memoryStateFile, err, backupErr)
+}
+
+func readMemoryBaselines(path string) (map[string]memoryBaseline, error) {
+	memory, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var baselines map[string]memoryBaseline
+	if err := json.Unmarshal(memory, &baselines); err != nil {
+		return nil, fmt.Errorf("does not parse: %w", err)
+	}
+	if baselines == nil {
+		return nil, errors.New("expected a map of memory baselines")
+	}
+	return baselines, nil
 }
 
 // decodeState parses state.json strictly: an unknown field is an error, and the maps are never nil.
@@ -112,13 +173,26 @@ func decodeState(b []byte, st *alertState) error {
 	return nil
 }
 
-// saveState writes the file in one rename, mode 600.
 func saveState(dir string, st alertState) error {
-	b, err := json.MarshalIndent(st, "", "  ")
+	for _, file := range []string{memoryStateFile, memoryBackupFile} {
+		path := filepath.Join(dir, file)
+		if len(st.memoryOOM) > 0 {
+			if err := writeStateFile(path, st.memoryOOM); err != nil {
+				return err
+			}
+		} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return writeStateFile(statePath(dir), st)
+}
+
+// writeStateFile replaces the file in one rename, mode 600.
+func writeStateFile(p string, value any) error {
+	b, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	p := statePath(dir)
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err

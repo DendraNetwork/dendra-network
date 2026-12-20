@@ -7,6 +7,11 @@ if (form) {
   const alertURL = document.querySelector('#alert-url');
   const saveAlert = document.querySelector('#save-alert');
   const amountInput = document.querySelector('#stake-amount');
+  const autoStake = document.querySelector('#auto-stake');
+  const autoMode = document.querySelector('#auto-stake-mode');
+  const autoTarget = document.querySelector('#auto-stake-target');
+  const saveAutoStake = document.querySelector('#save-auto-stake');
+  const autoMessage = document.querySelector('#auto-stake-message');
   const buttons = [...document.querySelectorAll('[data-verb]')];
   const stakeButtons = [...document.querySelectorAll('[data-stake]')];
   const isStop = button => ['stop', 'gpu-off'].includes(button.dataset.verb);
@@ -23,6 +28,10 @@ if (form) {
       button.disabled = !unlocked || !main.dataset.cid || !button.dataset.cap || busy > 0;
     }
     if (amountInput) amountInput.disabled = !unlocked || busy > 0;
+    if (autoStake) {
+      autoMode.disabled = saveAutoStake.disabled = !unlocked || busy > 0 || !main.dataset.cid;
+      autoTarget.disabled = autoMode.disabled || autoMode.value !== 'target';
+    }
     form.hidden = unlocked;
     if (alertURL) alertURL.disabled = saveAlert.disabled = busy > 0 || !unlocked;
   };
@@ -54,7 +63,7 @@ if (form) {
   for (const button of buttons) button.addEventListener('click', async () => {
     const label = button.dataset.verb;
     const action = button.textContent;
-    if (!window.confirm(action + ' for slot ' + main.dataset.slot + '?')) return;
+    if (!window.confirm(action + ' for card g' + main.dataset.slot + '?')) return;
     const stop = isStop(button);
     if (stop) stopping = true;
     busy++;
@@ -99,6 +108,26 @@ if (form) {
     } catch (error) {message.textContent = error.message;}
     finally {busy--; staking--; refresh();}
   });
+  if (autoStake) {
+    autoMode.addEventListener('change', refresh);
+    autoStake.addEventListener('submit', async event => {
+      event.preventDefault();
+      const mode = autoMode.value;
+      const amount = mode === 'target' ? toUdndr(autoTarget.value) : '';
+      if (mode === 'target' && !amount) {
+        autoMessage.textContent = 'Enter a target in DNDR above 0, with at most 6 decimals.';
+        return;
+      }
+      if (!window.confirm('Save automatic staking for slot ' + main.dataset.slot + '?')) return;
+      busy++;
+      refresh();
+      try {
+        autoMessage.textContent = await post('/action', {verb: 'stake-auto-' + mode, amount,
+          slot: Number(main.dataset.slot), cid: main.dataset.cid, name: main.dataset.name, confirm: true});
+      } catch (error) {autoMessage.textContent = error.message;}
+      finally {busy--; refresh();}
+    });
+  }
   if (alertForm) alertForm.addEventListener('submit', async event => {
     event.preventDefault();
     const address = alertURL.value.trim();
@@ -116,3 +145,81 @@ if (form) {
   });
   refresh();
 }
+
+
+(function(){
+'use strict';
+const area=document.querySelector('#rig-monitor');
+if(!area)return;
+const $=id=>document.querySelector('#'+id);
+let previous=null,last=null,working=false,alerts=false,failures=0;
+function fields(doc){
+ const m=new Map();
+ doc.querySelectorAll('.grid section dl>div').forEach(row=>{
+   const name=row.querySelector('dt')?.textContent.trim();
+   const v=row.querySelector('dd')?.textContent.trim();
+   if(name&&v&&v!=='?'&&!m.has(name))m.set(name,v);
+ });
+ return m;
+}
+function notify(text){
+ $('rig-notice').textContent=text;
+ if(alerts&&Notification.permission==='granted')try{new Notification('Dendra miner',{body:text,tag:'dendra-health'})}catch{}
+}
+function show(doc){
+ const m=fields(doc),get=k=>m.get(k),num=k=>get(k)&&Number.isFinite(+get(k))?+get(k):null;
+ const now=Date.now(),state=get('Container');
+ const status=state==='running'?'online':['stopped','exited','dead','paused'].includes(state)?'offline':'unknown';
+ if(last?.status==='online'&&status==='offline')notify('The container stopped. Check the miner status.');
+ const delta=k=>previous&&num(k)!=null&&previous[k]!=null?num(k)-previous[k]:null;
+ const ticks=delta('CPU ticks'),idle=delta('Idle ticks'),energy=delta('CPU package energy (uJ)');
+ const total=num('Host RAM (MiB)'),free=num('Available host RAM (MiB)');
+ const sensors={cpuC:num('CPU temperature (C)'),gpuC:num('GPU temperature (C)'),gpuW:num('GPU power (W)'),gpuUse:num('GPU utilization (%)'),
+   cpuW:energy>=0&&energy!=null&&now>previous.time?Math.round(energy/(now-previous.time)/100)/10:null,
+   cpuUse:ticks>0&&idle!=null&&idle>=0&&idle<=ticks?Math.round((1-idle/ticks)*100):null,
+   ramTotal:total,ramUsed:total>=free&&total!=null&&free!=null?total-free:null,vramUsed:num('VRAM used (MiB)'),vramTotal:num('VRAM total (MiB)')};
+ previous={time:now};for(const k of ['CPU ticks','Idle ticks','CPU package energy (uJ)'])previous[k]=num(k);
+ const id=get('Miner ID')||get('Identity name');
+ last={id,status,gpu:get('GPU and memory (MiB)')?.split(',')[0]||'Not reported',kit:get('Installed kit')||'Unknown',
+   end:new Date(now-86400000).toISOString().slice(0,10),days:[],captured:new Date(now).toISOString(),sensors,
+   failed:num('Failed checks'),health:get('Result')||'Unknown'};
+ const out=$('rig-values');out.replaceChildren();
+ for(const [name,key,unit] of [['CPU load','cpuUse','%'],['CPU','cpuC',' °C'],['CPU package','cpuW',' W'],['GPU load','gpuUse','%'],['GPU','gpuC',' °C'],['GPU power','gpuW',' W'],['RAM used','ramUsed',' MiB'],['VRAM used','vramUsed',' MiB']]){
+   const cell=document.createElement('div'),label=document.createElement('dt'),value=document.createElement('dd');
+   label.textContent=name;value.textContent=sensors[key]==null?'—':sensors[key]+unit;cell.append(label,value);out.append(cell);
+ }
+ $('rig-export').disabled=!id||!/^[\w.-]{1,64}$/.test(id);
+ $('rig-stamp').textContent=(id||'Waiting for ID')+' · '+status+' · '+new Date(now).toLocaleTimeString();
+ $('rig-advice').textContent=[get('Reading'),get('Next step'),get('Kit')].filter(Boolean).join(' ');
+ if(failures||status==='online')$('rig-notice').textContent='';
+ failures=0;
+}
+async function refresh(){
+ if(working||!$('rig-auto').checked)return;
+ working=true;
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12500);
+ try{
+   const url=new URL(location.href);url.search='';url.searchParams.set('view','status');url.searchParams.set('slot',document.querySelector('main').dataset.slot);
+   const r=await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'error'});
+   if(!r.ok)throw Error();
+   const doc=new DOMParser().parseFromString(await r.text(),'text/html');
+   if(!doc.querySelector('#rig-monitor')||doc.querySelector('main').dataset.slot!==document.querySelector('main').dataset.slot)throw Error();
+   show(doc);
+ }catch{
+   failures++;$('rig-notice').textContent='Reading unavailable. Values refer to the previous check.';
+   if(failures===2)notify('Two consecutive checks failed. Check this rig.');
+ }finally{clearTimeout(timer);working=false}
+}
+$('rig-alert').onclick=async()=>{
+ if(!('Notification' in window)){notify('Browser notifications unavailable.');return}
+ try{alerts=!alerts&&await Notification.requestPermission()==='granted'}catch{alerts=false}
+ $('rig-alert').textContent=alerts?'Mute notifications':'Enable notifications';
+ if(!alerts)$('rig-notice').textContent='Browser notifications are off.';
+};
+$('rig-export').onclick=()=>{
+ if(!last||!last.id)return;
+ const a=document.createElement('a');a.download='rig-'+last.id+'.json';
+ a.href=URL.createObjectURL(new Blob([JSON.stringify([last])],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+show(document);setInterval(refresh,20000);
+})();

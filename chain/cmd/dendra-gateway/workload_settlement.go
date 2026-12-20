@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -113,8 +114,9 @@ func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, un
 	if err != nil {
 		return r, err
 	}
-	if until <= h.Head || until-h.Head > workloadbudget.SettlementBlocks {
-		return r, errors.New("late settlement authorization has expired or exceeds the signing window")
+	if until <= h.Head || until-h.Head > workloadbudget.LateSettlementBlocks {
+		return r, fmt.Errorf("late settlement authorization has expired or exceeds the signing window: until %d, indexed head %d, required %d < until <= %d; the driver re-authorizes after height %d",
+			until, h.Head, h.Head, h.Head+workloadbudget.LateSettlementBlocks, until)
 	}
 	o := h.Openings[receipt.JobID]
 	if h.Head <= receipt.DebitUntil || !settlementHistory(h, receipt, legacy) {

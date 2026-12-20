@@ -14,10 +14,13 @@
 #   docker buildx imagetools inspect <image>:<tag>
 # and replace the tag and the digest together. The image-bases guard of the development repository refuses a
 # base without a digest and a compiler that differs from the toolchain line of go.mod.
-FROM golang:1.26.11-trixie@sha256:f424dcd3918d6bb63cb7e23b049bdd468c1a2f65d1a42d1215bbab065f9704f8 AS build
+FROM golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS build
 
 # git resolves Go modules.
-RUN apt-get update && apt-get install -y --no-install-recommends git \
+COPY docker/trixie.sources /etc/apt/sources.list.d/debian.sources
+RUN candidate() { LC_ALL=C apt-cache policy "$1" | sed -n 's/^  Candidate: //p'; } && \
+    apt-get --error-on=any update && \
+    apt-get install -y --no-install-recommends git="$(candidate git)" \
     && rm -rf /var/lib/apt/lists/*
 
 # The compiler is the one pinned by the `toolchain` directive of chain/go.mod. The official golang
@@ -25,7 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git \
 # toolchain go.mod names at build time. Naming the version here, equal to the directive and to the tag of
 # the base above, means the compiler is the one already in the pinned base and nothing is downloaded. When
 # the directive moves, the tag and digest of the base and this line move with it.
-ENV GOTOOLCHAIN=go1.26.11
+ENV GOTOOLCHAIN=go1.26.12
 
 # Version stamped into the binary. Without it `dendrad version` prints an empty line and an operator
 # cannot tell which build is running. The injection is the one used by .github/workflows/release.yml:
@@ -58,7 +61,10 @@ RUN install -d -m 1777 /run/dendra-observations
 # jq and python3 build the genesis (params patch, module address derivation); curl is the entrypoint's
 # readiness probe and the operator scripts' RPC client. The binaries keep their /go/bin path: the services
 # image copies dendrad from there, and operator scripts look for it there.
-RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl jq python3 \
+COPY docker/trixie.sources /etc/apt/sources.list.d/debian.sources
+RUN candidate() { LC_ALL=C apt-cache policy "$1" | sed -n 's/^  Candidate: //p'; } && \
+    apt-get --error-on=any update && \
+    apt-get install -y --no-install-recommends bash="$(candidate bash)" ca-certificates="$(candidate ca-certificates)" curl="$(candidate curl)" jq="$(candidate jq)" python3="$(candidate python3)" \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /go/bin/dendrad /go/bin/dendra-vrf /go/bin/
 ENV PATH="/go/bin:${PATH}"

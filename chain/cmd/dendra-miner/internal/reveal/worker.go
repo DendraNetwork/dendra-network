@@ -313,14 +313,16 @@ func (w *Worker) revealDisputed(job string, plan *Plan, rec *jobRecord) Outcome 
 	}
 	rec.Complete = false
 	key := job + "__" + w.ID
-	prompt, eph, err := Open(w.Relay.GetKind("req", key), w.SK, "", job)
+	req := w.Relay.GetKind("req", key)
+	eph := wire.Text(req["client_eph_pk"])
+	prompt, err := openEnvelope(req, w.SK, eph, job, nil)
 	if err == errNoEnvelope {
 		return Outcome{Action: ReqUnreadable, Detail: "req/" + key + " unreadable at the relay (absent, or no 'ct')", Plan: plan}
 	}
 	if err != nil {
 		return Outcome{Action: JobError, Detail: clip(err.Error(), 200), Plan: plan}
 	}
-	answer, _, err := Open(w.Relay.GetKind("res", key), w.SK, eph, job)
+	answer, err := requestEnvelope(req).Open(w.Relay.GetKind("res", key), w.SK, eph, job)
 	if err == errNoEnvelope {
 		return Outcome{Action: ResUnreadable, Detail: "res/" + key + " unreadable at the relay (absent, or no 'ct')", Plan: plan}
 	}

@@ -14,22 +14,18 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 )
 
-// Reference output speeds in tokens per second. The host build reads this table for its escrow ceiling.
-var workloadReferenceTPS = map[string]int64{
-	"text-8gb":  28,
-	"text-12gb": 14,
-	"text-24gb": 32,
-	"text-32gb": 6,
-	"text-48gb": 21,
-}
+// One reference output speed, in tokens per second, for every text class. The per-job target is then proportional
+// to the registry's output price, so a class priced higher always pays more per job and a new class needs no entry
+// here. The host build reads this constant for its escrow ceiling.
+const workloadReferenceTPS = 17
 
 func (c config) escrow(m candidate, input, limit int64) (int64, bool) {
 	fee, ok := workloadbudget.QuestionFee(input, limit, m.Floor, m.priceIn, m.priceOut)
 	if !ok {
 		return 0, false
 	}
-	if speed := workloadReferenceTPS[m.Class]; speed > 0 {
-		numerator := new(big.Int).Mul(big.NewInt(speed*86400*c.targetPercent), big.NewInt(m.priceOut))
+	if m.Kind == "text" {
+		numerator := new(big.Int).Mul(big.NewInt(workloadReferenceTPS*86400*c.targetPercent), big.NewInt(m.priceOut))
 		divisor := 100 * 1_000_000 * c.jobsPerMiner
 		numerator.Add(numerator, big.NewInt(divisor-1))
 		target := numerator.Quo(numerator, big.NewInt(divisor))

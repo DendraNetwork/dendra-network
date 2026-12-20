@@ -1,0 +1,43 @@
+services:
+  card-net:
+    image: "ollama/ollama:0.34.4@sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $$!; done"]
+    networks: [default, noderpc]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 32m
+    pids_limit: 8
+
+  node-link:
+    image: "${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}"
+    command: ["node-rpc-forward", "link"]
+    environment:
+      GOMAXPROCS: "4"
+    network_mode: "service:card-net"
+    depends_on:
+      card-net:
+        condition: service_started
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: 64m
+    pids_limit: 96
+
+  miner:
+    network_mode: "service:card-net"
+    depends_on:
+      node-link:
+        condition: service_started
+
+networks:
+  noderpc:
+    name: dendra-mainnet-noderpc
+    external: true

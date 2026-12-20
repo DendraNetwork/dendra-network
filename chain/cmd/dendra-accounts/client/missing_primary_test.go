@@ -36,6 +36,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 		{"unconfirmed_opening", false}, {"late_draw", false}, {"different_refusal", false}, {"different_transaction", false},
 		{"head_behind_commit", false}, {"at_debit_deadline", false}, {"inside_grace_period", false}, {"unidentified_broadcast", false},
 		{"late_primary_during_declaration", false},
+		{"late_primary_stale_head", false}, {"late_primary_interrupted", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -53,6 +54,15 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				OpenUntil: 18350, DebitUntil: 18565, Hashes: []string{fmt.Sprintf("%064X", 1)},
 				Stages: map[string]workloadobs.Stage{"open": {Height: 18350}, "draw": {Height: 18351}, "draw_observed": {Time: new(w.now())}, "commit": {Height: 18691}},
 			}
+			if latePrimary {
+				j.Retries = new(0)
+				j.Fee = 2000
+				w.cfg.gas = 7
+				w.cfg.dayBudget = 2014
+				if tc.name == "late_primary_above_cap" {
+					w.cfg.dayBudget--
+				}
+			}
 			switch tc.name {
 			case "interrupted":
 				j.Interrupted = true
@@ -62,14 +72,10 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				j.Stages["draw"] = workloadobs.Stage{Height: 18349}
 			case "waiting_without_closure":
 				j.GatewayReceipt = false
-			case "late_primary", "late_primary_fast", "late_primary_gap", "late_primary_hashless", "late_primary_legacy_limit", "late_primary_lost", "late_primary_out_of_gas", "late_primary_fee_disappears", "late_primary_unreadable", "late_primary_above_cap", "late_primary_recovered_intent", "late_primary_slow_reads", "late_primary_checkpoint_miner", "late_primary_opening_refused", "late_primary_opening_unspecified", "late_primary_generation", "late_primary_journal_miner", "late_primary_during_declaration":
-				j.Retries = new(0)
-				j.Fee = 2000
-				w.cfg.gas = 7
-				w.cfg.dayBudget = 2014
-				if tc.name == "late_primary_above_cap" {
-					w.cfg.dayBudget--
-				}
+			case "late_primary_stale_head":
+				j.Stages["commit"] = workloadobs.Stage{Height: head + 1}
+			case "late_primary_interrupted":
+				j.Interrupted = true
 			case "different_refusal":
 				j.Error = strings.ReplaceAll(reason, "primary commit missing", "invalid signature")
 			case "different_transaction":
@@ -102,7 +108,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 			fast := tc.name == "late_primary_fast" || gap
 			shouldSettle := tc.name == "late_primary" || fast || recoverIntent || tc.name == "late_primary_slow_reads"
 			nextQuestion := make(chan time.Time, 1)
-			until := int64(19002)
+			until := int64(19000) + workloadbudget.LateSettlementBlocks
 			if tc.name == "late_primary_slow_reads" {
 				until += 6
 			}
@@ -210,6 +216,9 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				at := r.Header.Get("x-cosmos-block-height")
 				out.Header().Set("x-cosmos-block-height", at)
 				switch {
+				case strings.HasSuffix(r.URL.Path, "/reconcile") && r.Header.Get("X-Dendra-Settlement-Until") != "":
+					t.Error("late settlement sent to reconciliation")
+					out.WriteHeader(http.StatusBadRequest)
 				case strings.HasSuffix(r.URL.Path, "/reconcile") && tc.name == "waiting_without_closure":
 					out.WriteHeader(202)
 					fmt.Fprint(out, `{"status":"waiting for primary answer"}`)
@@ -321,7 +330,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 					if latePrimary && at == fmt.Sprint(head) && string(pageKey) == id+"__"+served {
 						gapCommitRead = true
 						if tc.name == "late_primary_slow_reads" {
-							head = until - 2
+							head = until - workloadbudget.LateSettlementBlocks
 						}
 						if tc.name == "late_primary_unreadable" {
 							out.Header().Set("x-cosmos-block-height", "18351")
@@ -462,7 +471,8 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				t.Fatalf("lost the indexed debit or finalized cost before refund: %+v", detached)
 			}
 			if tc.name == "detached_then_indexed" {
-				head, retries = 19001, 1
+				// The indexed settlement row lands at until-1; the head must have reached it.
+				head, retries = until-1, 1
 				for range 2 {
 					if _, err := restartDriver(w).stepLocked(ctx, 3); err != nil {
 						t.Fatal(err)
@@ -474,7 +484,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				}
 				raw, err := os.ReadFile(filepath.Join(dir, "fixture-observation.json"))
 				var job workloadobs.Job
-				if err != nil || json.Unmarshal(raw, &job) != nil || job.Cost == nil || *job.Cost != 114 || len(job.Debits) != 2 || job.Stages["settle"].Height != 19001 {
+				if err != nil || json.Unmarshal(raw, &job) != nil || job.Cost == nil || *job.Cost != 114 || len(job.Debits) != 2 || job.Stages["settle"].Height != until-1 {
 					t.Fatal("detached observation lost the indexed gas receipt")
 				}
 				return
@@ -513,6 +523,210 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 			var observed workloadobs.Job
 			if err := json.Unmarshal(raw, &observed); err != nil || observed.JobID != id || observed.Cost == nil || *observed.Cost != 7 || observed.Stages["refund_observed"].Height != head {
 				t.Fatalf("incorrect final observation: %+v %v", observed, err)
+			}
+		})
+	}
+}
+
+// Each gate that keeps a late settlement unsent names the value it read, the
+// value it requires and the next step, once per gate, without touching the
+// checkpoint. A job the late path cannot settle stays silent.
+func TestRetryPrimaryNamesEveryGate(t *testing.T) {
+	const (
+		id     = "wc81cd7d6c9afbe225a84a3fb4de4db3e"
+		served = "dm1sg8yrk5xkhanwqtuxv95cj"
+		model  = "text-32gb"
+		reason = "the dry run of settle-semantic gave no gas estimate, nothing was sent: failed to execute message; message index: 0: primary commit missing -> optimistic settlement impossible: invalid request"
+	)
+	until := int64(19000) + workloadbudget.LateSettlementBlocks
+	refusal := fmt.Sprintf("settlement: late settlement authorization has expired or exceeds the signing window: until %d, indexed head %d", until, until)
+	for _, tc := range []struct {
+		name string
+		want []string // nil: not a late settlement candidate, so no line
+	}{
+		{"at_debit_deadline", []string{"head 19000 <= debit_until 19000", "retry after block 19000"}},
+		{"head_behind_commit", []string{"head 18690", "commit stage height 18691"}},
+		{"different_refusal", nil},
+		{"opening_after_window", []string{"height 18350", "<= 18349"}},
+		{"draw_unavailable", []string{"work committee", "head 19000"}},
+		{"late_primary_unreadable", []string{id + "__" + served, "head 19000"}},
+		{"late_primary_above_cap", []string{"the day's budget cannot cover the escrow and gas", "gas 7"}},
+		{"debits_moved", []string{"debits moved during the turn", "total 2007 -> "}},
+		{"failed_broadcast", []string{workloadbudget.FailedSettlement + "out of gas", "reconcile after block 19000"}},
+		{"waiting_answer", []string{"HTTP 202", "reconcile reads the relay"}},
+		{"settle_503", []string{"gateway HTTP 503", refusal, fmt.Sprintf("retry after block %d", until)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			w, _, dir := stepSetup(t, "10000", goodAnswer, 200)
+			path := filepath.Join(dir, "state.json")
+			key, err := json.Marshal(fixtureKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := int64(19000)
+			j := &workloadobs.Job{JobID: id, Model: model, Fee: 2000, MinerID: served,
+				Time: w.now(), GatewayReceipt: true, HTTPStatus: 200, Error: reason, Retries: new(0),
+				Answer: new("[3,1,2]"), Match: new(true), OpeningRefused: new(false),
+				OpenUntil: 18350, DebitUntil: 18565, Hashes: []string{fmt.Sprintf("%064X", 1)},
+				Stages: map[string]workloadobs.Stage{"open": {Height: 18350}, "draw": {Height: 18351}, "draw_observed": {Time: new(w.now())}, "commit": {Height: 18691}},
+			}
+			w.cfg.gas, w.cfg.dayBudget = 7, 2014
+			switch tc.name {
+			case "at_debit_deadline":
+				j.DebitUntil = head
+			case "head_behind_commit":
+				head = j.Stages["commit"].Height - 1
+			case "different_refusal":
+				j.Error, j.Retries = strings.ReplaceAll(reason, "primary commit missing", "invalid signature"), nil
+			case "opening_after_window":
+				j.OpenUntil = 18349
+			case "late_primary_above_cap":
+				w.cfg.dayBudget--
+			case "debits_moved":
+				w.cfg.dayBudget += 100
+			case "failed_broadcast":
+				j.Error, j.Retries, j.DebitUntil = workloadbudget.FailedSettlement+"out of gas", new(1), head
+			case "waiting_answer":
+				j.HTTPStatus, j.Answer, j.GatewayReceipt, j.Error, j.Retries = 202, nil, false, "HTTP 202: waiting for primary answer", nil
+			}
+			var logs strings.Builder
+			w.logf = func(f string, a ...any) { fmt.Fprintf(&logs, f+"\n", a...) }
+			s := state{Version: 5, Address: testAddress, Day: "2026-12-01", Questions: 1, Gross: 2007, DayGross: 2007, Spent: 2007, DaySpent: 2007,
+				Use:   map[string]usage{model: {Turns: 1, Reserved: 2024}},
+				Slots: map[int]jobSlot{3: {Pending: id, Active: j, Reservation: 2024, Journal: "0123456789abcdef0123456789abcdef"}},
+			}
+			if err := saveState(path, s); err != nil {
+				t.Fatal(err)
+			}
+			foreign, settles := 0, 0
+			base := w.http.Transport
+			w.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				out := httptest.NewRecorder()
+				at := r.Header.Get("x-cosmos-block-height")
+				out.Header().Set("x-cosmos-block-height", at)
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/reconcile") && tc.name == "waiting_answer":
+					out.WriteHeader(202)
+					fmt.Fprint(out, `{"status":"waiting for primary answer"}`)
+				case strings.HasSuffix(r.URL.Path, "/reconcile"):
+					fmt.Fprintf(out, `{"model":%q,"choices":[{"message":{"content":"[3,1,2]"}}],"dendra":{"job_id":%q},"workload":{"job_id":%q,"miner_id":%q,"open_until_height":18350,"debit_until_height":18565,"debit_hashes":["%064X"],"settlement_retries":0,"message":%q}}`, model, id, id, served, 1, reason)
+				case strings.HasSuffix(r.URL.Path, "/settle"):
+					settles++
+					if tc.name != "settle_503" {
+						t.Errorf("settlement sent past the %s gate", tc.name)
+					}
+					out.WriteHeader(http.StatusServiceUnavailable)
+					json.NewEncoder(out).Encode(map[string]string{"error": "workload receipt unavailable", "reason": refusal})
+				case strings.HasSuffix(r.URL.Path, "/blocks/latest"):
+					fmt.Fprintf(out, `{"block":{"header":{"height":"%d","time":"2026-12-01T12:00:00Z"}}}`, head)
+				case strings.Contains(r.URL.Path, "/account_info/"):
+					fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, 1+foreign, key)
+				case strings.HasSuffix(r.URL.Path, "/txs") && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
+					rows := fmt.Sprintf(`{"txhash":"%064X","height":"18350","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"%dudndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"0"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"%d"}]}}}`, 1, testAddress, j.Fee+7, key, testAddress, id, j.Fee)
+					// Another job of the same signer spends between this turn's two debit reads.
+					for i := range foreign {
+						rows += fmt.Sprintf(`,{"txhash":"%064X","height":"18999","timestamp":"2026-12-01T11:59:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":"w00000000000000000000000000000000"}]}}}`, 100+i, testAddress, key, i+1, testAddress)
+					}
+					fmt.Fprintf(out, `{"total":"%d","tx_responses":[%s]}`, 1+foreign, rows)
+				case strings.HasSuffix(r.URL.Path, "/job/"+id):
+					fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"fee":"%d","state":"open"}}`, id, testAddress, j.Fee)
+				case strings.HasSuffix(r.URL.Path, "/assigned_committee/"+id):
+					if at != fmt.Sprint(head) || tc.name == "draw_unavailable" {
+						out.WriteHeader(503)
+						break
+					}
+					fmt.Fprintf(out, `{"members":[%q,"dm1sqgee0sd6782e8cpjkf9k3","dm1jaf5atrt3jajzgvjluz67j"]}`, served)
+				case strings.HasSuffix(r.URL.Path, "/commit"):
+					pageKey, _ := base64.StdEncoding.DecodeString(r.URL.Query().Get("pagination.key"))
+					if tc.name == "debits_moved" {
+						foreign++
+					}
+					if tc.name == "late_primary_unreadable" {
+						out.Header().Set("x-cosmos-block-height", "18351")
+					}
+					fmt.Fprintf(out, `{"pagination":{},"commit":[{"job_id":%q}]}`, string(pageKey))
+				default:
+					return base.RoundTrip(r)
+				}
+				return out.Result(), nil
+			})
+			driver := restartDriver(w)
+			mark := "job " + id + ": late settlement not sent: "
+			turn := func() (lines []string, waits map[string]string, slot state) {
+				t.Helper()
+				if sent, err := driver.stepLocked(ctx, 3); sent || err != nil {
+					t.Fatalf("retired worker sent=%v: %v", sent, err)
+				}
+				for _, line := range strings.Split(logs.String(), "\n") {
+					if strings.HasPrefix(line, mark) {
+						lines = append(lines, line)
+					}
+				}
+				raw, err := os.ReadFile(filepath.Join(dir, "status.json"))
+				var status map[string]json.RawMessage
+				if err != nil || json.Unmarshal(raw, &status) != nil {
+					t.Fatalf("unreadable status: %s %v", raw, err)
+				}
+				if status["settlement_holds"] != nil {
+					t.Fatalf("a settlement wait became a hold: %s", raw)
+				}
+				if raw := status["settlement_waits"]; raw != nil && json.Unmarshal(raw, &waits) != nil {
+					t.Fatalf("unreadable settlement waits: %s", raw)
+				}
+				if slot, err = loadWorker(path, 3); err != nil {
+					t.Fatal(err)
+				}
+				if slot.SettlementHold != "" || slot.Pending != id {
+					t.Fatalf("gate changed the slot: pending %q, hold %q", slot.Pending, slot.SettlementHold)
+				}
+				return lines, waits, slot
+			}
+			money := func(s state) string {
+				retries := "none"
+				if s.Active.Retries != nil {
+					retries = fmt.Sprint(*s.Active.Retries)
+				}
+				return fmt.Sprintf("reservation %d, settlement gas %d, debit until %d, retries %s, receipt %t, message %q", s.Reservation, s.SettlementGas, s.Active.DebitUntil, retries, s.Active.GatewayReceipt, s.Active.Error)
+			}
+			lines, waits, first := turn()
+			t.Logf("turn 1: lines %q, waits %q", lines, waits)
+			if tc.want == nil {
+				if len(lines) != 0 || waits[id] != "" {
+					t.Fatalf("a job the late path cannot settle logged a wait: %q %q", lines, waits)
+				}
+				return
+			}
+			if len(lines) != 1 {
+				t.Fatalf("turn logged %d late settlement lines, want 1: %q", len(lines), logs.String())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(lines[0], want) || !strings.Contains(waits[id], want) {
+					t.Fatalf("missing %q in the log line %q or the status wait %q", want, lines[0], waits[id])
+				}
+			}
+			if tc.name == "settle_503" {
+				// The refused authorization holds until its height, then the window gate names it.
+				var second state
+				lines, _, second = turn()
+				if len(lines) != 2 || !strings.Contains(lines[1], fmt.Sprintf("head 19000 <= debit_until %d", until)) {
+					t.Fatalf("turn after the refusal: %q", lines)
+				}
+				first = second
+			}
+			before := len(lines)
+			lines, waits, again := turn()
+			if len(lines) != before {
+				t.Fatalf("an identical turn logged again: %q", lines[before:])
+			}
+			if waits[id] == "" {
+				t.Fatalf("the status lost the wait of job %s: %q", id, waits)
+			}
+			if money(again) != money(first) {
+				t.Fatalf("a gate changed the checkpoint: %s -> %s", money(first), money(again))
+			}
+			if want := map[bool]int{true: 1, false: 0}[tc.name == "settle_503"]; settles != want {
+				t.Fatalf("sent %d settlements, want %d", settles, want)
 			}
 		})
 	}

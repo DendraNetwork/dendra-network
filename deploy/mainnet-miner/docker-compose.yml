@@ -42,12 +42,13 @@ services:
     image: *miner-image
     logging: *logging
     network_mode: none
-    command: ["volumes", "/data/models/engine", "/data/models/judge"]
+    command: ["volumes", "--model-tools", "/data/state", "/data/models/engine", "/data/models/judge"]
     environment:
       GOMAXPROCS: "4"
     volumes:
       - "ollama-models:/data/models/engine"
       - "ollama-judge-models:/data/models/judge"
+      - "model-tools:/data/state"
     # The image's healthcheck reads the miner's state document, which this service never writes.
     healthcheck:
       disable: true
@@ -72,6 +73,7 @@ services:
     environment:
       GOMAXPROCS: "4"
       HOME: "/ollama"
+      OLLAMA_NOPRUNE: "1"
       OLLAMA_KEEP_ALIVE: "1h"
       OLLAMA_NUM_PARALLEL: *engine-slots
       OLLAMA_KV_CACHE_TYPE: *engine-kv-cache
@@ -115,6 +117,7 @@ services:
     environment:
       GOMAXPROCS: "4"
       HOME: "/ollama"
+      OLLAMA_NOPRUNE: "1"
       CUDA_VISIBLE_DEVICES: ""
       OLLAMA_CONTEXT_LENGTH: "4096"
       OLLAMA_NUM_PARALLEL: *judge-slots
@@ -131,7 +134,7 @@ services:
   # One-shot: pulls the served model and the embedder before the miner starts; a failed pull, or weights other than
   # the decided ones, keeps the miner stopped (it waits for this service's success).
   # The work models of the mainnet are registered under neutral ids (text-8gb ... text-48gb) that no engine library
-  # publishes. For the id it serves, the engine pulls the tag of the decided weights file, the tag's model layer (the
+  # publishes. For the id it serves, the initializer fetches the pinned blobs of the engine tag. Its model layer (the
   # first line of `ollama show --modelfile` that names a blob, the blob internal/engine/weights.go::ReadWeights reads) must have the
   # decided sha256, the file in the engine's store is read once and must hash to it, and the model is copied under the
   # id (`ollama cp`), the name the miner serves and checks against the registry (internal/models/serve.go). An id
@@ -147,9 +150,14 @@ services:
     environment:
       GOMAXPROCS: "4"
       OLLAMA_HOST: "http://ollama:11434"
-      # The client writes nothing of its own: the engine pulls. Its home is the writable /tmp of the container.
+      # The Ollama client's home is the writable /tmp of the container.
       HOME: "/tmp"
       DENDRA_NETWORK: "${DENDRA_NETWORK:?the network (DENDRA_NETWORK of the .env) is not named}"
+      DENDRA_MODEL_FETCH: "/model-tools/dendra-miner"
+      DENDRA_MODEL_VOLUME: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-models
+      DENDRA_MODEL_MIRRORS: "${DENDRA_MODEL_MIRRORS:-}"
+      DENDRA_MODEL_IMPORT: ""
+      DENDRA_MODEL_SOURCE_TIMEOUT: "${DENDRA_MODEL_SOURCE_TIMEOUT:-}"
       DENDRA_CARD_CHOICE: "/data/hw/work-model.pull"
       DENDRA_WORK_MODEL_PAUSED: "${DENDRA_WORK_MODEL_PAUSED:-}"
       DENDRA_MODEL_ID: "${DENDRA_MODEL_ID:?the served model (the models= line of the settings file) is not named}"
@@ -181,15 +189,32 @@ services:
       # embedder on another network only.
       DENDRA_EMBED_PIN: "nomic-embed-text 970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6"
       DENDRA_EMBED_MANIFEST: "31df23ea7daa448f9ccdbbcecce6c14689c8552222b80defd3830707c0139d4f 970aa74c0a90ef7482477cf803618e776e173c007bf957f635f1015bfcfef0e6 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 ce4a164fc04605703b485251fe9f1a181688ba0eb6badb80cc6335c0de17ca0d"
+      # Each line pins an engine tag and the SHA-256 of its full index: the manifest bytes registry.ollama.ai served
+      # on 2026-12-18, whose digests are exactly those of DENDRA_MODEL_MANIFESTS (and DENDRA_EMBED_MANIFEST).
+      DENDRA_MODEL_INDEX_PINS: |
+        huihui_ai/gemma-4-abliterated:E4b-qat dfd76c1ed95c138dbef62fc9232ddca2084343372a8cc28dc052604b64b98d93
+        huihui_ai/gemma-4-abliterated:12b-qat 00d9951e4140d62c68807276c54ee51e6d1b2af2745b56ec0853bf96ca978889
+        huihui_ai/Qwen3.8-abliterated:27b-q4_K_M bdc5e13cd1645bc409e95a7d9e864dc3ce3e5fe5beeb24a43c193e8041edd3e0
+        huihui_ai/Qwen3.8-abliterated:27b-q6_K 1970b94282600ab32a2079ba2bed21510a9a72baf3496b4c8d3c5a7153fb19db
+        huihui_ai/Qwen3.8-abliterated:27b-q8_0 150af2e2fa9b3e09d6dfd1cf6f315bb9cb7d688af157d1cc1c9fe1a809ebb230
+      DENDRA_EMBED_INDEX_PIN: "0a109f422b47e3a30ba2b10eca18548e944e8a23073ee3f3e947efcf3c45e59f"
     volumes:
       - "hw-detail:/data/hw:ro"
       - "ollama-models:/engine-models"
+      - "model-tools:/model-tools:ro"
     entrypoint: ["/bin/sh", "-c"]
     # The shell is run by cmd/dendra-miner/model_init_compose_test.go against a fake engine and a fabricated store.
     command:
       - |
         say() { echo "model-init: $$*"; }
         stop() { echo "model-init: $$* The miner stays stopped."; exit 1; }
+        # Retry before exiting so Compose can still start the miner if the pull recovers.
+        fetch_pinned() {
+          "$$DENDRA_MODEL_FETCH" model-fetch "$$@" && return 0
+          say "retrying the pinned model pull in 2s"
+          sleep 2
+          "$$DENDRA_MODEL_FETCH" model-fetch "$$@"
+        }
         hex64() { case "$$1" in ''|*[!0-9a-f]*) return 1 ;; esac; [ "$${#1}" -eq 64 ]; }
         layer() {
           ollama show --modelfile "$$1" 2>/dev/null | tr -d '"' | while read -r kw path rest; do
@@ -243,6 +268,12 @@ services:
           s_want=$$(echo $$(for s_d in "$$@"; do echo "sha256:$$s_d"; done | sort -u))
           [ "$$s_got" = "$$s_want" ] || stop "the engine's manifest of $$s_name lists $$s_got, not the decided $$s_want: an adapter, a template, params or a projector that was not decided; update the kit (install.sh), whose pins are the decided ones."
         }
+        same_copy() {
+          c_source="$$(manifest "$$1" "$$3")" && c_dest="$$(manifest "$$2" "$$3")" &&
+            c_sum="$$(sha256sum < "$$c_source")" && c_copy="$$(sha256sum < "$$c_dest")" ||
+            stop "the manifests of $$1 and $$2 could not be compared."
+          [ "$$c_sum" = "$$c_copy" ] || stop "the engine's manifest of $$2 differs from the verified manifest of $$1."
+        }
         id="$$DENDRA_MODEL_ID"; tag=""; sha=""; ids=""
         if [ "$$DENDRA_NETWORK" = mainnet ] && [ "$${DENDRA_CPU_JUDGE:-0}" != 1 ]; then
           if [ "$${DENDRA_WORK_MODEL_PAUSED:-}" = 1 ] || ! IFS= read -r id < "$${DENDRA_CARD_CHOICE:-/data/hw/work-model.pull}"; then id=unread; fi
@@ -259,8 +290,16 @@ services:
         done <<PINS
         $$DENDRA_MODEL_PINS
         PINS
-        mans=""
+        mans=""; index=""
         if [ -n "$$tag" ]; then
+          while read -r i_tag i_pin i_more; do
+            [ "$$i_tag" = "$$tag" ] || continue
+            [ -z "$$index" ] && [ -z "$$i_more" ] && hex64 "$$i_pin" ||
+              stop "DENDRA_MODEL_INDEX_PINS must list one SHA-256 for $$tag."
+            index="$$i_pin"
+          done <<INDEX_PINS
+        $$DENDRA_MODEL_INDEX_PINS
+        INDEX_PINS
           while read -r m_tag m_rest; do
             [ "$$m_tag" = "$$tag" ] || continue
             [ -z "$$mans" ] || stop "DENDRA_MODEL_MANIFESTS lists $$tag twice."
@@ -301,7 +340,7 @@ services:
           say "pulling the decided weights of $$id: the engine tag $$tag, model layer sha256 $$sha"
           prev_tag="$$(manifest "$$tag" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$tag could not be located."
           prev_id="$$(manifest "$$id" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$id could not be located."
-          ollama pull "$$tag" || stop "the pull of $$tag failed: run docker compose up -d again once the network is back."
+          fetch_pinned "$$DENDRA_ENGINE_STORE" "$$tag" "$$sha" "$$index" $$mans || stop "the pull of $$tag failed. See the model source messages above."
           got="$$(layer "$$tag")"
           [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the decided $$sha: these are not the weights of $$id; update the kit (install.sh), whose pins are the decided ones."
           blob="$$DENDRA_ENGINE_STORE/models/blobs/sha256-$$sha"
@@ -315,14 +354,15 @@ services:
           got="$$(layer "$$id")"
           [ "$$got" = "$$sha" ] || stop "$$id names the model layer $${got:-?} after the copy, not the decided $$sha."
           same "$$id" "$$DENDRA_ENGINE_STORE" $$mans
+          same_copy "$$tag" "$$id" "$$DENDRA_ENGINE_STORE"
           if [ "$$DENDRA_NETWORK" = mainnet ]; then
             [ -n "$$prev_tag" ] || record_manifest "$$tag"
             [ -n "$$prev_id" ] || record_manifest "$$id"
           fi
           say "$$id is served with its decided weights ($$tag, sha256 $$sha, and its decided manifest)"
         fi
-        ollama pull "$$embed" || stop "the pull of the embedder $$embed failed: run docker compose up -d again once the network is back."
         if [ "$$embed" = "$$e_tag" ]; then
+          fetch_pinned "$$DENDRA_ENGINE_STORE" "$$embed" "$$e_sha" "$$DENDRA_EMBED_INDEX_PIN" $$DENDRA_EMBED_MANIFEST || stop "the pull of the embedder $$embed failed."
           got="$$(layer "$$embed")"
           [ "$$got" = "$$e_sha" ] || stop "the embedder $$embed names the model layer $${got:-?}, not the pinned $$e_sha: update the kit (install.sh), whose pin is the embedder's."
           blob="$$DENDRA_ENGINE_STORE/models/blobs/sha256-$$e_sha"
@@ -333,6 +373,7 @@ services:
           same "$$embed" "$$DENDRA_ENGINE_STORE" $$DENDRA_EMBED_MANIFEST
           say "the embedder $$embed is pulled with its pinned weights (model layer sha256 $$e_sha)"
         else
+          ollama pull "$$embed" || stop "the pull of the embedder $$embed failed."
           say "the embedder $$embed: network $$DENDRA_NETWORK pins no weights for it"
         fi
     user: "65532:65532"
@@ -340,6 +381,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     # 16 threads for one Ollama CLI at a time + 16 for the shell, pipelines and spare = 32 PIDs.
     pids_limit: 32
+    # Finish the bounded retry in this run before Compose evaluates the miner's dependency.
     restart: "no"
 
   # One-shot, in the judge profile: pulls the judge's model into the CPU engine, checked as model-init checks the
@@ -351,22 +393,35 @@ services:
   # floor it says so and pulls nothing, so that the judge's model is never loaded on that machine, and ends in success:
   # the judge then has no model, which judgeseat/wait.go reports. A memory that cannot be read is not a pass.
   # Docker retries a failed pull up to three times.
+  # It starts only once model-init has ended: each one checks the disk reserve of
+  # internal/modelfetch/blob.go::space on its own, so two fetches running together on one disk could each pass the
+  # check and leave the local node less than the reserve between them.
   judge-model-init:
     image: *ollama-image
     logging: *logging
     profiles: ["judge"]
-    depends_on: [ollama-cpu]
+    depends_on:
+      ollama-cpu:
+        condition: service_started
+      model-init:
+        condition: service_completed_successfully
     environment:
       GOMAXPROCS: "4"
       OLLAMA_HOST: "http://ollama-cpu:11434"
       HOME: "/tmp"
       DENDRA_NETWORK: "${DENDRA_NETWORK:?the network (DENDRA_NETWORK of the .env) is not named}"
+      DENDRA_MODEL_FETCH: "/model-tools/dendra-miner"
+      DENDRA_MODEL_VOLUME: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-judge-models
+      DENDRA_MODEL_MIRRORS: "${DENDRA_MODEL_MIRRORS:-}"
+      DENDRA_MODEL_IMPORT: ""
+      DENDRA_MODEL_SOURCE_TIMEOUT: "${DENDRA_MODEL_SOURCE_TIMEOUT:-}"
       # Empty keeps the miner's own default (judgerole.DefaultModel, the pinned id below).
       DENDRA_MOE_CPU_MODEL: "${DENDRA_MOE_CPU_MODEL:-}"
       DENDRA_MOE_CPU_MIN_RAM_MB: "${DENDRA_MOE_CPU_MIN_RAM_MB:-}"
       DENDRA_MEMINFO: "/proc/meminfo"
-      # The CPU engine's store, mounted read-only below.
+      # Read the checks from the same volume the fetcher writes.
       DENDRA_JUDGE_STORE: "/judge-models"
+      DENDRA_JUDGE_FETCH_STORE: "/model-store"
       # The judge's model: its id (internal/judgerole/gate.go::DefaultModel, which is its engine tag), the tag, and the
       # sha256 of the tag's model layer, read on registry.ollama.ai on 2026-11-25. No table of the chain decides the
       # judge's file yet (decidedModelWeights holds the work models only): the miner's serve gate holds it to the
@@ -375,8 +430,12 @@ services:
       # The tag's whole manifest, read there the same day: every digest it lists, and no other (as model-init holds
       # DENDRA_MODEL_MANIFESTS).
       DENDRA_JUDGE_MANIFEST: "0914c7781e001948488d937994217538375b4fd8c1466c5e7a625221abd3ea7a 78b329e716e7e9775973d392cd132b1f1ff1c8287a992887caeb6fd6c56ba9cc 8c26ae310182f66177629760bd587cf4f129d9d40ad9eb907bcbabe5be45c03b d18a5cc71b84bc4af394a31116bd3932b42241de70c77d2b76d69a314ec8aa12 eade0a07cac7712787bbce23d12f9306adb4781d873d1df6e16f7840fa37afec"
+      # The SHA-256 of that manifest's bytes, served there on 2026-12-18 with exactly the digests above.
+      DENDRA_JUDGE_INDEX_PIN: "19e422b0231392335cfc49cfd172de7034bb1aeabb08aa307cce745c60b272fe"
     volumes:
       - "ollama-judge-models:/judge-models:ro"
+      - "ollama-judge-models:/model-store"
+      - "model-tools:/model-tools:ro"
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -407,6 +466,12 @@ services:
           s_got=$$(echo $$(grep -o 'sha256:[0-9a-f]*' "$$s_file" | sort -u))
           s_want=$$(echo $$(for s_d in "$$@"; do echo "sha256:$$s_d"; done | sort -u))
           [ "$$s_got" = "$$s_want" ] || stop "the CPU engine's manifest of $$s_name lists $$s_got, not the pinned $$s_want: an adapter, a template or params that were not pinned; update the kit (install.sh), whose pin is the judge's."
+        }
+        same_copy() {
+          c_source="$$(manifest "$$1" "$$3")" && c_dest="$$(manifest "$$2" "$$3")" &&
+            c_sum="$$(sha256sum < "$$c_source")" && c_copy="$$(sha256sum < "$$c_dest")" ||
+            stop "the manifests of $$1 and $$2 could not be compared."
+          [ "$$c_sum" = "$$c_copy" ] || stop "the engine's manifest of $$2 differs from the verified manifest of $$1."
         }
         floor="$${DENDRA_MOE_CPU_MIN_RAM_MB:-26000}"
         [ "$$floor" -ge 24000 ] 2>/dev/null || floor=24000
@@ -441,7 +506,7 @@ services:
           exit 0
         fi
         say "pulling the judge's pinned weights: the engine tag $$tag, model layer sha256 $$sha (about 19 GB, one time only)"
-        ollama pull "$$tag" || stop "the pull of $$tag failed."
+        "$$DENDRA_MODEL_FETCH" model-fetch "$$DENDRA_JUDGE_FETCH_STORE" "$$tag" "$$sha" "$$DENDRA_JUDGE_INDEX_PIN" $$DENDRA_JUDGE_MANIFEST || stop "the pull of $$tag failed."
         got="$$(layer "$$tag")"
         [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the pinned $$sha: update the kit (install.sh), whose pin is the judge's."
         blob="$$DENDRA_JUDGE_STORE/models/blobs/sha256-$$sha"
@@ -456,6 +521,7 @@ services:
           got="$$(layer "$$id")"
           [ "$$got" = "$$sha" ] || stop "$$id names the model layer $${got:-?} after the copy, not the pinned $$sha."
           same "$$id" "$$DENDRA_JUDGE_STORE" $$DENDRA_JUDGE_MANIFEST
+          same_copy "$$tag" "$$id" "$$DENDRA_JUDGE_STORE"
         fi
         say "the judge's model $$id is in the CPU engine with its pinned weights ($$tag, sha256 $$sha)"
     user: "65532:65532"
@@ -496,6 +562,9 @@ services:
       DENDRA_JUDGE_UPDATE_LOCK: /data/config/jury-lock
       DENDRA_TELEMETRY_MACHINE_DIR: "/data/telemetry-link"
       DENDRA_LIVE_CAPACITY_DIR: "/data/state"
+      DENDRA_CARD_LABEL: "g${DENDRA_CARD_SLOT:-0}"
+      DENDRA_NODE_DISK_FREE_GIB: "${DENDRA_NODE_DISK_FREE_GIB:-}"
+      DENDRA_NODE_DISK_NEED_GIB: "${DENDRA_NODE_DISK_NEED_GIB:-}"
       # The judge's divergence guard (A12, judge_worker.go::judgeConfigFromEnv): empty keeps a divergence, or
       # an answer read as incoherent, held as an abstention. It reaches the judge so that the arming to 1, the owner's written decision after a dated C3
       # pass, is not ignored in silence; dendra_gardes_env.sh checks that it is set here.
@@ -625,6 +694,8 @@ services:
 
 # Every volume is named by its network (see the top of this file).
 volumes:
+  model-tools:
+    name: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-model-tools
   ollama-models:
     name: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-models
   ollama-judge-models:

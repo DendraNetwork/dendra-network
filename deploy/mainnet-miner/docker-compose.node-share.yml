@@ -1,0 +1,58 @@
+# Only the TCP relay joins the bridge shared with the other cards. The socket volume lets it
+# reach the node's loopback without joining the namespace that also serves peers and engines.
+services:
+  node-rpc-socket:
+    image: "${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}"
+    command: ["node-rpc-forward", "socket"]
+    environment:
+      GOMAXPROCS: "4"
+    network_mode: "service:node-net"
+    depends_on:
+      node-net:
+        condition: service_started
+    volumes: ["node-rpc-socket:/data/state"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: 64m
+    pids_limit: 32
+
+  node-share:
+    image: "${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}"
+    command: ["node-rpc-forward", "share"]
+    environment:
+      GOMAXPROCS: "4"
+    depends_on:
+      node-rpc-socket:
+        condition: service_started
+    networks:
+      noderpc:
+        ipv4_address: 10.214.57.2
+    volumes: ["node-rpc-socket:/data/state:ro"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    mem_limit: 64m
+    pids_limit: 32
+
+networks:
+  noderpc:
+    name: dendra-mainnet-noderpc
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 10.214.57.0/27
+          ip_range: 10.214.57.16/28
+
+volumes:
+  node-rpc-socket: {}

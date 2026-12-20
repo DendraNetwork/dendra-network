@@ -248,6 +248,7 @@ type workload struct {
 	lastCounts    map[string]int
 	speed         atomic.Pointer[map[string][]underLoad]
 	said          string
+	lateWhy       map[string]lateWait // why each late settlement is not sent, guarded by mu
 	put           func(context.Context, *workloadobs.Job) error
 
 	auditRefundReader workloadbudget.AuditRefundReader
@@ -387,6 +388,19 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 		}
 		if s.SettlementHold != "" && s.Pending != "" {
 			status.SettlementHolds[s.Pending] = s.SettlementHold
+		}
+		// Waits are kept in memory only, for the jobs still pending in a slot.
+		pending := map[string]bool{s.Pending: true}
+		for _, worker := range s.Slots {
+			pending[worker.Pending] = true
+		}
+		status.SettlementWaits = map[string]string{}
+		for job, wait := range w.lateWhy {
+			if !pending[job] {
+				delete(w.lateWhy, job)
+				continue
+			}
+			status.SettlementWaits[job] = wait.why
 		}
 		status.Spent = s.Spent
 		status.DaySpent = s.DaySpent
@@ -726,6 +740,7 @@ type runStatus struct {
 	SettlementReopenings map[string][]workloadobs.SettlementReopening `json:"settlement_reopenings,omitempty"`
 
 	SettlementHolds map[string]string      `json:"settlement_holds,omitempty"`
+	SettlementWaits map[string]string      `json:"settlement_waits,omitempty"`
 	Time            time.Time              `json:"time"`
 	Reason          string                 `json:"reason"`
 	Pending         string                 `json:"pending,omitempty"`

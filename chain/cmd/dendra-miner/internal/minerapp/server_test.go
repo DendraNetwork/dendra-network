@@ -174,6 +174,51 @@ func TestInstalledMinerViews(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayQueueWarningInDashboardAndAlerts(t *testing.T) {
+	s := rig(t)
+	root := s.install.root
+	put(t, root, ".env", "DENDRA_SLOT_CARDS=GPU-a\nDENDRA_NETWORK=mainnet\nDENDRA_GPU_UUID=GPU-a\nDENDRA_MINER_ID=card-a")
+	dest := "https://alerts.example/webhook"
+	if _, err := s.setAlerts(&dest); err != nil {
+		t.Fatal(err)
+	}
+	var sent []alertEvent
+	send := func(_ context.Context, _ string, e alertEvent) error {
+		sent = append(sent, e)
+		return nil
+	}
+	now := time.Now().UTC()
+	put(t, root, "hourly", fmt.Sprintf(`{"miner_id":"dm1card-a","generated_epoch":%d,"rc":1,"ALERT":true}`, now.Add(-time.Minute).Unix()))
+	poll := func(at time.Time, reading string) string {
+		put(t, root, "status", fmt.Sprintf(`{"schema":1,"written_at":%q,"blocks":{"identity":{"id":"dm1card-a"},"jobs":{"relay_poll":{"at":%d,%s}}}}`,
+			at.Format(time.RFC3339Nano), at.Unix(), reading))
+		s.checkAlerts(context.Background(), send)
+		return exchange(s, "GET", "/?slot=0&view=status", "", "", "", nil).Body.String()
+	}
+	bad := `"error":"relay returned HTTP 503","warning":"The relay queue returned HTTP 503."`
+	body := poll(now.Add(-40*time.Second), `"error":"relay returned HTTP 503"`)
+	if strings.Contains(body, "HTTP 503") || len(sent) != 1 || sent[0].Check != "" {
+		t.Fatalf("a relay error before the warning reached the dashboard or webhook: %+v", sent)
+	}
+	body = poll(now.Add(-30*time.Second), bad)
+	if !strings.Contains(body, "Relay queue") || !strings.Contains(body, "HTTP 503") ||
+		!strings.Contains(body, "assigned jobs") || !strings.Contains(body, "try again") {
+		t.Fatal("the app did not show the relay problem and the next step")
+	}
+	poll(now.Add(-20*time.Second), bad)
+	poll(now.Add(-10*time.Second), `"error":"relay transport failed"`)
+	if len(sent) != 2 || sent[0].Check != "" || sent[0].State != "failed" || sent[1].Check != relayQueueCheck ||
+		sent[1].State != "failed" || !strings.Contains(sent[1].message(), "HTTP 503") || !strings.Contains(sent[1].message(), "try again") {
+		t.Fatalf("expected an hourly alert, one relay outage alert and no recovery from an unread queue: %+v", sent)
+	}
+	body = poll(now, `"requests":0`)
+	if strings.Contains(body, "HTTP 503") || len(sent) != 3 || sent[2].Check != relayQueueCheck || sent[2].State != "healthy" ||
+		!strings.Contains(sent[2].message(), "read its relay queue again") {
+		t.Fatalf("successful empty queue did not clear the alert: %+v", sent)
+	}
+}
+
 func TestCardSlotBackups(t *testing.T) {
 	s := rig(t)
 	root := s.install.root
@@ -199,6 +244,16 @@ func TestCardSlotBackups(t *testing.T) {
 		}
 	}
 }
+func TestCardSlotLabels(t *testing.T) {
+	s := rig(t)
+	body := exchange(s, "GET", "/?slot=1", "", "", "", nil).Body.String()
+	for _, label := range []string{`value="0" >g0</option>`, `value="1" selected>g1</option>`} {
+		if !strings.Contains(body, label) {
+			t.Errorf("the card selector misses %q", label)
+		}
+	}
+}
+
 func TestUnreadViews(t *testing.T) {
 	s := rig(t)
 	s.install.run = func(context.Context, ...string) ([]byte, error) { return nil, io.EOF }

@@ -568,10 +568,10 @@ def test_the_daemon_loop_hands_the_served_backend_to_the_probe():
 
 # -- the identity mismatch way out names the identity's own slot --------------------------------------
 def test_the_identity_mismatch_way_out_names_the_slot():
-    s0 = md.identity_mismatch_text("dm1a", "dendra1op", "dendra1me", "0", creator="dendra1me", region="eu")
+    s0 = md.identity_mismatch_text("dm1a", "dendra1op", "dendra1me", "0", creator="dendra1me")
     assert "dendra-miner_miner-keys" in s0
-    assert md.identity_mismatch_text("dm1a", "dendra1op", "dendra1me", None, creator="dendra1me",
-                                     region="eu") == s0, "no slot = the kit's own"
+    assert md.identity_mismatch_text("dm1a", "dendra1op", "dendra1me", None, creator="dendra1me") == s0, \
+        "no slot = the kit's own"
     s2 = md.identity_mismatch_text("dm1a", "dendra1op", "dendra1me", "2")
     assert "dendra-miner-g2_miner-keys" in s2 and "dendra-miner_miner-keys" not in s2
     sx = md.identity_mismatch_text("dm1a", "dendra1op", "dendra1me", "02")
@@ -581,7 +581,7 @@ def test_the_identity_mismatch_way_out_names_the_slot():
         # A new identifier is no way out (the chain derives it from the key): never offered as one.
         assert "--id <new-id>" not in t and "MINER_ID=<new-id>" not in t and "A new identifier is not a way out" in t
         assert "dendrad tx jobs update-miner dm1a dendra1me " in t
-    assert "update-miner dm1a dendra1me eu 0" in s0 and "This machine can sign it" not in s2
+    assert "update-miner dm1a dendra1me '' 0" in s0 and "This machine can sign it" not in s2  # no region: the kit sends none
     assert "That creator is this machine's key" in s0, "the creator read on chain is this machine's key: said"
 
 

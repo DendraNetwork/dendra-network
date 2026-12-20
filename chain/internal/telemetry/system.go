@@ -174,10 +174,23 @@ func MachineReadings(root, dir string, h Hardware) Readings {
 	}
 	for _, line := range strings.Split(readText(root, "proc/meminfo"), "\n") {
 		f := strings.Fields(line)
-		if len(f) == 3 && f[0] == "MemFree:" && f[2] == "kB" {
-			if n, err := strconv.ParseUint(f[1], 10, 52); err == nil {
-				r["ram_free_mib"] = strconv.FormatUint(n/1024, 10)
-			}
+		if len(f) != 3 || f[2] != "kB" {
+			continue
+		}
+		// MemFree leaves out the page cache, which model files fill: a busy host reads almost nothing free.
+		// MemAvailable is the kernel's estimate of what a new workload can take without swapping. A line that
+		// is missing or unreadable leaves the "?" of UnknownReadings.
+		key := ""
+		switch f[0] {
+		case "MemFree:":
+			key = "ram_free_mib"
+		case "MemAvailable:":
+			key = "ram_available_mib"
+		default:
+			continue
+		}
+		if n, err := strconv.ParseUint(f[1], 10, 52); err == nil {
+			r[key] = strconv.FormatUint(n/1024, 10)
 		}
 	}
 	if h.Kernel != "" {

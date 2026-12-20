@@ -40,7 +40,7 @@ type Settings struct {
 	Node    string // "" is the node of the network file
 	// LocalNode is the full node of this machine (local_node, written by install.sh when the node runs here): the
 	// miner uses it while it is synced and the node above otherwise (chaincli.NodeChoice). A loopback address
-	// only: the node shares the miner's network namespace (deploy/mainnet-miner/docker-compose.node.yml). "" is none.
+	// only: g0 reaches it in the same namespace and other cards reach it through their loopback relay. "" is none.
 	LocalNode   string
 	Engine      string
 	Models      []string // nil is "auto"

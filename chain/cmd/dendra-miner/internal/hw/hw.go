@@ -205,8 +205,8 @@ func ensure(m map[string]map[string]*string) map[string]map[string]*string {
 	return m
 }
 
-// cardRows is hw_reader.py::_rows: every field at once; a driver that does not know one field fails the whole
-// query, so each field is then asked on its own and a field it refuses stays null.
+// cardRows is hw_reader.py::_rows: every field at once; a driver that refuses the grouped query, for one field
+// or without saying why, gets each field asked on its own, and a field it refuses stays null.
 func cardRows(run Run) (*table, error) {
 	t, err := query(run, CardQuery)
 	if err == nil {
@@ -227,14 +227,12 @@ func cardRows(run Run) (*table, error) {
 		}
 		return t, nil
 	}
+	// Only a refusal by nvidia-smi itself is worth splitting the query: a missing binary or a timeout would
+	// repeat on every field. The words of a refusal differ between drivers and are not matched: a driver can
+	// reject the grouped query without naming the offending field, and keeping only the memory reading then
+	// leaves the bus address, power, PCIe and clocks unread for a card that supports them.
 	var qe *queryError
-	if errors.As(err, &qe) && !strings.Contains(qe.why, "not a valid field") {
-		// A driver can reject optional fields without naming the offending field.
-		if totals, e := query(run, []string{"uuid", "memory.total"}); e == nil {
-			return totals, nil
-		}
-	}
-	if !errors.As(err, &qe) || !strings.Contains(qe.why, "not a valid field") {
+	if !errors.As(err, &qe) {
 		return nil, err
 	}
 	all := &table{}
@@ -251,6 +249,10 @@ func cardRows(run Run) (*table, error) {
 		}
 	}
 	if len(all.order) == 0 {
+		// No field answered; the cards may still be listed.
+		if ids, e := query(run, []string{"uuid"}); e == nil && len(ids.order) > 0 {
+			return ids, nil
+		}
 		return nil, &queryError{"no field could be read"}
 	}
 	return all, nil

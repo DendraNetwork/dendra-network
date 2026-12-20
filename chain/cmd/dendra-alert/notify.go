@@ -104,6 +104,25 @@ func readWebhook(dir, name string, allowLoopback bool) (string, error) {
 	return raw, nil
 }
 
+// Read commands for remote alerts refer to the operator's settings. Endpoint URLs can carry credentials.
+func alertRead(check, local string) string {
+	if !strings.HasPrefix(local, "curl -s ") {
+		return local
+	}
+	switch check {
+	case "blocks":
+		return `curl -s "${DENDRA_ALERT_RPC_URL}/status"`
+	case "grading":
+		return `curl -s "${DENDRA_ALERT_PROGRAMME_URL}/status"`
+	case "kit":
+		return `curl -s "${DENDRA_ALERT_CAPACITY_URL}"`
+	case "proof":
+		return `curl -s "${DENDRA_ALERT_PROOF_URL}"`
+	default:
+		return "dendra-alert status"
+	}
+}
+
 const maxMessage = 1900
 
 // send posts one message. The mention list is empty, so a message can ping nobody. The error never

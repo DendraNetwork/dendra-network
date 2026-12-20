@@ -12,6 +12,7 @@ package jobwalk
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -27,10 +28,11 @@ const (
 	MaxPages = 400
 	// Attempts is how many times one page is asked for before the walk gives up.
 	Attempts = 3
-	// FreshDefault is how long a finished walk is handed out again by Shared: the judge and the reveal worker each
-	// pass every 4 s (run_verb.go), so one walk serves both passes, and a job disputed meanwhile is seen at most this
-	// long after the walk ends, far inside a commit phase of 120 blocks.
-	FreshDefault = 10 * time.Second
+	// FreshDefault leaves time for two walks and a poll within the shorter sealed verdict phase: 60 blocks
+	// at the chain's five-second target. A dispute first enters a 120-block commit phase.
+	FreshDefault = time.Minute
+	retryStart   = 30 * time.Second
+	retryCap     = 2 * time.Minute
 )
 
 // pause is the wait before the next attempt at a page: one second, then two.
@@ -118,9 +120,8 @@ func NextKey(d wire.Object) (string, error) {
 }
 
 // Shared lets the tasks of one process share a listing. A walk finished less than Fresh ago is handed out again,
-// and a caller that arrives while a walk runs waits for it instead of starting its own; a failed walk is never kept.
-// The key names what is walked (the node): a caller with another key walks on its own. A nil Shared walks every
-// time.
+// and a caller that arrives while a walk runs waits for it instead of starting its own.
+// The key names what is walked (the node). A nil Shared walks every time.
 type Shared struct {
 	Fresh time.Duration
 	// Now is the clock; nil is time.Now.
@@ -130,14 +131,25 @@ type Shared struct {
 	key     string
 	pages   []wire.Object
 	at      time.Time
-	running *flight
+	running map[string]*flight
+	retries map[string]retry
 }
 
 type flight struct {
-	key   string
 	done  chan struct{}
 	pages []wire.Object
 	err   error
+}
+
+type retry struct {
+	err   error
+	delay time.Duration
+	until time.Time
+}
+
+// NewShared gives the miner a shared listing with a pause after failed walks.
+func NewShared() *Shared {
+	return &Shared{Fresh: FreshDefault, retries: make(map[string]retry)}
 }
 
 func (s *Shared) now() time.Time {
@@ -147,33 +159,51 @@ func (s *Shared) now() time.Time {
 	return time.Now()
 }
 
-// Pages is the listing named key: the last walk when it is fresh, the walk under way when there is one, or the
-// answer of walk.
+// Pages returns the fresh listing, waits for a walk under way, or starts one. During a pause it returns the last
+// error for that node.
 func (s *Shared) Pages(key string, walk func() ([]wire.Object, error)) ([]wire.Object, error) {
 	if s == nil {
 		return walk()
 	}
 	s.mu.Lock()
-	if now := s.now(); s.pages != nil && s.key == key && !now.Before(s.at) && now.Sub(s.at) < s.Fresh {
+	now := s.now()
+	if s.pages != nil && s.key == key && !now.Before(s.at) && now.Sub(s.at) < s.Fresh {
 		pages := s.pages
 		s.mu.Unlock()
 		return pages, nil
 	}
-	if f := s.running; f != nil && f.key == key {
+	if f := s.running[key]; f != nil {
 		s.mu.Unlock()
 		<-f.done
 		return f.pages, f.err
 	}
-	f := &flight{key: key, done: make(chan struct{})}
-	s.running = f
+	if retry := s.retries[key]; now.Before(retry.until) {
+		s.mu.Unlock()
+		return nil, retry.err
+	}
+	f := &flight{done: make(chan struct{})}
+	if s.running == nil {
+		s.running = make(map[string]*flight)
+	}
+	s.running[key] = f
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		if s.running == f {
-			s.running = nil
-		}
-		if f.err == nil && f.pages != nil {
-			s.key, s.pages, s.at = key, f.pages, s.now()
+		delete(s.running, key)
+		if f.err == nil {
+			delete(s.retries, key)
+			if f.pages != nil {
+				s.key, s.pages, s.at = key, f.pages, s.now()
+			}
+		} else {
+			// A Shared built as a literal learns its pauses on the first failure, as NewShared does.
+			if s.retries == nil {
+				s.retries = make(map[string]retry)
+			}
+			delay := min(max(2*s.retries[key].delay, retryStart), retryCap)
+			spread := delay / 5
+			wait := delay - spread + rand.N(spread)
+			s.retries[key] = retry{err: f.err, delay: delay, until: s.now().Add(wait)}
 		}
 		s.mu.Unlock()
 		close(f.done)

@@ -977,11 +977,8 @@ _tar_image(){ # an image already present here that carries tar: never a pull dur
   local i ref
   for i in $({ printf '%s\n' "$NODE_CTRS"; printf '%s\n' "$CTRS" |
                awk -F'|' -v m1="$MINER_KIT" -v m2="$REPO_P/deploy/testnet-miner" '$2==m1 || $2==m2'; } | cut -d'|' -f5); do
-    ref="$(docker inspect --format '{{.Config.Image}}' "$i" 2>/dev/null)" || continue
-    if [ "$ref" = dendra/node:latest ]; then
-      ref="$(docker inspect --format '{{.Image}}' "$i" 2>/dev/null)" || continue
-      [[ "$ref" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
-    fi
+    ref="$(docker inspect --format '{{.Image}}' "$i" 2>/dev/null)" || continue
+    [[ "$ref" =~ ^sha256:[0-9a-f]{64}$ ]] || continue
     printf '%s\n' "$ref"
   done | sort -u | while read -r i; do [ -n "$i" ] && docker image inspect "$i" >/dev/null 2>&1 && { echo "$i"; break; }; done
 }

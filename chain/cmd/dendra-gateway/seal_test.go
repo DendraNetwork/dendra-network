@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
 	"testing"
 )
 
@@ -71,14 +74,16 @@ func Test_seal_and_open_round_trip(t *testing.T) {
 	if sub.clientCommit != hex.EncodeToString(digest[:]) {
 		t.Errorf("commit %s is not the hash of nonce and ciphertext", sub.clientCommit)
 	}
-	text, err := openResult("job1", key, sub.sealedPrompt)
+	// the miner answers under the same key and job with a nonce of its own
+	ans := minerAnswer(t, "job1", key, "a sealed answer")
+	text, err := openResult("job1", key, sub.sealedPrompt.nonce, ans)
 	if err != nil {
 		t.Fatalf("openResult with the session key: %v", err)
 	}
-	if text != "a sealed prompt" {
-		t.Errorf("opened %q, want the prompt", text)
+	if text != "a sealed answer" {
+		t.Errorf("opened %q, want the answer", text)
 	}
-	if _, err := openResult("job2", key, sub.sealedPrompt); err == nil {
+	if _, err := openResult("job2", key, sub.sealedPrompt.nonce, ans); err == nil {
 		t.Error("a sealed prompt opened under another job id: the associated data binds nothing")
 	}
 	if _, _, err := sealPrompt("job1", make([]byte, 31), "x"); err == nil {
@@ -126,4 +131,53 @@ func mustHex(t *testing.T, s string) []byte {
 		t.Fatalf("bad hex constant: %v", err)
 	}
 	return b
+}
+
+// minerAnswer seals an answer as a miner does: the session key, the job id as associated data, a fresh nonce.
+func minerAnswer(t *testing.T, jid string, key []byte, text string) sealed {
+	t.Helper()
+	aead, err := aesGCM(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	return sealed{nonce: nonce, ct: aead.Seal(nil, nonce, []byte(text), []byte(jid))}
+}
+
+// A relay that hands the deposited prompt back as the result must not be taken for the miner's
+// answer: the prompt and the answer are sealed under one key and one associated data. Run through
+// jobResults, the path the gateway reads answers by.
+func Test_a_prompt_handed_back_by_the_relay_is_not_an_answer(t *testing.T) {
+	miner, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, key, err := sealPrompt("job1", miner.PublicKey().Bytes(), "my private question 42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(nonce, ct []byte) *networkJobs {
+		relay := newRelayClient("http://relay.invalid", "", nil)
+		relay.http.Transport = fixtureTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"nonce": hex.EncodeToString(nonce), "ct": hex.EncodeToString(ct)})
+		}))
+		return &networkJobs{relay: relay, logf: t.Logf}
+	}
+	s := &submission{jid: "job1", committee: []string{"m1"}, keys: map[string][]byte{"m1": key},
+		promptNonce: map[string][]byte{"m1": sub.sealedPrompt.nonce}}
+	if got := serve(sub.sealedPrompt.nonce, sub.sealedPrompt.ct).jobResults(s)["m1"]; got != nil {
+		t.Fatalf("the prompt handed back was read as the answer %q", *got)
+	}
+	ans := minerAnswer(t, "job1", key, "four")
+	if got := serve(ans.nonce, ans.ct).jobResults(s)["m1"]; got == nil || *got != "four" {
+		t.Fatalf("an honest answer was not read: %v", got)
+	}
+	// a submission that lost the prompt's nonce opens nothing: no default
+	s.promptNonce = nil
+	if got := serve(ans.nonce, ans.ct).jobResults(s)["m1"]; got != nil {
+		t.Fatalf("an answer was opened with no nonce for the prompt: %q", *got)
+	}
 }

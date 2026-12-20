@@ -58,9 +58,6 @@ func (a *app) frontCause(err error) string {
 	case errors.Is(err, errTooLarge):
 		return "the answer is larger than the 4 MiB limit"
 	}
-	if code, ok := strings.CutPrefix(msg, "HTTP "); ok {
-		return "HTTP " + clean(code, 10) + " instead of 200"
-	}
 	return clean(msg, 150)
 }
 
@@ -75,6 +72,10 @@ func (a *app) checkFront(ctx context.Context) checkResult {
 	}
 	body, err := a.getBody(ctx, url)
 	if err != nil {
+		var status httpStatus
+		if errors.As(err, &status) {
+			return checkResult{Err: fmt.Errorf("the public front %s is not healthy: %w", clean(url, 150), status)}
+		}
 		return fail(a.frontCause(err))
 	}
 	var doc struct {

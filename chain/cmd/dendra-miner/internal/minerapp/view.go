@@ -201,6 +201,9 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		config.add("Graphics card", word(t.Env["DENDRA_GPU_UUID"]))
 		config.add("Judge requested", word(t.Conf["judge"]))
 		config.add("Local node", displayNode(t.Conf["local_node"]))
+		if message := value(blocks, "local_node_budget", "message"); message != "" {
+			config.add("Local node disk", message)
+		}
 		remote := t.Conf["node"]
 		if remote == "" {
 			remote = value(blocks, "identity", "network_node")
@@ -258,6 +261,11 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			}
 		}
 		observed.add("GPU and memory (MiB)", gpu)
+		hostReadings(&observed)
+		if t.CID != "" {
+			sensorGPU(ctx, t.Env["DENDRA_GPU_UUID"], &observed)
+		}
+		observed.add("Installed kit", release(t.Env["DENDRA_APP_RELEASE"]))
 		memory, _ := os.ReadFile("/proc/meminfo")
 		for _, name := range []string{"MemTotal", "MemAvailable"} {
 			var mb string
@@ -304,6 +312,9 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			HourlyRC: value(h, "rc"), HourlyAt: hourlyAt, HourlyKO: count(value(h, "summary", "ko")),
 			Judge: word(t.Conf["judge"]), JudgeSeat: boolean(item(blocks, "judge", "judge_declaration", "read", "declared")),
 			Update: word(settings(filepath.Join(i.root, "kit-update.result"))["result"])})
+		if reading := relayQueueReading(d, time.Now()); reading.State == "failed" {
+			p.Cards = append(p.Cards, newCard("Relay queue", levelBad, reading.message()))
+		}
 		p.Groups = []group{i.earningPanel(ctx, t, d, h, gpu, time.Now()), config, observed, health}
 		if len(cards) > 0 {
 			backups := group{Title: "Key backups"}
@@ -314,7 +325,7 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 					volume += "-g" + strconv.Itoa(n)
 					dir = filepath.Join("gpu", strconv.Itoa(n))
 				}
-				backups.add(fmt.Sprintf("Slot %d", n), volume+"-miner-keys with "+filepath.Join(dir, "secrets", "keyring-passphrase"))
+				backups.add(fmt.Sprintf("g%d", n), volume+"-miner-keys with "+filepath.Join(dir, "secrets", "keyring-passphrase"))
 			}
 			p.Groups = append(p.Groups, backups)
 		}

@@ -283,22 +283,27 @@ func (e *judgeEngine) noteOOM(l *judgeLedger) {
 }
 
 func (e *judgeEngine) guardCall(model string) (string, error) {
+	keep, _, err := e.guardModel(model)
+	return keep, err
+}
+
+func (e *judgeEngine) guardModel(model string) (string, object, error) {
 	row, err := e.loaded(model)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	c, err := judgeMemoryConfig()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	now := time.Now()
 	d := judgeDaemonMemory(c, now)
 	if row == nil {
 		if _, err := e.checkRoom(model, c, d, now, time.Time{}); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
-	return c.keep(d), nil
+	return c.keep(d), row, nil
 }
 
 func (e *judgeEngine) afterPass() {
