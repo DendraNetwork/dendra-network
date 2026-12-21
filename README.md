@@ -49,6 +49,24 @@ The `dendra=` line of `docker/GENESIS_SHA256` must equal this digest:
 curl -s https://api.dendranetwork.com/genesis.json | sha256sum
 ```
 
+## Container images
+
+The images on the [packages page](https://github.com/DendraNetwork?tab=packages&repo_name=dendra-network) carry the
+version of the release that built them. The installer picks the right one by digest: a miner never pulls one by hand.
+
+| Image | What it is |
+|---|---|
+| `dendra-miner-go` | The miner, installed by the kit |
+| `dendra-node` | A full node of the chain, for x86 and ARM |
+| `dendra-miner-cloud` | The miner and its model server in one container, for a rented GPU pod |
+| `dendra-gateway` | Project server: the public API that takes requests |
+| `dendra-relay` | Project server: carries the encrypted messages between the gateway and the miners, without reading them |
+| `dendra-rpc-gate` | Project server: filters the public access to the chain's node |
+| `dendra-accounts` | Project server: opens the on-chain account of a new machine, so it can sign its first transaction |
+| `dendra-miner` | Retired: the Python miner of the testnet that ended on 7 November 2026 |
+
+The project servers are published so that anyone can check what the network's host runs; you do not need them to mine.
+
 ## Supply
 
 10,000,000 DNDR at genesis, with no mint. At launch the project runs the only validator; a governance vote opens
