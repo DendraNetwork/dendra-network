@@ -21,8 +21,8 @@
 set -u
 
 say(){ printf '[upnp] %s\n' "$*"; }
-refuse(){ say "refused: $*"; exit 2; }
-failed(){ say "FAILED: $*"; exit 1; }
+refuse(){ say "refused: $*"; say "Check the installation folder with pwd. From the original clone run bash deploy/mainnet-miner/upnp.sh remove and check the router for the old rule."; exit 2; }
+failed(){ say "FAILED: $*"; say "Check the installation folder and run docker ps. Check the router for a rule left by this miner."; exit 1; }
 
 [ "${1:-}" = remove ] || refuse "usage: upnp.sh remove [--dir DIR] [--network mainnet|testnet]"
 shift
@@ -30,7 +30,8 @@ DIR=""; NET=mainnet
 while [ $# -gt 0 ]; do case "$1" in
   --dir) [ $# -ge 2 ] && [ -n "$2" ] || refuse "--dir needs a directory"; DIR="$2"; shift 2 ;;
   --network) [ $# -ge 2 ] && [ -n "$2" ] || refuse "--network needs a name"; NET="$2"; shift 2 ;;
-  *) refuse "unknown argument: $(printf '%s' "$1" | cut -c1-40)" ;;
+  *) name='(value hidden)'; case $1 in -*) name="$(printf '%s' "${1%%=*}" | tr -cd 'A-Za-z0-9-' | cut -c1-40)" ;; esac
+     refuse "unknown argument $name. Nothing after an equals sign is printed." ;;
 esac; done
 case "$NET" in mainnet|testnet) : ;; *) refuse "--network $(printf '%s' "$NET" | tr -cd 'A-Za-z0-9' | cut -c1-20) is not mainnet or testnet" ;; esac
 

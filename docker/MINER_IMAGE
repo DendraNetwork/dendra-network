@@ -5,8 +5,9 @@
 # the volume that holds the miner's keys. This file arrives with the repository, over HTTPS git, like
 # docker/GENESIS_SHA256. join.sh ignores a DENDRA_MINER_IMAGE served by network-info.
 #
-# How it is written. After a release, take the two lines of that release's miner-image.txt asset
-# (.github/workflows/release.yml, job miner-image), put them below these comments, and commit them:
+# How it is written. No release builds this image any more: the Python miner of the testnet, which ended on
+# 7 November 2026, is no longer published, so there is no miner-image.txt to copy and this file stays without a
+# value line. A pin written by hand would have this form:
 #   # built-for: kit_version=<K> consensus_epoch=<E> release=<vX.Y.Z>
 #   DENDRA_MINER_IMAGE=ghcr.io/dendranetwork/dendra-miner@sha256:<64 lowercase hex>
 # join.sh accepts exactly that value form (the official namespace and a full digest, never a tag) and

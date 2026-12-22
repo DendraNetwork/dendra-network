@@ -73,13 +73,38 @@
 set -u
 export LC_ALL=C
 
-KITDIR="$(cd "${BASH_SOURCE[0]%/*}" 2>/dev/null && pwd -P)" || { printf 'install failed: cannot resolve the directory of this script\n' >&2; exit 1; }
+KITDIR="$(cd "${BASH_SOURCE[0]%/*}" 2>/dev/null && pwd -P)" || { printf 'install failed: cannot resolve the directory of this script. Restore the release folder and check it with bash deploy/mainnet-miner/install.sh --help.\n' >&2; exit 1; }
 REPO="${KITDIR%/deploy/mainnet-miner}"
-[ "$REPO" != "$KITDIR" ] || { printf 'install refused: this script must run from deploy/mainnet-miner/ of the clone (%s)\n' "$KITDIR" >&2; exit 2; }
+[ "$REPO" != "$KITDIR" ] || { printf 'install refused: this script must run from deploy/mainnet-miner/ of the clone (%s). Restore the release layout and check it with bash deploy/mainnet-miner/install.sh --help.\n' "$KITDIR" >&2; exit 2; }
 
 say(){ printf '%s\n' "$*"; }
-refuse(){ printf 'install refused: %s\n' "$*" >&2; exit 2; }
-fail(){ printf 'install failed: %s\n' "$*" >&2; exit 1; }
+install_help(){
+  local check
+  case "${1,,}" in
+    *"another run"*|*" lock"*|*locked*|*draining*) check="Another update or job may still be running. Wait for it to finish. Run docker ps and check the miner before retrying." ;;
+    *passphrase*|*"key volume"*|*signing*volume*|*keyring*|*signing*key*)
+      check="A different installation folder or a missing volume can separate keys from their passphrase. Run docker volume ls and restore the matching backup. Keep the original keys." ;;
+    # What an earlier run saved comes before the options: nothing typed now can repair it.
+    *"installed wallet"*|*"installed owner"*|*"installed payout"*|*"cannot read the stake cap"*|*"cannot read the auto-stake"*)
+      check="An interrupted installation or a different folder can leave settings missing. Check --dir and restore the matching settings from backup." ;;
+    *"pass --dir"*) check="Pass an installation folder with --dir, using only letters, digits and ._/- in its path." ;;
+    *wallet*|*owner*|*stake*) check="Check the wallet and stake options for a typo or a second value. Use only a public address for an existing wallet." ;;
+    *"card"*|*gpu*|*nvidia*) check="The driver may be unavailable or the wrong card selected. Run nvidia-smi -L and check that the selected card is listed." ;;
+    *"disk"*|*"gib are needed"*|*"cannot create"*|*"cannot write"*|*"cannot save"*|*"cannot record"*|*"cannot open"*|*"cannot set"*)
+      check="The drive may be full or read-only. Run df -h and check free space and write access in the installation folder." ;;
+    *"system memory"*|*"judge memory"*|*"judge ram"*) check="Check free -m for total and available memory. Close other programs if the available amount is low." ;;
+    *release*|*signer*|*signature*|*epoch*|*tag\ *|*revocation*|*clone*|*".conf"*|*verifier*)
+      check="An incomplete or changed release can cause this. Run git status --short in the clone. Verify the signed release before retrying." ;;
+    *docker*|*compose*|*image*|*"cannot start"*|*"cannot stop"*|*heartbeat*)
+      check="Docker may be stopped or a download interrupted. Start Docker and run docker ps -a to check the service state." ;;
+    *"installed"*|*"saved"*|*"recorded"*|*slot*|*binding*|*pending*)
+      check="An interrupted installation or a different folder can leave settings missing. Check --dir and restore the matching settings from backup." ;;
+    *) check="Check for missing, repeated or incompatible options." ;;
+  esac
+  printf '%s\nRun bash %q --help for the accepted options. Retry without --yes and check the plan.\n' "$check" "${BASH_SOURCE[0]}" >&2
+}
+refuse(){ printf 'install refused: %s\n' "$*" >&2; install_help "$*"; exit 2; }
+fail(){ printf 'install failed: %s\n' "$*" >&2; install_help "$*"; exit 1; }
 # transport_ok <url>: the miner's transport rule for a network address (G76,
 # chain/cmd/dendra-miner/internal/wire/transport.go::CheckTransport): https, or http and tcp to a local host only,
 # a loopback address or localhost (transport.go::LocalHost). Any other name, a one-label one such as dendra-node
@@ -149,7 +174,7 @@ while [ $# -gt 0 ]; do
         --dir)       take DIR "$1" "$2" ;;
       esac
       shift 2 ;;
-    -*) refuse "unknown option $(printf '%s' "$1" | cut -c1-40) (see --help)" ;;
+    -*) refuse "unknown option $(printf '%s' "${1%%=*}" | tr -cd 'A-Za-z0-9-' | cut -c1-40) (see --help). Nothing after an equals sign is printed." ;;
     # A word that is no option is never printed: it may be the second word of a recovery phrase given to --wallet
     # without quotes.
     *) refuse "an argument that is no option was given (its value is not printed: if a phrase was typed after --wallet, treat it as exposed and move what it holds; see --help)" ;;
@@ -158,7 +183,7 @@ done
 
 # --- the values: the same expressions the miner applies (chain/cmd/dendra-miner/internal/config/config.go) -----
 [ -n "$NETWORK" ] || refuse "--network is required: mainnet or testnet"
-case "$NETWORK" in mainnet|testnet) ;; *) refuse "--network $NETWORK is not mainnet or testnet" ;; esac
+case "$NETWORK" in mainnet|testnet) ;; *) refuse "--network value (${#NETWORK} characters) is not mainnet or testnet" ;; esac
 
 if [ -n "$MODEL" ]; then
   [ "$MODEL" != auto ] || refuse "--model auto is refused: pass a model id on testnet or omit the option on mainnet"
@@ -167,7 +192,7 @@ fi
 case "$JUDGE" in
   auto|on|off|'') ;;
   no) JUDGE=off ;;
-  *) refuse "--judge $JUDGE is not auto, on or off" ;;
+  *) refuse "--judge value (${#JUDGE} characters) is not auto, on or off" ;;
 esac
 JUDGE_REQUEST="$JUDGE"
 # shellcheck source=deploy/mainnet-miner/hardware-policy.sh
@@ -208,9 +233,9 @@ read_wallet_options(){
   # a derived account (chain/cmd/dendra-miner/internal/config/payout.go::OwnerAddressWhy).
   if [ -n "$OWNER" ]; then
     [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38,90}$ ]] || refuse "--owner is not a dendra1 address"
-    why="$(payout_check "$OWNER")" || refuse "--owner $OWNER is refused: $why"
+    why="$(payout_check "$OWNER")" || refuse "--owner is refused: $why"
     if [ "$OWNER_SIGNS" = 1 ]; then
-      [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "--owner $OWNER is the address of a derived account, which holds no key and cannot sign the registration (--owner-signs): pass the wallet that owns the miner"
+      [[ $OWNER =~ ^dendra1[02-9ac-hj-np-z]{38}$ ]] || refuse "--owner is the address of a derived account, which holds no key and cannot sign the registration (--owner-signs): pass the wallet that owns the miner"
     fi
   fi
   # A rented host (a pod, a HiveOS rig) is not the miner's own machine: its image or its package sets the flag, and no
@@ -245,7 +270,7 @@ read_wallet_options(){
     fi
     # The refused value is printed only when it is plainly an address (dendra1 and the bech32 characters): anything
     # else may be a secret pasted in the wrong field (words joined by other separators, a key in another encoding).
-    shown="the value (not printed: it is not written like an address)"
+    shown="the value (not printed)"
     [[ $WALLET =~ ^dendra1[02-9ac-hj-np-z]{1,100}$ ]] && shown="$WALLET"
     why="$(payout_check "$WALLET")" || refuse "$WALLET_FROM $shown is refused: $why"
   fi
@@ -267,7 +292,7 @@ read_wallet_options(){
     # Self-registration (R273): this machine's key registers the miner, and the owner's wallet is the one paid.
     # --owner and --wallet then name the same thing: two different addresses are a mistake, not a choice.
     if [ -n "$OWNER" ] && [ -n "$WALLET" ] && [ "$OWNER" != "$WALLET" ]; then
-      refuse "--owner $OWNER and $WALLET_FROM $WALLET name two wallets: the owner's wallet is the one paid, so pass one of them (or --owner-signs, for the owner to sign the registration and $WALLET_FROM to be paid)"
+      refuse "--owner and $WALLET_FROM name two wallets: the owner's wallet is the one paid, so pass one of them (or --owner-signs, for the owner to sign the registration and $WALLET_FROM to be paid)"
     fi
     if [ -z "$WALLET" ] && [ -n "$OWNER" ]; then WALLET="$OWNER"; WALLET_FROM="--owner"; fi
     OWNER=""
@@ -689,7 +714,7 @@ finish_install(){
     (restore_shared_snapshot) || rc=1
     [ "$rc" != 75 ] || rc=1
   fi
-  release_installed_judge || say "The miner is still draining. Run this command again."
+  release_installed_judge || say "The miner is still draining. Wait for pending jobs and check docker ps before retrying."
   [ -z "${UPD:-}" ] || rm -rf "$UPD"
   exit "$rc"
 }
@@ -809,7 +834,7 @@ check_cron_replay_slots(){
     slot_waiting "$ROOT_DIR" "$slot" "${cards[slot]}" && continue
     if [ -z "${present[$slot]:-}" ]; then
       slot_confirmed_absent "${cards[slot]}" && continue
-      say "Windows miner slot $slot is stopped. The scheduled update is deferred."
+      say "Windows miner slot $slot is stopped. The scheduled update is deferred. If you want it running, start the miner in Windows and check docker ps in WSL for the slot."
       exit 75
     fi
   done
@@ -823,7 +848,7 @@ if [ "$NETWORK:$UPDATE_REPLAY:${DENDRA_KIT_UPDATE_CRON:-}" = mainnet:1:1 ] &&
    { grep -Eiq 'microsoft|wsl' "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null ||
      grep -Eq '^DENDRA_(WSL_HOST_MOUNT|DOCKER_DESKTOP_MOUNT)=.+' "$ROOT_ENV"; }; then
   if ! check_cron_replay_slots; then
-    say "The running Windows miner slots could not be confirmed. The scheduled update is deferred."
+    say "The running Windows miner slots could not be confirmed. The scheduled update is deferred. If you want it running, start the miner in Windows and check docker ps in WSL for the slot."
     exit 75
   fi
 fi
@@ -930,7 +955,7 @@ recheck_judge(){
     fail "cannot save the installed judge settings"
   fi
   trap 'rc=$?; if [ "$rc" != 0 ]; then
-    restore_judge_recheck startup || say "The automatic judge change still needs recovery."
+    restore_judge_recheck startup || say "The automatic judge change still needs recovery after an interrupted restart. Check docker ps -a and retry bash deploy/mainnet-miner/kit_update.sh."
   fi; exit "$rc"' EXIT
   trap 'exit 143' TERM HUP
 
@@ -1034,7 +1059,7 @@ if [ "$JUDGE" = on ]; then
       JUDGE_CPUS="$(installed_setting "$ROOT_ENV" DENDRA_JUDGE_CPUS)" &&
         [[ $JUDGE_CPUS =~ ^[1-9][0-9]{0,8}$ ]] || refuse "cannot read the installed judge CPU limit"
     else
-      defer_judge "The judge needs a physical core count and a CPU share of 75 to 85 percent."
+      defer_judge "The judge needs a physical core count and a CPU share of 75 to 85 percent. The kit could not verify both. Run lscpu and check DENDRA_JUDGE_CPU_PCT."
     fi
   fi
   if [ "$JUDGE" = on ]; then
@@ -1048,12 +1073,14 @@ if [ "$JUDGE" = on ]; then
     fi
     if [ -z "$JUDGE_AVAILABLE" ]; then
       JUDGE_AVAILABLE="$(kit_ram_mb MemAvailable)" && [ "$JUDGE_AVAILABLE" -ge 6 ] && [ "$JUDGE_AVAILABLE" -le "$RAM_MB" ] ||
-        defer_judge "The judge's available memory could not be measured; check MemAvailable."
+        defer_judge "The judge's available memory could not be measured. Run free -m and check the available column against the total."
       # The memory watcher applies the model's measured footprint before loading it.
       if [ "$NETWORK" = mainnet ] && [ "$JUDGE" = on ] && [ -z "$JUDGE_REQUEST" ] && [ "$GPU_STATE" = seen ]; then
-        warm_cache="$(kit_ram_mb 'Active(file)')" &&
-          (( JUDGE_AVAILABLE - warm_cache >= 19 * 1024 )) ||
-          defer_judge "The judge needs 19 GiB available outside the active file cache."
+        if ! warm_cache="$(kit_ram_mb 'Active(file)')"; then
+          defer_judge "The judge needs 19 GiB available outside the active file cache. The cache size could not be read. Check grep 'Active(file)' /proc/meminfo."
+        elif (( JUDGE_AVAILABLE - warm_cache < 19 * 1024 )); then
+          defer_judge "The judge needs 19 GiB available outside the active file cache. Read $JUDGE_AVAILABLE MiB available and $warm_cache MiB in that cache. Close other programs and check free -m."
+        fi
       fi
     fi
     if [ "$JUDGE" = on ] && [ -n "$RAM_MB" ] && (( RAM_MB > 2048 && JUDGE_AVAILABLE > RAM_MB - 2048 )); then
@@ -1175,7 +1202,7 @@ card_refusal(){
 PREV_GPU=""
 [ ! -f "$ROOT_ENV" ] || PREV_GPU="$(sed -n 's/^DENDRA_GPU=//p' "$ROOT_ENV" | head -1 | tr -d '[:space:]')"
 if [ "$PREV_GPU" = on ] && [ "$GPU_STATE" = none ] && [ "$NO_GPU" != 1 ]; then
-  refuse "this miner was installed with its NVIDIA card given to the engine (DENDRA_GPU=on in $ROOT_ENV), and this host lists no card now (nvidia-smi: ${SMI:-not found}; also looked for in ${NVIDIA_DIRS:-no other directory}). Going on would recreate the engine on the CPU, where the miner serves no model; nothing was changed. Check by hand: nvidia-smi -L (after a driver update the host may need a reboot). To go without the card on purpose, run this again with --no-gpu"
+  refuse "This installation needs a card (DENDRA_GPU=on). No card was found. A driver update may need a reboot. Check nvidia-smi -L. Use --no-gpu only to judge without a card. Nothing was changed."
 fi
 if [ -n "$saved_cards" ] && [ "$GPU_N" = 0 ]; then refuse "none of the installed NVIDIA cards can be read"; fi
 if [ "$UPDATE_REPLAY:${DENDRA_CARD_VISIT:-}" = 1:1 ] && [ -z "$GPUS$saved_cards" ] && [ "$GPU_N" -lt 2 ]; then
@@ -2097,15 +2124,15 @@ identity_settings(){
     fi
     if [ "$NO_GPU" = 0 ] && [[ -z $MODEL || $MODEL = unread ]] && [ -f "$ENVF" ] && [ -f "$CONF" ]; then
       local observed previous
-      observed="$(kit_card_memory "$gl" partial)" || refuse "Check the NVIDIA card inventory and run the installer again."
-      previous="$(installed_setting "$CONF" models)" || refuse "Restore the installed miner settings and run the installer again."
+      observed="$(kit_card_memory "$gl" partial)" || refuse "The kit could not read the NVIDIA card inventory. Check the driver with nvidia-smi -L and run the installer again."
+      previous="$(installed_setting "$CONF" models)" || refuse "The installed model could not be read. Restore the installed miner settings and run the installer again."
       if [[ $previous =~ ^text-(8|12|24|32|48)gb$ ]] &&
          [ "$previous" = "$(installed_setting "$ENVF" DENDRA_MODEL_ID)" ] &&
          awk -v card="$CARD_UUID" '($2==card || card=="") && $3=="?" {missing=1} END{exit !missing}' <<< "$observed"; then
         MODEL="$previous"
       else MODEL=""; fi
     fi
-    [ -n "$MODEL" ] || refuse "could not select a model: read the total memory of every NVIDIA card and check that all can run a supported model"
+    [ -n "$MODEL" ] || refuse "could not select a model. Each NVIDIA card needs at least 8029 MiB total. A small or unreadable card can block selection. Check each total with nvidia-smi --query-gpu=index,memory.total --format=csv"
     if [ "$MODEL" != auto ]; then
       MODEL_TAG="$(model_tag "$MODEL" < "$KITDIR/docker-compose.yml")"
       [[ $MODEL_TAG =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]] || refuse "the kit has no engine tag for the selected model $MODEL"
@@ -2366,7 +2393,7 @@ if [ "$YES" = 1 ]; then
   command -v docker >/dev/null 2>&1 || refuse "docker is not installed: nothing was written"
   # Direct installations and updaters from earlier releases also enter here.
   if [ "$IMAGE_FROM" = release ] && { [ "$AUTO_UPDATE" = 1 ] || [ "$UPDATE_REPLAY" = 1 ]; }; then
-    command -v timeout >/dev/null || refuse "install timeout to check the miner after an update."
+    command -v timeout >/dev/null || refuse "The timeout command is missing. Install coreutils and check timeout --version before updating the miner."
     python3 -IB -c 'from time import time_ns; import calendar, datetime, json, re' 2>/dev/null ||
       refuse "install python3 (3.7 or later) on the updater PATH to check the miner after an update."
   fi
@@ -2374,14 +2401,14 @@ fi
 if [ -n "$SLOT_CARDS" ] && [ "$present_slots" -gt 0 ] && [ "$JUDGE_RECHECK" = 0 ]; then
   if ! fit_card_slots "$bindings"; then
     JUDGE=off
-    say "The automatic judge is waiting for enough disk and RAM to run alongside a card slot."
+    say "The automatic judge is waiting for enough disk and RAM to run alongside a card slot. Check df -h and free -m against the requirements above and free space before retrying."
     fit_card_slots "$bindings" || refuse "the card budget could not be verified"
   fi
 fi
 if [ "$NETWORK:$JUDGE:$JUDGE_REQUEST:$JUDGE_RECHECK:$GPU_STATE" = mainnet:on::0:seen ] && [ "$INSTALLED_JUDGE" != on ] &&
    ! (check_mainnet_disk) >/dev/null 2>&1; then
   JUDGE=off
-  say "  judge            off. Its model does not fit on this disk. A daily update visit tries again."
+  say "  judge            off. Its model does not fit on this disk. Check df -h and free space for the judge model. A daily update visit tries again."
 fi
 [ "$NETWORK" != mainnet ] || check_mainnet_disk
 if [ "$judge_model_retry" = 1 ]; then
@@ -2398,7 +2425,7 @@ if [ -n "$SLOT_CARDS" ]; then
   for slot in "${!SLOT_UUIDS[@]}"; do
     card="${SLOT_UUIDS[slot]}"
     if [ "${SLOT_MODELS[$card]}" = absent ]; then
-      say "Card g$slot is paused because $card is unavailable."
+      say "Card g$slot is paused because $card is unavailable. Reconnect it and check nvidia-smi -L for that card. Run bash deploy/mainnet-miner/kit_update.sh --dir $DIR and check that the slot resumes."
       continue
     fi
     plan_identity "$slot"
@@ -2471,7 +2498,7 @@ hold_installed_judge(){
   # the judge again, and Compose would replace a miner that judges.
   trap 'exit 143' TERM HUP
   if ! bash "$KITDIR/kit_update.sh" --installed-jury "$NETWORK" "$CHAIN" "$CHAINDIR" "$IMAGE"; then
-    say "Update deferred until the installed judge clears its juries."
+    say "Update deferred until the installed judge clears its juries. Wait for the active jobs to finish and run bash deploy/mainnet-miner/kit_update.sh --plan to check the update."
     exit 75
   fi
 }
@@ -2593,7 +2620,7 @@ verify_release(){
 TAG=""; CHAIN_EPOCH=""; UPD=""; SIGNERS_SHA=""
 # An earlier updater rolls back on any failure and knows nothing of a withdrawal asked here.
 [ "$recover_shared" = 1 ] ||
-trap 'release_installed_judge || say "The miner is still draining. Run this command again."; rm -rf "$UPD"' EXIT
+trap 'release_installed_judge || say "The miner is still draining. Wait for pending jobs and check docker ps before retrying."; rm -rf "$UPD"' EXIT
 [ "$IMAGE_FROM" != release ] || verify_release
 
 # A card the host lists is given to the engine only when Docker can hand it to a container, tested the way compose asks
@@ -2630,7 +2657,17 @@ check_gpu(){
           if [ "$moving_shared" = 1 ] || [ "$discover_cards" = all ]; then exit 77; fi
           if [[ ",$saved_cards," == *",$CARD_UUID,"* ]]; then exit 77; fi
         fi
-        refuse "this host has an NVIDIA card ($GPU_N seen: $GPU_NAME) and Docker cannot hand it to a container (docker said: $(printf '%s' "$gout" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)). A miner without its card serves no model. Install the NVIDIA container toolkit and register it with Docker (sudo nvidia-ctk runtime configure --runtime=docker, then restart Docker), check it by hand with: docker run --rm --gpus $device -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi $OLLAMA_IMAGE -L, and run this again. Or pass --no-gpu to install a machine that only judges. Nothing was written"
+        local cause="Docker could not use the card"
+        case "$gout" in
+          *"could not select device driver"*) cause="Docker could not select device driver" ;;
+          *"permission denied"*) cause="Docker reported permission denied" ;;
+          *"cannot connect"*|*"Cannot connect"*) cause="Docker could not connect to its service" ;;
+        esac
+        # Whatever the cause, Docker's own last words follow it: bounded, printable ASCII only.
+        local said
+        said="$(printf '%s\n' "$gout" | grep -v '^[[:space:]]*$' | tail -2 | tr '\n\r\t' '   ' | LC_ALL=C tr -cd '[:print:]' | cut -c1-300)" || said=""
+        [ -z "$said" ] || cause="$cause (docker said: $said)"
+        refuse "$GPU_N NVIDIA cards seen. $cause. Check the NVIDIA container toolkit. If unconfigured, run sudo nvidia-ctk runtime configure --runtime=docker and restart Docker. Verify with docker run --rm --gpus $device -u 65532:65532 --cap-drop ALL --security-opt no-new-privileges:true --entrypoint nvidia-smi $OLLAMA_IMAGE -L. Use --no-gpu only to judge without a card. Nothing was written"
       fi ;;
     off) say "[i] --no-gpu: the engine gets no card ($GPU_N seen, $GPU_NAME)" ;;
     *)   say "[!] no NVIDIA card seen (nvidia-smi absent, failing or listing no card): the engine runs on the CPU, where the miner's serve guard refuses a model, so this machine serves no model. The judge (--judge on) runs on the CPU and is not affected." ;;
@@ -2663,12 +2700,12 @@ for slot in "${!SLOT_UUIDS[@]}"; do
     if [ "$rc" = 78 ]; then
       if [[ ",$saved_cards," == *",$CARD_UUID,"* ]]; then
         unconfirmed[$CARD_UUID]=1
-        say "The probe image is unavailable. Keeping the installed slot for $CARD_UUID."
+        say "The probe image is unavailable. Keeping the installed slot for $CARD_UUID. Check docker image ls and retry after the download finishes."
         continue
       fi
       if [ "$discover_cards" = all ] && [ -n "$saved_cards" ] && [ "$CARD_UUID" != "$replacement_new" ]; then
         SLOT_MODELS[$CARD_UUID]=absent
-        say "Card $CARD_UUID is waiting for the probe image."
+        say "Card $CARD_UUID is waiting for the probe image. Check docker image ls and retry after the download finishes."
         continue
       fi
       fail "the card probe image is unavailable"
@@ -2681,7 +2718,7 @@ for slot in "${!SLOT_UUIDS[@]}"; do
         say "Card $CARD_UUID is unavailable."
       else
         unconfirmed[$CARD_UUID]=1
-        say "The probe could not confirm card $CARD_UUID. Keeping its installed binding."
+        say "The probe could not confirm card $CARD_UUID. Keeping its installed binding. Check nvidia-smi -L and Docker GPU access before retrying."
       fi
       continue
     fi
@@ -2714,7 +2751,7 @@ fi
 if [ "$GPU_STATE" = seen ]; then GPU_STATE=on; GPU_ON=1; fi
 # Without a card, and with the judge off, nothing on this machine would serve: refused, as a card Docker cannot hand over.
 if [ "$GPU_ON" != 1 ] && [ "$JUDGE" = off ]; then
-  refuse "the engine gets no NVIDIA card ($([ "$GPU_STATE" = off ] && echo "--no-gpu" || echo "none seen: nvidia-smi absent, failing or listing no card")) and --judge is off: the engine would run on the CPU, where the miner refuses its model (selftest/guard.go), and the judge would not run, so this machine would serve nothing. Nothing was written. Fix the card (the driver, the NVIDIA container toolkit), or pass --judge on to judge on the CPU"
+  refuse "With $([ "$GPU_STATE" = off ] && echo "--no-gpu" || echo "no visible NVIDIA card") and --judge off, this machine would serve nothing. Check nvidia-smi -L and Docker GPU access, or pass --judge on to judge on the CPU. Nothing was written."
 fi
 
 # Serialize a group installation before reading any existing keyring or creating its wallet.
@@ -3082,10 +3119,11 @@ apply_identity(){
       work_paused=1
       printf '%s\n' "$decided" | put_file "$CHAINDIR/.work-model-paused" 0600 || fail "Cannot record the paused model pull. Run this installer again."
       if [ "$decided" = unread ]; then
-        say "Card memory is unread. The daily check will retry."
+        say "Card memory is unread. The daily check will retry. Check the driver with nvidia-smi and look for the card."
       else
-        say "Other programs hold too much card memory, so the kit paused work on this card."
+        say "Work is paused on this card. Close games or other programs using card memory."
       fi
+      say "Run $(printf 'bash %q --dir %q' "$KITDIR/kit_update.sh" "$DIR") to measure again. Check that the selected model starts."
       decided="$MODEL"
     fi
     if [ "$work_paused:$decided" != 1:auto ]; then
@@ -3189,6 +3227,9 @@ apply_identity(){
     if [ -n "$TAG" ]; then printf 'DENDRA_UPDATER_SHA256=%s\n' "$helper_sha"; fi
     if [ "$SLOT" = 0 ] && [ -n "$NODE_PIN" ]; then printf 'DENDRA_NODE_GO_IMAGE=%s\n' "$NODE_PIN"; fi
     if [ "$NETWORK" = mainnet ]; then
+      if [ -f "$ROOT_ENV" ] && [ "$(installed_setting "$ROOT_ENV" DENDRA_NOTICES | tr -d "\"'")" = 0 ]; then
+        echo DENDRA_NOTICES=0
+      fi
       app_lan="${DENDRA_APP_LAN-}"
       if [ -z "${DENDRA_APP_LAN+x}" ] && [ -f "$ROOT_ENV" ]; then app_lan="$(installed_setting "$ROOT_ENV" DENDRA_APP_LAN)"; fi
       if [[ $app_lan =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$ ]]; then printf 'DENDRA_APP_LAN=%s\n' "$app_lan"; fi
@@ -3298,7 +3339,7 @@ apply_identity(){
     [ "$JUDGE" != on ] || import_services+=(judge-model-init)
     for service in "${import_services[@]}"; do
       compose import-run "$service" ||
-        say "The import for $service failed. See the model source messages and rerun the installer to retry the import."
+        say "The import for $service failed. Check df -h and the download error above. Free space or restore the connection, then retry and check docker ps -a."
     done
   fi
   if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ] && [ -f "$CHAINDIR/.work-model-paused" ]; then
@@ -3319,6 +3360,11 @@ apply_identity(){
     compose up -d --no-build --no-deps "${remove_orphans[@]}" miner || fail "cannot start the primary miner"
   else
     compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+  fi
+  if [ "$NETWORK" = mainnet ]; then
+    # shellcheck source=deploy/mainnet-miner/card-slots.sh
+    source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
+    miner_stop_marker "$ROOT_DIR" "$SLOT" start || fail "cannot remove $ROOT_DIR/app/stopped-$SLOT, the stop request of slot $SLOT. Check its permissions with ls -l and run this command again"
   fi
   if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ]; then
     rm -f -- "$CHAINDIR/.work-model-paused" || fail "Cannot finish recording the model pull. Run this installer again."
@@ -3354,11 +3400,16 @@ apply_identity(){
     source "$KITDIR/update-cron.sh"
     local cron_rc=0
     install_kit_update_cron "$schedule_update" || cron_rc=$?
-    if [ "$cron_rc" != 0 ]; then
-      [ "$AUTO_UPDATE" = 0 ] || manual_update
-      if [ "$cron_rc" != 2 ] || { [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; }; then
-        fail "The automatic update schedule could not be verified. Check crontab -l."
-      fi
+    if [ "$cron_rc" != 0 ] && [ "$schedule_update" = 1 ]; then manual_update; fi
+    if [ "$NETWORK:$NODE_MODE:$AUTO_UPDATE" = mainnet:on:0 ]; then
+      say "The daily update, node watch and Docker recovery are not scheduled (--no-auto-update)."
+    fi
+    if [ "$NETWORK:$NODE_MODE:$AUTO_UPDATE" = mainnet:on:1 ] && [ "$schedule_update:$cron_rc" != 1:0 ]; then
+      say "Could not schedule the daily update, node watch and Docker recovery."
+      say "Run bash $KITDIR/network-boot.sh $CHAINDIR"
+    elif [ "$cron_rc" = 1 ]; then
+      if [ "$NETWORK" = mainnet ]; then say "The automatic update schedule could not be verified. Check crontab -l."
+      else fail "The automatic update schedule could not be verified. Check crontab -l."; fi
     fi
   fi
   if [ -s "$CHAINDIR/.model-retirement" ]; then

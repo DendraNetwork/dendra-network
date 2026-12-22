@@ -1,5 +1,22 @@
 'use strict';
 const main = document.querySelector('main');
+const card = document.querySelector('#card-choice');
+if (card) {
+  card.form.querySelector('button').hidden = true;
+  card.addEventListener('change', () => card.form.requestSubmit());
+}
+// The server sends the original log lines to an unlocked page only.
+const originals = async () => {
+  const tab = sessionStorage.getItem('dendra-tab');
+  if (main.dataset.view !== 'logs' || !tab) return;
+  const response = await fetch(location.href, {cache: 'no-store', credentials: 'same-origin', redirect: 'error', headers: {'X-Dendra-Tab': tab}});
+  if (!response.ok) throw new Error('The log could not be read. Try again shortly.');
+  const fresh = new DOMParser().parseFromString(await response.text(), 'text/html').querySelector('#readings');
+  if (!fresh) return;
+  if (fresh.querySelector('[data-locked]')) sessionStorage.removeItem('dendra-tab');
+  else document.querySelector('#readings').replaceChildren(...fresh.childNodes);
+};
+originals().catch(() => {});
 const form = document.querySelector('#unlock');
 if (form) {
   const message = document.querySelector('#message');
@@ -57,7 +74,8 @@ if (form) {
     event.preventDefault();
     const input = document.querySelector('#token');
     const token = input.value; input.value = '';
-    try {sessionStorage.setItem('dendra-tab', await post('/session', {token})); refresh();}
+    try {sessionStorage.setItem('dendra-tab', await post('/session', {token})); refresh();
+      await originals();}
     catch (error) {message.textContent = error.message;}
   });
   for (const button of buttons) button.addEventListener('click', async () => {
@@ -150,15 +168,50 @@ if (form) {
 (function(){
 'use strict';
 const area=document.querySelector('#rig-monitor');
-if(!area)return;
+const refreshBar=document.querySelector('#refresh');
+if(!refreshBar)return;
+refreshBar.hidden=false;
+if(area)area.hidden=false;
+const samples=[];
+function power(doc) {
+  const raw=doc.querySelector('[data-watts]')?.dataset.watts;
+  samples.push(raw && Number.isFinite(+raw) ? Number(raw) : null);
+  if(samples.length>30)samples.shift();
+  const figure=document.querySelector('#power');
+  figure.hidden=false;
+  const max=Math.max(1,...samples);
+  figure.querySelector('div').replaceChildren(...samples.map(n=>{
+    const bar=document.createElement(n==null?'span':'meter');
+    bar.title=n==null?'Not read':n+' W';
+    if(n==null)bar.setAttribute('aria-label','Not read');
+    else {bar.max=max;bar.value=n;bar.textContent=bar.title;}
+    return bar;
+  }));
+}
+function copyButtons(){
+  for(const button of document.querySelectorAll('.copy')){
+    button.hidden=false;
+    button.onclick=async()=>{
+      const code=button.previousElementSibling;
+      try{
+        await navigator.clipboard.writeText(code.textContent);
+        button.textContent='Copied';
+      }catch{
+        const selection=window.getSelection();
+        selection.selectAllChildren(code);
+        button.textContent='Copy selected text';
+      }
+    };
+  }
+}
 const $=id=>document.querySelector('#'+id);
-let previous=null,last=null,working=false,alerts=false,failures=0;
+let last=null,working=false,alerts=false,failures=0;
 function fields(doc){
  const m=new Map();
  doc.querySelectorAll('.grid section dl>div').forEach(row=>{
    const name=row.querySelector('dt')?.textContent.trim();
    const v=row.querySelector('dd')?.textContent.trim();
-   if(name&&v&&v!=='?'&&!m.has(name))m.set(name,v);
+   if(name&&v&&v!=='Not read'&&!m.has(name))m.set(name,v);
  });
  return m;
 }
@@ -167,59 +220,70 @@ function notify(text){
  if(alerts&&Notification.permission==='granted')try{new Notification('Dendra miner',{body:text,tag:'dendra-health'})}catch{}
 }
 function show(doc){
+ power(doc);
+ $('rig-stamp').textContent='Read at '+new Date().toISOString().slice(11,19)+' UTC';
+ if(!area){failures=0;$('rig-notice').textContent='';return;}
  const m=fields(doc),get=k=>m.get(k),num=k=>get(k)&&Number.isFinite(+get(k))?+get(k):null;
  const now=Date.now(),state=get('Container');
  const status=state==='running'?'online':['stopped','exited','dead','paused'].includes(state)?'offline':'unknown';
  if(last?.status==='online'&&status==='offline')notify('The container stopped. Check the miner status.');
- const delta=k=>previous&&num(k)!=null&&previous[k]!=null?num(k)-previous[k]:null;
- const ticks=delta('CPU ticks'),idle=delta('Idle ticks'),energy=delta('CPU package energy (uJ)');
- const total=num('Host RAM (MiB)'),free=num('Available host RAM (MiB)');
+ const mib=k=>num(k)==null?null:Math.round(num(k)*1024);
+ const total=mib('Host RAM (GB)'),free=mib('Available host RAM (GB)');
  const sensors={cpuC:num('CPU temperature (C)'),gpuC:num('GPU temperature (C)'),gpuW:num('GPU power (W)'),gpuUse:num('GPU utilization (%)'),
-   cpuW:energy>=0&&energy!=null&&now>previous.time?Math.round(energy/(now-previous.time)/100)/10:null,
-   cpuUse:ticks>0&&idle!=null&&idle>=0&&idle<=ticks?Math.round((1-idle/ticks)*100):null,
-   ramTotal:total,ramUsed:total>=free&&total!=null&&free!=null?total-free:null,vramUsed:num('VRAM used (MiB)'),vramTotal:num('VRAM total (MiB)')};
- previous={time:now};for(const k of ['CPU ticks','Idle ticks','CPU package energy (uJ)'])previous[k]=num(k);
+   cpuW:null,cpuUse:num('CPU load (%)'),
+   ramTotal:total,ramUsed:total>=free&&total!=null&&free!=null?total-free:null,vramUsed:mib('VRAM used (GB)'),vramTotal:mib('VRAM total (GB)')};
  const id=get('Miner ID')||get('Identity name');
- last={id,status,gpu:get('GPU and memory (MiB)')?.split(',')[0]||'Not reported',kit:get('Installed kit')||'Unknown',
+ last={id,status,gpu:get('GPU')?.split(',')[0]||'Not reported',kit:get('Installed kit')||'Unknown',
    end:new Date(now-86400000).toISOString().slice(0,10),days:[],captured:new Date(now).toISOString(),sensors,
    failed:num('Failed checks'),health:get('Result')||'Unknown'};
  const out=$('rig-values');out.replaceChildren();
- for(const [name,key,unit] of [['CPU load','cpuUse','%'],['CPU','cpuC',' °C'],['CPU package','cpuW',' W'],['GPU load','gpuUse','%'],['GPU','gpuC',' °C'],['GPU power','gpuW',' W'],['RAM used','ramUsed',' MiB'],['VRAM used','vramUsed',' MiB']]){
+ for(const [name,key,unit] of [['CPU load','cpuUse','%'],['CPU','cpuC',' °C'],['GPU load','gpuUse','%'],['GPU','gpuC',' °C'],['GPU power','gpuW',' W'],['RAM used','ramUsed',' GB'],['VRAM used','vramUsed',' GB']]){
+   if(sensors[key]==null)continue;
    const cell=document.createElement('div'),label=document.createElement('dt'),value=document.createElement('dd');
-   label.textContent=name;value.textContent=sensors[key]==null?'—':sensors[key]+unit;cell.append(label,value);out.append(cell);
+   label.textContent=name;value.textContent=(unit===' GB'?Number((sensors[key]/1024).toFixed(1)):sensors[key])+unit;cell.append(label,value);out.append(cell);
  }
  $('rig-export').disabled=!id||!/^[\w.-]{1,64}$/.test(id);
- $('rig-stamp').textContent=(id||'Waiting for ID')+' · '+status+' · '+new Date(now).toLocaleTimeString();
+ $('rig-stamp').textContent+=' · '+status;
  $('rig-advice').textContent=[get('Reading'),get('Next step'),get('Kit')].filter(Boolean).join(' ');
  if(failures||status==='online')$('rig-notice').textContent='';
  failures=0;
 }
-async function refresh(){
- if(working||!$('rig-auto').checked)return;
+async function refresh(manual=false){
+ if(working||document.hidden||(!manual&&!$('rig-auto').checked))return;
  working=true;
- const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12500);
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),24000);
  try{
-   const url=new URL(location.href);url.search='';url.searchParams.set('view','status');url.searchParams.set('slot',document.querySelector('main').dataset.slot);
+   const url=new URL(location.href);
    const r=await fetch(url,{cache:'no-store',credentials:'same-origin',signal:controller.signal,redirect:'error'});
    if(!r.ok)throw Error();
    const doc=new DOMParser().parseFromString(await r.text(),'text/html');
-   if(!doc.querySelector('#rig-monitor')||doc.querySelector('main').dataset.slot!==document.querySelector('main').dataset.slot)throw Error();
+   const fresh=doc.querySelector('#readings'), identity=doc.querySelector('main')?.dataset;
+   if(!fresh||!identity||['slot','view','name','cid'].some(k=>identity[k]!==main.dataset[k]))throw Error();
+   const current=$('readings');
+   if(current.contains(document.activeElement))return;
+   const expanded=[...document.querySelectorAll('#readings details')].map(d=>d.open);
    show(doc);
+   current.replaceChildren(...fresh.childNodes);
+   document.querySelectorAll('#readings details').forEach((d,k)=>{if(expanded[k])d.open=true;});
+   copyButtons();
  }catch{
    failures++;$('rig-notice').textContent='Reading unavailable. Values refer to the previous check.';
    if(failures===2)notify('Two consecutive checks failed. Check this rig.');
  }finally{clearTimeout(timer);working=false}
 }
-$('rig-alert').onclick=async()=>{
+if(area)$('rig-alert').onclick=async()=>{
  if(!('Notification' in window)){notify('Browser notifications unavailable.');return}
  try{alerts=!alerts&&await Notification.requestPermission()==='granted'}catch{alerts=false}
  $('rig-alert').textContent=alerts?'Mute notifications':'Enable notifications';
  if(!alerts)$('rig-notice').textContent='Browser notifications are off.';
 };
-$('rig-export').onclick=()=>{
+if(area)$('rig-export').onclick=()=>{
  if(!last||!last.id)return;
  const a=document.createElement('a');a.download='rig-'+last.id+'.json';
  a.href=URL.createObjectURL(new Blob([JSON.stringify([last])],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
-show(document);setInterval(refresh,20000);
+$('now').onclick=()=>refresh(true);
+copyButtons();
+show(document);
+setInterval(refresh,20000);
 })();

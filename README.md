@@ -28,10 +28,10 @@ The last command prints the plan. Add `--yes` to apply it.
 The kit sizes the model for the smallest card by default. On Linux, add `--gpus all` to run a separate identity and model on each card.
 For Windows and the judge role, see the [miner guide](https://miner.dendranetwork.com/#install).
 
-No stake for 30 days; it then rises until day 60, to 20 DNDR for a miner, 10 DNDR for a judge only. Except in owner
+No stake before 1 March 2027; it then rises until 31 March 2027, to 20 DNDR for a miner, 10 DNDR for a judge only. Except in owner
 mode, pay stays on the machine's own key until your role's minimum is reached, then goes to your wallet;
 `dendra-miner sweep` moves there what that key holds beyond the stake still missing. `--no-auto-stake` pays your
-wallet from day one and stakes nothing. Under the minimum, part of the first 60 days' pay is held for at least 14
+wallet from day one and stakes nothing. Until 31 March 2027, under the minimum, half of each job or jury payment is held for at least 14
 days. [Details](docs/overview.md#join-the-public-network).
 
 ## Verify a kit
@@ -52,12 +52,14 @@ curl -s https://api.dendranetwork.com/genesis.json | sha256sum
 ## Container images
 
 The images on the [packages page](https://github.com/DendraNetwork?tab=packages&repo_name=dendra-network) carry the
-version of the release that built them. The installer picks the right one by digest: a miner never pulls one by hand.
+version of the release that built them. The kit's installer picks the miner and node images by digest, so a miner
+never pulls them by hand; the cloud miner image is the one exception, since a rented pod takes its full reference
+from the release's checksum-listed `cloud-image.txt` (see `deploy/cloud/README.md`).
 
 | Image | What it is |
 |---|---|
 | `dendra-miner-go` | The miner, installed by the kit |
-| `dendra-node` | A full node of the chain, for x86 and ARM |
+| `dendra-node` | A full node of the chain, for x86-64 and arm64 |
 | `dendra-miner-cloud` | The miner and its model server in one container, for a rented GPU pod |
 | `dendra-gateway` | Project server: the public API that takes requests |
 | `dendra-relay` | Project server: carries the encrypted messages between the gateway and the miners, without reading them |

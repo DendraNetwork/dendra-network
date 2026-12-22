@@ -37,7 +37,7 @@ func amount(raw string) string {
 
 type chainRead func(...string) map[string]any
 
-func (i *installation) earnings(ctx context.Context, t target, b map[string]any, requested, jobID string) []group {
+func (i *installation) earnings(ctx context.Context, t target, b map[string]any, role, requested, jobID string) ([]group, group) {
 	g := group{Title: "On-chain account"}
 	ledger := group{Title: "Payments and adjustments in this block"}
 	node := endpoint(value(b, "identity", "active_node"))
@@ -48,22 +48,8 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 		}
 		return i.doc(ctx, t.CID, append([]string{"dendrad"}, append(args, "--node", node)...)...)
 	}
-	d := read("status")
-	ni, _ := d["node_info"].(map[string]any)
-	if ni == nil {
-		ni, _ = d["NodeInfo"].(map[string]any)
-	}
-	sync, _ := d["sync_info"].(map[string]any)
-	if sync == nil {
-		sync, _ = d["SyncInfo"].(map[string]any)
-	}
-	h := value(sync, "latest_block_height")
-	stamp, _ := time.Parse(time.RFC3339Nano, value(sync, "latest_block_time"))
-	lag := time.Since(stamp)
-	latest, err := strconv.ParseInt(h, 10, 64)
-	if value(ni, "network") != "dendra" || sync["catching_up"] != false || err != nil || latest < 1 || lag > 2*time.Minute || lag < -2*time.Minute {
-		h = ""
-	}
+	h, stamp := chainTip(read("status"))
+	latest, _ := strconv.ParseInt(h, 10, 64)
 	if requested != "" && h != "" {
 		n, e := strconv.ParseInt(requested, 10, 64)
 		if e != nil || n < 1 || n > latest {
@@ -126,13 +112,10 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 		stake = "0"
 	}
 	g.add(label("Bonded stake", owner), amount(stake))
-	role := "miner"
-	if t.Env["DENDRA_MODEL_ENGINE"] == "ollama-cpu" {
-		role = "judge"
-	} else if t.Conf["judge"] == "on" {
-		role = "both"
+	var req map[string]any
+	if role != "" {
+		req = q("jobs", "required-stake", role)
 	}
-	req := q("jobs", "required-stake", role)
 	required := value(req, "required_stake_udndr")
 	if at, e := strconv.ParseInt(value(req, "at_time"), 10, 64); e != nil || at < 1 {
 		required = ""
@@ -177,7 +160,8 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 			}
 		}
 	}
-	addPayments(&ledger, events, ok, id, owner, pay, q)
+	summary := addPayments(&ledger, events, ok, id, owner, pay, q)
+	summary.Title = "Block " + shown(h)
 	hold := group{Title: "Job settlement"}
 	hold.add("Job ID", word(jobID))
 	held := ""
@@ -201,7 +185,7 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 		}
 	}
 	hold.add(label("Held at this block", pay), held)
-	return []group{g, ledger, hold}
+	return []group{g, ledger, hold}, summary
 }
 
 var jobStateRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.+ -]{0,100}$`)
@@ -264,7 +248,10 @@ func paymentEvents(d map[string]any) ([]payEvent, bool) {
 					return false
 				}
 				if _, dup := a[k]; dup {
-					return false
+					if kind == "transfer" || strings.HasPrefix(kind, "held_pay_") || strings.HasPrefix(kind, "audit_") {
+						return false
+					}
+					continue
 				}
 				a[k] = v
 			}
@@ -294,9 +281,10 @@ func paymentEvents(d map[string]any) ([]payEvent, bool) {
 	ok := add(d["finalize_block_events"])
 	return out, ok
 }
-func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q chainRead) {
+func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q chainRead) group {
+	var summary group
+	var due []string
 	// Each debit and credit keeps its own address. The payee can change between blocks.
-	const jobs = "dendra1tkdp0jmsh9en4twqwwjycgvgn5enykr5qshcfw"
 	labels := []string{"All jobs transfers to this address", "Pay queued for this miner (payment address at block end)", "Returned to client", "Held pay forfeited (miner owner at block end)", "Stake slashed by audit", "Held pay paid to recipient", "Held pay credited to stake"}
 	type line struct {
 		kind int
@@ -306,7 +294,7 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 	var order []line
 	unknownKind := map[int]bool{}
 	add := func(kind int, addr, n string) {
-		if !digits.MatchString(n) || addr == "" {
+		if _, err := strconv.ParseUint(n, 10, 64); err != nil || addr == "" {
 			unknownKind[kind] = true
 			return
 		}
@@ -335,7 +323,7 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 	}
 	for _, e := range events {
 		a := e.a
-		if e.kind == "transfer" && a["sender"] == jobs && a["recipient"] == pay && strings.HasSuffix(a["amount"], "udndr") {
+		if e.kind == "transfer" && a["sender"] == jobsModule && a["recipient"] == pay && strings.HasSuffix(a["amount"], "udndr") {
 			add(0, pay, strings.TrimSuffix(a["amount"], "udndr"))
 			continue
 		}
@@ -348,6 +336,12 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 			}
 			continue
 		}
+		switch e.kind {
+		case "held_pay_paid", "held_pay_queued", "held_pay_forfeited", "held_pay_staked", "audit_clawback":
+			if word(a["miner_id"]) == "" {
+				ok = false
+			}
+		}
 		if a["miner_id"] != id {
 			continue
 		}
@@ -358,6 +352,12 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 			add(6, owner, a["amount_udndr"])
 		case "held_pay_queued":
 			add(1, pay, a["amount_udndr"])
+			at, err := strconv.ParseInt(a["completion_time"], 10, 64)
+			when := "Not read"
+			if err == nil && at > 0 && at <= 253402300799 {
+				when = time.Unix(at, 0).UTC().Format("2006-01-02 15:04:05 UTC")
+			}
+			due = append(due, when)
 		case "held_pay_forfeited":
 			add(3, owner, a["amount_udndr"])
 		case "audit_clawback":
@@ -398,8 +398,44 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 			g.add(l+" · "+a, v)
 		}
 	}
+	for _, k := range []int{5, 1, 6, 2, 3, 4} {
+		var total big.Int
+		for key, n := range sums {
+			if key.kind == k {
+				total.Add(&total, n)
+			}
+		}
+		display := ""
+		if ok && id != "" && owner != "" && pay != "" && !unknownKind[k] {
+			display = amount(total.String())
+		}
+		summary.add([]string{"", "Queued", "Returned to clients", "Pay forfeited", "Stake slashed", "Received", "Credited to stake"}[k], display)
+		if k == 1 && display != "" && len(due) > 0 {
+			summary.add("Due when queued", strings.Join(due, ", "))
+		}
+	}
+	return summary
 }
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func chainTip(d map[string]any) (string, time.Time) {
+	ni, _ := d["node_info"].(map[string]any)
+	if ni == nil {
+		ni, _ = d["NodeInfo"].(map[string]any)
+	}
+	sync, _ := d["sync_info"].(map[string]any)
+	if sync == nil {
+		sync, _ = d["SyncInfo"].(map[string]any)
+	}
+	h := value(sync, "latest_block_height")
+	stamp, _ := time.Parse(time.RFC3339Nano, value(sync, "latest_block_time"))
+	lag := time.Since(stamp)
+	latest, err := strconv.ParseInt(h, 10, 64)
+	if value(ni, "network") != "dendra" || sync["catching_up"] != false || err != nil || latest < 1 || lag > 2*time.Minute || lag < -2*time.Minute {
+		h = ""
+	}
+	return h, stamp
 }

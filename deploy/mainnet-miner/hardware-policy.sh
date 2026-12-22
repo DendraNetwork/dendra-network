@@ -170,10 +170,41 @@ kit_local_engine(){
     grep -Fq -- "$id" "/proc/$pid/cgroup"
 }
 
+# Print "<uuid> <MiB>" for the memory held by this project's engine processes, or
+# fail. $1 engine, $2 the driver reading taken first, the rest the device filter.
+# Both driver readings and the process list must agree before and after.
+kit_engine_held(){
+  local engine="$1" gpu="$2" pids apps after key pid mb unused row
+  shift 2
+  local -A owned=() held=() matched=()
+  local allocation='^(GPU-[a-fA-F0-9-]+), *([0-9]{1,10}), *([0-9]{1,7})$'
+  pids="$(timeout 10 docker top "$engine" -eo pid)" || return 1
+  while read -r pid unused; do
+    [ "$pid" != PID ] || continue
+    [[ $pid =~ ^[1-9][0-9]{0,9}$ && -z $unused ]] || return 1
+    owned[$pid]=1
+  done <<< "$pids"
+  apps="$(timeout 30 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory "$@" --format=csv,noheader,nounits)" || return 1
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    [[ $row =~ $allocation ]] || return 1
+    key="${BASH_REMATCH[1]}"; pid="${BASH_REMATCH[2]}"; mb="$((10#${BASH_REMATCH[3]}))"
+    [ -n "${owned[$pid]:-}" ] || continue
+    [ -z "${matched[$key,$pid]:-}" ] || return 1
+    matched[$key,$pid]=1
+    held[$key]=$(( ${held[$key]:-0} + mb ))
+  done <<< "$apps"
+  after="$(timeout 10 docker top "$engine" -eo pid)" || return 1
+  [ "$after" = "$pids" ] || return 1
+  after="$(timeout 30 nvidia-smi --query-gpu=uuid,memory.total,memory.free "$@" --format=csv,noheader,nounits)" || return 1
+  [ "$after" = "$gpu" ] || return 1
+  for key in "${!held[@]}"; do printf '%s %s\n' "$key" "${held[$key]}"; done
+}
+
 # Print free memory plus allocations owned by this project's engine. Ask for
 # numeric process IDs and memory only. An unread attribution stays unread.
 kit_available_memory(){
-  local kit="$1" project="$2" gpu apps engine pids after key pid mb unused free total row
+  local kit="$1" project="$2" gpu engine rows key mb free total row
   local dirs="${DENDRA_NVIDIA_DIRS-/usr/lib/wsl/lib:/usr/local/nvidia/bin:/opt/nvidia/bin}"
   local PATH="$PATH${dirs:+:$dirs}"
   local -a device_filter=()
@@ -181,46 +212,36 @@ kit_available_memory(){
     [[ $3 =~ ^GPU-[a-fA-F0-9-]+$ ]] || return 1
     device_filter=(--id="$3")
   fi
-  local -A owned=() held=() matched=()
+  local -A held=()
   local device='^(GPU-[a-fA-F0-9-]+), *([0-9]{1,7}), *([0-9]{1,7})$'
-  local allocation='^(GPU-[a-fA-F0-9-]+), *([0-9]{1,10}), *([0-9]{1,7})$'
   gpu="$(timeout 30 nvidia-smi --query-gpu=uuid,memory.total,memory.free "${device_filter[@]}" --format=csv,noheader,nounits)" || return 1
-  engine="$(timeout 10 docker ps -q --filter "label=com.docker.compose.project.working_dir=$kit" \
-    --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=ollama --filter label=com.docker.compose.oneoff=False)" || return 1
-  if [ "${4:-}" = paused ]; then
-    # Free memory alone is a lower bound while this slot has no model loaded.
+  # A pause can precede the engine unloading its model. Count only proven
+  # allocations. On a paused slot a failed attribution is not a failed reading:
+  # the driver's free memory is still a lower bound, so it is used as it is.
+  if engine="$(timeout 10 docker ps -q --filter "label=com.docker.compose.project.working_dir=$kit" \
+    --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=ollama --filter label=com.docker.compose.oneoff=False)"; then
+    if [ -n "$engine" ]; then
+      if [[ $engine =~ ^[0-9a-f]{12}$ ]] && kit_local_engine "$engine" &&
+         rows="$(kit_engine_held "$engine" "$gpu" "${device_filter[@]}")"; then
+        while read -r key mb; do
+          [ -z "$key" ] || held[$key]="$mb"
+        done <<< "$rows"
+      elif [ "${4:-}" = paused ]; then
+        engine=""
+      else
+        return 1
+      fi
+    fi
+  elif [ "${4:-}" = paused ]; then
     engine=""
-  fi
-  if [ -n "$engine" ]; then
-    [[ $engine =~ ^[0-9a-f]{12}$ ]] || return 1
-    # WSL's driver can report Windows PIDs, which cannot identify a Linux container.
-    kit_local_engine "$engine" || return 1
-    pids="$(timeout 10 docker top "$engine" -eo pid)" || return 1
-    while read -r pid unused; do
-      [ "$pid" != PID ] || continue
-      [[ $pid =~ ^[1-9][0-9]{0,9}$ && -z $unused ]] || return 1
-      owned[$pid]=1
-    done <<< "$pids"
-    apps="$(timeout 30 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory "${device_filter[@]}" --format=csv,noheader,nounits)" || return 1
-    while IFS= read -r row; do
-      [ -n "$row" ] || continue
-      [[ $row =~ $allocation ]] || return 1
-      key="${BASH_REMATCH[1]}"; pid="${BASH_REMATCH[2]}"; mb="$((10#${BASH_REMATCH[3]}))"
-      [ -n "${owned[$pid]:-}" ] || continue
-      [ -z "${matched[$key,$pid]:-}" ] || return 1
-      matched[$key,$pid]=1
-      held[$key]=$(( ${held[$key]:-0} + mb ))
-    done <<< "$apps"
-    after="$(timeout 10 docker top "$engine" -eo pid)" || return 1
-    [ "$after" = "$pids" ] || return 1
-    after="$(timeout 30 nvidia-smi --query-gpu=uuid,memory.total,memory.free "${device_filter[@]}" --format=csv,noheader,nounits)" || return 1
-    [ "$after" = "$gpu" ] || return 1
+  else
+    return 1
   fi
   while IFS= read -r row; do
     [[ $row =~ $device ]] || return 1
     key="${BASH_REMATCH[1]}"; total="$((10#${BASH_REMATCH[2]}))"; free="$((10#${BASH_REMATCH[3]} + ${held[$key]:-0}))"
     [ "$total" -gt 0 ] && [ "$free" -le "$total" ] || return 1
-    if [ -n "$engine" ] && [ -z "${held[$key]+set}" ]; then free='?'; fi
+    if [ -n "$engine" ] && [ -z "${held[$key]+set}" ] && [ "${4:-}" != paused ]; then free='?'; fi
     printf '%s %s %s\n' "$key" "$total" "$free"
   done <<< "$gpu"
 }

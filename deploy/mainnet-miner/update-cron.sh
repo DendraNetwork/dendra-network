@@ -3,7 +3,7 @@
 read_kit_crontab(){
   if crontab -l > "$1" 2> "$2"; then return 0; fi
   if grep -qi '^no crontab for ' "$2" && [ ! -s "$1" ]; then return 2; fi
-  say "[!] the crontab could not be read. Its entries were left in place."
+  say "[!] the crontab could not be read. Its entries were left in place. Check crontab -l as the installing user and retry once the list is readable."
   return 1
 }
 
@@ -68,8 +68,8 @@ install_kit_update_cron(){
     [ "$schedule_update" = 0 ] || return 1
     return 0
   fi
-  [[ $script =~ ^/[A-Za-z0-9/._-]+$ ]] || { say "[!] the clone path cannot be used in a crontab command. Run the updater by hand."; return 1; }
-  [ -r "$script" ] || { say "[!] $script is missing. The update schedule could not be changed."; return 1; }
+  [[ $script =~ ^/[A-Za-z0-9/._-]+$ ]] || { say "[!] the clone path cannot be used in a crontab command. Use a path without spaces and check the schedule with crontab -l."; return 1; }
+  [ -r "$script" ] || { say "[!] $script is missing. The update schedule could not be changed. Restore the release files and check crontab -l after retrying."; return 1; }
   cron_dir="$(realpath -e -- "$DIR")" || return 1
   [[ $cron_dir =~ ^/[A-Za-z0-9/._-]+$ ]] || return 1
   mark="# dendra-kit-update:$NETWORK:$(printf '%s' "$cron_dir" | sha256sum | cut -c1-32)"
@@ -98,6 +98,13 @@ install_kit_update_cron(){
           [ -r "$KITDIR/control.sh" ] || return 1
           printf "* * * * * bash -lc 'bash %s/control.sh --dir %s watch >> %s/node-watch.log 2>&1' # dendra-node-watch:%s:%s\n" \
             "$KITDIR" "$cron_dir" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
+          local checked="$CHAINDIR/app/network-checked" socket="$CHAINDIR/app/network-socket"
+          local pid_changed="test -e /run/docker.pid && { test /run/docker.pid -nt $checked || test /run/docker.pid -ot $checked; }"
+          local socket_changed="test -e /run/docker.sock && { test /run/docker.sock -nt $socket || test /run/docker.sock -ot $socket; }"
+          local changed="{ $pid_changed || { $socket_changed; }; }"
+          # An operator who lost crontab access can still opt out.
+          printf "* * * * * %s && grep -Fxqs DENDRA_AUTO_UPDATE=1 %s/.env && bash -lc 'timeout -k 2 15 bash %s/network-boot.sh %s /run/docker.pid /run/docker.sock' >/dev/null 2>&1 # dendra-node-watch:%s:%s\n" \
+            "$changed" "$CHAINDIR" "$KITDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
         fi
       fi
       jobs_written=1
@@ -140,7 +147,7 @@ install_kit_update_cron(){
       read_kit_crontab "$tmp/current" "$tmp/error" || after_state=$?
       [ "$after_state" != 1 ] || return 1
       if [ "$before_state" != "$after_state" ] || ! cmp -s "$tmp/before" "$tmp/current"; then
-        say "[!] the crontab changed while the update schedule was prepared. Its entries were left in place."
+        say "[!] the crontab changed while the update schedule was prepared. Its entries were left in place. Check crontab -l as the installing user and retry once the list is readable."
         return 1
       fi
       crontab "$tmp/after" || return 1

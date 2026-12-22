@@ -12,13 +12,31 @@ cat > "$tmp" <<LAUNCH
 #!/bin/sh
 # Dendra mainnet browser launcher
 root='$root'
-case "\${1:-}" in
- --token) exec cat "\$root/app/access-token" ;;
- --fingerprint) exec cat "\$root/app/fingerprint" ;;
- --local-url) exec cat "\$root/app-public/local-url" ;;
- --url) exec cat "\$root/app-public/url" ;;
- '') url="\$(cat "\$root/app-public/url")" || exit 1
-     case "\$url" in https://*:47860) exec xdg-open "\$url" ;; *) exit 1 ;; esac ;;
+LAUNCH
+cat >> "$tmp" <<'LAUNCH'
+case "${1:-}" in
+ --connect)
+     url="$(cat "$root/app-public/url")" || exit 1
+     finger="$(cat "$root/app/fingerprint")" || exit 1
+     case "$url" in https://*:47860) ;; *) exit 1 ;; esac
+     case "$finger" in *[!A-F0-9]*) exit 1 ;; esac
+     [ "${#finger}" -eq 64 ] || exit 1
+     printf '%s\n' "On the same private network, open $url" \
+       "This rig signs its own HTTPS certificate, so your browser may warn you." \
+       "Open certificate details and compare every SHA-256 digit with this rig:" \
+       "$finger" \
+       "Ignore separators and letter case only. If you cannot verify it, stop." \
+       "For controls, run ~/.local/bin/dendra --token privately on this rig." \
+       "Enter it only in Unlock. Never put it in a link." \
+       "A loopback address works only on the rig. After an address change, run this again." \
+       "WSL 2 needs the Windows kit's LAN setup. If unreachable, open Dendra Miner from Start."
+     ;;
+ --token) exec cat "$root/app/access-token" ;;
+ --fingerprint) exec cat "$root/app/fingerprint" ;;
+ --local-url) exec cat "$root/app-public/local-url" ;;
+ --url) exec cat "$root/app-public/url" ;;
+ '') url="$(cat "$root/app-public/url")" || exit 1
+     case "$url" in https://*:47860) exec xdg-open "$url" ;; *) exit 1 ;; esac ;;
  *) exit 2 ;;
 esac
 LAUNCH

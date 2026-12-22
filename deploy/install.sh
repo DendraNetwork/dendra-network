@@ -60,7 +60,7 @@
 #                                           # owner mode (join.sh --owner): that key, not on this machine,
 #                                           # registers the miner and holds its stake; handed to join.sh,
 #                                           # which verifies its checksum before anything changes
-#   ... --ref vX.Y.Z --miner-image-file <that release's miner-image.txt>
+#   ... --ref vX.Y.Z --miner-image-file <a file of the two lines that name that release's miner image>
 #                                           # and write the miner image that release built into the
 #                                           # clone (see "The miner image a package carries" below)
 #   bash deploy/install.sh --yes --network mainnet --judge|--no-judge --model <id> --owner dendra1... [--stake-max <udndr>]
@@ -282,7 +282,29 @@ site_topic(){
     *) printf help ;;
   esac
 }
-refusal_link(){ printf '  More: %s\n' "$(site_url "$1")" >&2; }
+refusal_link(){
+  local check
+  case "$1" in
+    windows) check="Docker needs WSL 2. In PowerShell run wsl -l -v and check the version for this distribution." ;;
+    need) check="Check the card with nvidia-smi, memory with free -m and disk space with df -h. Close other programs or free space if needed." ;;
+    install) check="Packages may be missing or Docker may be stopped. Run docker info and check that it lists a server." ;;
+    update|upgrade) check="A partial download or a different release can cause this. In the clone run git status --short and check the release before retrying." ;;
+    *) check="Check for a missing or repeated option." ;;
+  esac
+  case "${install_reason:-}" in
+    *"signing key"*|*kit_pins*|*RELEASE_SIGNERS*)
+      check="The download or trust settings may have changed. Check the release with git status --short and verify the published fingerprints before retrying." ;;
+    *apt-get*|*"repository file"*|*docker.list*|*toolkit.list*)
+      check="A repository may be unavailable or the system disk full. Check df -h / and apt-cache policy for space and configured sources." ;;
+    *usermod*|*"docker group"*)
+      check="The current session may lack Docker access. Sign in again, run id -nG and check for the docker group." ;;
+    *nvidia-ctk*|*"container toolkit"*)
+      check="The card driver or container toolkit may be missing. Check nvidia-smi -L and nvidia-ctk --version before retrying." ;;
+    *"cannot create"*|*mkdir*|*"cannot write"*|*"cannot save"*)
+      check="The drive may be full or read-only. Check df -h and write access to the named folder." ;;
+  esac
+  printf '  %s\n  Run bash %q --help to check the options. Retry without --yes and check the plan.\n  More: %s\n' "$check" "$0" "$(site_url "$1")" >&2
+}
 while [ $# -gt 0 ]; do case "$1" in
   --yes)       YES=1; shift;;
   --check)     CHECK=1; shift;;
@@ -308,7 +330,8 @@ while [ $# -gt 0 ]; do case "$1" in
   --after-upgrade) AFTER_UPGRADE="${2:-}"; [ -n "$AFTER_UPGRADE" ] || { echo "[install] --after-upgrade needs the name of the upgrade plan. Nothing was changed."; refusal_link upgrade; exit 2; }; shift 2;;
   --network)   NETWORK="${2:-}"; [ -n "$NETWORK" ] || { echo "[install] --network needs the name of a network: testnet or mainnet. Nothing was changed."; refusal_link help; exit 2; }; NETWORK_GIVEN=1; shift 2;;
   -h|--help)   awk 'NR>1{ if ($0 !~ /^#/) exit; print }' "$0"; exit 0;;
-  *) echo "[install] unknown argument: $1 (see --help)"; refusal_link help; exit 2;;
+  *) name='(value hidden)'; case $1 in -*) name="$(printf '%s' "${1%%=*}" | tr -cd 'A-Za-z0-9-' | cut -c1-40)" ;; esac
+     echo "[install] unknown argument $name (see --help). Nothing after an equals sign is printed."; refusal_link help; exit 2;;
 esac; done
 # One identity per card: --gpus is relayed to join.sh, and validated here first, by the expression join.sh
 # applies (GPUS_SPEC_RE, the same text in both files): the value reaches a command line built as a string
@@ -330,8 +353,8 @@ fi
 
 say(){ printf '%s\n' "$*"; }
 warn(){ printf '  [!] %s\n' "$*"; }
-refuse(){ printf '  [refused] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; }
-unmeasurable(){ printf '  [?] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; exit 3; }
+refuse(){ local install_reason="$*"; printf '  [refused] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; }
+unmeasurable(){ local install_reason="$*"; printf '  [?] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; exit 3; }
 case "$AUTO_UPDATE" in 0|1) : ;; *) refuse "DENDRA_AUTO_UPDATE must be 0 or 1 (got: $AUTO_UPDATE). Nothing was changed."; exit 2;; esac
 case "$PAYOUT_LOCK" in 0|1) : ;; *) refuse "DENDRA_PAYOUT_LOCK must be 0 or 1 (got: $PAYOUT_LOCK). Nothing was changed."; exit 2;; esac
 [ "$ROLE" = validator ] && [ "$PAYOUT_LOCK" = 1 ] && { refuse "--payout-lock applies to a miner, not to --validator. Nothing was changed."; exit 2; }
@@ -472,7 +495,7 @@ if [ "$HANDOVER" = go-miner ]; then
   for _opt in "--payout-address:$PAYOUT" "--after-upgrade:$AFTER_UPGRADE" "--miner-image-file:$PKG_PIN_FILE" "--payout-lock:$( [ "$PAYOUT_LOCK" = 1 ] && printf 1 )"; do
     [ -z "${_opt#*:}" ] || { refuse "${_opt%%:*} is an option of the testnet kit (join.sh): the Go miner of network $NETWORK does not take it. Nothing was changed."; exit 2; }
   done
-  [ "$CONFIG_URL" = "$NET_CONFIG_URL" ] || { refuse "CONFIG_URL ($CONFIG_URL) is not the network-info file network $NETWORK declares ($NET_CONFIG_URL): the Go miner's installer reads the declaration's, and the release tag is chosen with the same file. Nothing was changed."; exit 2; }
+  [ "$CONFIG_URL" = "$NET_CONFIG_URL" ] || { refuse "CONFIG_URL (value hidden) is not the network-info file network $NETWORK declares ($NET_CONFIG_URL): the Go miner's installer reads the declaration's, and the release tag is chosen with the same file. Nothing was changed."; exit 2; }
   # One miner, one wallet (R257): the Go miner's installer refuses a miner without its wallet; refused here, before
   # Docker, the toolkit and the clone. A new wallet is made on a terminal by that installer itself (--wallet new).
   [ -n "$OWNER" ] || { refuse "--owner dendra1... is required for the Go miner of network $NETWORK (one miner, one wallet): the wallet that owns the miner and is paid its income, made on your own computer (the site's wallet), or on this terminal with bash deploy/mainnet-miner/install.sh --wallet new. Nothing was changed."; exit 2; }
@@ -653,7 +676,7 @@ pin_words(){
 case "$DENDRA_DIR$CONFIG_URL" in *"'"*) refuse "DENDRA_DIR or CONFIG_URL contains a single quote, which this file cannot pass on safely."; exit 2;; esac
 case "$CONFIG_URL" in
   http://*|https://*) : ;;
-  *) refuse "CONFIG_URL must start with http:// or https:// (got: $CONFIG_URL)"; exit 2;;
+  *) refuse "CONFIG_URL must start with http:// or https:// (invalid scheme, value hidden)"; exit 2;;
 esac
 # The tag and the two addresses are passed on to git and to join.sh: they are refused here when their form is
 # wrong, before anything is read or changed. The addresses' checksum is join.sh's to check, with the same
@@ -897,8 +920,8 @@ if [ "$WSL" = 1 ] && [[ $KERNEL_VERSION != *WSL2* ]]; then
   exit 2
 fi
 
-RAM_MB="$(awk '/^MemTotal:/ {printf "%d", $2/1024}' "$MEMINFO")"
-[ -n "$RAM_MB" ] || unmeasurable "MemTotal not found in $MEMINFO."
+RAM_MB="$(awk '/^MemTotal:/ && $2 ~ /^[0-9]+$/ && $3 == "kB" {printf "%d", $2/1024; exit}' "$MEMINFO")"
+[ -n "$RAM_MB" ] || unmeasurable "MemTotal not found in $MEMINFO. The kit needs $MIN_RAM_MB MB. Run free -m and check the total before retrying."
 
 ROOT_USER=0; [ "$(id -u)" = 0 ] && ROOT_USER=1
 SUDO=""; [ "$ROOT_USER" = 1 ] || SUDO=sudo
@@ -1599,7 +1622,7 @@ fi
 
 # ---------------------------------------------------------------- 3. apply
 step(){ printf '\n== [install] %s ==\n' "$*"; }
-fail(){ printf '  [FAILED] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; summary "$CLONE" failed; exit 1; }
+fail(){ local install_reason="$*"; printf '  [FAILED] %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; summary "$CLONE" failed; exit 1; }
 # systemd is detected the way systemd itself recommends (sd_booted: the directory it creates at
 # boot), not by `is-system-running`, whose exit code is non-zero for `degraded`: a running systemd
 # with one failed unit, the usual state under WSL and on rigs.
@@ -1683,7 +1706,7 @@ add_docker_repo(){
   $SUDO install -m 0755 -d "$SYSROOT/etc/apt/keyrings" || fail "mkdir /etc/apt/keyrings"
   # The key is read before it is trusted: downloaded to a file of this run, its fingerprint compared with the pin,
   # and only then written where apt reads it.
-  _k="$(mktemp)" || fail "a temporary file for Docker's signing key"
+  _k="$(mktemp)" || fail "cannot create a temporary file for Docker's signing key"
   curl -fsSL "https://download.docker.com/linux/${DOCKER_DISTRO}/gpg" -o "$_k" || { rm -f "$_k"; fail "download of Docker's signing key"; }
   if ! key_fpr_check "$_k" "$PIN_DOCKER_KEY"; then
     rm -f "$_k"
@@ -1931,7 +1954,7 @@ place_clone(){
 # would pull the image of the old release. A copy left by a write that did not complete is removed as well.
 if [ "$PKG_PIN_OURS" = 1 ]; then
   step "undoing the miner image pin this installer wrote into docker/MINER_IMAGE"
-  git -C "$DENDRA_DIR" checkout -q -- docker/MINER_IMAGE || fail "git checkout -- docker/MINER_IMAGE (undoing the pin this installer wrote)"
+  git -C "$DENDRA_DIR" checkout -q -- docker/MINER_IMAGE || fail "git checkout -- docker/MINER_IMAGE failed while restoring the previous image. Check git status --short and restore the verified release."
   [ -z "$(git -C "$DENDRA_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ] \
     || fail "the clone in $DENDRA_DIR still carries a local change after the pin this installer wrote was undone"
   rm -f "$PKG_PIN_MARK"
@@ -2154,7 +2177,7 @@ elif [ "$TOOLKIT" = absent ] && [ "$APT" = 1 ]; then
   step "installing the NVIDIA container toolkit"
   pins_require "NVIDIA's repository"
   $SUDO install -m 0755 -d "$SYSROOT/usr/share/keyrings" || fail "mkdir /usr/share/keyrings"
-  _nk="$(mktemp)" || fail "a temporary file for NVIDIA's signing key"
+  _nk="$(mktemp)" || fail "cannot create a temporary file for NVIDIA's signing key"
   curl -fsSL "$NVIDIA_REPO/gpgkey" -o "$_nk" || { rm -f "$_nk"; fail "download of NVIDIA's signing key"; }
   if ! key_fpr_check "$_nk" "$PIN_NVIDIA_KEY"; then
     rm -f "$_nk"

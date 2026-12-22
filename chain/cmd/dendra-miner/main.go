@@ -66,6 +66,27 @@ func applyNetwork(verb string) error {
 	return nil
 }
 
+// Keep the command's reply on stdout intact for the kit and the app.
+func refusalHelp(verb string) string {
+	switch verb {
+	case "exit":
+		return "An unfinished exit or a running service can block this step. Check docker ps and review the stop sequence with dendra-miner exit --help."
+	case "wallet":
+		return "Check the account and terminal on your own computer. Run dendra-miner wallet recover for the recovery options. Keep recovery words private."
+	case "stake":
+		return "Check the registration, balance and limits with dendra-miner stake read. Verify the amount and signing account before retrying."
+	case "sweep":
+		return "Check the installed wallet and registration. Run dendra-miner sweep without --yes and verify the proposed destination before sending anything."
+	case "tune":
+		return "Check the card with nvidia-smi and compare the model settings with dendra-miner tune --help."
+	case "volumes":
+		return "An older installation may have used a different user. Check the mounts with docker volume ls and restore write access for user 65532."
+	case "node-init":
+		return "Check the installed user and signed network files. Run docker ps -a and check that the node starts after the original settings are restored."
+	}
+	return ""
+}
+
 func main() {
 	if os.Getenv("DENDRA_RELAY_TOKEN") != "" {
 		fmt.Fprintln(os.Stderr, "refused: DENDRA_RELAY_TOKEN is set; mount a private relay-token file in the kit secrets directory")
@@ -77,11 +98,18 @@ func main() {
 	}
 	if err := applyNetwork(verb); err != nil {
 		fmt.Fprintln(os.Stderr, "refused: network:", err)
+		fmt.Fprintln(os.Stderr, startupHelp("network"))
 		os.Exit(exitRefused)
 	}
 	if len(os.Args) > 1 {
 		if run, ok := verbs[os.Args[1]]; ok {
-			os.Exit(run(os.Args[2:]))
+			code := run(os.Args[2:])
+			if code == exitRefused || code == exitUnproven {
+				if help := refusalHelp(verb); help != "" {
+					fmt.Fprintln(os.Stderr, help)
+				}
+			}
+			os.Exit(code)
 		}
 		switch verb := os.Args[1]; verb {
 		case "judge":
@@ -108,7 +136,7 @@ func main() {
 	once := flag.Bool("once", false, "run one pass")
 	flag.Parse()
 	if *id == "" || *relay == "" || *dir == "" || !safeKey.MatchString(*id) || *poll <= 0 {
-		fmt.Fprintln(os.Stderr, "--id, --relay, --keydir and a positive --poll are required")
+		fmt.Fprintln(os.Stderr, "--id, --relay, --keydir and a positive --poll are required. Check for missing options with dendra-miner --help")
 		os.Exit(2)
 	}
 	if !strings.HasPrefix(*id, "dm1") {
@@ -121,17 +149,20 @@ func main() {
 	}
 	if !safeKey.MatchString(*id) {
 		fmt.Fprintln(os.Stderr, "invalid resolved identity")
+		fmt.Fprintln(os.Stderr, startupHelp("identity"))
 		os.Exit(2)
 	}
 	service, err := beginMinerRun(*dir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "miner startup:", err)
+		fmt.Fprintln(os.Stderr, startupHelp("key directory"))
 		os.Exit(exitRefused)
 	}
 	defer service.release()
 	m, err := openMiner(*id, *relay, *dir, *backend)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "Check the original keys volume and model settings. Run dendra-miner selftest to check the registration and engine.")
 		os.Exit(1)
 	}
 	defer clear(m.sk)
@@ -139,9 +170,13 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stop)
+	var told adviceMemo
 	for {
 		if err := m.pass(); err != nil {
 			fmt.Fprintln(os.Stderr, "miner pass:", err)
+			told.tell(err, "Check the engine and node with dendra-miner selftest and look for a successful pass in dendra-miner status --json.")
+		} else {
+			told.tell(nil, "")
 		}
 		if *once {
 			return

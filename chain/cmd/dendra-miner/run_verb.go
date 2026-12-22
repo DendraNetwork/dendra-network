@@ -292,6 +292,39 @@ func readMeshStatus(path string, enabled bool, now time.Time) map[string]any {
 	return block
 }
 
+// adviceMemo says a piece of advice once for each standing cause. The loops that retry every few seconds
+// print their error each time, as they always did, and the advice only when the error is a new one.
+type adviceMemo struct{ cause string }
+
+func (a *adviceMemo) tell(err error, advice string) {
+	if err == nil {
+		a.cause = ""
+		return
+	}
+	if err.Error() == a.cause {
+		return
+	}
+	a.cause = err.Error()
+	fmt.Fprintln(os.Stderr, advice)
+}
+
+func startupHelp(why string) string {
+	switch {
+	case why == "user":
+		return "A container user override can cause this. Remove it and check that id -u in the container prints 65532."
+	case why == "serve guard":
+		return "Work needs a model on the card. Check nvidia-smi and Docker GPU access, then run dendra-miner selftest --serve-guard in the container."
+	case why == "key directory" || strings.HasPrefix(why, "identity"):
+		return "A different volume or a second miner can block access. Check docker volume ls and restore the original mount. Keep the existing keys."
+	case why == "chain" || why == "network":
+		return "A different network or a partial update can cause this. Check git status --short in the release folder and restore the verified network files."
+	case why == "relay token":
+		return "Check that the private token file is mounted for the image user. Run id -u in the container and check for 65532."
+	default:
+		return "A missing file or manual edit can cause this. Restore the installed settings and check the options with dendra-miner run --help."
+	}
+}
+
 func runCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner run", flag.ContinueOnError)
 	conf := flags.String("config", config.DefaultPath, "settings file")
@@ -300,10 +333,14 @@ func runCLI(args []string) int {
 	keydir := flags.String("keydir", identity.DefaultKeyDir, "identity keys directory")
 	given := flags.String("id", "", "the miner's key name (MINER_ID). A previously resolved dm1 identity takes precedence")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(os.Stderr, "Invalid run options. Use named options only. Check dendra-miner run --help for the accepted names.")
+		}
 		return exitRefused
 	}
 	refuse := func(why string, err error) int {
 		fmt.Fprintf(os.Stderr, "run refused: %s: %v\n", why, err)
+		fmt.Fprintln(os.Stderr, startupHelp(why))
 		return exitRefused
 	}
 	// G76 (audit B2): the daemon holds the keys; it never runs as root, whatever the compose file or the
@@ -327,7 +364,7 @@ func runCLI(args []string) int {
 		return refuse("models", errors.New("models=auto is not read yet; name the served model ids, as the registry knows them (dendrad query modelregistry current-models)"))
 	}
 	if *given != "" && !safeKey.MatchString(*given) {
-		return refuse("identity", fmt.Errorf("%q is not a key name", *given))
+		return refuse("identity", errors.New("--id is not a key name (value hidden)"))
 	}
 	for k, v := range legacyEnv(s, n) {
 		if err := os.Setenv(k, v); err != nil {
@@ -379,6 +416,7 @@ func runCLI(args []string) int {
 			return refuse("serve guard", errors.New("the served model runs on the CPU"))
 		default:
 			fmt.Fprintln(os.Stderr, "run not measured: the serve guard could not place the served model")
+			fmt.Fprintln(os.Stderr, startupHelp("serve guard"))
 			return exitUnproven
 		}
 	}
@@ -542,6 +580,7 @@ func runCLI(args []string) int {
 			return runHourlyHealth(ctx, beat, s, n, nodes, roles, opts, board, ownsLocalNode, log)
 		}},
 		{Name: "daemon", Core: true, Watchdog: daemonWatchdog, Run: func(ctx context.Context, beat func()) error {
+			var told adviceMemo
 			for {
 				beat()
 				// The bootstrap deposits wait for the registration (miner.py::_bootstrap_deposits).
@@ -554,6 +593,9 @@ func runCLI(args []string) int {
 					m.presence()
 				} else if err := m.pass(); err != nil {
 					fmt.Fprintln(os.Stderr, "miner pass:", err)
+					told.tell(err, "Check the node and engine with dendra-miner selftest and look for a successful pass in dendra-miner status --json.")
+				} else {
+					told.tell(nil, "")
 				}
 				beat()
 				select {
@@ -824,10 +866,14 @@ func runCLI(args []string) int {
 		defer judge.Stopped()
 		defer startJudgeTelemetry(ctx, n, w, log)()
 		judgeseat.WaitModel(s.JudgeEngine, w.model, m.id, func() bool { return ctx.Err() == nil }, time.Sleep, log)
+		var told adviceMemo
 		for {
 			beat()
 			if err := w.pass(); err != nil {
 				fmt.Fprintln(os.Stderr, "judge pass:", err)
+				told.tell(err, "Check the judge engine, role and memory with dendra-miner selftest --only C10,C11,C12.")
+			} else {
+				told.tell(nil, "")
 			}
 			select {
 			case <-ctx.Done():
@@ -854,11 +900,14 @@ func runCLI(args []string) int {
 		registered: registered.Load})...)
 	if err := sup.Run(ctx, tasks); err != nil {
 		fmt.Fprintln(os.Stderr, "miner stopped:", err)
+		fmt.Fprintln(os.Stderr, "A required task stopped. Check docker ps -a for a stopped service. After restart, check dendra-miner status --health in the container.")
 		return exitFailed
 	}
 	service.acknowledgeStop()
 	return exitStopped
 }
+
+var appPublicDir = "/run/dendra-app"
 
 func statusCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner status", flag.ContinueOnError)
@@ -867,14 +916,17 @@ func statusCLI(args []string) int {
 	health := flags.Bool("health", false, "exit 0 when the miner is healthy, 1 when not")
 	hourly := flags.Bool("hourly", false, "print the last hourly health report")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || (*asJSON && *health) || (*hourly && (*asJSON || *health)) {
-		fmt.Fprintln(os.Stderr, "status accepts one of --json, --health or --hourly")
+		fmt.Fprintln(os.Stderr, "status accepts one of --json, --health or --hourly. Remove extra options and run dendra-miner status --health")
 		return exitRefused
 	}
 	if *hourly {
 		raw, err := os.ReadFile(hourlyHealthPath(*path))
 		if err != nil {
+			// Before the first report the verb stays silent: the HiveOS h-stats.sh of v1.0.4 to v1.0.6 reads
+			// exit 3 with any text as an unreadable report and shows `health unread` instead of `health never`.
 			if !os.IsNotExist(err) {
 				fmt.Fprintln(os.Stderr, "hourly health report unreadable:", err)
+				fmt.Fprintln(os.Stderr, "The report exists but could not be read. Check the miner state volume, then run dendra-miner status --hourly again after the next report.")
 			}
 			return exitUnproven
 		}
@@ -882,7 +934,10 @@ func statusCLI(args []string) int {
 		return exitStopped
 	}
 	if !*asJSON && !*health {
-		if raw, err := os.ReadFile("/run/dendra-app/url"); err == nil {
+		if _, err := os.Stat(appPublicDir); err == nil {
+			fmt.Println("Project notice:", status.Notice(appPublicDir))
+		}
+		if raw, err := os.ReadFile(filepath.Join(appPublicDir, "url")); err == nil {
 			fmt.Printf("Miner app: %s\n", strings.TrimSpace(string(raw)))
 		}
 	}
@@ -893,6 +948,7 @@ func statusCLI(args []string) int {
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "unhealthy:", err)
+			fmt.Fprintf(os.Stderr, "The miner needs a running core task and a report within %s of this clock. Check the service and clock with date -u, then run dendra-miner status --health again.\n", status.MaxAge)
 			return exitFailed
 		}
 		return exitStopped
@@ -940,6 +996,9 @@ func statusCLI(args []string) int {
 		}
 		b, _ := json.Marshal(unread)
 		fmt.Println(string(b))
+		if !*asJSON {
+			fmt.Fprintln(os.Stderr, "The miner status could not be read. Startup may still be in progress. Run dendra-miner status --health and check that it exits successfully.")
+		}
 		return exitUnproven
 	}
 	b, _ := json.MarshalIndent(d, "", "  ")

@@ -38,8 +38,8 @@
 # read), which waits like a failure and is reported as "not decided", not as "failed".
 #
 # lib/ holds, from the release this package was built from: install.sh, the hardware probe it reads, the
-# address check h-config.sh uses, and -- when the release built one -- miner-image.txt, which this file does not
-# pass on: the Go miner's installer takes the image its release signs (deploy/hiveos/build.sh puts them there).
+# address check h-config.sh uses. The package carries no miner image: the Go miner's installer takes the image its
+# release signs (miner-go-image.txt).
 #
 # State and keys. What this file remembers between starts (the settings last applied, the installer's last
 # word) lives in STATE, outside the package directory, which a package update replaces. The miner's key lives

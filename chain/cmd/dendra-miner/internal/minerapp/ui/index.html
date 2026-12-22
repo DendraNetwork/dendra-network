@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Dendra · Miner</title>
+  <title>Dendra · {{.View}}{{if ne .View "rig"}} · g{{.Slot}}{{end}}</title>
   <link rel="stylesheet" href="/app.css">
   <script defer src="/app.js"></script>
 </head>
@@ -11,28 +11,91 @@
 {{define "unlock"}}<form id="unlock">
       <label>App access token <input type="password" id="token" autocomplete="off" maxlength="64" required></label>
       <button type="submit">Unlock</button>
-      <p>Read the current token on the rig with <code>~/.local/bin/dendra --token</code>.</p>
+      <p>Verify the certificate with <code>~/.local/bin/dendra --connect</code>. Read the current token on the rig with <code>~/.local/bin/dendra --token</code>.</p>
     </form>{{end}}
-<main data-slot="{{.Slot}}" data-name="{{.Name}}" data-cid="{{.CID}}">
+<main data-view="{{.View}}" data-slot="{{.Slot}}" data-name="{{.Name}}" data-cid="{{.CID}}">
+{{define "tile"}}
+  <div class="tile-head"><strong>g{{.Slot}}{{with .GPU.Name}} · {{.}}{{end}}</strong><span class="word">{{.State}}</span></div>
+  <p>{{.Name}}{{with .Model}} · {{.}}{{end}}{{if eq .Judge "on"}} · Judge{{end}}</p>
+  <dl class="metrics">
+    {{if or .GPU.Watts .GPU.Limit}}<div><dt>Draw / limit</dt><dd>{{unit (watts .GPU.Watts) " W"}} / {{unit (watts .GPU.Limit) " W"}}</dd></div>{{end}}
+    {{if or .GPU.Temp .GPU.Load}}<div><dt>Temperature · load</dt><dd>{{unit .GPU.Temp " °C"}} · {{unit .GPU.Load "%"}}</dd></div>{{end}}
+    {{if or .GPU.Used .GPU.Total}}<div><dt>Card memory</dt><dd>{{shown (gb .GPU.Used)}} / {{unit (gb .GPU.Total) " GB"}}</dd></div>{{end}}
+    {{with .Presence}}<div class="presence"><dt>Presence</dt><dd>{{.}}</dd></div>{{end}}
+    {{if or .Stake .Required}}<div><dt>Stake</dt><dd>{{shown (amount .Stake)}}{{if .Required}}<small>needs {{amount .Required}}</small>{{end}}</dd></div>{{end}}
+    {{if .Income.Total}}
+    <div><dt>Rewards today (UTC)</dt><dd>{{if .Income.Today}}{{split .Income.Today .Income.Shared.Today}}{{else}}<small>Reading past payments</small>{{end}}</dd></div>
+    <div><dt>Total mining rewards</dt><dd>{{split .Income.Total .Income.Shared.Total}}<small>since {{.Income.Since}}</small></dd></div>{{end}}
+    {{with .Income.Shared.Total}}<div><dt>Paid to the shared wallet</dt><dd>{{amount .}}<small>card not named</small></dd></div>{{end}}
+  </dl>
+{{end}}
+  <a class="skip" href="#readings">Skip to readings</a>
   <header><strong>Dendra</strong><span>Mainnet miner</span></header>
-  <h1>{{if .Name}}{{.Name}}{{else}}Miner status{{end}}</h1>
-  <form method="get">
-    <input type="hidden" name="view" value="{{.View}}">
-    <label>Installed identity
-      <select name="slot">
-        {{range .Slots}}<option value="{{.}}" {{if eq . $.Slot}}selected{{end}}>g{{.}}</option>{{end}}
-      </select>
-    </label>
-    <button>Open</button>
-  </form>
   <nav aria-label="Miner views">
-    <a href="/?view=status&amp;slot={{.Slot}}">Status</a>
-    <a href="/?view=earnings&amp;slot={{.Slot}}">Earnings</a>
-    <a href="/?view=stake&amp;slot={{.Slot}}">Stake</a>
-    <a href="/?view=logs&amp;slot={{.Slot}}">Logs</a>
-    <a href="/?view=updates&amp;slot={{.Slot}}">Updates</a>
+    <a href="/" {{if eq .View "rig"}}aria-current="page"{{end}}>Rig</a>
+    <a href="/?view=status&amp;slot={{.Slot}}" {{if eq .View "status"}}aria-current="page"{{end}}>Card</a>
+    <a href="/?view=earnings&amp;slot={{.Slot}}" {{if eq .View "earnings"}}aria-current="page"{{end}}>Earnings</a>
+    <a href="/?view=stake&amp;slot={{.Slot}}" {{if eq .View "stake"}}aria-current="page"{{end}}>Stake</a>
+    <a href="/?view=logs&amp;slot={{.Slot}}" {{if eq .View "logs"}}aria-current="page"{{end}}>Logs</a>
+    <a href="/?view=updates&amp;slot={{.Slot}}" {{if eq .View "updates"}}aria-current="page"{{end}}>Updates</a>
   </nav>
+  <div class="heading">
+    <h1>{{if eq .View "rig"}}Rig{{else if eq .View "status"}}Card g{{.Slot}}{{else if eq .View "earnings"}}Earnings{{else if eq .View "logs"}}Logs{{else if eq .View "updates"}}Updates{{else}}Stake{{end}}</h1>
+    {{if ne .View "rig"}}
+    <form method="get">
+      <input type="hidden" name="view" value="{{.View}}">
+      <label>Card
+        <select id="card-choice" name="slot">
+          {{range .Slots}}<option value="{{.}}" {{if eq . $.Slot}}selected{{end}}>g{{.}}</option>{{end}}
+        </select>
+      </label>
+      <button>Open</button>
+    </form>
+    {{end}}
+  </div>
+  {{if or (eq .View "rig") (eq .View "status")}}
+  <div id="refresh" hidden>
+    <label><input id="rig-auto" type="checkbox" checked> Refresh every 20 seconds</label>
+    <button id="now" type="button">Refresh now</button>
+    <span id="rig-stamp"></span>
+    <span id="rig-notice" role="status"></span>
+  </div>
+  {{end}}
+  <div id="readings" tabindex="-1">
+  {{with .Notice}}<p><strong>Project notice</strong> {{.}}</p>{{end}}
   {{if .Problem}}<p role="alert">{{.Problem}}</p>{{end}}
+  {{with .Rig}}
+  <dl class="totals" data-watts="{{.Watts}}">
+    <div><dt>Working / installed</dt><dd>{{if eq .Unread (len .Tiles)}}Not read · {{len .Tiles}} installed{{else}}{{.Working}} of {{len .Tiles}}{{if .Unread}} · {{.Unread}} not read{{end}}{{end}}</dd></div>
+    <div><dt>GPU draw / combined limit</dt><dd>{{if .PowerRead}}<span class="quantity">{{.Watts}} W of {{.Limit}} W</span>{{else}}Not read{{end}}{{if lt .PowerRead (len .Tiles)}}<small>{{.PowerRead}} of {{len .Tiles}} cards read</small>{{end}}</dd></div>
+    <div><dt>Rewards today (UTC)</dt><dd>{{if .Today}}{{with split .Today .Shared.Today}}<span{{if isAmount .}} class="quantity"{{end}}>{{.}}</span>{{end}}{{else if .Total}}<small>Reading past payments</small>{{else}}Not read{{end}}{{if lt .TodayRead (len .Tiles)}}<small>{{.TodayRead}} of {{len .Tiles}} cards read</small>{{end}}</dd></div>
+    <div><dt>Total mining rewards</dt><dd>{{if .Total}}{{with split .Total .Shared.Total}}<span{{if isAmount .}} class="quantity"{{end}}>{{.}}</span>{{end}}{{else}}Not read{{end}}{{if lt .TotalRead (len .Tiles)}}<small>{{.TotalRead}} of {{len .Tiles}} cards read</small>{{end}}</dd></div>
+    {{with .Shared.Total}}<div><dt>Paid to a shared wallet</dt><dd><span class="quantity">{{amount .}}</span><small>card not named, not in the total</small></dd></div>{{end}}
+  </dl>
+  <details><summary>How to read these totals</summary><p>Working counts verified miners with recent reports and passing checks. Power includes cards with both readings. Rewards today and Total add up the payments the chain made for the work of these cards, once per miner, with the part it holds before release. When several miners share a payout wallet, the chain does not name the card for GPU presence and for pay without a held part. That pay is shown apart, once per wallet, and covers every miner that uses the wallet.</p></details>
+  <div class="tiles">
+    {{range .Tiles}}
+    <a class="tile card {{.Level}}" href="/?view=status&amp;slot={{.Slot}}{{if .Issue}}#fix{{end}}">
+      {{template "tile" .}}
+      {{if .Issue}}<p role="alert">{{.Issue}}</p>{{else if .Advisory}}<p>{{.Advisory}}</p>{{end}}
+      <span class="link">Open card g{{.Slot}}</span>
+    </a>
+    {{end}}
+  </div>
+  <details><summary>Earning status and next steps</summary>
+    {{if not .Total}}<p>Current earnings are unconfirmed. Recorded payments are on the Earnings page.</p>{{end}}
+    {{range .Tiles}}<p>g{{.Slot}} · {{.Issue}} {{.Advisory}} {{if eq .Judge "off"}}Judging is off.{{end}} Next step · {{shown .Next}}</p>{{end}}
+    {{if $.JudgeResult}}<p>{{$.JudgeResult}}</p>{{end}}
+    {{if $.AlertsOn}}<p>Webhook configured.</p>{{end}}
+  </details>
+  {{end}}
+  {{if eq .View "status"}}
+  <section class="card {{.Tile.Level}}" data-watts="{{watts .Tile.GPU.Watts}}">
+    {{template "tile" .Tile}}
+    {{if .Tile.Issue}}<p>{{if .Repairs}}<a href="#fix">{{.Tile.Issue}}</a>{{else}}{{.Tile.Issue}}{{end}}</p>{{end}}
+    {{if or (not .Tile.Income.Total) (and (eq .Tile.Income.Total "0") (not .Tile.Income.Shared.Total))}}<p>For your first payment, check registration, the model and presence, then wait for a job and settlement.</p>{{end}}
+  </section>
+  {{end}}
   {{if eq .View "logs"}}
   <form>
     <input type="hidden" name="view" value="logs">
@@ -42,30 +105,76 @@
         {{range $s := services}}<option {{if eq $s $.Service}}selected{{end}}>{{$s}}</option>{{end}}
       </select>
     </label>
+    <label>Show
+      <select name="filter">
+        <option value="all">All</option>
+        <option value="warnings" {{if eq .Filter "warnings"}}selected{{end}}>Warnings and errors</option>
+        <option value="jobs" {{if eq .Filter "jobs"}}selected{{end}}>Jobs</option>
+        <option value="updates" {{if eq .Filter "updates"}}selected{{end}}>Updates</option>
+      </select>
+    </label>
     <button>Read log</button>
   </form>
+  <p>Last 40 service lines, newest first. Potentially private text and oversized entries are withheld.{{if .Locked}} <span data-locked>The original lines appear once this page is unlocked.</span>{{end}}</p>
+  {{if .Log}}
+  <ol class="log">{{range .Log}}
+    <li><div><time>{{.Time}}</time>{{if .Warning}} <strong>Warning</strong>{{end}}<p>{{.Why}}</p></div>{{with .Raw}}<code>{{.}}</code>{{end}}</li>
+  {{end}}</ol>
+  {{else if not .Groups}}<p>No matching timestamped entries.</p>{{end}}
   {{end}}
   {{if eq .View "earnings"}}
+  <h2>Mining rewards · g{{.Slot}}</h2>
+  {{with .Income}}
+  <dl class="totals earnings">
+    <div><dt>Today (UTC)</dt><dd>{{if .Today}}{{split .Today .Shared.Today}}{{else if .Total}}<small>Reading past payments</small>{{else}}Not read{{end}}</dd></div>
+    <div><dt>Last 7 days</dt><dd>{{if .Week}}{{split .Week .Shared.Week}}{{else if .Total}}<small>Reading past payments</small>{{else}}Not read{{end}}</dd></div>
+    <div><dt>Total</dt><dd>{{shown (split .Total .Shared.Total)}}{{if .Since}}<small>since {{.Since}}</small>{{end}}</dd></div>
+    <div><dt>Wallet balance</dt><dd>{{shown .Wallet}}</dd></div>
+  </dl>
+  {{if .Shared.Total}}<p>Also paid to this card's wallet: <span class="quantity">{{amount .Shared.Total}}</span>{{if .Shared.Today}}, of which {{amount .Shared.Today}} today{{end}}. The chain names only the wallet for this pay, and several miners can use it, so it is not in the figures above. A payout wallet for each card gives exact figures.</p>{{end}}
+  {{if .AsOf}}<p>Counted up to {{.AsOf}}. The app reads new payments every ten minutes.</p>
+  {{else if .NoIndex}}<p>The node used by this card did not return its list of payments. The rig's own node keeps one: check that it runs and is up to date. The look-up below still reads any block.</p>
+  {{else}}<p>Waiting for the first reading. The app checks every ten minutes.</p>{{end}}
+  {{with .Missed}}<p>Not counted · {{.}}. The node no longer had these blocks when the app came back.</p>{{end}}
+  <details><summary>What these figures count</summary><p>Every payment the chain made for this card's work, including the part it holds before release. Penalties and stake moves are not subtracted. The count starts at the oldest block the rig's node keeps, up to 14 days before the app was installed. Rewards of delegated stake are left out. The wallet balance covers the whole payout address, which several cards can share. GPU presence and pay without a held part name only the wallet: they count for this card when no other miner uses its wallet, and are shown apart when one does.</p></details>
+  {{if $.Waiting}}<section><h2>Waiting for release</h2><p><span class="quantity">{{$.Waiting}}</span> · Next scheduled release {{$.Due}}</p><p>The chain can postpone release, credit stake or withhold pay after an audit.</p></section>{{end}}
+  {{if .Days}}
+  <section>
+    <h2>Mining rewards by UTC day</h2>
+    <table><caption>A payment is one finished job, one judge seat or one day of GPU presence. The seven-day figure includes today.</caption>
+      <thead><tr><th scope="col">Day (UTC)</th><th scope="col">Payments</th><th scope="col">Mining rewards</th></tr></thead>
+      <tbody>{{range .Days}}<tr><th scope="row">{{.Date}}</th><td>{{.Count}}</td><td>{{.Paid}}<meter aria-hidden="true" min="0" max="10000" value="{{.Width}}"></meter></td></tr>{{end}}</tbody>
+    </table>
+  </section>
+  {{end}}
+  {{end}}
+  <details{{if .Lookup}} open{{end}}><summary>Look up a block or a job</summary>
   <form>
     <input type="hidden" name="view" value="earnings">
     <input type="hidden" name="slot" value="{{.Slot}}">
-    <label>Block <input type="number" min="1" name="height" placeholder="Latest"></label>
-    <label>Job ID <input name="job" maxlength="101" placeholder="Optional"></label>
+    <label>Block <input type="number" min="1" name="height" value="{{.Height}}" placeholder="Latest"></label>
+    <label>Job ID <input name="job" value="{{.Job}}" maxlength="101" placeholder="Optional"></label>
     <button>Read block</button>
   </form>
-  {{end}}
-  {{if eq .View "status"}}
-  <section id="rig-monitor">
-    <h2>Hardware monitor</h2>
-    <p id="rig-stamp"></p>
-    <dl id="rig-values"></dl>
-    <p id="rig-advice"></p>
-    <p id="rig-notice" role="status"></p>
-    <label><input id="rig-auto" type="checkbox" checked> Refresh every 20 seconds</label>
-    <button id="rig-alert" type="button">Enable notifications</button>
-    <button id="rig-export" type="button" disabled>Export to My miner</button>
-    <p>CPU load and package power need two readings. Missing sensors show a dash. The file contains this slot's status and hardware only. Payments remain in Earnings.</p>
+  <section>
+    <h2>{{.Pay.Title}} · g{{.Slot}} · {{.Name}}</h2>
+    <dl class="totals">{{range .Pay.Fields}}<div{{if isAmount .Value}} class="money"{{end}}><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>
+    <p>Received counts held pay released to this miner’s recipients. Queued shows new holds in this block. A conviction can take held pay or stake. Transfers to shared addresses appear separately below.</p>
   </section>
+  {{end}}
+  {{if .Repairs}}
+  <h2>Problems and fixes</h2>
+  <div class="grid repairs">
+    {{range $k, $fix := .Repairs}}
+    <section{{if eq $k 0}} id="fix"{{end}}>
+      <h3>{{.Title}}</h3>
+      <dl><div{{if isAmount .Read}} class="money"{{end}}><dt>Read</dt><dd>{{.Read}}</dd></div><div{{if isAmount .Need}} class="money"{{end}}><dt>Needed</dt><dd>{{.Need}}</dd></div></dl>
+      <p>{{.Step}}</p>
+      <div class="command"><code>{{.Command}}</code><button type="button" class="copy" hidden>Copy</button></div>
+      <p><strong>How to check</strong> · {{.Check}}</p>
+    </section>
+    {{end}}
+  </div>
   {{end}}
   {{if .Cards}}
   <ul class="cards" aria-label="Miner summary">
@@ -73,16 +182,32 @@
     {{end}}
   </ul>
   {{end}}
-  <div class="grid">
-    {{range .Groups}}
+  <div class="grid{{if eq .View "status"}} flow{{end}}">
+    {{range .Groups}}{{if .Fields}}
     <section>
       <h2>{{.Title}}</h2>
       <dl>
-        {{range .Fields}}<div><dt>{{.Label}}</dt><dd>{{if eq .Label "Change payment destination"}}<code>{{.Value}}</code>{{else}}{{.Value}}{{end}}</dd></div>{{end}}
+        {{range .Fields}}<div{{if isAmount .Value}} class="money"{{end}}><dt>{{.Label}}</dt><dd>{{if eq .Label "Change payment destination"}}<code>{{.Value}}</code>{{else}}{{.Value}}{{end}}</dd></div>{{end}}
       </dl>
     </section>
-    {{end}}
+    {{end}}{{end}}
   </div>
+  {{if .Missing}}<details><summary>All readings</summary><dl>{{range .Missing}}<div><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl></details>{{end}}
+  {{if eq .View "earnings"}}</details>{{end}}
+  </div>
+  {{if or (eq .View "rig") (eq .View "status")}}
+  <figure id="power" hidden><figcaption>Power draw in this tab, oldest first (W)</figcaption><div></div></figure>
+  {{end}}
+  {{if eq .View "status"}}
+  <section id="rig-monitor" hidden>
+    <h2>Hardware monitor</h2>
+    <dl id="rig-values"></dl>
+    <p id="rig-advice"></p>
+    <button id="rig-alert" type="button">Enable notifications</button>
+    <button id="rig-export" type="button" disabled>Export to My miner</button>
+    <p>CPU load needs two readings. The file contains this slot's status and hardware only.</p>
+  </section>
+  {{end}}
   {{if and (eq .View "stake") .Stake}}
   <section id="stake-controls">
     <h2>Change the stake</h2>
@@ -98,8 +223,8 @@
       <button type="button" disabled data-stake="withdraw" data-cap="{{.Stake.WithdrawCap}}" data-cap-text="{{.Stake.WithdrawText}}">Withdraw stake</button>
     </div>
     <ul>
-      <li>Add stake: up to {{if .Stake.AddText}}{{.Stake.AddText}}{{else}}nothing now{{end}}, the balance of this machine's key less the fees it keeps.</li>
-      <li>Withdraw stake: up to {{if .Stake.WithdrawText}}{{.Stake.WithdrawText}}{{else}}nothing now{{end}}. The stake drops at once; the chain pays the amount back to this machine's key after the withdrawal delay, and it stays at risk until then.</li>
+      <li>Add stake: up to {{if .Stake.AddText}}<span class="quantity">{{.Stake.AddText}}</span>{{else}}nothing now{{end}}, the balance of this machine's key less the fees it keeps.</li>
+      <li>Withdraw stake: up to {{if .Stake.WithdrawText}}<span class="quantity">{{.Stake.WithdrawText}}</span>{{else}}nothing now{{end}}. The stake drops at once; the chain pays the amount back to this machine's key after the withdrawal delay, and it stays at risk until then.</li>
       <li>The miner shows its plan first and sends nothing until you type the amount back.</li>
     </ul>
     <p id="message" role="status" aria-live="polite"></p>
@@ -121,7 +246,7 @@
       <input id="auto-stake-target" inputmode="decimal" autocomplete="off" maxlength="20" value="{{.Stake.AutoTarget}}" disabled>
       <button id="save-auto-stake" type="submit" disabled>Save automatic staking</button>
     </form>
-    <p>A chosen target can go above the chain minimum, up to {{.Stake.AutoCap}} and the installed stake limit. The machine's key can receive earnings until the target is met, then payments go to the configured wallet.</p>
+    <p>A chosen target can go above the chain minimum, up to <span class="quantity">{{.Stake.AutoCap}}</span> and the installed stake limit. The machine's key can receive earnings until the target is met, then payments go to the configured wallet.</p>
     <p>Off stops all automatic staking, including keeping up with the chain minimum. Below the required stake, the miner receives no jobs.</p>
     {{if and .Stake.AutoPaused (not .Stake.StakeAddPending)}}<p>Automatic staking is paused because a local withdrawal is pending or its release time could not be verified. If a withdrawal was sent and never confirmed, run "dendra-miner stake clear-pause" in the miner's container: it reads the chain and shows what it found before it lifts anything.</p>{{end}}
     {{if .Stake.AutoUnreadable}}<p>Automatic staking is paused because the saved settings could not be read. Nothing is staked until you save a choice below.</p>{{end}}
@@ -169,6 +294,25 @@
     <p id="alert-message" role="status" aria-live="polite"></p>
   </section>
   {{end}}
+  {{if eq .View "logs"}}
+  <section>
+    <h2>Original lines</h2>
+    <p>Anyone on this network can read the explanations. The lines themselves need the access token.</p>
+    {{template "unlock"}}
+    <p id="message" role="status" aria-live="polite"></p>
+  </section>
+  {{else}}
+  <aside aria-label="Miner help">
+    <details><summary>First steps</summary><p>Wait for registration, model declaration and a presence proof, then for a job assignment. A quiet block is normal. Check Earnings for releases after settlement.</p></details>
+    <details><summary>Presence</summary><p>A proof tells the chain this miner was available during a window of blocks. The card shows the last attempt.</p></details>
+    <details><summary>Held pay</summary><p>The chain can queue pay until its release time, when it may go to the recipient or into stake.</p></details>
+    <details><summary>Required stake</summary><p>The chain sets the minimum stake for the identity’s role at the time of the block.</p></details>
+    <details><summary>Judge</summary><p>A judge can be selected to check another miner’s answer and vote on it.</p></details>
+    <details><summary>Audit</summary><p>An audit checks a job and can lead to a refund or penalty.</p></details>
+    <details><summary>Epoch</summary><p>The consensus epoch identifies the protocol rules the miner checks before sending a proof or commitment.</p></details>
+  </aside>
+  {{end}}
+  <footer>All times in UTC.</footer>
 </main>
 </body>
 </html>

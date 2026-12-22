@@ -54,7 +54,15 @@ func fitCLI(args []string) int {
 	return fitMain(fitDeps{run: hw.Exec, chain: registryChain, env: environment(), root: "/", stdout: os.Stdout, stderr: os.Stderr}, args)
 }
 
-func fitMain(d fitDeps, args []string) int {
+func fitMain(d fitDeps, args []string) (code int) {
+	defer func() {
+		switch code {
+		case exitRefused:
+			fmt.Fprintln(d.stderr, "Check for missing or conflicting options with dendra-miner fit --help. Retry with dendra-miner fit --json and check the selected model.")
+		case exitFailed, exitUnproven:
+			fmt.Fprintln(d.stderr, "Check the driver and memory with nvidia-smi. After correcting the problem, run dendra-miner fit --json and check the model and free memory.")
+		}
+	}()
 	flags := flag.NewFlagSet("dendra-miner fit", flag.ContinueOnError)
 	flags.SetOutput(d.stderr)
 	catalog := flags.String("catalog", "", "bench option: read a JSON list of {id, min_mem_mb} instead of the model registry")
@@ -177,6 +185,9 @@ func fitMain(d fitDeps, args []string) int {
 	}
 	if registry != nil && !ch.Pinned {
 		fmt.Fprintf(d.stderr, "[!] the registry record of %s has no compute configuration: fit starts it from the kit's safe fallback (%d request at a time, a %d token context), and the kit will not serve it until the record carries one\n", ch.Entry.ID, ch.Settings.NumParallel, ch.Settings.ContextTokens)
+	}
+	if !ch.Fits {
+		fmt.Fprintf(d.stderr, "The card offers %d MB. %s needs %d MB available.\n", ch.UsableMB, ch.Entry.ID, ch.Entry.NeedMB())
 	}
 	if !ch.Fits && ch.FitsIfEmpty && display[ch.Card.Fingerprint] {
 		fmt.Fprintf(d.stderr, "[!] %s does not fit: this card drives a display, and with the display on it is short by %d MB. A card that drives a display gives up that memory for as long as it is on: %s, then run fit again (if this miner's engine runs on the card too, stop it first)\n", ch.Entry.ID, ch.ShortMB, moveDisplay)

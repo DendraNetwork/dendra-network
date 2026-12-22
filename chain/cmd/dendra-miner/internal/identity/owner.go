@@ -50,11 +50,11 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 	configured = strings.TrimSpace(configured)
 	if configured != "" {
 		if bad := PayableAddress(configured); bad != "" {
-			return "", &OwnerError{fmt.Sprintf("DENDRA_MINER_OWNER=%s is not an owner address: %s. A wrong owner is another identity; nothing was renamed, created or registered.", configured, bad)}
+			return "", &OwnerError{fmt.Sprintf("DENDRA_MINER_OWNER is not an owner address (%s). Check the public wallet address and run bash deploy/mainnet-miner/install.sh --help to verify the owner options. Nothing was changed.", bad)}
 		}
 		configured = strings.ToLower(configured)
 		if strings.EqualFold(configured, addr) {
-			return "", &OwnerError{fmt.Sprintf("the configured owner %s is this machine's operator key. Set the address of the wallet that signs the owner registration.", addr)}
+			return "", &OwnerError{"The configured owner is this machine's operator key. Use the separate wallet that signs the registration. Check the owner options with bash deploy/mainnet-miner/install.sh --help."}
 		}
 		want, err := MinerID(configured)
 		if err != nil {
@@ -66,10 +66,9 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 		r := read(mid)
 		switch r.State {
 		case RegistryUnread:
-			return "", &OwnerError{fmt.Sprintf("this volume's identity %s is not the one %s registers (%s), and the chain cannot be read to say whether %s is registered (%s). Nothing is renamed while that is unknown.", mid, configured, want, mid, r.Why)}
+			return "", &OwnerError{"The configured owner names a different miner. The chain could not confirm the registered owner. Check the network and run dendra-miner selftest --only C3 before restoring the original settings."}
 		case RegistryPresent:
-			return "", &OwnerError{fmt.Sprintf("this volume's miner %s is registered to owner %s and operator %s. The configured owner %s derives a different identity (%s). To keep this miner, restore its owner settings. To retire it, first review dendra-miner exit and have its registered owner sign the deletion.",
-				mid, orMark(r.Creator), orMark(r.Operator), configured, want)}
+			return "", &OwnerError{"This volume already holds a registered miner. The configured owner names another one. Check docker volume ls for a switched volume. Restore the original owner settings and verify with dendra-miner selftest --only C3."}
 		}
 		return configured, nil
 	}
@@ -88,15 +87,6 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 		}
 	}
 	return "", nil
-}
-
-func orMark(s string) string { return orText(s, "?") }
-
-func orText(s, alt string) string {
-	if s == "" {
-		return alt
-	}
-	return s
 }
 
 // Align returns the identifier the chain will accept, renaming the keyring key to match

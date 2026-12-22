@@ -282,6 +282,9 @@ func (s *server) recordAlert(ctx context.Context, dest string, t target, reading
 }
 
 func (event alertEvent) message() string {
+	if event.Check == "project_notice" {
+		return event.Cause
+	}
 	if event.Check == relayQueueCheck {
 		if event.State == "healthy" {
 			return "The miner can read its relay queue again."
@@ -303,7 +306,9 @@ func postAlert(ctx context.Context, dest string, event alertEvent) error {
 	body, err := json.Marshal(struct {
 		alertEvent
 		Message string `json:"message"`
-	}{event, message})
+		// Chat webhooks such as Discord's read the text from this field.
+		Content string `json:"content"`
+	}{event, message, message})
 	if err != nil {
 		return err
 	}

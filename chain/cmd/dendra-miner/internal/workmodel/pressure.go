@@ -40,9 +40,11 @@ type sample struct {
 	At        int64
 }
 type budget struct {
-	Cards                     string
-	Total                     int64
-	Retained                  string `json:",omitempty"`
+	Cards    string
+	Total    int64
+	Retained string `json:",omitempty"`
+	// Raise marks a refusal cleared into a class below the card's own. One reading later the same day may lift it.
+	Raise                     bool `json:",omitempty"`
 	Confirmed, Previous, Last sample
 }
 
@@ -61,9 +63,19 @@ func (b budget) decision() Decision {
 	}
 	model := fitted(b.Total, b.Confirmed.Available)
 	if model == "" {
-		return Decision{State: "too small", Pressure: true}
+		return Decision{State: "too small", Pressure: true, ceiling: b.Total, available: b.Last.Available}
 	}
-	return Decision{State: "decided", Model: model, Pressure: model != modelFor(b.Total)}
+	return Decision{State: "decided", Model: model, Pressure: model != modelFor(b.Total), ceiling: b.Total, available: b.Confirmed.Available}
+}
+
+// classRank orders the classes from none (0) to the largest.
+func classRank(id string) int {
+	for i, c := range classes {
+		if c.id == id {
+			return len(classes) - i
+		}
+	}
+	return 0
 }
 
 func consecutive(a, b sample) bool {
@@ -276,7 +288,7 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 		return d, nil
 	}
 	if modelFor(total) == "" {
-		return zero, errors.New("no supported card")
+		return zero, fmt.Errorf("no supported card: %d MiB total, need at least %d MiB. Check the selected cards with nvidia-smi -L and use a larger card", total, classes[len(classes)-1].mb)
 	}
 	if !ok || b.Cards != ids || b.Total != total {
 		b = budget{Cards: ids, Total: total}
@@ -287,16 +299,29 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 			first = false
 		}
 	}
-	if ok && b.Last.At/86400 == now.Unix()/86400 && choice == b.decision().pullName() {
+	// A refusal has no working model to protect. A fresh reading can clear
+	// it immediately. Once accepted, only daily observations count again.
+	retry := b.decision().State == "too small"
+	sameDay := b.Last.At/86400 == now.Unix()/86400
+	// After a refusal was cleared into a smaller class than the card's own, one fresh reading the same day
+	// may lift it, once. A reading never lowers the class the same day.
+	raise := ok && sameDay && b.Raise && complete && classRank(fitted(total, available)) > classRank(b.decision().Model)
+	if ok && sameDay && !retry && !raise && choice == b.decision().pullName() {
 		return b.decision(), nil
 	}
-	if now.Unix()/86400 != b.Last.At/86400 {
+	if !sameDay || retry || raise {
 		if !complete {
 			available = -1
 		}
 		current := sample{Available: available, At: now.Unix()}
-		if complete && b.Confirmed.At > 0 && b.decision().State == "too small" && fitted(total, available) != "" {
+		if !sameDay {
+			b.Raise = false
+		}
+		if complete && raise {
+			b.Previous, b.Confirmed, b.Raise = sample{}, current, false
+		} else if complete && retry && fitted(total, available) != "" {
 			b.Previous, b.Confirmed = sample{}, current
+			b.Raise = fitted(total, available) != modelFor(total)
 		} else if complete && ((first && b.Last.At == 0) || consecutive(b.Last, current) && b.Last.Available >= 0 && fitted(total, b.Last.Available) == fitted(total, available)) {
 			b.Previous, b.Confirmed = b.Last, current
 		}

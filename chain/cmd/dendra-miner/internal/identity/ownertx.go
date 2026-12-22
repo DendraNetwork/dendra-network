@@ -383,28 +383,28 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "update-miner", []string{w.ID, w.Addr, NoRegion, "0"}, w.Owner, w.ID, w.alignFlags(), w.Project)
 		w.Prepared = &ok
 		if operatorMatches {
-			logf(w.Log, "[daemon] OWNER MODE -- the wallet setting names %s, and the chain pays %s. Mining waits for the owner to set the payout on chain:\n%s", w.Payout, r.Payee(), text)
+			logf(w.Log, "[daemon] OWNER MODE -- the saved payout and the registered payout differ. Check the original wallet settings. Mining waits for the owner to confirm the payout. Check dendra-miner status --json after signing.\n%s", text)
 			break
 		}
-		operator := r.Operator
-		if operator == "" {
-			operator = "(none)"
+		operator := "different from this machine"
+		if r.Operator == "" {
+			operator = "missing"
 		}
-		logf(w.Log, "[daemon] OWNER MODE -- %s is registered, but its OPERATOR is %s,\n         and this machine signs as %s. The chain refuses every commit and proof this machine\n         would send, so it does not mine. The owner names this machine's key the operator\n         (update-miner always carries the operator: an empty one silences the miner):\n%s", w.ID, operator, w.Addr, text)
+		logf(w.Log, "[daemon] OWNER MODE -- %s is registered, but its OPERATOR is %s. Mining is paused. Check docker volume ls for a different volume. After the owner confirms this machine, verify with dendra-miner selftest --only C3.\n%s", w.ID, operator, text)
 	case r.State == RegistryAbsent && due:
 		minStake, read := w.minimumStake()
 		stake, why := Stake(minStake, w.StakeMax)
 		if !read {
 			if unreadDue {
 				w.unreadSaidAt = now
-				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake could not be read: the registration of %s is not prepared; read again in %.0f s.", w.ID, OwnerPoll.Seconds())
+				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake could not be read: the registration of %s is not prepared; read again in %.0f s. Check that the node is current with dendra-miner selftest --only C1,C2.", w.ID, OwnerPoll.Seconds())
 			}
 			break
 		}
 		if why != "" {
 			if unreadDue {
 				w.unreadSaidAt = now
-				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake is %d and stake_max is %d: no create-miner is prepared outside 0 < stake <= stake_max (%s).", minStake, w.StakeMax, why)
+				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake is %d and stake_max is %d: no create-miner is prepared outside 0 < stake <= stake_max (%s). Check the requirement and cap with dendra-miner stake read. Review the saved cap before retrying.", minStake, w.StakeMax, why)
 			}
 			break
 		}
@@ -429,7 +429,7 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 		w.Prepared = &ok
 	case r.State == RegistryUnread && unreadDue:
 		w.unreadSaidAt = now
-		logf(w.Log, "[daemon] OWNER MODE -- the registration of %s could not be read (%s); read again in %.0f s.", w.ID, r.Why, OwnerPoll.Seconds())
+		logf(w.Log, "[daemon] OWNER MODE -- the registration of %s could not be read (%s); read again in %.0f s. Check the node and registration with dendra-miner selftest --only C3.", w.ID, r.Why, OwnerPoll.Seconds())
 	}
 	return false, r, phase
 }

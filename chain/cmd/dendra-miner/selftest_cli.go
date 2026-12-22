@@ -78,6 +78,7 @@ func selftestCLI(args []string) int {
 	}
 	refuse := func(why string) int {
 		fmt.Fprintln(os.Stderr, "selftest:", why)
+		fmt.Fprintln(os.Stderr, "Check for missing or conflicting options with dendra-miner selftest --help, then retry with one check mode.")
 		return exitRefused
 	}
 	// A --deadline-s that is given is at least one second, 0 included (miner_selftest.py::parse_args); only an
@@ -92,15 +93,15 @@ func selftestCLI(args []string) int {
 	}
 	switch {
 	case flags.NArg() != 0:
-		return refuse("no positional argument")
+		return refuse(fmt.Sprintf("got %d positional arguments, expected none", flags.NArg()))
 	case modes > 1:
 		return refuse("--json, --host, --serve-guard, --kit, --confinement, --judge-role and --judge-memory are seven answers to one question: pick one")
 	case strings.ContainsAny(*compose, "\r\n"):
 		return refuse("--compose is one command line")
 	case *heightWait < 1 || math.IsNaN(*heightWait) || math.IsInf(*heightWait, 0):
-		return refuse("--height-wait must be at least 1 second")
+		return refuse(fmt.Sprintf("--height-wait must be at least 1 second, got %g", *heightWait))
 	case deadlineGiven && (*deadline < 1 || math.IsNaN(*deadline) || math.IsInf(*deadline, 0)):
-		return refuse("--deadline-s must be at least 1 second")
+		return refuse(fmt.Sprintf("--deadline-s must be at least 1 second, got %g", *deadline))
 	case *write && *noWrite:
 		return refuse("--write and --no-write are two answers to one question: pick one")
 	}
@@ -120,7 +121,11 @@ func selftestCLI(args []string) int {
 		settingsSelftestEnv(env, opts, verbSettings)
 	}
 	if *guard {
-		return selftest.GuardFromEnv(env).Decide(os.Stdout, nil)
+		code := selftest.GuardFromEnv(env).Decide(os.Stdout, nil)
+		if code != selftest.GuardOK {
+			fmt.Fprintln(os.Stderr, "Work needs a model on the card. Check nvidia-smi and Docker GPU access, then run dendra-miner selftest --serve-guard again and check for a positive GPU share.")
+		}
+		return code
 	}
 	if verbSettings != nil && verbDeclaration != nil {
 		hourly := hourlyOptions(opts, env, verbDeclaration, nil)
@@ -162,6 +167,8 @@ func selftestCLI(args []string) int {
 		msg := "another self-test is already running in this container"
 		if *host {
 			msg = "DENDRA_SELFTEST_BUSY " + msg
+		} else {
+			msg += ". Only one check can run at a time. Wait for the scheduled check to finish and run dendra-miner selftest --quick to check again."
 		}
 		fmt.Println(msg)
 		return exitRefused
@@ -190,6 +197,9 @@ func selftestCLI(args []string) int {
 		fmt.Printf("== Dendra miner self-test: %s (%s) ==\n", who, source)
 		for _, line := range report.TextLines() {
 			fmt.Println(line)
+		}
+		if report.RC != selftest.ExitOK {
+			fmt.Fprintln(os.Stderr, "A service may still be starting. Check docker ps -a on the host. After the fixes above, run dendra-miner selftest again and check that each required test passes.")
 		}
 	}
 	return report.RC

@@ -67,7 +67,7 @@ finish_update(){
   local rc="$1"
   [ -z "$SIGNERS" ] || rm -f -- "$SIGNERS"
   if [ "$MODE" != plan ]; then
-    release_jury || say "[kit-update] the miner is still draining; the next run tries again."
+    release_jury || say "[kit-update] the miner is still draining. A job may be finishing. Check docker ps and run bash deploy/mainnet-miner/kit_update.sh again after it finishes."
     [ "$MODE" = cards ] || app_update_result "$rc" || echo "Could not record update result." >&2
   fi
   exit "$rc"
@@ -77,9 +77,24 @@ say(){
   if [ "$MODE" = cron ]; then printf '%s %s\n' "$(ts)" "$*"
   else printf '%s\n' "$*"; [ -z "$LOG" ] || printf '%s %s\n' "$(ts)" "$*" >> "$LOG" 2>/dev/null; fi
 }
-refuse(){ say "[kit-update] refused: $*"; say "[kit-update] nothing moved."; exit 2; }
-unmeasured(){ say "[kit-update] not measured: $*"; say "[kit-update] nothing moved."; exit 3; }
-failed(){ say "[kit-update] FAILED: $*"; exit 1; }
+update_help(){
+  local check
+  case "${1,,}" in
+    *" lock"*|*locked*|*drain*|*jury*) check="A job or another update may still be running. Wait for it to finish. Run docker ps and check the miner before retrying." ;;
+    *signer*|*signature*|*revocation*) check="The release or signing keys may have changed. Run git status --short and compare the signers with the published fingerprints before retrying." ;;
+    *"card"*|*hardware*) check="Check the driver with nvidia-smi -L and reconnect any missing cards." ;;
+    *"docker"*|*image*|*heartbeat*|*miner*running*) check="Docker may have stopped. Start it and run docker ps -a to check the miner." ;;
+    *"pending"*|*rollback*|*restore*) check="An update may have stopped halfway through. Run git status --short in the clone and restore any missing files from the verified release. Keep the pending record." ;;
+    *"cannot save"*|*"could not record"*|*"could not create"*|*"could not be written"*) check="The drive may be full or read-only. Run df -h and check space and write access." ;;
+    *declaration*|*"tag"*|*checkout*|*clone*|*release*|*epoch*|*origin*|*tree*) check="A download may be incomplete or the release may have changed. Run git status --short and check the verified release in this clone." ;;
+    *) check="Check the installation folder and network against the original installation. Run bash deploy/mainnet-miner/kit_update.sh --help for the options." ;;
+  esac
+  say "[kit-update] $check"
+  say "[kit-update] Check the proposed release with $(printf 'bash %q --plan --network %q --dir %q' "${BASH_SOURCE[0]:-deploy/mainnet-miner/kit_update.sh}" "${NET:-mainnet}" "${DIR:-${HOME:-~}/dendra-miner}")."
+}
+refuse(){ say "[kit-update] refused: $*"; update_help "$*"; say "[kit-update] nothing moved."; exit 2; }
+unmeasured(){ say "[kit-update] not measured: $*"; update_help "$*"; say "[kit-update] nothing moved."; exit 3; }
+failed(){ say "[kit-update] FAILED: $*"; update_help "$*"; exit 1; }
 gate(){
   local value="${1%%$'\n'*}"
   value="${value%$'\r'}"
@@ -97,7 +112,7 @@ skip_stopped_windows_kit(){
   source "$KITDIR/card-slots.sh"
   running="$(running_kit_miners "$KITDIR")" || unmeasured "Docker could not read the running miners."
   if [ -z "$running" ] && ! compgen -G "$CHAINDIR/.card-slot-*.pending" >/dev/null; then
-    say "[kit-update] the Windows miner is stopped; skipping the scheduled update."
+    say "[kit-update] the Windows miner is stopped; skipping the scheduled update. To resume, start the miner in Windows and check docker ps in WSL."
     exit 0
   fi
   saved="$(kitval DENDRA_SLOT_CARDS)"
@@ -114,7 +129,7 @@ skip_stopped_windows_kit(){
     slot_waiting "$CHAINDIR" "$slot" "${cards[slot]}" && continue
     if [ -z "${present[$slot]:-}" ]; then
       slot_confirmed_absent "${cards[slot]}" && continue
-      say "[kit-update] Windows miner slot $slot is stopped; skipping the scheduled update."
+      say "[kit-update] Windows miner slot $slot is stopped; skipping the scheduled update. To resume, start the miner in Windows and check docker ps in WSL."
       exit 0
     fi
   done
@@ -475,7 +490,7 @@ PY
          say "[kit-update] the judge's withdrawal and seats could not be confirmed; the rollback goes on without."
          return 0
        fi
-       unmeasured "the jury drain wait ended before all checks passed" ;;
+       unmeasured "the jury drain wait ended before all checks passed (exit $rc). The judge could not confirm it was safe to stop." ;;
   esac
 }
 
@@ -535,7 +550,7 @@ recheck_judge(){
   if [ -e "$retry" ] || [ -L "$retry" ]; then
     if [[ -L "$retry" || ! -f "$retry" ]] || ! read -r attempts due extra < "$retry" ||
        ! [[ $attempts =~ ^[1-3]$ && $due =~ ^[1-9][0-9]{0,11}$ && -z $extra ]]; then
-      say "[kit-update] cannot read the automatic judge retry schedule."
+      say "[kit-update] cannot read the automatic judge retry schedule. Check file permissions with ls -ld $CHAINDIR and restore access."
       return 0
     fi
   fi
@@ -544,13 +559,13 @@ recheck_judge(){
   tmp="$(mktemp "$retry.XXXXXX")" || return 0
   if ! printf '%s %s\n' "$attempts" "$((now + delay * 86400))" > "$tmp" || ! mv -fT -- "$tmp" "$retry"; then
     rm -f -- "$tmp"
-    say "[kit-update] cannot record the automatic judge retry schedule."
+    say "[kit-update] cannot record the automatic judge retry schedule. Check df -h and restore write access."
     return 0
   fi
   if [ "${1:-}" = retry-model ]; then
     say "[kit-update] checking the disk before retrying the installed judge model initializer."
     DENDRA_KIT_RECHECK_JUDGE=retry-model run_install "${IWORDS[@]}" ||
-      say "[kit-update] the judge model retry failed. The next attempt is in $delay day(s)."
+      say "[kit-update] the judge model retry failed. Check df -h for space for the download. The next attempt is in $delay day(s)."
   elif DENDRA_KIT_RECHECK_JUDGE=1 run_install "${IWORDS[@]}"; then
     rm -f -- "$retry"
   else
@@ -609,7 +624,7 @@ rollback(){ # Record recovery and return failure after an unsuccessful installer
   else
     failed "the rollback installation exited $rc. The pending marker stays in place. Read $LOG."
   fi
-  say "[kit-update] the rollback installation exited $rc. The update to $CAND failed and was undone. Read $LOG, then update by hand when the cause is known."
+  say "[kit-update] the rollback installation exited $rc. The update to $CAND failed and was undone. Check docker ps -a and the installer failure in $LOG. Fix it and run bash deploy/mainnet-miner/kit_update.sh --plan to verify the next attempt."
   exit 1
 }
 
@@ -620,7 +635,7 @@ replay(){
   say "[kit-update] the recorded installation exited $rc."
   case "$rc" in
     0) rm -f -- "$PENDING" || failed "the completed update marker could not be removed."; APP_RESULT=updated; say "[kit-update] updated to $CAND. Done."; exit 0 ;;
-    75) say "[kit-update] the installer deferred this update. The marker stays for the next run."; exit 3 ;;
+    75) say "[kit-update] the installer deferred this update. The marker stays for the next run. Wait for active jobs to finish and check bash deploy/mainnet-miner/kit_update.sh --plan."; exit 3 ;;
     2) rollback "the installation refused on the new tree (exit 2)" ;;
     *) rollback "the installation failed on the new tree (exit $rc)" ;;
   esac
@@ -640,7 +655,7 @@ verify_candidate(){
   if [ "$RESUMING" = 1 ]; then
     [ "$CAND_COMMIT" = "$resume_commit" ] || refuse "$CAND no longer names the recorded candidate commit."
   elif [ "$CAND_COMMIT" = "$HEAD_NOW" ]; then
-    maintain_cards || failed "run kit_update.sh again to finish the card check."
+    maintain_cards || failed "The card check did not finish. Check nvidia-smi -L and run bash deploy/mainnet-miner/kit_update.sh again."
     say "[kit-update] this clone already carries the tree of $CAND: nothing to do."
     exit 0
   fi
@@ -650,7 +665,7 @@ verify_candidate(){
   [ -n "$KIT_CAND" ] || refuse "the docker/KIT_VERSION of $CAND cannot be read from its tree."
   if [ "$KIT_CAND" -lt "$KIT_NOW" ] || { [ "$KIT_CAND" = "$KIT_NOW" ] && [ "$CROSS_EPOCH" = 0 ]; }; then
     [ "$RESUMING" = 0 ] || refuse "$CAND does not carry a newer kit than the previous checkout (kit $KIT_NOW)."
-    maintain_cards || failed "run kit_update.sh again to finish the card check."
+    maintain_cards || failed "The card check did not finish. Check nvidia-smi -L and run bash deploy/mainnet-miner/kit_update.sh again."
     say "[kit-update] the newest release $CAND carries no newer kit than this clone (kit $KIT_NOW): nothing newer to move to."; exit 0
   fi
   # The candidate's VERSION: its own account of its gates and of the commit it was generated from.
@@ -673,13 +688,13 @@ verify_candidate(){
   VKEY="$(printf '%s' "$why" | grep -o 'SHA256:[A-Za-z0-9+/=]*' | head -1)"
   git -C "$REPO" cat-file -e "$CAND_COMMIT:docker/RELEASE_SIGNERS" 2>/dev/null || refuse "$CAND carries no docker/RELEASE_SIGNERS."
   tmp="$(set -o pipefail; git -C "$REPO" show "$CAND_COMMIT:docker/RELEASE_SIGNERS" 2>/dev/null | sha256sum | cut -d' ' -f1)" || refuse "the signers of $CAND could not be read."
-  [ "$tmp" = "$SIG_SHA" ] || refuse "the docker/RELEASE_SIGNERS of $CAND (sha256 $tmp) is not the file this kit recorded ($SIG_SHA): a change of signing keys is not followed by itself. Compare the fingerprints with the ones the project announced, then: git checkout --detach refs/tags/$CAND and bash deploy/mainnet-miner/install.sh ${IWORDS[*]} --accept-new-signers --yes, by hand."
+  [ "$tmp" = "$SIG_SHA" ] || refuse "the docker/RELEASE_SIGNERS of $CAND (sha256 $tmp) is not the file this kit recorded ($SIG_SHA): a change of signing keys is not followed by itself. Compare the fingerprints with the ones the project announced. Only if they match, run by hand: git checkout --detach refs/tags/$CAND, then bash deploy/mainnet-miner/install.sh ${IWORDS[*]} --accept-new-signers --yes."
   git -C "$REPO" cat-file -e "$CAND_COMMIT:deploy/mainnet-miner/install.sh" 2>/dev/null || refuse "$CAND carries no deploy/mainnet-miner/install.sh: the installation could not be replayed from its tree."
 
   # Both candidate and rollback probes run on the host. Check the cron PATH before
   # recording a transaction or replaying one that was interrupted.
   if [ "$MODE" != plan ]; then
-    command -v timeout >/dev/null || unmeasured "install timeout to check the miner after an update."
+    command -v timeout >/dev/null || unmeasured "The timeout command is missing. Install coreutils and check timeout --version before updating the miner."
     python3 -IB -c 'from time import time_ns; import calendar, datetime, json, re' 2>/dev/null ||
       unmeasured "install python3 (3.7 or later) on the updater PATH to check the miner after an update."
   fi
@@ -736,7 +751,7 @@ reconcile_card_slots(){
     IFS=, read -ra slots <<< "$cards"
     [ "${#slots[@]}" -le 64 ] || return 1
   fi
-  rows="$(kit_card_memory "" partial)" || { say "Card discovery is waiting for a readable NVIDIA inventory."; return 0; }
+  rows="$(kit_card_memory "" partial)" || { say "Card discovery is waiting for a readable NVIDIA inventory. Check the driver with nvidia-smi -L and retry when all cards appear."; return 0; }
   while read -r _ uuid mb; do
     [ -n "$uuid" ] || continue
     present[$uuid]="$mb"
@@ -769,9 +784,9 @@ reconcile_card_slots(){
   if [ "$discovery" = all ]; then
     for uuid in "${!present[@]}"; do
       [ -z "${recorded[$uuid]:-}" ] || continue
-      if [ "${present[$uuid]}" = '?' ]; then say "Card $uuid is waiting for a memory reading."
+      if [ "${present[$uuid]}" = '?' ]; then say "Card $uuid is waiting for a memory reading. Check the driver with nvidia-smi and retry when memory is shown."
       elif kit_model_for_mb "${present[$uuid]}" >/dev/null; then changed=1
-      else say "Card $uuid has no supported model at ${present[$uuid]} MiB and will be left out."; fi
+      else say "Card $uuid has no supported model at ${present[$uuid]} MiB and will be left out. A work card needs at least 8029 MiB total. Check the installed cards with nvidia-smi."; fi
     done
   fi
   [ "$changed" = 1 ] || return 0
@@ -804,7 +819,7 @@ repair_work_model(){
     IFS=, read -ra slots <<< "$cards"
     [ "${#slots[@]}" -le 64 ] || return 1
   fi
-  rows="$(kit_card_memory "" partial)" || { say "[kit-update] Card memory is unread. Check the NVIDIA driver and run the updater again."; [ ! -d "$marker" ]; return; }
+  rows="$(kit_card_memory "" partial)" || { say "[kit-update] Card memory is unread. Check the driver with nvidia-smi -L. When the card appears, run bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner}."; [ ! -d "$marker" ]; return; }
   while read -r _ uuid mb; do
     [ -n "$uuid" ] || continue
     memory[$uuid]="$mb"
@@ -819,14 +834,14 @@ repair_work_model(){
       mb="${memory[$uuid]:-}"
     fi
     if [ -z "$mb" ]; then
-      say "[kit-update] No supported card was read for slot $slot. Check the NVIDIA driver and run the updater again."
+      say "[kit-update] No supported card was read for slot $slot. Check the driver with nvidia-smi -L. When the card appears, run bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner}."
       [ ! -d "$marker" ] || return 1
       continue
     fi
     project=dendra-miner-mainnet
     [ "$slot" = 0 ] || project="$project-g$slot"
     if ! image="$(kit_running_image "$KITDIR" "$project")"; then
-      say "[kit-update] Cannot identify the miner image for slot $slot. The next visit will check the model again."
+      say "[kit-update] Cannot identify the miner image for slot $slot. Docker may be stopped. Run docker ps -a and check for the miner. The next visit will check the model again."
       [ ! -e "$marker" ]; return
     fi
     local conf_model init_model retained="" paused=""
@@ -835,14 +850,17 @@ repair_work_model(){
     init_model="$(sed -n 's/^DENDRA_MODEL_ID=//p' "$dir/.env")"
     [ "$conf_model" != "$init_model" ] || retained="$conf_model"
     model="$(kit_work_model "$KITDIR" "$project" "$image" "$uuid" 0 "$rows" "$retained" "$paused")" || return 1
-    if [ "$model" = unread ]; then continue; fi
+    if [ "$model" = unread ]; then
+      say "[kit-update] Slot $slot needs a verified card reading. Check the driver with nvidia-smi and retry when memory is shown."
+      continue
+    fi
     if [ "$model" = insufficient ]; then
       if [ -z "$paused" ]; then
         local pause
         pause="$(mktemp "$dir/.work-model-paused.XXXXXX")" &&
           printf 'insufficient\n' > "$pause" && mv -fT -- "$pause" "$dir/.work-model-paused" || return 1
       fi
-      say "[kit-update] Other programs hold too much card memory. Free card memory and run this updater again."
+      say "[kit-update] Work is paused on slot $slot. Close games or other programs using card memory. Run bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner} to measure again and check that the model starts."
       continue
     fi
     [ "$conf_model" = "$model" ] && [ "$init_model" = "$model" ] && [ ! -e "$dir/.work-model-paused" ] || repair=1
@@ -949,12 +967,13 @@ main(){
     --check-cards) MODE=cards; shift ;;
     --plan) MODE=plan; shift ;;
     --cron) MODE=cron; shift ;;
-    --dir) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --dir needs a directory\n' >&2; exit 2; }; DIR="$2"; shift 2 ;;
-    --network) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --network needs a name\n' >&2; exit 2; }; NET="$2"; shift 2 ;;
+    --dir) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --dir needs a directory. Check the original folder and run bash deploy/mainnet-miner/kit_update.sh --help for the options.\n' >&2; exit 2; }; DIR="$2"; shift 2 ;;
+    --network) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --network needs a name. Check the installed network with bash deploy/mainnet-miner/kit_update.sh --help for the choices.\n' >&2; exit 2; }; NET="$2"; shift 2 ;;
     -h|--help) awk 'NR>1{ if ($0 !~ /^#/) exit; print }' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) printf '[kit-update] unknown argument: %s (see --help)\n' "$(printf '%s' "$1" | cut -c1-40)" >&2; exit 2 ;;
+    *) name='(value hidden)'; case $1 in -*) name="$(printf '%s' "${1%%=*}" | tr -cd 'A-Za-z0-9-' | cut -c1-40)" ;; esac
+       printf '[kit-update] unknown argument %s. Nothing after an equals sign is printed. Check the spelling with bash deploy/mainnet-miner/kit_update.sh --help.\n' "$name" >&2; exit 2 ;;
   esac; done
-  case "$NET" in mainnet|testnet) : ;; *) printf '[kit-update] --network %s is not mainnet or testnet\n' "$(printf '%s' "$NET" | tr -cd 'A-Za-z0-9' | cut -c1-20)" >&2; exit 2 ;; esac
+  case "$NET" in mainnet|testnet) : ;; *) printf '[kit-update] --network value (%s characters) is not mainnet or testnet. Check the options with bash deploy/mainnet-miner/kit_update.sh --help.\n' "${#NET}" >&2; exit 2 ;; esac
   for t in $(compgen -e); do case "$t" in GIT_*) unset "$t" ;; esac; done
   export GIT_NO_REPLACE_OBJECTS=1
 
@@ -987,6 +1006,9 @@ main(){
   exec 9>> "$CHAINDIR/.kit-update.lock" || refuse "the lock $CHAINDIR/.kit-update.lock cannot be made"
   flock -n 9 || refuse "another run holds the update lock $CHAINDIR/.kit-update.lock"
 
+  if [ "$MODE:$NET" = cron:mainnet ] && [ -f "$KITDIR/notice.py" ]; then
+    timeout -k 1 18 python3 -IB "$KITDIR/notice.py" "$CHAINDIR" >/dev/null 2>&1 || :
+  fi
   SIGNERS=""
   trap 'finish_update "$?"' EXIT
   if [ "$MODE" != plan ]; then
@@ -1029,7 +1051,7 @@ main(){
 
   # A marker names the transaction. Only the tag and the saved rollback tree can authorize replay.
   if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
-    [ "$MODE" != cards ] || refuse "finish the pending release update before checking the cards."
+    [ "$MODE" != cards ] || refuse "A release update is still pending. Finish it with bash deploy/mainnet-miner/kit_update.sh --dir $DIR before checking the cards."
     pending="$(cat -- "$PENDING")" || refuse "the pending update marker could not be read."
     CAND="$(pending_value candidate)"; resume_commit="$(pending_value candidate_commit)"
     from="$(pending_value from)"; bb="$(pending_value branch)"; phase="$(pending_value phase)"
@@ -1109,15 +1131,15 @@ main(){
     source "$KITDIR/hardware-policy.sh" || failed "cannot read the installed hardware policy."
     running="$(running_kit_miners "$KITDIR")" || unmeasured "cannot confirm the running miner projects."
     [ -n "$running" ] || compgen -G "$CHAINDIR/.card-slot-*.pending" >/dev/null || exit 0
-    maintain_cards
-    exit "$?"
+    maintain_cards || { rc=$?; say "[kit-update] The card check stopped (exit $rc). Check the driver with nvidia-smi -L and retry bash deploy/mainnet-miner/kit_update.sh --check-cards --dir $DIR."; exit "$rc"; }
+    exit 0
   fi
 
   if [ "$MODE" != plan ] && [ -d "$CHAINDIR/.judge-recheck" ]; then
     # Until the change is marked active the miner still runs with its installed settings.
     if ! DENDRA_KIT_RECHECK_JUDGE=restore run_install "${IWORDS[@]}"; then
       [ ! -e "$CHAINDIR/.judge-recheck/activating" ] || failed "cannot restore the interrupted automatic judge change."
-      say "[kit-update] the interrupted automatic judge change could not be cleaned up."
+      say "[kit-update] the interrupted automatic judge change could not be cleaned up. Check df -h and write access before retrying."
     fi
   fi
 
@@ -1126,7 +1148,7 @@ main(){
     installed="$(docker ps -aq --filter "label=com.docker.compose.project=dendra-miner-$installed_net" \
       --filter "label=com.docker.compose.project.working_dir=$KITDIR" \
       --filter "label=com.docker.compose.service=miner")" || unmeasured "Docker could not confirm the installed project."
-    [ -n "$installed" ] || { say "[kit-update] no installed miner container belongs to this clone; skipping the update."; exit 0; }
+    [ -n "$installed" ] || { say "[kit-update] no installed miner container belongs to this clone; skipping the update. Run docker ps -a and retry from the original installation folder."; exit 0; }
   fi
 
   if [ "$RESUMING" = 1 ]; then
@@ -1159,7 +1181,7 @@ main(){
   # The candidate: the newest release tag origin publishes at this clone's epoch.
   if ! tmp="$(git -C "$REPO" ls-remote --tags origin 2>/dev/null)"; then
     if [ -d "$CHAINDIR/.model-repair.pending" ]; then
-      repair_work_model || say "[kit-update] The work model repair will retry on the next visit."
+      repair_work_model || say "[kit-update] The work model repair could not finish. Check docker ps -a for stopped services and run bash deploy/mainnet-miner/kit_update.sh again."
     fi
     unmeasured "origin did not answer git ls-remote: whether a newer release exists is unknown."
   fi
@@ -1172,7 +1194,7 @@ main(){
     tags="$package_tag"
   fi
   if [ -z "$tags" ]; then
-    if [ -d "$CHAINDIR/.model-repair.pending" ]; then repair_work_model || failed "run kit_update.sh again to finish the model repair."; fi
+    if [ -d "$CHAINDIR/.model-repair.pending" ]; then repair_work_model || failed "The model repair did not finish. Check docker ps -a and run bash deploy/mainnet-miner/kit_update.sh again."; fi
     say "[kit-update] origin publishes no release tag of the form vMAJOR.MINOR.PATCH: nothing to update to."
     exit 0
   fi
@@ -1192,7 +1214,7 @@ main(){
   done
   if [ -z "$CAND" ]; then
     [ -z "$HIGHER" ] || refuse "$HIGHER changes the network rules this clone runs: the governed upgrade has not been confirmed on this local node."
-    maintain_cards || failed "run kit_update.sh again to finish the card check."
+    maintain_cards || failed "The card check did not finish. Check nvidia-smi -L and run bash deploy/mainnet-miner/kit_update.sh again."
     APP_RESULT=current; [ "$TAG_NOW" != "$(kitval DENDRA_APP_RELEASE)" ] || APP_CANDIDATE="$TAG_NOW"
     if [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ "$automatic_judge" = 1 ] && [ -n "$TAG_NOW" ] &&
        [[ ",$(kitval COMPOSE_PROFILES)," != *,judge,* ]] &&

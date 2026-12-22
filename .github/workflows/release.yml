@@ -5,15 +5,15 @@ name: release
 #
 #   Trigger:  pushing a tag vMAJOR.MINOR.PATCH, whose number follows the two gates of VERSION
 #   Result:   a GitHub Release carrying one archive per platform, a SHA256SUMS.binaries file for the uncompressed
-#             binaries, a SHA256SUMS file for the archives, SHA256SUMS.binaries and the eight image digest files
-#             (miner, Go miner, gateway, relay, RPC gate, accounts, node, cloud), the HiveOS package with its SHA256SUMS.hiveos, and the signatures of
+#             binaries, a SHA256SUMS file for the archives, SHA256SUMS.binaries and the seven image digest files
+#             (Go miner, gateway, relay, RPC gate, accounts, node, cloud), the HiveOS package with its SHA256SUMS.hiveos, and the signatures of
 #             both lists, so every file of the release is under one of the two signatures;
 #             its title and notes are read from the tagged tree (.github/release_notes.sh).
 #
 # One release, three stages, and nothing is public before the signatures are checked:
 #
 #   1. `draft` creates the release as a draft with every file in one `gh release create --draft --verify-tag`,
-#      once every build job (binaries, miner image, Go miner image, node image, cloud image, HiveOS package) has
+#      once every build job (binaries, Go miner image, node image, cloud image, HiveOS package) has
 #      succeeded and
 #      `sums` has listed their files. It is the only job that creates a release. A draft left by an earlier run of
 #      the same tag is deleted and made again from this run's artifacts; a release already published is refused.
@@ -41,17 +41,23 @@ name: release
 #
 # CGO_ENABLED=0 yields a static binary (goleveldb, no RocksDB) that runs without system dependencies.
 #
-# The image digests are signed with the release: miner-image.txt, miner-go-image.txt, gateway-image.txt, relay-image.txt,
+# The image digests are signed with the release: miner-go-image.txt, gateway-image.txt, relay-image.txt,
 # gate-image.txt, accounts-image.txt, node-image.txt and cloud-image.txt are listed in SHA256SUMS (job `sums`), and publish_release.sh --sign-sums signs that list and checks each attached
 # file against it.
+#
+# Each published image carries its description (title, description, source, version, revision, licence) from the one
+# table of .github/image_annotations.py: as labels, and as annotations of its index, which is where GitHub reads the
+# description of an index (every image here is one: the platform image with its attestation, or the two platforms of
+# the node image). The push steps read the pushed index back and refuse one that does not carry the table.
 #
 # A tag names a release that is not burned: .github/burned_release_names.txt of the tagged tree lists the names
 # a release may never carry again, and `verify` refuses one of them (a tree without that file is refused too).
 #
 # A rehearsal. Pushing a branch named release-rehearsal/vX.Y.Z runs this workflow on that branch's tree, for the
 # version its name carries: the tree is verified, the binaries and images are built, and the checksum lists are
-# kept as an artifact of the run. Nothing is published. The node and cloud images are checked locally.
-# On a rehearsal SHA256SUMS lists the archives and miner-image.txt, miner-go-image.txt,
+# kept as an artifact of the run. Nothing is published. The node and cloud images are checked locally, and the
+# HiveOS package is packed for the rehearsed version.
+# On a rehearsal SHA256SUMS lists the archives and miner-go-image.txt,
 # gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt.
 # Every job that holds a write permission (it creates or
 # publishes the release, or pushes an image) carries in its `if:` the same three conditions, true on the push of
@@ -248,7 +254,7 @@ jobs:
         run: make proto-check
 
       # The notes are read from the tagged tree (VERSION and the tag's section of CHANGELOG.md). Writing
-      # them here, before the platform builds and the miner image, fails the run before those start.
+      # them here, before the platform builds and the images, fails the run before those start.
       - name: The release notes can be written from this tree
         env:
           VERSION: ${{ steps.run.outputs.version }}
@@ -267,14 +273,14 @@ jobs:
 
   # The HiveOS package: a custom-miner archive, `dendra-<version>.tar.gz`, whose manifest names this tag; a rig
   # installs and stays on the tree of the release it took the package from (deploy/hiveos/README.md).
-  # Packed reproducibly from the tagged tree, with its checksum and with the miner image of this run: a
-  # tagged tree pins none (docker/MINER_IMAGE), so without it every rig would compile the miner, dendrad included.
-  # The package carries the two lines of this run's miner-image.txt (lib/miner-image.txt); install.sh writes
-  # them into the rig's clone, and join.sh checks them like any pin. Hence `needs: miner-image`. That artifact is
-  # also the file `sums` lists and `draft` attaches, so the package and the release name the same image.
+  # Packed reproducibly from the tagged tree, with its checksum. It carries no miner image: the Go miner's installer
+  # takes the image its release signs (miner-go-image.txt), through dendra-updater image-pin.
+  # It runs on a rehearsal as well, for the version the branch name carries (the output of `verify`, which accepts
+  # nothing but vMAJOR.MINOR.PATCH): it holds a read permission only, publishes and pushes nothing, and its artifact
+  # is taken by `draft` alone, on a tag; `sums` reads the artifacts named dist-* and *-image, never this one.
   hiveos-package:
     name: Build the HiveOS package
-    needs: [verify, miner-image]
+    needs: verify
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -282,17 +288,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: miner-image
-          path: miner-image
-
       - name: Build the package
         env:
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          bash deploy/hiveos/build.sh "$VERSION" dist-hiveos miner-image/miner-image.txt
+          bash deploy/hiveos/build.sh "$VERSION" dist-hiveos
           ( cd dist-hiveos && sha256sum -c SHA256SUMS.hiveos )
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -305,7 +306,7 @@ jobs:
   # runs a single container and no Docker of its own. Built on the Go miner image `miner-go-image` has just pushed,
   # named by the digest its artifact reports (miner-go-image.txt), so that dendrad and dendra-miner are the exact
   # bytes of that image, never a second compile. The build argument is the one docker/Dockerfile.cloud declares
-  # (bench: dendra_release_miner_go_test.py). Reported by digest, like the miner image; it reaches pods
+  # (bench: dendra_release_miner_go_test.py). Reported by digest, like the Go miner image; it reaches pods
   # only once the two lines of cloud-image.txt are committed to docker/CLOUD_IMAGE, and the package is public.
   # Each runtime check uses the local image ID before pushing. The registry readback must identify that image
   # before a pin is written.
@@ -329,6 +330,7 @@ jobs:
       - name: Build, push, and read back the cloud image's digest
         env:
           VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
           OWNER: ${{ github.repository_owner }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -339,14 +341,18 @@ jobs:
           [[ "$miner_go" =~ ^ghcr[.]io/$owner/dendra-miner-go@sha256:[0-9a-f]{64}$ ]] || { echo "Invalid Go miner image digest for the cloud build"; exit 1; }
           printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           image="ghcr.io/$owner/dendra-miner-cloud"
-          docker build --build-arg MINER_GO_IMAGE="$miner_go" -f docker/Dockerfile.cloud -t "$image:$VERSION" .
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-miner-cloud "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg MINER_GO_IMAGE="$miner_go" -f docker/Dockerfile.cloud -t "$image:$VERSION" .
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-miner-cloud "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-miner-cloud "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-cloud
           docker tag "$id" "$image:$VERSION"
           docker push "$image:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$image:$VERSION" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-miner-cloud "$VERSION" "$COMMIT"
           # The gates are those miner-go-image.txt names: the cloud image is built for the same tree.
           built_for="$(grep '^# built-for: ' miner-go-image/miner-go-image.txt | head -1)"
           [ -n "$built_for" ] || { echo "miner-go-image.txt carries no built-for line"; exit 1; }
@@ -455,109 +461,10 @@ jobs:
           path: dist/
           if-no-files-found: error      # an empty upload must not travel on as a success
 
-  # The miner image, prebuilt, so a miner does not compile the chain on its rig. Pushed to the repository's
-  # container registry and reported by digest, never by tag: a tag can be moved after the fact, a digest names
-  # the exact bytes built here.
-  # The digest reaches joiners only once it is committed to docker/MINER_IMAGE. deploy/join.sh reads the pin
-  # from the clone (HTTPS git) and ignores any value network-info.txt serves: that file travels over plain
-  # HTTP, and an image named there would be chosen by whoever sits on the path. So after this job, copy the two
-  # lines of miner-image.txt into docker/MINER_IMAGE and commit them; until then every joiner builds the image
-  # from its clone. The package must also be public, or the pull fails and join.sh falls back to that same
-  # build. One exception, through the same file: the HiveOS package carries this release's miner-image.txt
-  # (job hiveos-package), and install.sh writes it into the rig's clone of the tag, where join.sh checks it
-  # like a committed pin (gates, digest, platform).
-  miner-image:
-    name: Publish the miner image
-    needs: verify
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write                   # narrowed to the jobs that push an image
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Build, push, and read back the digest
-        env:
-          VERSION: ${{ github.ref_name }}
-          COMMIT: ${{ github.sha }}
-          OWNER: ${{ github.repository_owner }}
-          ACTOR: ${{ github.actor }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-miner"
-          printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
-            -f docker/Dockerfile.miner -t "$image:$VERSION" .
-          id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
-          [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
-          python3 -B .github/check_image.py dendra-miner "$id"
-          docker tag "$id" "$image:$VERSION"
-          docker push "$image:$VERSION"
-          digest="$(python3 -B .github/release_image_digest.py "$image:$VERSION" "$id")"
-          # The two gates this image was built for, from the tagged tree. join.sh skips comment lines; the
-          # publication refuses a pin whose gates differ from the tree being published, since the image
-          # would then run code another kit was released with.
-          kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '\r' | head -1)"
-          ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '\r' | head -1)"
-          [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
-          {
-            echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
-            echo "DENDRA_MINER_IMAGE=$digest"
-          } | tee miner-image.txt
-          echo "Commit both lines above to docker/MINER_IMAGE: join.sh pins the miner image from the clone only."
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: miner-image
-          path: miner-image.txt
-          if-no-files-found: error
-
-  # The miner image of a rehearsal: the same build as `miner-image`, with no registry login and no push. Its
-  # miner-image.txt names the local image by its identifier, under a name join.sh refuses, so it cannot be pinned.
-  miner-image-rehearsal:
-    name: Build the miner image (rehearsal, nothing pushed)
-    needs: verify
-    if: github.event_name == 'push' && github.ref_type == 'branch' && startsWith(github.ref, 'refs/heads/release-rehearsal/v')
-    runs-on: ubuntu-26.04
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Build, and read back the local image
-        env:
-          VERSION: ${{ needs.verify.outputs.version }}
-          COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          image="rehearsal-not-pushed/dendra-miner"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
-            -f docker/Dockerfile.miner -t "$image:$VERSION" .
-          id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
-          case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
-          python3 -B .github/check_image.py dendra-miner "$id"
-          kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
-          ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
-          [[ "$kv" =~ ^[0-9]+$ && "$ce" =~ ^[0-9]+$ ]] || { echo "VERSION: unreadable gates ('$kv', '$ce')"; exit 1; }
-          {
-            echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
-            echo "DENDRA_MINER_IMAGE=$image@$id"
-          } | tee miner-image.txt
-          echo "Rehearsal: nothing was pushed. Size of the image: $(docker image inspect --format '{{.Size}}' "$image:$VERSION") bytes."
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: miner-image
-          path: miner-image.txt
-          if-no-files-found: error
-
-  # The Go miner image of the mainnet kit (docker/Dockerfile.miner-go), built beside `miner-image`, which stays the
-  # testnet kit's and is not touched here. Same rules: pushed to the registry and reported by digest, never by tag,
-  # in a miner-go-image.txt of two lines (the variable DENDRA_MINER_GO_IMAGE). Nothing is committed to the tree: the
+  # The Go miner image of the mainnet kit (docker/Dockerfile.miner-go). It is the only miner image of a release: the
+  # Python miner of the testnet, which ended on 7 November 2026, is no longer built. Pushed to the registry and
+  # reported by digest, never by tag, in a miner-go-image.txt of two lines (the variable DENDRA_MINER_GO_IMAGE).
+  # Nothing is committed to the tree: the
   # mainnet installer takes the digest from this file of the signed release, through dendra-updater image-pin.
   # The image carries dendrad, built with the flags of the `build` job, so it is held to the released binary as the
   # node image is: its /usr/local/bin/dendrad is copied out of the built image (create and cp, the distroless base
@@ -568,8 +475,7 @@ jobs:
   # Only linux/amd64 is compared, because it is the only platform this image is built for (one runner, no emulation);
   # no linux/arm64 miner image is published, and none is claimed.
   # The release waits for this image (G108): `sums` lists miner-go-image.txt in SHA256SUMS and `draft` attaches it, so a
-  # failure here stops the release before a draft exists, like a failure of `miner-image`. The job is re-run from the
-  # Actions page of the same run.
+  # failure here stops the release before a draft exists. The job is re-run from the Actions page of the same run.
   miner-go-image:
     name: Publish the Go miner image
     needs: [verify, build]
@@ -591,7 +497,9 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-miner-go"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-miner-go "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.miner-go -t "$image:$VERSION" .
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -626,11 +534,12 @@ jobs:
       - name: Push, and read back the digest
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The two gates this image was built for, from the tagged tree, as in miner-image.txt. Read before the
+          # The two gates this image was built for, from the tagged tree, as in the other image files. Read before the
           # push: a VERSION that cannot be read leaves nothing in the registry.
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '\r' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '\r' | head -1)"
@@ -639,10 +548,12 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-miner-go "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-miner-go "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-go
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-miner-go "$VERSION" "$COMMIT"
           {
             echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
             echo "DENDRA_MINER_GO_IMAGE=$digest"
@@ -677,7 +588,9 @@ jobs:
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-miner-go"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-miner-go "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.miner-go -t "$image:$VERSION" .
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -712,11 +625,13 @@ jobs:
       - name: Read back the local image
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-miner-go "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-miner-go "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-go
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
@@ -762,7 +677,9 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-gateway"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-gateway "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.gateway-go -t "$image:$VERSION" .
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -797,11 +714,12 @@ jobs:
       - name: Push, and read back the digest
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The two gates this image was built for, from the tagged tree, as in miner-image.txt. Read before the
+          # The two gates this image was built for, from the tagged tree, as in the other image files. Read before the
           # push: a VERSION that cannot be read leaves nothing in the registry.
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '\r' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '\r' | head -1)"
@@ -810,10 +728,12 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-gateway "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-gateway "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-gateway
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-gateway "$VERSION" "$COMMIT"
           {
             echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
             echo "DENDRA_GATEWAY_IMAGE=$digest"
@@ -848,7 +768,9 @@ jobs:
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-gateway"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-gateway "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.gateway-go -t "$image:$VERSION" .
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -883,11 +805,13 @@ jobs:
       - name: Read back the local image
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-gateway "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-gateway "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-gateway
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
@@ -933,17 +857,20 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-relay"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-relay "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.relay-go -t "$image:$VERSION" .
 
       - name: Push, and read back the digest
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The two gates this image was built for, from the tagged tree, as in miner-image.txt. Read before the
+          # The two gates this image was built for, from the tagged tree, as in the other image files. Read before the
           # push: a VERSION that cannot be read leaves nothing in the registry.
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '\r' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '\r' | head -1)"
@@ -952,10 +879,12 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-relay "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-relay "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-relay
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-relay "$VERSION" "$COMMIT"
           {
             echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
             echo "DENDRA_RELAY_IMAGE=$digest"
@@ -990,17 +919,21 @@ jobs:
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-relay"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-relay "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.relay-go -t "$image:$VERSION" .
 
       - name: Read back the local image
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-relay "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-relay "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-relay
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
@@ -1044,17 +977,20 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-rpc-gate"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-rpc-gate "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f dendra/ops/hote/mainnet-host/rpc-gate/Dockerfile -t "$image:$VERSION" dendra/ops/hote/mainnet-host/rpc-gate
 
       - name: Push, and read back the digest
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The two gates this image was built for, from the tagged tree, as in miner-image.txt. Read before the
+          # The two gates this image was built for, from the tagged tree, as in the other image files. Read before the
           # push: a VERSION that cannot be read leaves nothing in the registry.
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '\r' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '\r' | head -1)"
@@ -1063,10 +999,12 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-rpc-gate "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-rpc-gate "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-rpc-gate
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-rpc-gate "$VERSION" "$COMMIT"
           {
             echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
             echo "DENDRA_GATE_IMAGE=$digest"
@@ -1099,17 +1037,21 @@ jobs:
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-rpc-gate"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-rpc-gate "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f dendra/ops/hote/mainnet-host/rpc-gate/Dockerfile -t "$image:$VERSION" dendra/ops/hote/mainnet-host/rpc-gate
 
       - name: Read back the local image
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-rpc-gate "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-rpc-gate "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-rpc-gate
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
@@ -1153,17 +1095,20 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-accounts"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-accounts "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f dendra/ops/hote/mainnet-host/accounts/Dockerfile -t "$image:$VERSION" .
 
       - name: Push, and read back the digest
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The two gates this image was built for, from the tagged tree, as in miner-image.txt. Read before the
+          # The two gates this image was built for, from the tagged tree, as in the other image files. Read before the
           # push: a VERSION that cannot be read leaves nothing in the registry.
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '\r' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '\r' | head -1)"
@@ -1172,10 +1117,12 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-accounts "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-accounts "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-accounts
           docker tag "$id" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           digest="$(python3 -B .github/release_image_digest.py "$IMAGE:$VERSION" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-accounts "$VERSION" "$COMMIT"
           {
             echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
             echo "DENDRA_ACCOUNTS_IMAGE=$digest"
@@ -1208,17 +1155,21 @@ jobs:
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-accounts"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-accounts "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f dendra/ops/hote/mainnet-host/accounts/Dockerfile -t "$image:$VERSION" .
 
       - name: Read back the local image
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           id="$(docker image inspect --format '{{.Id}}' "$IMAGE:$VERSION")"
           case "$id" in sha256:*) ;; *) echo "no image identifier after the build: '$id'"; exit 1 ;; esac
           python3 -B .github/check_image.py dendra-accounts "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-accounts "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-accounts
           kv="$(sed -n 's/^kit_version=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
           ce="$(sed -n 's/^consensus_epoch=//p' VERSION | tr -d '[:cntrl:]' | head -1)"
@@ -1281,7 +1232,9 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-node"
           printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-node "$VERSION" "$COMMIT" "$image:$VERSION-$ARCH")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.node -t "$image:$VERSION-$ARCH" .
           # The platform the image declares is the one deploy/join.sh compares with the engine's.
           plat="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image:$VERSION-$ARCH")"
@@ -1289,10 +1242,12 @@ jobs:
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION-$ARCH")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-node "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-node "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-node
           docker tag "$id" "$image:$VERSION-$ARCH"
           docker push "$image:$VERSION-$ARCH"
           digest="$(python3 -B .github/release_image_digest.py "$image:$VERSION-$ARCH" "$id")"
+          docker buildx imagetools inspect --raw "$digest" | python3 -B .github/image_annotations.py check dendra-node "$VERSION" "$COMMIT"
           mkdir -p node-image
           printf '%s\n' "$digest" | tee "node-image/digest-$ARCH"
 
@@ -1328,13 +1283,17 @@ jobs:
       - name: Build and check the local cloud image
         env:
           VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-miner-cloud"
-          docker build --build-arg MINER_GO_IMAGE="$MINER_GO_IMAGE" -f docker/Dockerfile.cloud -t "$image:$VERSION" .
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-miner-cloud "$VERSION" "$COMMIT" "$image:$VERSION")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg MINER_GO_IMAGE="$MINER_GO_IMAGE" -f docker/Dockerfile.cloud -t "$image:$VERSION" .
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-miner-cloud "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-miner-cloud "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-miner-cloud
 
   node-image-rehearsal:
@@ -1362,12 +1321,15 @@ jobs:
         run: |
           set -euo pipefail
           image="rehearsal-not-pushed/dendra-node"
-          docker build --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" -f docker/Dockerfile.node -t "$image:$VERSION-$ARCH" .
+          meta_out="$(python3 -B .github/image_annotations.py build-args dendra-node "$VERSION" "$COMMIT" "$image:$VERSION-$ARCH")"
+          mapfile -t meta <<< "$meta_out"
+          docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" -f docker/Dockerfile.node -t "$image:$VERSION-$ARCH" .
           plat="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image:$VERSION-$ARCH")"
           [ "$plat" = "linux/$ARCH" ] || { echo "the $ARCH runner built an image for $plat"; exit 1; }
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION-$ARCH")"
           [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unreadable local image ID (?)"; exit 1; }
           python3 -B .github/check_image.py dendra-node "$id"
+          docker image inspect --format '{{json .Config.Labels}}' "$id" | python3 -B .github/image_annotations.py check-labels dendra-node "$VERSION" "$COMMIT"
           bash dendra/ops/release_networks.sh "$id" deploy/networks dendra-node
 
   node-image:
@@ -1443,6 +1405,7 @@ jobs:
       - name: Join the two platforms under one reference, and read back its digest
         env:
           VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
           OWNER: ${{ github.repository_owner }}
           ACTOR: ${{ github.actor }}
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1450,8 +1413,12 @@ jobs:
           set -euo pipefail
           image="ghcr.io/$(printf '%s' "$OWNER" | tr 'A-Z' 'a-z')/dendra-node"
           printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          docker buildx imagetools create -t "$image:$VERSION" \
+          # The index carries the description GitHub shows on the package page (.github/image_annotations.py).
+          annotate_out="$(python3 -B .github/image_annotations.py create-args dendra-node "$VERSION" "$COMMIT")"
+          mapfile -t annotate <<< "$annotate_out"
+          docker buildx imagetools create "${annotate[@]}" -t "$image:$VERSION" \
             "$(cat node-image/digest-amd64)" "$(cat node-image/digest-arm64)"
+          docker buildx imagetools inspect --raw "$image:$VERSION" | python3 -B .github/image_annotations.py check dendra-node "$VERSION" "$COMMIT"
           # The list is read back and checked: its linux/amd64 and linux/arm64 entries must be exactly the
           # manifests whose dendrad passed the gate (attestation entries, platform unknown/unknown, aside).
           # A reference whose content was not checked is not written into node-image.txt.
@@ -1495,15 +1462,15 @@ jobs:
   # The checksum lists, assembled where nothing can be written, on a release and on a rehearsal alike: the files a
   # rehearsal keeps as an artifact are the files a release attaches. SHA256SUMS lists the archives,
   # SHA256SUMS.binaries and the image digest files, so the signature of SHA256SUMS covers each of them.
-  # On a tag it waits for every job that makes a file of the release, and lists the eight image files. On a
+  # On a tag it waits for every job that makes a file of the release, and lists the seven image files. On a
   # rehearsal the node and cloud probes run on local builds. The list holds the archives and the rehearsal's
-  # miner-image.txt, miner-go-image.txt, gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt.
+  # miner-go-image.txt, gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt.
   # Each need is named with !cancelled(): on a tag the rehearsal's image job is skipped and on a rehearsal the
   # tag-only jobs are, and an if with no status function would read those skips and never start this job.
   sums:
     name: Assemble the checksum lists
-    needs: [build, miner-image, miner-image-rehearsal, miner-go-image, miner-go-image-rehearsal, gateway-image, gateway-image-rehearsal, relay-image, relay-image-rehearsal, gate-image, gate-image-rehearsal, accounts-image, accounts-image-rehearsal, node-image, node-image-rehearsal, cloud-image, cloud-image-rehearsal, hiveos-package]
-    if: ${{ !cancelled() && needs.build.result == 'success' && ((github.ref_type == 'tag' && needs.miner-image.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success') || (github.ref_type == 'branch' && needs.miner-image-rehearsal.result == 'success' && needs.miner-go-image-rehearsal.result == 'success' && needs.gateway-image-rehearsal.result == 'success' && needs.relay-image-rehearsal.result == 'success' && needs.gate-image-rehearsal.result == 'success' && needs.accounts-image-rehearsal.result == 'success' && needs.node-image-rehearsal.result == 'success' && needs.cloud-image-rehearsal.result == 'success')) }}
+    needs: [build, miner-go-image, miner-go-image-rehearsal, gateway-image, gateway-image-rehearsal, relay-image, relay-image-rehearsal, gate-image, gate-image-rehearsal, accounts-image, accounts-image-rehearsal, node-image, node-image-rehearsal, cloud-image, cloud-image-rehearsal, hiveos-package]
+    if: ${{ !cancelled() && needs.build.result == 'success' && ((github.ref_type == 'tag' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success') || (github.ref_type == 'branch' && needs.hiveos-package.result == 'success' && needs.miner-go-image-rehearsal.result == 'success' && needs.gateway-image-rehearsal.result == 'success' && needs.relay-image-rehearsal.result == 'success' && needs.gate-image-rehearsal.result == 'success' && needs.accounts-image-rehearsal.result == 'success' && needs.node-image-rehearsal.result == 'success' && needs.cloud-image-rehearsal.result == 'success')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -1512,9 +1479,8 @@ jobs:
       # The image digest files that SHA256SUMS lists, one per line: the file, the key of the line that carries its
       # value, and where it is built (`tag`: a release tag only; `both`: a rehearsal as well). An image added to the
       # release adds one line here: the download below takes every artifact named *-image, and `draft` and
-      # `publish` read the names they expect from SHA256SUMS (each holds a floor of the eight files below).
+      # `publish` read the names they expect from SHA256SUMS (each holds a floor of the seven files below).
       IMAGE_FILES: |
-        miner-image.txt DENDRA_MINER_IMAGE both
         miner-go-image.txt DENDRA_MINER_GO_IMAGE both
         gateway-image.txt DENDRA_GATEWAY_IMAGE both
         relay-image.txt DENDRA_RELAY_IMAGE both
@@ -1529,7 +1495,7 @@ jobs:
           pattern: dist-*
           merge-multiple: true
 
-      # One artifact per image, each holding its one file: miner-image, miner-go-image, gateway-image, relay-image,
+      # One artifact per image, each holding its one file: miner-go-image, gateway-image, relay-image,
       # gate-image and accounts-image on a tag or a rehearsal,
       # node-image and cloud-image on a tag. The per-platform artifacts of the node image (node-image-amd64, node-image-arm64)
       # do not end in -image and are not taken.
@@ -1572,7 +1538,7 @@ jobs:
           if [ "$REF_TYPE" = tag ]; then
             echo "release: SHA256SUMS lists the archives and every image file named in IMAGE_FILES."
           else
-            echo "rehearsal: SHA256SUMS lists the archives and the rehearsal's miner-image.txt, miner-go-image.txt, gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt only; the node image and the cloud image are not built without pushing them."
+            echo "rehearsal: SHA256SUMS lists the archives and the rehearsal's miner-go-image.txt, gateway-image.txt, relay-image.txt, gate-image.txt and accounts-image.txt only; the node image and the cloud image are not built without pushing them."
           fi
           listed=0
           while read -r file key where; do
@@ -1607,13 +1573,13 @@ jobs:
   # A release already published for this tag is refused and nothing is touched. A draft already there (an earlier
   # run of this tag) is deleted, the tag stays, and the draft is made again from this run's artifacts: the
   # signatures it carried go with it and are made again. The expected set comes from SHA256SUMS, which `sums`
-  # assembled from IMAGE_FILES, with a floor of the four archives and the eight image files: a list that dropped
+  # assembled from IMAGE_FILES, with a floor of the four archives and the seven image files: a list that dropped
   # one of them is refused.
   # Each need is named with !cancelled() (see `sums`); the three release conditions stay in the same if.
   draft:
     name: Create the draft release
-    needs: [build, miner-image, miner-go-image, gateway-image, relay-image, gate-image, accounts-image, node-image, cloud-image, hiveos-package, sums]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.miner-image.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success' && needs.sums.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [build, miner-go-image, gateway-image, relay-image, gate-image, accounts-image, node-image, cloud-image, hiveos-package, sums]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.miner-go-image.result == 'success' && needs.gateway-image.result == 'success' && needs.relay-image.result == 'success' && needs.gate-image.result == 'success' && needs.accounts-image.result == 'success' && needs.node-image.result == 'success' && needs.cloud-image.result == 'success' && needs.hiveos-package.result == 'success' && needs.sums.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     # One group per tag, shared with `publish`: a draft is never made again while it is being published. A run
@@ -1664,7 +1630,7 @@ jobs:
               grep -qxF "dendrad_${VERSION}_${os}_${arch}.tar.gz" <<< "$listed" || { echo "SHA256SUMS does not list dendrad_${VERSION}_${os}_${arch}.tar.gz"; exit 1; }
             done
           done
-          for f in miner-image.txt miner-go-image.txt node-image.txt cloud-image.txt gateway-image.txt relay-image.txt gate-image.txt accounts-image.txt; do
+          for f in miner-go-image.txt node-image.txt cloud-image.txt gateway-image.txt relay-image.txt gate-image.txt accounts-image.txt; do
             grep -qxF "$f" <<< "$listed" || { echo "SHA256SUMS does not list $f"; exit 1; }
           done
           grep -qxF release-receipt.json <<< "$listed" || { echo "SHA256SUMS must cover the publication receipt"; exit 1; }
@@ -1675,8 +1641,6 @@ jobs:
           ( cd dist && sha256sum --strict -c SHA256SUMS )
           ( cd dist-hiveos && sha256sum -c SHA256SUMS.hiveos )
 
-          # The package carries the miner image of this run: its lib/miner-image.txt is the file SHA256SUMS lists.
-          tar -xzOf "dist-hiveos/$hv" dendra/lib/miner-image.txt | cmp -s - dist/miner-image.txt || { echo "the package does not carry the miner-image.txt that SHA256SUMS lists"; exit 1; }
           files=()
           while IFS= read -r n; do files+=("dist/$n"); done <<< "$want_dist"
           files+=("dist-hiveos/$hv" dist-hiveos/SHA256SUMS.hiveos)
@@ -1726,8 +1690,8 @@ jobs:
   publish:
     name: Publish the release
     needs: [draft, verify]
-    # On a tag, miner-image-rehearsal is skipped and it is far above this job. An if with no status function gets
-    # success(), which GitHub also reads on that skipped job, and this job would then be skipped on every tag.
+    # On a tag, the rehearsal jobs are skipped and they are far above this job. An if with no status function gets
+    # success(), which GitHub also reads on a skipped job, and this job would then be skipped on every tag.
     # Hence !cancelled() and the need named; the three release conditions stay in the same if.
     if: ${{ !cancelled() && needs.draft.result == 'success' && needs.verify.result == 'success' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
     environment: release
@@ -1833,7 +1797,7 @@ jobs:
               grep -qxF "dendrad_${VERSION}_${os}_${arch}.tar.gz" <<< "$listed" || { echo "SHA256SUMS does not list dendrad_${VERSION}_${os}_${arch}.tar.gz"; exit 1; }
             done
           done
-          for f in miner-image.txt miner-go-image.txt node-image.txt cloud-image.txt gateway-image.txt relay-image.txt gate-image.txt accounts-image.txt; do
+          for f in miner-go-image.txt node-image.txt cloud-image.txt gateway-image.txt relay-image.txt gate-image.txt accounts-image.txt; do
             grep -qxF "$f" <<< "$listed" || { echo "SHA256SUMS does not list $f"; exit 1; }
           done
           grep -qxF release-receipt.json <<< "$listed" || { echo "SHA256SUMS must cover the publication receipt"; exit 1; }
@@ -1842,9 +1806,6 @@ jobs:
           [ "$(ls -1 draft | sort)" = "$(cat expected.txt)" ] || { echo "the downloaded files are not the expected ones:"; diff expected.txt <(ls -1 draft | sort) || true; exit 1; }
           # What each image digest file says: this tag, the gates of the tagged tree's VERSION, the project's image by digest.
           bash .github/release_image_check.sh VERSION "$VERSION" draft
-          # The HiveOS package installs the miner image SHA256SUMS lists: opened here too, since a draft may not come
-          # from the draft job, which runs the same line.
-          tar -xzOf "draft/$hv" dendra/lib/miner-image.txt | cmp -s - draft/miner-image.txt || { echo "the HiveOS package $hv does not carry the miner-image.txt that SHA256SUMS lists: nothing is published"; exit 1; }
           echo "signed, replayed, read, and exactly the expected $(grep -c . expected.txt) files"
 
       - name: Flip the draft to published

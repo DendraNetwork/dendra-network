@@ -10,8 +10,8 @@ import (
 
 // TestFundsDeadlineFitsHostStep reads the host step that runs --check-funds
 // (dendra_host.sh::update_service in workload_exception.sh) and keeps the check's
-// own deadline long enough for the lifetime scan (29 s on mainnet, 2026-12-09)
-// and short enough to end before the host step kills it.
+// own deadline long enough for a slow node (the funding read took 0.04 s on mainnet
+// on 2026-12-20, H73) and short enough to end before the host step kills it.
 func TestFundsDeadlineFitsHostStep(t *testing.T) {
 	src, err := os.ReadFile("../../../../dendra/ops/hote/mainnet-host/workload_exception.sh")
 	if err != nil {
@@ -29,7 +29,7 @@ func TestFundsDeadlineFitsHostStep(t *testing.T) {
 	}
 	step, _ := strconv.Atoi(string(m[1]))
 	if fundsDeadline < 120*time.Second {
-		t.Fatalf("funds deadline %s leaves no margin over the 29 s mainnet scan", fundsDeadline)
+		t.Fatalf("funds deadline %s leaves no margin for a slow node", fundsDeadline)
 	}
 	if fundsDeadline+20*time.Second > time.Duration(step)*time.Second {
 		t.Fatalf("funds deadline %s does not end 20 s before the %d s host step", fundsDeadline, step)

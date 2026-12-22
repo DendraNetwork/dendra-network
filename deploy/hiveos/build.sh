@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh <release tag vX.Y.Z> [output directory] [miner-image.txt] -- builds the HiveOS custom-miner package
+# build.sh <release tag vX.Y.Z> [output directory] -- builds the HiveOS custom-miner package
 # of a release:
 #   <out>/dendra-X.Y.Z.tar.gz   one folder, `dendra`, as HiveOS requires: the h-* scripts, the manifest with
 #                               the version and the release tag written in, and lib/ (install.sh, the hardware
@@ -9,16 +9,13 @@
 #                               --network mainnet reads the volume dendra-mainnet-miner-keys and the passphrase
 #                               file of deploy/mainnet-miner/install.sh, which the package installs), all
 #                               from the tree being built,
-#                               plus lib/miner-image.txt, the miner image of this release, when given
 #                               and, in the manifest, the governed upgrade plan the tree registers
 #   <out>/SHA256SUMS.hiveos     its checksum
-# Run by .github/workflows/release.yml (job hiveos-package) on the tagged tree, with the miner-image.txt of the
-# same release; job hiveos-attach attaches both to the published release.
+# Run by .github/workflows/release.yml (job hiveos-package) on the tagged tree; the `draft` job attaches the package
+# and its checksum to the release.
 #
-# The optional miner-image.txt is copied as release metadata. The mainnet installer reads its signed Go image
-# separately. The optional file is checked before packing: exactly two lines, `# built-for:` naming
-# this tag and this tree's gates (docker/KIT_VERSION, docker/CONSENSUS_EPOCH, line 1), then a value that names
-# an image by digest. A malformed pin or a pin for a different release or kit is refused.
+# The package carries no miner image: the mainnet installer reads its signed Go image (miner-go-image.txt) from the
+# release. A third argument is refused, so that a caller still passing the retired miner-image.txt learns it.
 #
 # The upgrade plan is recorded in the manifest for reference. It is read by `deploy/shared/upgrade-plans.sh` (plans_of_tree,
 # the variable upgradePlans of chain/app/upgrades.go), and written into the manifest as DENDRA_UPGRADE_PLAN.
@@ -35,11 +32,11 @@
 # reproducible date the build is refused rather than stamped with the clock.
 # Every file in it ends its lines with LF: HiveOS runs these scripts with bash, and a carriage return would
 # break them. A file that carries one is refused.
-# Exit codes: 0 built · 1 a step failed · 2 refused (version, tree, miner image, upgrade plan) · 3 no reproducible date.
+# Exit codes: 0 built · 1 a step failed · 2 refused (version, tree, arguments, upgrade plan) · 3 no reproducible date.
 set -uo pipefail
 TAG="${1:-}"
 OUT="${2:-dist-hiveos}"
-MINER_PIN="${3:-}"
+[ "$#" -le 2 ] || { printf '[hiveos] refused: build.sh takes a release tag and an output directory, no more (got %s arguments): the package no longer carries a miner image.\n' "$#" >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 ROOT="$(cd "$HERE/../.." 2>/dev/null && pwd)"
 refuse(){ printf '[hiveos] refused: %s\n' "$*" >&2; exit 2; }
@@ -72,22 +69,6 @@ done
 NAME="$(awk 'index($0, "CUSTOM_NAME=") == 1 { print substr($0, 13); exit }' "$SRC/h-manifest.conf")"
 [ "$NAME" = dendra ] || refuse "h-manifest.conf names the package '$NAME', and its folder is 'dendra': HiveOS needs the two equal."
 
-# The release's miner image (third argument): judged before anything is written, see the header.
-if [ -n "$MINER_PIN" ]; then
-  [ -f "$MINER_PIN" ] && [ -r "$MINER_PIN" ] || refuse "the miner image file $MINER_PIN cannot be read."
-  if has_cr "$MINER_PIN"; then refuse "the miner image file carries a carriage return: it would reach the clone's docker/MINER_IMAGE."; fi
-  _kv="$(head -1 "$ROOT/docker/KIT_VERSION" 2>/dev/null | tr -dc 0-9)"
-  _ce="$(head -1 "$ROOT/docker/CONSENSUS_EPOCH" 2>/dev/null | tr -dc 0-9)"
-  [ -n "$_kv" ] && [ -n "$_ce" ] || refuse "the gates of this tree (docker/KIT_VERSION, docker/CONSENSUS_EPOCH) cannot be read: the miner image cannot be checked against them."
-  _want="# built-for: kit_version=$((10#$_kv)) consensus_epoch=$((10#$_ce)) release=$TAG"
-  _n="$(grep -c '' "$MINER_PIN" 2>/dev/null || true)"
-  _l1="$(sed -n 1p "$MINER_PIN")"; _l2="$(sed -n 2p "$MINER_PIN")"
-  [ "$_n" = 2 ] && [ -z "$(tail -c1 "$MINER_PIN")" ] || refuse "the miner image file is not exactly two lines ('# built-for: ...' then 'DENDRA_MINER_IMAGE=...')."
-  [ "$_l1" = "$_want" ] || refuse "the miner image file's first line is '$_l1', and this package needs '$_want': an image built for another release or another kit is not this tree's."
-  printf '%s\n' "$_l2" | LC_ALL=C grep -Ex 'DENDRA_MINER_IMAGE=[a-z0-9._/-]+@sha256:[0-9a-f]{64}' >/dev/null \
-    || refuse "the miner image file's second line is not 'DENDRA_MINER_IMAGE=<image>@sha256:<64 lowercase hex>': a tag can be moved, a digest cannot."
-fi
-
 # The upgrade plan of this tree (see the header), read before anything is written. upgrade-plans.sh answers
 # key=value lines and 0 (plans read), 2 (none registered) or 3 (unreadable); its fields are read by key.
 _po="$(bash "$ROOT/deploy/shared/upgrade-plans.sh" "$ROOT" 2>/dev/null)"; _prc=$?
@@ -118,12 +99,6 @@ cp "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$P/" || exit 1
 cp "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/mainnet-miner/kit_update.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
 cp "$SVC/final_season_address.py" "$P/lib/" || exit 1
 cp "$SVC/modea/__init__.py" "$SVC/modea/cosmos_addr.py" "$P/lib/modea/" || exit 1
-if [ -n "$MINER_PIN" ]; then
-  cp "$MINER_PIN" "$P/lib/miner-image.txt" || exit 1
-  printf '[hiveos] the package carries the miner image of %s (lib/miner-image.txt)\n' "$TAG"
-else
-  printf '[hiveos] no miner image given: the mainnet installer reads its image from the signed release\n'
-fi
 # The version, the tag and the upgrade plan are written in; every other line of the manifest is copied as it is.
 awk -v ver="$VER" -v tag="$TAG" -v plan="$PLAN" '
   index($0, "CUSTOM_VERSION=") == 1 { print "CUSTOM_VERSION=" ver; next }

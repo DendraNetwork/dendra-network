@@ -84,6 +84,8 @@ func dashboardCards(in dashInput) []card {
 		cards = append(cards, newCard("Presence", levelUnread, "No presence check was read."))
 	case in.Presence != "proven":
 		cards = append(cards, newCard("Presence", levelWarn, "The last check said: "+in.Presence+"."))
+	case in.PresenceAt > in.Now.Add(time.Minute).Unix():
+		cards = append(cards, newCard("Presence", levelWarn, "The proof is dated in the future. Check the rig clock."))
 	case in.PresenceAt <= 0 || in.Now.Sub(time.Unix(in.PresenceAt, 0)) > time.Hour:
 		cards = append(cards, newCard("Presence", levelWarn, "Proven, but not checked within the last hour."))
 	default:
@@ -92,7 +94,9 @@ func dashboardCards(in dashInput) []card {
 
 	switch in.HourlyRC {
 	case "0":
-		if in.HourlyAt <= 0 || in.Now.Sub(time.Unix(in.HourlyAt, 0)) > 2*time.Hour {
+		if in.HourlyAt > in.Now.Add(time.Minute).Unix() {
+			cards = append(cards, newCard("Hourly diagnostic", levelWarn, "The report is dated in the future. Check the rig clock."))
+		} else if in.HourlyAt <= 0 || in.Now.Sub(time.Unix(in.HourlyAt, 0)) > 2*time.Hour {
 			cards = append(cards, newCard("Hourly diagnostic", levelWarn, "Healthy, but not run within the last two hours."))
 		} else {
 			cards = append(cards, newCard("Hourly diagnostic", levelOK, "Every check passed."))
@@ -125,6 +129,8 @@ func dashboardCards(in dashInput) []card {
 	switch in.Update {
 	case "current", "updated", "checked":
 		cards = append(cards, newCard("Kit updates", levelOK, "Up to date or updated; see the Updates page."))
+	case "none":
+		cards = append(cards, newCard("Kit updates", levelOK, "No update has been recorded yet."))
 	case "skipped":
 		cards = append(cards, newCard("Kit updates", levelWarn, "The last update was skipped."))
 	case "failed", "refused":

@@ -158,17 +158,14 @@ func IdentityMismatchText(mid, operator, addr, slot, creator string) string {
 	default:
 		where = "the miner keys volume for the identity shown in the miner app"
 	}
-	who := creator
-	if who == "" {
-		who = "its creator, as dendrad query jobs get-miner " + mid + " names it"
-	}
 	mine := ""
 	if creator != "" && strings.EqualFold(creator, addr) {
 		mine = "\n             That creator is this machine's key: this machine can sign it."
 	}
 	region := Shell([]string{NoRegion})
-	return fmt.Sprintf("[daemon] IDENTITY MISMATCH: '%s' is registered on-chain for the operator\n         %s\n         but this machine signs with\n         %s\n         -> the chain will refuse every commit (unauthorized). Two ways out:\n         (a) the key that registered %s (%s) names this machine's key the operator:\n             dendrad tx jobs update-miner %s %s %s 0 --from <that key>\n             (a stake of 0 leaves the bond as it is)%s\n         (b) restore the original key of %s into %s.\n         A new identifier is not a way out: the chain derives the identifier from the key, so the\n         key in %s keeps '%s'.",
-		mid, operator, addr, mid, who, mid, addr, region, mine, operator, where, where, mid)
+	return fmt.Sprintf("[daemon] IDENTITY MISMATCH: '%s' is registered on-chain for another operator. This machine cannot submit work. Check for a swapped volume with docker volume ls and restore the original keys in %s. Verify with dendra-miner selftest --only C3.\n"+
+		"If the change was intentional, only the registered creator can assign this machine. Review dendrad tx jobs update-miner --help first.%s Replace <that key> with the creator's key name.\n"+
+		"    dendrad tx jobs update-miner %s %s %s 0 --from <that key>", mid, where, mine, mid, addr, region)
 }
 
 // CheckOperator compares the operator the chain records for mid with this machine's key: "mismatch",
@@ -220,12 +217,12 @@ func CheckEncKey(r Registration, mid, local, said, keyringFlags string, log io.W
 		state = EncOK
 	}
 	if state != said {
-		rotate := strings.TrimRight(fmt.Sprintf("dendrad tx jobs rotate-miner-keys %s --new-enc-pubkey %s --from %s %s", mid, local, mid, keyringFlags), " ")
+		rotate := "Review dendrad tx jobs rotate-miner-keys --help with the owner before changing any key. Run dendra-miner selftest --only C3 to check registration."
 		switch {
 		case state == EncMismatch:
-			logf(log, "[daemon] encryption key mismatch for %s: the chain anchors the encryption key\n         %s\n         and this node decrypts with\n         %s\n         Every request is sealed to the anchored key, so this node can open none of them, and no\n         availability proof is sent while the two differ. Two ways out, never taken for you:\n         (a) the anchored key's file still exists (another volume, a backup): put it back as\n             %s.sk in this node's key directory and restart;\n         (b) it is lost for good: anchor this node's key, from inside the miner container --\n             %s", mid, anchored, local, mid, rotate)
+			logf(log, "[daemon] encryption key mismatch for %s. This machine cannot open jobs or prove availability. A different volume may be mounted. Check docker volume ls and restore the original backup. %s", mid, rotate)
 		case state == EncUnanchored:
-			logf(log, "[daemon] no encryption key anchored on chain for %s: a client that requires the anchored key\n         (the default) seals no request to this miner. One command anchors this node's key, from\n         inside the miner container --\n           %s", mid, rotate)
+			logf(log, "[daemon] no encryption key anchored on chain for %s. Clients need a registered key to send work. Registration may be incomplete. %s", mid, rotate)
 		case said == EncMismatch:
 			logf(log, "[daemon] %s: the chain anchors this node's encryption key again; availability proofs resume.", mid)
 		}
@@ -242,12 +239,12 @@ func VRFKeyNotice(mid, vpk string, onchain *string) string {
 	}
 	if *onchain == "" {
 		if vpk != "" {
-			return fmt.Sprintf("[daemon] NO VRF KEY anchored on chain for %s, though this node holds one.\n         Availability proofs are refused under verification_mode=1 until it is\n         anchored, and re-registration will not do it. One command:\n           dendrad tx jobs rotate-miner-keys %s --new-vrf-pubkey %s", mid, mid, vpk)
+			return fmt.Sprintf("[daemon] NO VRF KEY anchored on chain for %s. This machine has one, but registration may be incomplete. Review dendrad tx jobs rotate-miner-keys --help with the owner and check dendra-miner selftest --only C3.", mid)
 		}
-		return "[daemon] NO VRF KEY, on-chain or locally (dendra-vrf not found in this image).\n         This miner serves jobs normally but can never prove availability, and is\n         paid no availability share. Rebuild the image so it ships dendra-vrf, restart,\n         then anchor the key this node will generate."
+		return "[daemon] NO VRF KEY, on-chain or locally. The image may be incomplete. Restore the verified release and run dendra-miner selftest --only C3 to check the registration."
 	}
 	if vpk != "" && strings.ToLower(strings.TrimSpace(*onchain)) != strings.ToLower(strings.TrimSpace(vpk)) {
-		return fmt.Sprintf("[daemon] VRF key mismatch for %s: the chain has one key anchored, this node holds\n         another. Availability proofs are produced with the local key and verified\n         against the anchored one, so every one of them is refused. One command:\n           dendrad tx jobs rotate-miner-keys %s --new-vrf-pubkey %s", mid, mid, vpk)
+		return fmt.Sprintf("[daemon] VRF key mismatch for %s. The registered key differs from the local one, so proofs fail. Check docker volume ls for a switched volume. Restore the matching backup and run dendra-miner selftest --only C3.", mid)
 	}
 	return ""
 }

@@ -108,7 +108,7 @@ func (v Verdict) Why() string {
 	case v.CardReason != "":
 		return v.CardReason
 	case !v.Serve:
-		return fmt.Sprintf("%s (%s model) is not served: %s", v.Model, v.Role, strings.Join(v.Refusals, "; "))
+		return fmt.Sprintf("%s (%s model) is not served: %s. A download or update may be incomplete. Run dendra-miner selftest --quick in the miner and check the model settings against the signed release.", v.Model, v.Role, strings.Join(v.Refusals, "; "))
 	case len(v.Warnings) > 0:
 		return fmt.Sprintf("%s (%s model) is served without the registry's checks, which the chain does not enforce yet: %s",
 			v.Model, v.Role, strings.Join(v.Warnings, "; "))
@@ -265,14 +265,17 @@ func (g *Gate) CardVerdict(role Role, id, engineModel string) Verdict {
 		policy := workmodel.Read(g.cardDir, g.slot, g.now())
 		v.CardReason = policy.Refusal(id, g.initializer)
 		if g.cardPaused {
-			v.CardReason = "Work is paused until the bound card returns."
+			v.CardReason = "Work is paused until the bound card returns. Check the connection and driver with nvidia-smi -L. When the original card appears, run bash deploy/mainnet-miner/kit_update.sh and check the selected model."
 		}
 		if v.CardReason == "" && engineModel != id {
 			v.CardReason = policy.Refusal(engineModel, g.initializer)
 		}
 		v.CardNotice = policy.Notice()
+		if g.repairDir != "" {
+			v.CardNotice = strings.Replace(v.CardNotice, "kit_update.sh", "kit_update.sh --dir "+g.repairDir, 1)
+		}
 		if v.CardReason == "" && !g.placementReady() {
-			v.CardReason = "The work engine has not confirmed GPU placement, so check the NVIDIA driver and run bash deploy/mainnet-miner/kit_update.sh."
+			v.CardReason = "The work engine has not confirmed GPU placement. The model must use the card. Check the driver with nvidia-smi and run bash deploy/mainnet-miner/kit_update.sh. Check that the model appears on the card."
 		}
 		if v.CardReason != "" {
 			if g.repairDir != "" {

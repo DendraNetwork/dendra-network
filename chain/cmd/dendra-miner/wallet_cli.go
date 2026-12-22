@@ -162,7 +162,7 @@ func walletSignCLI(args []string, getenv func(string) string) int {
 	}
 	defer wallet.Clear(key)
 	if !strings.EqualFold(addr, s.Owner) {
-		fmt.Fprintf(t, "These words are the wallet %s, not the owner %s of this miner: nothing was signed.\n", addr, s.Owner)
+		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Nothing was signed. Check the paper for a different wallet or a copied word. Run dendra-miner wallet recover --case wallet and check that the paper matches.")
 		return exitRefused
 	}
 	_, height, err := identity.SignAndSend(c, plan, key)
@@ -297,7 +297,7 @@ func recoverWallet(getenv func(string) string, owner string, out io.Writer) int 
 	case strings.EqualFold(addr, owner):
 		fmt.Fprintf(t, "These words are the wallet %s, the owner of this miner: the paper is right.\n", addr)
 	default:
-		fmt.Fprintf(t, "These words are the wallet %s, not the owner %s of this miner: a word is wrong, or it is another wallet.\n", addr, owner)
+		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Check the paper for a different wallet or a copied word. Run dendra-miner wallet recover --case wallet and check that the paper matches.")
 		return exitFailed
 	}
 	return 0

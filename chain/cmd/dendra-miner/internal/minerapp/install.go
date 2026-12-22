@@ -59,7 +59,10 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 }
 func docker(ctx context.Context, args ...string) ([]byte, error) {
 	limit := 25 * time.Second
-	if ctx.Value(longRun{}) != nil {
+	switch wait := ctx.Value(longRun{}).(type) {
+	case time.Duration:
+		limit = wait
+	case bool:
 		// A signed message waits for its block, so its reply comes later than a reading: it waits for longer than the
 		// verb's own budget, so the verb always answers first.
 		limit = stakeDockerLimit
@@ -112,14 +115,18 @@ func settings(path string) map[string]string {
 }
 
 type installation struct {
+	history   history
+	processes [64]process
+	monitor   monitor
+
 	root    string
 	run     command
 	actions [64]slotAction
 }
 type target struct {
-	Slot                           int
-	Name, Project, Dir, CID, State string
-	Env, Conf                      map[string]string
+	Slot                                               int
+	Name, Project, Dir, CID, State, Container, Started string
+	Env, Conf                                          map[string]string
 }
 
 func (i *installation) cards() ([]string, error) {
@@ -142,6 +149,9 @@ func (i *installation) cards() ([]string, error) {
 	return list, nil
 }
 func (i *installation) target(ctx context.Context, slot int) (target, error) {
+	return i.checkedTarget(ctx, slot, nil)
+}
+func (i *installation) checkedTarget(ctx context.Context, slot int, batch inventory) (target, error) {
 	t := target{Slot: slot, Dir: i.root, Project: "dendra-miner-mainnet"}
 	cards, err := i.cards()
 	if err != nil || slot < 0 || slot >= len(cards) {
@@ -176,15 +186,25 @@ func (i *installation) target(ctx context.Context, slot int) (target, error) {
 			return t, fmt.Errorf("card %s is paused until the kit can use it again", card)
 		}
 	}
-	id, err := i.service(ctx, t.Project, "miner")
-	if err != nil {
-		return t, err
+	var id string
+	var pieces []string
+	if batch != nil {
+		row, ok := batch[t.Project]
+		if !ok {
+			return t, errUnavailable
+		}
+		id, pieces, t.Container, t.Started = row.id, row.parts, row.name, row.started
+	} else {
+		id, err = i.service(ctx, t.Project, "miner")
+		if err != nil {
+			return t, err
+		}
+		raw, err := i.run(ctx, "inspect", "--format", inspectFields, id)
+		if err != nil {
+			return t, errUnavailable
+		}
+		pieces = strings.Split(strings.TrimSpace(string(raw)), "|")
 	}
-	raw, err := i.run(ctx, "inspect", "--format", `{{json .Mounts}}|{{json .Config.Cmd}}|{{.State.Status}}`, id)
-	if err != nil {
-		return t, errUnavailable
-	}
-	pieces := strings.Split(strings.TrimSpace(string(raw)), "|")
 	var mounts []struct{ Source, Destination string }
 	var argv []string
 	if len(pieces) != 3 || json.Unmarshal([]byte(pieces[0]), &mounts) != nil || json.Unmarshal([]byte(pieces[1]), &argv) != nil || len(argv) != 3 || argv[0] != "run" || argv[1] != "--id" || argv[2] != t.Name {
@@ -354,8 +374,11 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 			return "", errors.New("turn the judge off before changing GPU mining on this slot")
 		}
 		verb = map[string]string{"gpu-on": "start", "gpu-off": "stop"}[verb]
-		if (verb == "start" && t.State == "running") || (verb == "stop" && t.State == "exited") {
-			return "", nil
+		if verb == "start" && t.State == "running" {
+			return "", i.keepStopped(slot, false)
+		}
+		if verb == "stop" && t.State == "exited" {
+			return "", i.keepStopped(slot, true)
 		}
 	}
 	if verb == "restart" {
@@ -367,6 +390,10 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
+	var kept error
+	if verb == "stop" {
+		kept = i.keepStopped(slot, true)
+	}
 	if _, err = i.run(ctx, verb, id); err != nil {
 		return "", fmt.Errorf("docker could not %s the miner", verb)
 	}
@@ -374,7 +401,26 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 	if err != nil || t.CID != id || ((verb == "stop") != (t.State == "exited")) || (verb == "start" && t.State != "running") {
 		return "", errors.New("docker has not confirmed the requested state")
 	}
-	return "", nil
+	if verb == "start" {
+		kept = i.keepStopped(slot, false)
+	}
+	return "", kept
+}
+
+// keepStopped writes or removes the owner's stop request for a slot. The kit's recovery after a Docker restart
+// (network-boot.sh) leaves a slot that has one alone, like after control.sh stop.
+func (i *installation) keepStopped(slot int, stopped bool) error {
+	mark := filepath.Join(i.root, "app", "stopped-"+strconv.Itoa(slot))
+	if stopped {
+		if err := atomicFile(mark, nil, 0600); err != nil {
+			return errors.New("the miner is stopped, but the app folder cannot be written: a Docker restart may start it again")
+		}
+		return nil
+	}
+	if err := os.Remove(mark); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("the miner is running, but its old stop request cannot be removed: check the app folder's permissions")
+	}
+	return nil
 }
 func decode(raw []byte) map[string]any {
 	var v map[string]any

@@ -40,7 +40,7 @@ func calls(t *testing.T, s *server) string {
 }
 
 // The Stake page reads the figures from the miner, writes each amount in DNDR, and offers the two buttons with their
-// caps only when this machine's key created the miner; an unread figure is "?", never 0.
+// caps only when this machine's key created the miner; an unread figure is "Not read", never 0.
 func TestStakeView(t *testing.T) {
 	s := rig(t)
 	putStake(t, s, operator, true, "99980000", "500000000")
@@ -64,10 +64,10 @@ func TestStakeView(t *testing.T) {
 		t.Fatalf("an owner's miner offers a stake change: %s", body)
 	}
 
-	// nothing read: every figure is "?", no button
+	// nothing read: every figure is "Not read", no button
 	put(t, slotDir(s), "stake-read", "{}")
 	body = exchange(s, "GET", "/?slot=1&view=stake", "", "", "", nil).Body.String()
-	if strings.Contains(body, "data-stake") || strings.Contains(body, "0 DNDR") || strings.Count(body, "<dd>?</dd>") < 6 {
+	if strings.Contains(body, "data-stake") || strings.Contains(body, "0 DNDR") || strings.Count(body, "<dd>Not read</dd>") < 6 {
 		t.Fatalf("unread figures: %s", body)
 	}
 
@@ -187,7 +187,7 @@ func TestBrowserScripts(t *testing.T) {
 	if err != nil {
 		t.Skip("node is not installed")
 	}
-	for _, script := range []string{"controls.cjs", "stake.cjs"} {
+	for _, script := range []string{"controls.cjs", "stake.cjs", "refresh.cjs"} {
 		out, err := exec.Command(node, filepath.Join("testdata", script)).CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "passed") {
 			t.Fatalf("%s: %v %s", script, err, out)

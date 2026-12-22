@@ -126,7 +126,7 @@ func stakePlan(in stakeInput) stakeDecision {
 		return refuse(exitUnproven, "the miner's stake could not be read: nothing was sent")
 	}
 	if !strings.EqualFold(in.Record.Creator, in.Address) {
-		return refuse(exitRefused, "only the creator of the miner moves its stake, and it is "+in.Record.Creator+", not this machine's key "+in.Address+": the owner wallet signs it")
+		return refuse(exitRefused, "Only the creator of the miner moves its stake. This machine did not create it. The owner wallet signs it. Check who can sign with dendra-miner stake read.")
 	}
 	if !in.BalanceRead || in.Balance < 0 {
 		return refuse(exitUnproven, "the balance of this machine's key could not be read: nothing was sent")

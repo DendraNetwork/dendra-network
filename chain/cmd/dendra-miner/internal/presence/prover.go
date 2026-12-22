@@ -171,7 +171,7 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 	answer, err := wire.Parse([]byte(a.Out))
 	if err != nil {
 		why := clip(err.Error(), 200)
-		p.log(fmt.Sprintf("[daemon] %s availability challenge unreadable: %s", p.ID, why))
+		p.log(fmt.Sprintf("[daemon] %s availability challenge unreadable: %s. The node may be behind. Run dendra-miner selftest --only C1,C2,C4 and check that blocks advance.", p.ID, why))
 		p.note(map[string]any{"at": clock().Unix(), "result": "challenge unreadable", "why": why})
 		return p.Last
 	}
@@ -256,7 +256,7 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		if sends >= MaxSends {
 			if p.limitSaid != chal {
 				p.limitSaid = chal
-				p.log(fmt.Sprintf("[daemon] %s availability proof for challenge %s... was sent %d times and no inclusion was seen: no more is sent for this challenge (limit %d).", p.ID, prefix12(chal), sends, MaxSends))
+				p.log(fmt.Sprintf("[daemon] %s availability proof for challenge %s... was sent %d times and no inclusion was seen: no more is sent for this challenge (limit %d). The node may be behind. Run dendra-miner selftest --quick and check that blocks advance.", p.ID, prefix12(chal), sends, MaxSends))
 			}
 			p.note(map[string]any{"at": clock().Unix(), "result": "resend limit reached", "challenge": prefix12(chal), "why": fmt.Sprintf("%d proofs sent", sends)})
 			return p.Last
@@ -312,11 +312,11 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		p.note(map[string]any{"at": clock().Unix(), "result": result, "probe": r.State, "probe_s": r.Seconds, "challenge": prefix12(chal), "why": r.Why})
 		if p.saidFor != chal && held {
 			p.saidFor = chal
-			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: no test request was sent (%s). Tried again every %d s while the window is open; said once per challenge.", p.ID, prefix12(chal), r.Why, int(ProbeRetry.Seconds())))
+			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: no test request was sent (%s). Tried again every %d s while the window is open; said once per challenge. Check the engine with dendra-miner selftest --serve-guard and look for the model on the card.", p.ID, prefix12(chal), r.Why, int(ProbeRetry.Seconds())))
 		}
 		if p.saidFor != chal {
 			p.saidFor = chal
-			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: the served model did not answer a test request (%s: %s). A miner whose model does not answer is not present: no proof is sent. Tried again every %d s while the window is open; said once per challenge.", p.ID, prefix12(chal), r.State, r.Why, int(ProbeRetry.Seconds())))
+			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: the served model did not answer a test request (%s: %s). A miner whose model does not answer is not present: no proof is sent. Tried again every %d s while the window is open; said once per challenge. Check the engine with dendra-miner selftest --serve-guard and look for the model on the card.", p.ID, prefix12(chal), r.State, r.Why, int(ProbeRetry.Seconds())))
 		}
 		return p.Last
 	}
@@ -388,12 +388,12 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 			}
 			p.remember(chal, KitBelowFloor, append(floor, pair{"sends", sends})...)
 			p.note(map[string]any{"at": clock().Unix(), "result": "kit below the chain's floor", "challenge": prefix12(chal), "why": clip(why, 200)})
-			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the chain's min_kit_version. Update the kit; this process sends no proof for this challenge again.", p.ID, prefix12(chal), clip(why, 200)))
+			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the chain's min_kit_version. Update the kit with bash deploy/mainnet-miner/kit_update.sh. Check dendra-miner status --json for the next proof. This process sends no proof for this challenge again.", p.ID, prefix12(chal), clip(why, 200)))
 			p.Last = chal
 			return chal
 		}
 		p.note(map[string]any{"at": clock().Unix(), "result": "refused", "challenge": prefix12(chal), "why": why})
-		p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s) -> not marked proven, will retry", p.ID, prefix12(chal), why))
+		p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s) -> not marked proven, will retry. Check the node connection and run dendra-miner status --json to check the next proof.", p.ID, prefix12(chal), why))
 		return p.Last
 	}
 	txhash := wire.Text(tx["txhash"])
@@ -407,7 +407,7 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 
 func (p *Prover) skipped(at time.Time, why string) {
 	p.note(map[string]any{"at": at.Unix(), "result": "skipped", "why": why})
-	p.log(fmt.Sprintf("[daemon] %s availability proof skipped (%s)", p.ID, why))
+	p.log(fmt.Sprintf("[daemon] %s availability proof skipped (%s). Check registration and presence with dendra-miner selftest --only C3,C4 before the next challenge.", p.ID, why))
 }
 
 // TxState is what the chain says of one transaction hash. Its zero value is the failure: a lookup that did not
@@ -697,7 +697,7 @@ func (p *Prover) remember(chal, state string, data ...pair) bool {
 	b.WriteString("}\n")
 	if err := wire.PrivateWrite(filepath.Join(p.Dir, RecordName), []byte(b.String())); err != nil {
 		if !p.recordWarned {
-			p.log("[daemon] the presence receipt could not be saved: " + err.Error())
+			p.log("[daemon] the presence receipt could not be saved. Check df -h and restore write access before the next proof. Error: " + err.Error())
 			p.recordWarned = true
 		}
 		return false
@@ -714,7 +714,7 @@ func (p *Prover) windowClosed(at time.Time, chal string, epoch int64, next *int6
 		nextAt = *next
 	}
 	p.note(map[string]any{"at": at.Unix(), "result": "window closed", "challenge": prefix12(chal), "next_at": nextAt, "why": why})
-	p.log(fmt.Sprintf("[daemon] %s availability window closed for challenge %s... (%s): no proof is sent for it; next challenge at block %s.", p.ID, prefix12(chal), why, nextText(next)))
+	p.log(fmt.Sprintf("[daemon] %s availability window closed for challenge %s... (%s): no proof is sent for it; next challenge at block %s. Check the node and proof with dendra-miner selftest --only C1,C4.", p.ID, prefix12(chal), why, nextText(next)))
 }
 
 // DrainName is the drain signal in the key directory (miner.py::DRAIN_FILE).

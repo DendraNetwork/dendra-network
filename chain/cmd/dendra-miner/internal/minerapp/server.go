@@ -33,11 +33,27 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 )
 
 //go:embed ui/*
 var assets embed.FS
-var dashboard = template.Must(template.New("index.html").Funcs(template.FuncMap{"services": func() []string { return []string{"miner", "node", "ollama", "ollama-cpu"} }}).ParseFS(assets, "ui/index.html"))
+var dashboard = template.Must(template.New("index.html").Funcs(template.FuncMap{
+	"isAmount": func(s string) bool { return strings.HasSuffix(s, " DNDR") },
+	"watts":    watts, "gb": gb, "unit": unit, "shown": shown, "amount": amount,
+	"split":    split,
+	"services": func() []string { return []string{"miner", "node", "ollama", "ollama-cpu"} },
+}).ParseFS(assets, "ui/index.html"))
+
+// split prints an amount. A zero beside unnamed pay to a shared wallet would
+// say that the card earned nothing, which the chain does not say.
+func split(own, apart string) string {
+	if own == "0" && apart != "" && apart != "0" {
+		return "Not split by card"
+	}
+	return amount(own)
+}
 
 type budget struct {
 	mu     sync.Mutex
@@ -167,8 +183,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	view := q.Get("view")
 	switch view {
 	case "":
-		view = "status"
-	case "status", "earnings", "stake", "updates", "logs":
+		view = "rig"
+		if q.Has("slot") {
+			view = "status"
+		}
+	case "rig", "status", "earnings", "stake", "updates", "logs":
 	default:
 		http.NotFound(w, r)
 		return
@@ -179,8 +198,30 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 	defer cancel()
-	p := s.install.view(ctx, slot, view, svc, q.Get("height"), q.Get("job"))
-	if view == "status" {
+	var p page
+	switch view {
+	case "rig":
+		p = s.install.rigView(ctx)
+	case "status":
+		p = s.install.readSlot(ctx, slot, false)
+	default:
+		p = s.install.view(ctx, slot, view, svc, q.Get("height"), q.Get("job"), nil)
+	}
+	p.Lookup = q.Has("height") || q.Has("job")
+	if view == "logs" {
+		p.filterLog(q.Get("filter"))
+		p.Locked = !s.unlocked(r)
+		for k := range p.Log {
+			if p.Locked {
+				p.Log[k].Raw = ""
+				if p.Log[k].Why == "" {
+					p.Log[k].Why = "Service message."
+				}
+			}
+		}
+	}
+	if view == "rig" || view == "status" {
+		p.Notice = status.Notice(filepath.Join(s.install.root, "app-public"))
 		p.AlertsOn = s.alertURL() != ""
 		p.AlertFailed = p.AlertsOn && s.alertFailed.Load()
 	}
@@ -193,6 +234,12 @@ type request struct {
 	Slot                           *int
 	Confirm                        bool
 	AlertURL                       *string
+}
+
+// unlocked says that the page holds both halves of a session.
+func (s *server) unlocked(r *http.Request) bool {
+	cookie, err := r.Cookie("__Host-dendra")
+	return err == nil && len(cookie.Value) == 64 && equal(s.mac(cookie.Value), r.Header.Get("X-Dendra-Tab"))
 }
 
 func (s *server) post(w http.ResponseWriter, r *http.Request) {
@@ -235,8 +282,7 @@ func (s *server) post(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, s.mac(cookie))
 		return
 	}
-	cookie, err := r.Cookie("__Host-dendra")
-	if err != nil || len(cookie.Value) != 64 || !equal(s.mac(cookie.Value), r.Header.Get("X-Dendra-Tab")) || !input.Confirm {
+	if !s.unlocked(r) || !input.Confirm {
 		if !s.rejected.allow(30, time.Minute) {
 			http.Error(w, "Try again shortly.", http.StatusTooManyRequests)
 			return
@@ -252,6 +298,7 @@ func (s *server) post(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Try again shortly.", http.StatusTooManyRequests)
 		return
 	}
+	defer s.install.monitor.invalidate()
 	var result string
 	if input.Verb == "set-alerts" {
 		result, err = s.setAlerts(input.AlertURL)
@@ -376,6 +423,7 @@ func Serve(root, listen string) error {
 	}
 	defer ln.Close()
 	s := &server{install: installation{root: root, run: docker}, host: host, advertised: net.JoinHostPort(alias.String(), "47860"), secret: random(), access: access, workers: make(chan struct{}, 3)}
+	s.install.monitor.ttl = 10 * time.Second
 	if err = s.rotate(); err != nil {
 		return err
 	}
@@ -406,6 +454,9 @@ func Serve(root, listen string) error {
 	done := make(chan struct{})
 	defer close(done)
 	go s.watchAlerts(done)
+	go s.watchNotices(done)
+	s.install.history.load(access)
+	go s.install.watchIncome(done)
 	go func() {
 		tick := time.NewTicker(2 * time.Second)
 		defer tick.Stop()

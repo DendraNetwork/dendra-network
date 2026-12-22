@@ -7,15 +7,14 @@
 # digest. A file that pins another registry, another repository, a tag instead of a digest, or that was built for
 # another release or other gates is refused.
 # It proves the form of a file, not where its digest comes from: a digest of the right form that the workflow did not
-# push passes here. What is pinned is what the owner reads and signs, and the HiveOS package is compared with
-# miner-image.txt by the job `draft`, the job `publish` and publish_release.sh --sign-sums.
+# push passes here. What is pinned is what the owner reads and signs, and nothing else is compared with them here.
 # The table below is the one image-pin reads (chain/cmd/dendra-updater/imagepin.go::imagePinFiles); the bench
 # dendra/onchain-staging/dendra_release_rehearsal_test.py compares the two, and the IMAGE_FILES of the job `sums`.
 # Usage: release_image_check.sh <VERSION file> <tag> <directory holding the image files>
 # Exit: 0 every file is right; 1 a file is wrong or missing; 2 the question cannot be asked (arguments, VERSION).
 set -u
 
-FILES="miner-image.txt:DENDRA_MINER_IMAGE:dendra-miner miner-go-image.txt:DENDRA_MINER_GO_IMAGE:dendra-miner-go node-image.txt:DENDRA_NODE_IMAGE:dendra-node cloud-image.txt:DENDRA_MINER_CLOUD_IMAGE:dendra-miner-cloud gateway-image.txt:DENDRA_GATEWAY_IMAGE:dendra-gateway relay-image.txt:DENDRA_RELAY_IMAGE:dendra-relay gate-image.txt:DENDRA_GATE_IMAGE:dendra-rpc-gate accounts-image.txt:DENDRA_ACCOUNTS_IMAGE:dendra-accounts"
+FILES="miner-go-image.txt:DENDRA_MINER_GO_IMAGE:dendra-miner-go node-image.txt:DENDRA_NODE_IMAGE:dendra-node cloud-image.txt:DENDRA_MINER_CLOUD_IMAGE:dendra-miner-cloud gateway-image.txt:DENDRA_GATEWAY_IMAGE:dendra-gateway relay-image.txt:DENDRA_RELAY_IMAGE:dendra-relay gate-image.txt:DENDRA_GATE_IMAGE:dendra-rpc-gate accounts-image.txt:DENDRA_ACCOUNTS_IMAGE:dendra-accounts"
 REGISTRY="ghcr.io/dendranetwork/"
 
 [ "$#" -eq 3 ] || { echo "usage: release_image_check.sh <VERSION file> <tag> <directory>"; exit 2; }

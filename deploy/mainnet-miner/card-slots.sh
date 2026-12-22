@@ -14,7 +14,7 @@ select_card_slots(){
   fi
   [ "$NETWORK" = mainnet ] && [ "$NO_GPU" = 0 ] || refuse "--gpus needs a mainnet miner with GPU access"
   [ -n "$request" ] || request="$saved"
-  [[ $request =~ ^(all|[0-9]+(,[0-9]+)*|GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*)$ ]] || refuse "invalid --gpus selection"
+  [[ $request =~ ^(all|[0-9]+(,[0-9]+)*|GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*)$ ]] || refuse "invalid --gpus selection. Use all, card numbers or card identifiers from nvidia-smi -L"
   if [ -n "$saved" ]; then
     [[ $saved =~ ^GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*$ ]] || refuse "the recorded card list is unreadable"
     IFS=, read -ra previous <<< "$saved"
@@ -34,7 +34,7 @@ select_card_slots(){
       dir="$ROOT_DIR"; [ "$slot" = 0 ] || dir="$dir/gpu/$slot"
       if [ -f "$dir/.env" ] && [ ! -f "$dir/.card-slot-paused" ]; then SLOT_MODELS[${previous[slot]}]=unread; fi
     done
-    say "The inventory is unread. Keeping the installed card bindings."
+    say "The inventory is unread. Keeping the installed card bindings. Check the driver with nvidia-smi -L and retry when all cards appear."
     return 0
   fi
   slot_readings="$rows"
@@ -43,12 +43,12 @@ select_card_slots(){
     [[ $uuid =~ ^GPU-[0-9a-f-]+$ ]] || refuse "invalid NVIDIA card UUID"
     by_index[$index]="$uuid"
     if [ "$mb" = '?' ]; then
-      [ -n "${bound[$uuid]:-}" ] || { say "Card $uuid is waiting for a memory reading."; continue; }
+      [ -n "${bound[$uuid]:-}" ] || { say "Card $uuid is waiting for a memory reading. Check the driver with nvidia-smi and retry when memory appears."; continue; }
       SLOT_MODELS[$uuid]=unread
     elif model="$(kit_model_for_mb "$mb")"; then
       SLOT_MODELS[$uuid]="$model"; SLOT_VRAM[$uuid]="$mb"
     else
-      say "Card $uuid has no supported model at $mb MiB and will be left out."
+      say "Card $uuid has no supported model at $mb MiB and will be left out. A work card needs at least 8029 MiB total. Check the installed cards with nvidia-smi."
       SLOT_MODELS[$uuid]=absent
       continue
     fi
@@ -80,7 +80,7 @@ select_card_slots(){
     fi
     card_refusal "none of the selected cards can serve a supported model"
   fi
-  [ "${#SLOT_UUIDS[@]}" -le 64 ] || refuse "the miner supports up to 64 card slots"
+  [ "${#SLOT_UUIDS[@]}" -le 64 ] || refuse "the miner supports up to 64 card slots, but ${#SLOT_UUIDS[@]} were selected"
   if [ "${#SLOT_UUIDS[@]}" -gt 1 ] && [ "$OWNER_SIGNS" = 1 ]; then
     card_refusal "one signing owner can register only one miner. Use a payout wallet for multiple cards"
   fi
@@ -88,10 +88,24 @@ select_card_slots(){
   SLOT_CARDS="$(IFS=,; echo "${SLOT_UUIDS[*]}")"
 }
 
-# List the running mainnet miners created by this clone.
+# An empty $root/app/stopped-<slot> records an owner stop until the kit starts that miner.
+miner_stop_marker(){
+  local app="$1/app" slot="$2"
+  [[ ! -L $app && $slot =~ ^([0-9]|[1-5][0-9]|6[0-3])$ ]] || return 1
+  case "$3" in
+    stop)
+      [[ -d $app ]] || mkdir -m 700 "$app" || return 1
+      [[ ! -L $app/stopped-$slot ]] && touch "$app/stopped-$slot" ;;
+    start) rm -f -- "$app/stopped-$slot" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Stop also covers miners that exited before the owner asked.
 running_kit_miners(){
   local kit="$1" rows id project slot
-  rows="$(docker ps --filter "label=com.docker.compose.project.working_dir=$kit" \
+  shift
+  rows="$(docker ps "$@" --filter "label=com.docker.compose.project.working_dir=$kit" \
     --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False \
     --format '{{.ID}} {{.Label "com.docker.compose.project"}}')" || return 1
   [ -n "$rows" ] || return 0
@@ -188,7 +202,7 @@ slot_ram_mb(){
 fit_card_slots(){
   local -a proposed=("${SLOT_UUIDS[@]}") kept=()
   local -a previous=()
-  local card slot available reserve=2048 active=0 added=0 cost reason diagnostic judge_reserve=0
+  local card slot available reserve=2048 active=0 added=0 cost reason detail diagnostic judge_reserve=0
   local installed="${1-$saved_cards}"
   [ -z "$installed" ] || IFS=, read -ra previous <<< "$installed"
   kept=("${previous[@]}")
@@ -208,14 +222,25 @@ fit_card_slots(){
     card="${proposed[slot]}"
     SLOT_UUIDS=("${kept[@]}" "$card")
     cost="$(slot_ram_mb "$card")"
-    reason=""
-    if [[ -z $available || -z $RAM_MB ]]; then reason="system memory could not be read"
-    elif (( active + cost + reserve > RAM_MB || added + cost > available )); then reason="there is too little available RAM"
-    elif ! diagnostic="$(card_disk_fits 2>&1)"; then reason="${diagnostic#install refused: }"; fi
+    reason=""; detail=""
+    # The reason is kept and compared from one visit to the next: the memory read on this visit stays out of it.
+    if [[ -z $available || -z $RAM_MB ]]; then
+      reason="system memory could not be read"
+      detail="Check free -m for total and available memory; $cost MiB are needed for this card"
+    elif (( active + cost + reserve > RAM_MB || added + cost > available )); then
+      reason="there is too little available RAM"
+      detail="$RAM_MB MiB total, $((active + cost + reserve)) MiB needed, $available MiB after reserves, $((added + cost)) MiB needed for new cards. Close other programs and check free -m"
+    elif ! diagnostic="$(card_disk_fits 2>&1)"; then
+      # The diagnostic carries its own help lines. Its first line is the reason.
+      reason="${diagnostic#install refused: }"; reason="${reason%%$'\n'*}"
+    fi
     if [ -n "$reason" ]; then
-      [ "$moving_shared" = 0 ] || card_refusal "$reason for card $card"
-      [ "$discover_cards" = all ] || refuse "cannot add card $card because $reason"
-      say "Card $card is waiting because $reason."
+      if [ "$moving_shared" != 0 ]; then
+        [ -z "$detail" ] || say "$detail."
+        card_refusal "$reason for card $card"
+      fi
+      [ "$discover_cards" = all ] || refuse "cannot add card $card because $reason${detail:+ ($detail)}"
+      say "Card $card is waiting because $reason${detail:+ ($detail)}."
       continue
     fi
     kept+=("$card"); active=$((active + cost)); added=$((added + cost))

@@ -136,6 +136,7 @@ type Decision struct {
 	cached       bool
 	neverRead    bool
 	ceiling      int64
+	available    int64
 	expected     string
 }
 
@@ -223,7 +224,7 @@ func physical(dir, slot string, now time.Time, prior ...string) (Decision, strin
 		return unread, ""
 	}
 	if smallest > 0 && modelFor(smallest) == "" {
-		return Decision{State: "too small"}, ""
+		return Decision{State: "too small", ceiling: smallest}, ""
 	}
 	ids := cardSet(seen, slot)
 	if selected != "" {
@@ -236,39 +237,72 @@ func physical(dir, slot string, now time.Time, prior ...string) (Decision, strin
 	return Decision{State: "decided", Model: modelFor(smallest), cached: cached, ceiling: smallest}, ids
 }
 
+const repair = "bash deploy/mainnet-miner/kit_update.sh"
+
+// ownClass names the class of a card larger than the smallest one and the memory that class needs, so that a
+// refused card knows what to free to get its class back, not only what to free to work at all.
+func ownClass(ceiling int64) string {
+	for _, c := range classes[:len(classes)-1] {
+		if ceiling >= c.mb {
+			return fmt.Sprintf(" This card belongs to %s, which needs %d MiB. Free that much to get it back.", c.id, c.need)
+		}
+	}
+	return ""
+}
+
 func (d Decision) Notice() string {
 	if !d.Pressure {
 		return ""
 	}
-	if d.Model == "" {
-		return "Other programs hold too much card memory for a work model."
+	if d.available < 0 || d.ceiling == 0 {
+		return "The kit could not read available card memory. Check the driver with nvidia-smi, then run " + repair + " and check the selected model."
 	}
-	return "Other programs hold card memory, so the kit chose " + d.Model + "."
+	if d.Model == "" {
+		minimum := classes[len(classes)-1]
+		return fmt.Sprintf("The card has %d MiB available. %s needs %d MiB. Other uses account for at least %d MiB, often a browser, a game or the desktop. Close other programs and run %s to measure again right away. Look for %s.%s",
+			d.available, minimum.id, minimum.need, d.ceiling-d.available, repair, minimum.id, ownClass(d.ceiling))
+	}
+	for _, c := range classes {
+		if d.ceiling >= c.mb {
+			return fmt.Sprintf("The kit chose %s with %d MiB available. %s needs %d MiB. Close games or other programs and run %s. Check the model after two daily readings.", d.Model, d.available, c.id, c.need, repair)
+		}
+	}
+	return ""
 }
 
 func (d Decision) Refusal(configured, initializer string) string {
-	const fix = "run bash deploy/mainnet-miner/kit_update.sh"
+	const fix = "run " + repair + " and check that both models match"
 	switch d.State {
 	case "decided":
 		if configured == d.Model && initializer == d.Model {
 			return ""
 		}
-		if d.Pressure {
-			return fmt.Sprintf("The kit chose %s for this card because other programs hold memory and the model cannot be chosen by hand, so %s to restore it.", d.Model, fix)
-		}
-		return fmt.Sprintf("The kit chose %s for this card and the model cannot be chosen by hand, so %s to restore it.", d.Model, fix)
+		return modelMismatch(d.Model, configured, initializer, fix)
 	case "too small":
 		if d.Pressure {
-			return "Other programs hold too much card memory for a work model, so free card memory and " + fix + "."
+			return d.Notice()
 		}
-		return "This card is too small for a work model, so install a supported card and " + fix + "."
+		return fmt.Sprintf("This card has %d MiB total. Work needs at least %d MiB. Check the selected card with nvidia-smi, install a supported card and run %s. Check that a model is selected.", d.ceiling, classes[len(classes)-1].mb, repair)
 	default:
 		if !d.missing && d.expected != "" && (configured != d.expected || initializer != d.expected) {
-			return fmt.Sprintf("The kit chose %s for this card and the model cannot be chosen by hand, so %s to restore it.", d.expected, fix)
+			return modelMismatch(d.expected, configured, initializer, fix)
 		}
 		if !d.missing && configured == initializer && (configured == "text-8gb" || (configured == "text-12gb" && (d.ceiling == 0 || modelFor(d.ceiling) != "text-8gb"))) {
 			return ""
 		}
-		return "The kit could not verify this card's memory for the work model, so check the NVIDIA driver and " + fix + "."
+		return "The kit could not verify this card's memory for the work model. The driver may still be starting. Check nvidia-smi, then run " + repair + " and check the selected model."
 	}
+}
+
+func modelMismatch(want, configured, initializer, fix string) string {
+	// Only echo class names from the policy, never arbitrary settings.
+	name := func(id string) string {
+		for _, c := range classes {
+			if id == c.id {
+				return id
+			}
+		}
+		return "unknown"
+	}
+	return fmt.Sprintf("The kit chose %s for this card. The miner has %s and the loader has %s. An interrupted update or a manual change can cause this. From the kit folder, %s.", want, name(configured), name(initializer), fix)
 }

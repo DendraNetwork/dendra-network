@@ -5,10 +5,10 @@ package minerapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const unknown = "?"
+const unknown = "Not read"
 
 type field struct{ Label, Value string }
 type group struct {
@@ -32,6 +32,18 @@ func (g *group) add(label, value string) {
 }
 
 type page struct {
+	Notice                                   string
+	Log                                      []logEntry
+	Filter                                   string
+	Pay                                      group
+	Income                                   income
+	Lookup, Locked                           bool
+	Waiting, Due                             string
+	Missing                                  []field
+	Height, Job                              string
+	Repairs                                  []repair
+	Rig                                      *overview
+	Tile                                     tile
 	Slot                                     int
 	Slots                                    []int
 	View, Service, Name, CID, State, Problem string
@@ -147,7 +159,7 @@ func dated(at time.Time, limit time.Duration) string {
 	} else if age > limit {
 		state = "stale"
 	}
-	return at.UTC().Format(time.RFC3339) + " (" + state + ")"
+	return at.UTC().Format("2006-01-02 15:04:05 UTC") + " (" + state + ")"
 }
 func epochDate(raw string, limit time.Duration) string {
 	ts, err := strconv.ParseInt(raw, 10, 64)
@@ -156,13 +168,28 @@ func epochDate(raw string, limit time.Duration) string {
 	}
 	return dated(time.Unix(ts, 0), limit)
 }
-func (i *installation) view(ctx context.Context, slot int, view, service, height, jobID string) page {
+func (i *installation) updateResult() string {
+	path := filepath.Join(i.root, "kit-update.result")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "none"
+	}
+	return word(settings(path)["result"])
+}
+func (i *installation) view(ctx context.Context, slot int, view, service, height, jobID string, batch *readings) page {
 	p := page{Slot: slot, View: view, Service: service}
 	cards, _ := i.cards()
 	for n := range cards {
 		p.Slots = append(p.Slots, n)
 	}
-	t, err := i.target(ctx, slot)
+	var containers inventory
+	if batch != nil {
+		containers = batch.containers
+	}
+	if cards != nil && slot >= len(cards) {
+		p.Problem = "No card is installed in this slot."
+		return p
+	}
+	t, err := i.checkedTarget(ctx, slot, containers)
 	if err != nil {
 		p.Problem = sentence(err)
 	}
@@ -184,15 +211,26 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 	case "updates":
 		p.Groups = []group{i.updates(t)}
 	case "logs":
-		p.Groups = []group{i.logs(ctx, t, service)}
+		p.Log = i.logs(ctx, t, service)
+		if p.Log == nil {
+			p.Groups = []group{{Title: "Recent service log", Fields: []field{{"Reading", unknown}}}}
+		}
 	default:
-		d := i.doc(ctx, t.CID, minerBin, "status", "--json")
+		monitor, role := i.monitorDoc(ctx, t)
+		d, _ := monitor["status"].(map[string]any)
+		if d == nil && t.State == "running" {
+			d = i.doc(ctx, t.CID, minerBin, "status", "--json")
+		}
 		if value(d, "schema") != "1" {
 			d = nil
 		}
 		blocks, _ := d["blocks"].(map[string]any)
+
 		if view == "earnings" {
-			p.Groups = i.earnings(ctx, t, blocks, height, jobID)
+			p.Height, p.Job = count(height), word(jobID)
+			p.Income = i.history.report(slot, word(value(blocks, "identity", "id")), time.Now())
+			p.Groups, p.Pay = i.earnings(ctx, t, blocks, role, height, jobID)
+			p.Waiting, p.Due = i.waiting(ctx, t, blocks)
 			break
 		}
 		config := group{Title: "Installed settings"}
@@ -226,46 +264,36 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		if item(blocks, "registration", "owner_wait") == true {
 			observed.add("Registration step", "Waiting for owner registration with this operator")
 		}
-		observed.add("Presence", phrase(value(blocks, "presence", "result")))
+		observed.add("Presence", proof(blocks))
 		observed.add("Presence checked", epochDate(value(blocks, "presence", "at"), time.Hour))
 		observed.add("Node in use", displayNode(value(blocks, "identity", "active_node")))
 		observed.add("Judge role", word(value(blocks, "judge", "role")))
 		observed.add("Seat declared", boolean(item(blocks, "judge", "judge_declaration", "read", "declared")))
+		observed.add("Judge model loaded", boolean(item(blocks, "judge", "judge_memory", "resident")))
+		observed.add("Kit version", count(value(blocks, "kit", "status", "kit_version")))
 		observed.add("Judge memory", word(value(blocks, "judge", "judge_memory", "mode")))
-		var models []string
-		if list, ok := item(blocks, "models", "declared").([]any); ok {
-			for _, v := range list {
-				s, _ := v.(string)
-				if w := model(s); w != "" {
-					models = append(models, w)
-				} else {
-					models = nil
-					break
-				}
-			}
-			if len(list) == 0 {
-				models = []string{"None"}
-			}
-		}
+		models := modelList(item(blocks, "models", "declared"))
 		if why := value(blocks, "work_model", "message"); why != "" {
 			observed.add("Card policy", why)
 		}
 		observed.add("Registered models", strings.Join(models, ", "))
 		observed.add("Hardware report", word(value(blocks, "hardware", "outcome")))
 		observed.add("Hardware checked", epochDate(value(blocks, "hardware", "at"), 2*time.Hour))
-		gpu := ""
-		if t.CID != "" && cardRE.MatchString(t.Env["DENDRA_GPU_UUID"]) {
-			raw, err := cardReading(ctx, t.Env["DENDRA_GPU_UUID"])
-			if err == nil {
-				gpu = raw
-			}
-		}
-		observed.add("GPU and memory (MiB)", gpu)
-		hostReadings(&observed)
+		var gpu gpuReading
 		if t.CID != "" {
-			sensorGPU(ctx, t.Env["DENDRA_GPU_UUID"], &observed)
+			gpu = batch.gpus[t.Env["DENDRA_GPU_UUID"]]
 		}
-		observed.add("Installed kit", release(t.Env["DENDRA_APP_RELEASE"]))
+		hardware := group{Title: "Hardware"}
+		gpu.fields(&hardware)
+		hardware.Fields = append(hardware.Fields, batch.host.Fields...)
+		for _, x := range diskChecks(blocks) {
+			hardware.add(x.Label, x.Value)
+		}
+		config.add("Installed kit", release(settings(filepath.Join(i.root, ".env"))["DENDRA_APP_RELEASE"]))
+		observed.add("Model declaration", word(value(blocks, "models", "state")))
+		observed.add("Last job failure", epochDate(value(blocks, "jobs", "last_failure", "at"), time.Hour))
+		observed.add("Last failure ended in refusal", boolean(item(blocks, "jobs", "last_failure", "refused")))
+		observed.add("Requests in last relay poll", count(value(blocks, "jobs", "relay_poll", "requests")))
 		memory, _ := os.ReadFile("/proc/meminfo")
 		for _, name := range []string{"MemTotal", "MemAvailable"} {
 			var mb string
@@ -276,13 +304,18 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 					break
 				}
 			}
-			label := "Host RAM (MiB)"
+			label := "Host RAM (GB)"
 			if name == "MemAvailable" {
-				label = "Available host RAM (MiB)"
+				label = "Available host RAM (GB)"
 			}
-			observed.add(label, mb)
+			hardware.add(label, gb(mb))
 		}
-		h := i.doc(ctx, t.CID, minerBin, "status", "--hourly")
+		h, _ := monitor["hourly"].(map[string]any)
+		loaded := modelList(monitor["loaded"])
+		if t.State == "running" && monitor == nil {
+			h = i.doc(ctx, t.CID, minerBin, "status", "--hourly")
+		}
+		hardware.add("Models in engine memory", strings.Join(loaded, ", "))
 		if value(h, "miner_id") == "" || value(h, "miner_id") != value(blocks, "identity", "id") {
 			h = nil
 		}
@@ -296,6 +329,14 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			for _, entry := range checks {
 				m, _ := entry.(map[string]any)
 				state := value(m, "state")
+				switch value(m, "id") {
+				case "C2":
+					health.add("Node at last check", nodeLag.FindString(value(m, "measured")))
+				case "C7":
+					if timing := sampleTiming.FindStringSubmatch(value(m, "measured")); state == "ok" && timing != nil {
+						health.add("Last engine test", timing[1]+" tokens in "+timing[2]+" seconds")
+					}
+				}
 				if state == "ko" || state == "unmeasured" {
 					name := phrase(value(m, "name"))
 					if name != "" {
@@ -311,11 +352,23 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			Presence: phrase(value(blocks, "presence", "result")), PresenceAt: presenceAt,
 			HourlyRC: value(h, "rc"), HourlyAt: hourlyAt, HourlyKO: count(value(h, "summary", "ko")),
 			Judge: word(t.Conf["judge"]), JudgeSeat: boolean(item(blocks, "judge", "judge_declaration", "read", "declared")),
-			Update: word(settings(filepath.Join(i.root, "kit-update.result"))["result"])})
+			Update: i.updateResult()})
 		if reading := relayQueueReading(d, time.Now()); reading.State == "failed" {
 			p.Cards = append(p.Cards, newCard("Relay queue", levelBad, reading.message()))
 		}
-		p.Groups = []group{i.earningPanel(ctx, t, d, h, gpu, time.Now()), config, observed, health}
+		earning := i.earningPanel(t, d, h, batch.gpus, time.Now())
+		p.Tile.ID = word(value(blocks, "identity", "id"))
+		i.readMoney(ctx, t, blocks, role, monitor, &p.Tile)
+		p.Tile.Income = i.history.report(slot, p.Tile.ID, time.Now())
+		p.Tile.Income.Days = nil
+		p.describe(t, blocks, models, gpu, earning)
+		observed.add("Network block sampled", p.Tile.Height)
+		p.Repairs = i.repairs(t, p, blocks, h)
+		p.firstRepair()
+		stake := group{Title: "Stake"}
+		stake.add("Held", amount(p.Tile.Stake))
+		stake.add("Required", amount(p.Tile.Required))
+		p.Groups = []group{earning, health, hardware, stake, observed, config}
 		if len(cards) > 0 {
 			backups := group{Title: "Key backups"}
 			backups.add("Save off this machine", "For each key the kit creates, back up the Docker volume together with its passphrase file. File paths start in the installation's chain directory.")
@@ -328,6 +381,17 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 				backups.add(fmt.Sprintf("g%d", n), volume+"-miner-keys with "+filepath.Join(dir, "secrets", "keyring-passphrase"))
 			}
 			p.Groups = append(p.Groups, backups)
+		}
+		for k, g := range p.Groups {
+			kept := g.Fields[:0]
+			for _, f := range g.Fields {
+				if f.Value == unknown {
+					p.Missing = append(p.Missing, f)
+				} else {
+					kept = append(kept, f)
+				}
+			}
+			p.Groups[k].Fields = kept
 		}
 	}
 	return p
@@ -373,61 +437,40 @@ func (i *installation) updates(t target) group {
 	return g
 }
 
-// Render known event categories only. A container can print arbitrary multiline secrets.
-func (i *installation) logs(ctx context.Context, t target, service string) group {
-	g := group{Title: "Recent service log"}
-	if t.CID == "" {
-		g.add("Reading", "")
-		return g
-	}
-	id := t.CID
-	if service != "miner" {
-		switch service {
-		case "node", "ollama", "ollama-cpu":
-		default:
-			g.add("Reading", "")
-			return g
-		}
-		var err error
-		id, err = i.service(ctx, t.Project, service)
-		if err != nil {
-			g.add("Reading", "")
-			return g
+var nodeLag = regexp.MustCompile(`^(?:caught up \(its own flag\)|catching up), [0-9]+ block\(s\) behind the network`)
+var diskText = regexp.MustCompile(`^[0-9]+[.][0-9]{2} GiB free [(][0-9]+ bytes[)], [0-9]+ GiB required$`)
+
+func diskChecks(b map[string]any) []field {
+	list, _ := b["disk"].([]any)
+	var out []field
+	for _, raw := range list {
+		d, _ := raw.(map[string]any)
+		name, n := phrase(value(d, "name")), value(d, "measured")
+		if name != "" && diskText.MatchString(n) {
+			out = append(out, field{name, strings.SplitN(n, " (", 2)[0] + ", " + strings.SplitN(n, "), ", 2)[1]})
 		}
 	}
-	raw, err := i.run(ctx, "logs", "--timestamps", "--tail", "40", id)
-	if err != nil {
-		g.add("Reading", "")
-		return g
+	if len(out) == 0 {
+		return []field{{"Free disk space", unknown}}
 	}
-	for ln := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
-		ts, msg, ok := strings.Cut(ln, " ")
-		stamp, err := time.Parse(time.RFC3339Nano, ts)
-		if !ok || err != nil {
-			continue
-		}
-		label := "Service output"
-		for _, known := range []struct{ prefix, label string }{{"[node]", "Node selection"}, {"[daemon]", "Miner activity"}, {"[judge]", "Judge activity"}, {"[presence]", "Presence check"}, {"[registration]", "Registration"}, {"Error", "Service error"}, {"error", "Service error"}, {"panic:", "Service stopped unexpectedly"}} {
-			if strings.HasPrefix(msg, known.prefix) {
-				label = known.label
-				break
-			}
-		}
-		g.add(stamp.UTC().Format(time.RFC3339), label)
-	}
-	if len(g.Fields) == 0 {
-		g.add("Reading", "No timestamped entries")
-	}
-	return g
+	return out
 }
-func cardReading(ctx context.Context, id string) (string, error) {
-	ctx, done := context.WithTimeout(ctx, 2*time.Second)
-	defer done()
-	out := &boundedBuffer{limit: 256}
-	c := exec.CommandContext(ctx, "nvidia-smi", "-i", id, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits")
-	c.Stdout = out
-	if err := c.Run(); err != nil {
-		return "", err
+
+func modelList(raw any) []string {
+	list, ok := raw.([]any)
+	if !ok || len(list) > 64 {
+		return nil
 	}
-	return phrase(strings.TrimSpace(out.buf.String())), nil
+	if len(list) == 0 {
+		return []string{"None"}
+	}
+	names := make([]string, len(list))
+	for k, v := range list {
+		s, _ := v.(string)
+		if model(s) == "" {
+			return nil
+		}
+		names[k] = s
+	}
+	return names
 }

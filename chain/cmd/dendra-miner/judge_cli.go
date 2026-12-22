@@ -46,7 +46,7 @@ func judgeCLI(args []string) int {
 	validSeconds := func(n float64) bool { return n >= 0 && !math.IsInf(n, 0) }
 	if !safeKey.MatchString(*id) || *relay == "" || *dir == "" || flags.NArg() != 0 || *passes < 0 ||
 		*epoch <= 0 || !validSeconds(*poll) || !validSeconds(*pause) || !validSeconds(*abandon) {
-		fmt.Fprintln(os.Stderr, "invalid judge arguments")
+		fmt.Fprintln(os.Stderr, "invalid judge arguments. Check --id, --relay and --keydir with dendra-miner judge --help. Durations and pass counts must be nonnegative and --epoch-blocks must be positive.")
 		return 2
 	}
 	if *once {
@@ -55,6 +55,7 @@ func judgeCLI(args []string) int {
 	w, err := openJudge(*id, *relay, *dir, judgeOptions{*model, *passes, *grace, *epoch, judgeDuration(*pause), judgeDuration(*abandon), *adjudicate})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "judge startup:", err)
+		fmt.Fprintln(os.Stderr, "Check the original key mount and model settings. Run dendra-miner selftest --only C10,C11,C12 and check the judge results.")
 		var usage judgeUsageError
 		if errors.As(err, &usage) {
 			return 2
@@ -68,9 +69,13 @@ func judgeCLI(args []string) int {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stop)
+	var told adviceMemo
 	for pass := 1; ; pass++ {
 		if err := w.pass(); err != nil {
 			fmt.Fprintln(os.Stderr, "judge pass:", err)
+			told.tell(err, "Run dendra-miner selftest --only C10,C11,C12 to check the judge engine, role and memory.")
+		} else {
+			told.tell(nil, "")
 		}
 		if w.options.passes != 0 && pass >= w.options.passes {
 			return 0

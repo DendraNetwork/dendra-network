@@ -84,9 +84,20 @@ set -eu
 d="$RIG"
 case "$1" in
  ps) [[ "$*" == *"label=com.docker.compose.oneoff=False"* ]] || exit 1
+     if [[ "$*" == *" --format "* ]]; then
+       printf '%s|dendra-miner-mainnet\n%s|dendra-miner-mainnet-g1\n' "$(printf %064d 0 | tr 0 a)" "$(printf %064d 0 | tr 0 b)"
+       exit
+     fi
      case " $* " in *" label=com.docker.compose.project=dendra-miner-mainnet-g1 "*) printf %064d 0 | tr 0 b ;;
      *" label=com.docker.compose.project=dendra-miner-mainnet "*) printf %064d 0 | tr 0 a ;; *) exit 1;; esac; exit ;;
- inspect) id="${!#}" ;; exec) id="$2" ;; start|stop) id="$2" ;; logs) id="${!#}" ;; *) exit 1 ;;
+ inspect) if [[ "$2" == --type ]]; then
+   for id in "${@:6}"; do
+     case "$id" in a*) d="$RIG";; b*) d="$RIG/gpu/1";; *) exit 1;; esac
+     printf '%s|/miner-%s|2020-01-01T00:00:00Z|%s|%s\n' "$id" "${id:0:1}" "$(cat "$d/mounts")" "$(cat "$d/state")"
+   done
+   exit
+ fi
+ id="${!#}" ;; exec) id="$2" ;; start|stop) id="$2" ;; logs) id="${!#}" ;; *) exit 1 ;;
 esac
 case "$id" in a*) ;; b*) d="$RIG/gpu/1";; *) exit 1;; esac
 case "$1" in
@@ -159,7 +170,7 @@ func TestInstalledMinerViews(t *testing.T) {
 	for _, tc := range []struct {
 		view string
 		want []string
-	}{{"status", []string{"card-b", "tcp://127.0.0.1:26657", "https://node.invalid/rpc", "registered", "proven", "Seat declared", "false", "Failed", "Registry"}}, {"earnings&job=job7", []string{owner, payee, operator, "12.345678 DNDR", "89.000001 DNDR", "4.5 DNDR", "4.100001 DNDR", "3.200001 DNDR", "0.600001 DNDR", "0.700001 DNDR", "0.800001 DNDR", "0.900001 DNDR", "1.111111 DNDR", "0.789001 DNDR", "0.013001 DNDR", "settled&#43;resolved"}}, {"logs", []string{"Miner activity"}}, {"updates", []string{"v1.0.2", "Updated", "current"}}} {
+	}{{"status", []string{"card-b", "tcp://127.0.0.1:26657", "https://node.invalid/rpc", "registered", "Proven ", "Seat declared", "false", "Failed", "Registry"}}, {"earnings&job=job7", []string{owner, payee, operator, "12.345678 DNDR", "89.000001 DNDR", "4.5 DNDR", "4.100001 DNDR", "3.200001 DNDR", "0.600001 DNDR", "0.700001 DNDR", "0.800001 DNDR", "0.900001 DNDR", "1.111111 DNDR", "0.789001 DNDR", "0.013001 DNDR", "settled&#43;resolved"}}, {"logs", []string{"Miner activity"}}, {"updates", []string{"v1.0.2", "Updated", "current"}}} {
 		r := exchange(s, "GET", "/?slot=1&view="+tc.view, "", "", "", nil)
 		if r.Code != 200 {
 			t.Fatal(r.Code)
@@ -261,7 +272,7 @@ func TestUnreadViews(t *testing.T) {
 	for _, view := range []string{"status", "earnings", "logs", "updates"} {
 		r := exchange(s, "GET", "/?view="+view, "", "", "", nil)
 		body := r.Body.String()
-		if !strings.Contains(body, "<dd>?</dd>") || !strings.Contains(body, `data-cid=""`) || strings.Contains(body, "0 DNDR") {
+		if !strings.Contains(body, "<dd>Not read</dd>") || !strings.Contains(body, `data-cid=""`) || strings.Contains(body, "0 DNDR") {
 			t.Fatal(view, body)
 		}
 	}
@@ -426,7 +437,7 @@ func TestUnreliableChainAndStatus(t *testing.T) {
 	} {
 		put(t, root, "tip", strings.Replace(tip, "NOW", time.Now().UTC().Format(time.RFC3339), 1))
 		body := exchange(s, "GET", "/?slot=1&view=earnings", "", "", "", nil).Body.String()
-		if strings.Contains(body, " DNDR") || !strings.Contains(body, "<dd>?</dd>") {
+		if strings.Contains(body, " DNDR") || !strings.Contains(body, "<dd>Not read</dd>") {
 			t.Fatal(body)
 		}
 	}
@@ -483,7 +494,7 @@ func TestUpdateDatesAndUnreadCandidate(t *testing.T) {
 	}
 	put(t, root, "kit-update.result", "result=refused\ncandidate=unknown\nat="+time.Now().UTC().Format(time.RFC3339))
 	body := exchange(s, "GET", "/?view=updates", "", "", "", nil).Body.String()
-	for _, want := range []string{"(stale)", "(current)", "Verification or precondition refused", "Verified eligible release</dt><dd>?</dd>"} {
+	for _, want := range []string{"(stale)", "(current)", "Verification or precondition refused", "Verified eligible release</dt><dd>Not read</dd>"} {
 		if !strings.Contains(body, want) {
 			t.Fatal(want, body)
 		}

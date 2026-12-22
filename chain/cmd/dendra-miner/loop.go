@@ -261,13 +261,15 @@ func (m *miner) fail(d object, key, kind, why string, counted bool, retryData ob
 	for field, value := range retryData {
 		e[field] = value
 	}
-	if counted && count >= int(positiveEnv("DENDRA_JOB_MAX_ATTEMPTS", 3)) {
+	limit := int(positiveEnv("DENDRA_JOB_MAX_ATTEMPTS", 3))
+	if counted && count >= limit {
 		e["abandoned"] = true
 	}
 	if kind == "expired" {
 		fmt.Fprintf(os.Stderr, "job %s: %s\n", key, why)
 	} else if e["abandoned"] == true {
 		fmt.Fprintf(os.Stderr, "job %s refused after %d counted failures: %s\n", key, count, why)
+		fmt.Fprintf(os.Stderr, "The retry limit is %d. Check the engine and node with dendra-miner selftest --quick and look for a successful next job in dendra-miner status --json.\n", limit)
 	} else if until, ok := uintValue(e["retry_until"]); kind == "deposit" && ok && next*1000 >= float64(until) {
 		fmt.Fprintf(os.Stderr, "job %s: %s (attempt %d, no time left to retry within the gateway wait)\n", key, why, n)
 	} else {

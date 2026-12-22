@@ -146,7 +146,7 @@ func Open(o Options) (*Opened, error) {
 	// us"): the aligned name reads back as the key the identity was resolved with.
 	if st, again := kr.ReadKey(id); st != KeyPresent || again != addr {
 		clear(enc.SK)
-		return refuse("keyring", Unreadable(fmt.Sprintf("the key '%s' does not read back as %s (%s %s)", id, addr, st, again)))
+		return refuse("keyring", Unreadable(fmt.Sprintf("the saved key does not read back as the original signer (state %s). Check for a changed key volume with docker volume ls and restore the matching backup.", st)))
 	}
 	v, err := OpenVRFKey(o.KeyDir, id, kr)
 	if err != nil {

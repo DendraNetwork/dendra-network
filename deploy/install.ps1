@@ -163,10 +163,23 @@ param(
   [string[]]$RemainingArguments
 )
 
+function Refuse([string]$m) {
+  Write-Host "  [refused] $m"
+  if ($m -match '\b(disk|drive)\b') {
+    Write-Host "  Run Get-PSDrive -PSProvider FileSystem. Free space on the drive that holds the Linux disk and check its Free column."
+  } elseif ($m -match '\b(memory|RAM)\b') {
+    Write-Host "  Run Get-CimInstance Win32_ComputerSystem and check TotalPhysicalMemory. Check the memory limit in .wslconfig."
+  } elseif ($m -match 'WSL|distribution|distro') {
+    Write-Host "  Run wsl -l -v from the installing account. Check that the distribution is listed with version 2."
+  } else {
+    Write-Host "  Check the account and options. Run Get-Help '$PSCommandPath' -Full and compare the command with the examples."
+  }
+}
+
 # PowerShell reads a double-dash option as a positional argument.
 if ($RemainingArguments.Count -gt 0) {
   if ($RemainingArguments.Count -ne 1 -or $RemainingArguments[0] -cne "--no-gpu") {
-    Write-Error "Use named installer options. The only double-dash option accepted here is --no-gpu."
+    Write-Error "Use named installer options. The only double-dash option accepted here is --no-gpu. Check the spelling with Get-Help '$PSCommandPath' -Full."
     exit 2
   }
   $NoGpu = $true
@@ -254,13 +267,13 @@ function Test-MinerOptions([string]$network, $bound) {
 $script:NetworkGiven = $PSBoundParameters.ContainsKey("Network")
 $Selected = Resolve-Network $PSBoundParameters $Network $ConfigUrl
 if ($Selected.Refusal) {
-  Write-Host "  [refused] $($Selected.Refusal) Nothing was changed."
+  Refuse "$($Selected.Refusal) Nothing was changed."
   exit 2
 }
 $Network = $Selected.Network; $ChainId = $Selected.ChainId; $ConfigUrl = $Selected.ConfigUrl; $CloneDir = $Selected.CloneDir
 $OptionsRefused = Test-NetworkOptions ([bool]$Judge) ([bool]$NoJudge) $Model $Owner $StakeMax
 if ($OptionsRefused) {
-  Write-Host "  [refused] $OptionsRefused Nothing was changed."
+  Refuse "$OptionsRefused Nothing was changed."
   exit 2
 }
 
@@ -269,22 +282,22 @@ if ($OptionsRefused) {
 # and digits only, over the whole value (\z: a final line break does not end it, as $ would allow), never printed
 # when refused; a validator is paid nothing by the season. join.sh verifies its checksum before anything changes.
 if ($PayoutAddress -and ($PayoutAddress -cnotmatch '^[A-Za-z0-9]{1,128}\z')) {
-  Write-Host "  [refused] -PayoutAddress holds characters no address has: it is not passed on (the value is not printed). Nothing was changed."
+  Refuse "-PayoutAddress holds characters no address has: it is not passed on (the value is not printed). Nothing was changed."
   exit 2
 }
 if ($PayoutAddress -and $Validator) {
-  Write-Host "  [refused] -PayoutAddress applies to a miner, not to -Validator. Nothing was changed."
+  Refuse "-PayoutAddress applies to a miner, not to -Validator. Nothing was changed."
   exit 2
 }
 
 $GpuRefused = Test-GpuOptions ($PSBoundParameters.ContainsKey("Gpus")) $Gpus ([bool]$NoGpu) ([bool]$Validator)
 if ($GpuRefused) {
-  Write-Host "  [refused] $GpuRefused Nothing was changed."
+  Refuse "$GpuRefused Nothing was changed."
   exit 2
 }
 $MinerRefused = Test-MinerOptions $Network $PSBoundParameters
 if ($MinerRefused) {
-  Write-Host "  [refused] $MinerRefused Nothing was changed."
+  Refuse "$MinerRefused Nothing was changed."
   exit 2
 }
 
@@ -306,7 +319,6 @@ $MinRamMB = 4000; if ($env:DENDRA_MIN_RAM_MB) { $MinRamMB = [int]$env:DENDRA_MIN
 
 function Say([string]$m) { Write-Host $m }
 function Warn([string]$m) { Write-Host "  [!] $m" }
-function Refuse([string]$m) { Write-Host "  [refused] $m" }
 $script:WslRc = 0
 function WslRun([string[]]$a) {
   # Runs wsl.exe and returns what it printed (stdout and stderr), whatever the exit code; the code is
@@ -1180,7 +1192,7 @@ try {
 Say "== [install] reading the host =="
 if ($Resume) { Say "  (resumed by the logon task after the restart)" }
 $cs = Get-CimInstance Win32_ComputerSystem
-$HostRamMB = [math]::Floor($cs.TotalPhysicalMemory / 1MB)
+if ($null -ne $cs.TotalPhysicalMemory) { $HostRamMB = [math]::Floor($cs.TotalPhysicalMemory / 1MB) }
 # The account. Names are not compared -- a Microsoft account reports `MicrosoftAccount\<mail>` where
 # the profile is a short local name, and an RDP session reports the console user -- security ids are.
 # When the console user cannot be resolved, the check says so instead of passing in silence.
@@ -1232,7 +1244,8 @@ if ($DistroState -eq "registered") {
     }
   } catch { }
 }
-$FreeGB = [math]::Floor((Get-PSDrive -Name $DriveLetter).Free / 1GB)
+$driveFree = (Get-PSDrive -Name $DriveLetter).Free
+if ($null -ne $driveFree) { $FreeGB = [math]::Floor($driveFree / 1GB) }
 
 if ($DistroState -eq "registered" -and $DistroVersion -eq "2") {
   $DistroState = Get-DistroUserState
@@ -1425,7 +1438,7 @@ if ($Uninstall) {
       }
     } catch {
       # Fail is defined with the install steps, further down: this branch says it in its own words.
-      Say ("  [FAILED] removing the logon task: " + $_.Exception.Message)
+      Say "  [FAILED] Windows could not remove the logon task. Run Get-ScheduledTask as administrator and check the task under the installing account."
       Summary "failed"; exit 1
     }
   }
@@ -1444,6 +1457,10 @@ if ($DistroState -eq "registered" -and $DistroVersion -ne "2") {
   Summary "refused"; exit 2
 }
 # The mainnet kit measures Docker's storage, which may be on a different drive.
+if ("?" -eq $FreeGB -and ($Network -cne "mainnet" -or $Validator)) {
+  Refuse "Free disk space on ${DriveLetter}: could not be read. The installer needs $MinDiskGB GB. Check the drive is connected."
+  Summary "refused"; exit 2
+}
 if ($FreeGB -lt $MinDiskGB -and ($Network -cne "mainnet" -or $Validator)) {
   Refuse "free disk $FreeGB GB on ${DriveLetter}: is below the miner floor of $MinDiskGB GB (DENDRA_MIN_DISK_GB). The models, the images and the first build live on this drive inside the WSL disk."
   Summary "refused"; exit 2
@@ -1462,6 +1479,10 @@ if ($Role -ne "validator") {
     Say "      -Judge and -NoJudge set the seat explicitly. -StakeMax caps the stake."
   }
 }
+if ("?" -eq $HostRamMB) {
+  Refuse "Windows could not read total memory. Linux needs $MinRamMB MB. Check that Windows management services are running."
+  Summary "refused"; exit 2
+}
 if ([math]::Floor($HostRamMB / 2) -lt $MinRamMB) {
   Refuse "memory $HostRamMB MB: WSL gives its VM about half by default, under the $MinRamMB MB floor deploy/install.sh applies (DENDRA_MIN_RAM_MB). A larger share can be set in %UserProfile%\.wslconfig ([wsl2] memory=), but a PC this size will struggle with the first build."
   Summary "refused"; exit 2
@@ -1475,7 +1496,7 @@ if ($DistroState -eq "unreachable") {
 # A URL travels to the distribution as an environment variable, never on a command line, so a query
 # string is fine; what is refused is anything a shell could read as more than a URL.
 if ($ConfigUrl -notmatch '^https?://[A-Za-z0-9._~:/%+?=&-]+$') {
-  Refuse "-ConfigUrl carries characters this file will not pass on: $ConfigUrl"
+  Refuse "-ConfigUrl carries characters this file will not pass on (value hidden). Omit -ConfigUrl to use the network declaration."
   Summary "refused"; exit 2
 }
 
@@ -1553,7 +1574,11 @@ if (-not $Yes) {
 
 # ---------------------------------------------------------------- 3. apply, stopping where a human is needed
 function Step([string]$m) { Say ""; Say "== [install] $m ==" }
-function Fail([string]$m) { Say "  [FAILED] $m"; Summary "failed"; exit 1 }
+function Fail([string]$m) {
+  Say "  [FAILED] $m"
+  Say "  A download or Linux startup may have stopped. Run wsl -l -v and check that $Distro uses version 2. Run the installer again without -Yes to check the plan."
+  Summary "failed"; exit 1
+}
 
 if ($WslState -eq "missing") {
   Step "installing WSL and $Distro"
@@ -1813,7 +1838,7 @@ if ($rc -ne 2 -and -not $NoKeepAlive) {
     } elseif ($KeepAliveTask.State -ne "Running") {
       Warn "The keep-alive task is $($KeepAliveTask.State). Check '$TaskName' in Task Scheduler."
     }
-  } catch { $TaskFailed = $_.Exception.Message; Say ("  [FAILED] setting up the keep-alive task: " + $TaskFailed) }
+  } catch { $TaskFailed = $_.Exception.Message; Say "  [FAILED] Windows could not set up the keep-alive task. Run Get-ScheduledTask as administrator and check for a conflicting task." }
 }
 # A task setup failure after a successful install exits 1. Otherwise keep the Linux installer's exit code.
 if ($rc -eq 0 -and $TaskFailed) { Summary "failed"; exit 1 }

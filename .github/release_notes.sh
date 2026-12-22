@@ -312,20 +312,6 @@ used. The archive checksums in `SHA256SUMS` cover download integrity only, since
 archive was packed.
 
 EOF
-# The testnet kit's two images are described to the testnet line only: the mainnet kit reads neither
-# docker/MINER_IMAGE nor docker/NODE_IMAGE.
-if [ "$MAINNET" = 0 ]; then
-cat <<'EOF'
-## Prebuilt miner image
-
-`miner-image.txt` names the miner image this release built, by digest. `deploy/join.sh` reads the image
-from `docker/MINER_IMAGE` in the clone, never from the network: it pulls this one once the two lines of
-`miner-image.txt` are committed to the tree it clones, and builds the image from the clone until then. It
-starts the pulled image only when its platform is that of the Docker engine, and builds from the clone
-otherwise.
-
-EOF
-fi
 cat <<'EOF'
 ## Prebuilt Go miner image
 

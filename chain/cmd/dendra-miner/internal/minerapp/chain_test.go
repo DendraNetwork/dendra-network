@@ -34,7 +34,7 @@ func TestDendradReadsFabricatedChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	required := "Required stake · " + address + "</dt><dd>?</dd>"
+	required := "Required stake · " + address + "</dt><dd>Not read</dd>"
 	if strings.Contains(string(help), "required-stake ") {
 		required = "1.111111 DNDR"
 	}

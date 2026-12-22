@@ -32,23 +32,28 @@ func probeCLI(args []string) int {
 	out := flags.String("out", "", "directory the detail is written to (--hw)")
 	once := flags.Bool("once", false, "one reading, then exit (--hw)")
 	root := flags.String("root", "/", "directory /proc and /sys are read under (--hw)")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "probe takes exactly one of --hw or --role")
+	usage := func(reason string) int {
+		fmt.Fprintln(os.Stderr, reason, "Check for missing or combined options with dendra-miner probe --help.")
 		return exitRefused
+	}
+	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+		return usage("Invalid probe arguments. Choose one of --hw, --role or --daily-budget.")
 	}
 	if *daily {
 		if *hwMode || *role || *out == "" || *work {
-			return exitRefused
+			return usage("--daily-budget needs --out and cannot be combined with --hw, --role or --work-model.")
 		}
 		d, err := workmodel.UpdateBudget(*out, os.Stdin, *first, time.Now(), *installed)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, "The kit needs one reliable memory reading per card. Check nvidia-smi and run bash deploy/mainnet-miner/kit_update.sh to check the model again.")
 			return exitUnproven
 		}
 		if notice := d.Notice(); notice != "" {
 			fmt.Fprintln(os.Stderr, notice)
 		}
 		if d.State == "unread" {
+			fmt.Fprintln(os.Stderr, d.Refusal("", ""))
 			fmt.Println("unread")
 			return exitStopped
 		}
@@ -60,18 +65,17 @@ func probeCLI(args []string) int {
 		return exitStopped
 	}
 	if *hwMode == *role || (*first && !*work) {
-		return exitRefused
+		return usage("Invalid probe mode. Choose --hw or --role. With --hw, --first-install needs --work-model.")
 	}
 	if *work && (!*hwMode || !*once) {
-		return exitRefused
+		return usage("--work-model needs both --hw and --once.")
 	}
 	if *role {
 		fmt.Fprintln(os.Stderr, "probe --role is not ported yet: deploy/hw_probe.sh --role decides the role")
 		return exitUnproven
 	}
 	if *out == "" {
-		fmt.Fprintln(os.Stderr, "probe --hw needs --out")
-		return exitRefused
+		return usage("probe --hw needs --out. Choose a writable output directory.")
 	}
 	// The free disk is read where the detail is written: in the kit, the volume beside the miner's.
 	env := environment()
@@ -94,7 +98,7 @@ func probeCLI(args []string) int {
 		} else {
 			if *work || env["DENDRA_NETWORK"] == "mainnet" {
 				if err := workmodel.Record(*out, d); err != nil {
-					fmt.Fprintln(os.Stderr, "Card memory could not be recorded.")
+					fmt.Fprintln(os.Stderr, "Card memory could not be recorded. Check df -h for space and restore write access to the hardware folder. Retry the probe.")
 					if *once {
 						return exitFailed
 					}
@@ -121,6 +125,7 @@ func probeCLI(args []string) int {
 				}
 				if decision.Model == "" {
 					fmt.Fprintln(os.Stderr, "Card memory is", decision.State)
+					fmt.Fprintln(os.Stderr, decision.Refusal("", ""))
 					return exitUnproven
 				}
 				fmt.Println(decision.Model)

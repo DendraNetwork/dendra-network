@@ -40,9 +40,9 @@ from `DENDRA_CHAIN_ID` in the network file: the entrypoint never defaults it, an
 `dendra-home` volume whose genesis names another chain instead of overwriting it.
 
 > **Note:** these images are **not** exercised by CI — `ci.yml` builds and tests the Go and Python
-> sources, never the containers. The release workflow builds exactly one of them, `Dockerfile.miner`,
-> and publishes it pinned by digest (`miner-image.txt`). `deploy/join.sh` pulls a prebuilt miner image
-> only when the clone's `docker/MINER_IMAGE` pins one, starts it only when its platform is that of the
+> sources, never the containers. The release workflow no longer builds `Dockerfile.miner` (the Python miner of the
+> testnet, which ended on 7 November 2026); the Go miner image is built from `Dockerfile.miner-go`. `deploy/join.sh`
+> pulls a prebuilt miner image only when the clone's `docker/MINER_IMAGE` pins one (none does), starts it only when its platform is that of the
 > Docker engine, and builds the image from the clone otherwise; a
 > `DENDRA_MINER_IMAGE` served by the network file is ignored. Nothing automatic guards
 > `Dockerfile.chain`, `Dockerfile.node` or `Dockerfile.services` against a regression: validate on your

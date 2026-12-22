@@ -115,6 +115,7 @@ UNIT
        { { [ "$cron_mode" = 1 ] && ! /usr/bin/flock -n "$app/run.lock" true; } || { [ "$cron_mode" = 0 ] && systemctl is-active --quiet "$unit"; }; }; then
       say "Miner app: $(cat "$root/app-public/url")"
       say "HTTPS certificate SHA-256: $(cat "$app/fingerprint")"
+      say "For a phone or another computer on your private network, run ~/.local/bin/dendra --connect."
       say "To unlock miner controls, read the current token with ~/.local/bin/dendra --token."
       exit 0
     fi

@@ -6,7 +6,7 @@ ENVF="$CHAINDIR/.env"
 PENDING="$CHAINDIR/.model-retirement"
 if [ ! -e "$PENDING" ] && [ ! -L "$PENDING" ]; then exit 0; fi
 if [ -L "$PENDING" ] || ! [ -f "$PENDING" ] || ! queue="$(cat -- "$PENDING")"; then
-  printf 'The model retirement queue could not be read. No models were removed.\n' >&2
+  printf 'The model retirement queue could not be read. No models were removed. Check ls -ld %q and restore read access for the installing user.\n' "$PENDING" >&2
   exit 1
 fi
 [ -n "$queue" ] || exit 0

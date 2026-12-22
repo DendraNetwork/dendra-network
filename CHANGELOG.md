@@ -19,6 +19,60 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.7
+
+`kit_version` moves from 10 to 11; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A
+kit from `v1.0.2` to `v1.0.6` with a scheduled daily update takes it automatically. For `v1.0.0` or `v1.0.1`, run
+`bash deploy/mainnet-miner/kit_update.sh` once. On HiveOS, install the release package.
+
+### The miner app
+
+- **The first page shows the whole rig.** Each installed card has its model, its state in one word, its power draw and
+  limit in watts, temperature, load, memory, presence, recent pay, the stake held against the stake asked today, and
+  the first problem found. Totals for the machine sit above. A card that cannot be read never hides the others, and a
+  value that was not read says so instead of showing zero.
+- **Earnings are counted per UTC day.** The app reads from the rig's own node every payment the chain made for the
+  miner's work, the part sent at once and the part held for 14 days, shows a chart with the same values in a table,
+  and names the period it covers. It keeps 90 days. Without a local node that keeps the transaction index there is no
+  figure. When several miners share one wallet, pay that names only the wallet is shown apart, once.
+- **Problems come with their fix.** Each one gives the value read, the value needed, a command to copy and how to
+  check that it worked. No suggested command moves stake, changes a wallet or turns a verification off.
+- **The log explains the lines it knows.** You can filter by warnings, jobs or updates. The original lines appear only
+  once the app is unlocked, and lines that may hold a secret are withheld.
+- **The app opens from a phone or another computer on the local network.** The installation prints the address, the
+  certificate fingerprint to compare and the command that shows the access code. On Windows the installer prints the
+  extra step WSL 2 needs.
+
+### The miner kit
+
+- **A card refused for lack of free memory is measured again the same day.** Close the programs that use the card and
+  run the installer or `bash deploy/mainnet-miner/kit_update.sh`: the kit reads the memory again at once and accepts
+  the model when it fits. Before, the refusal stood until the next day. The memory each model needs has not changed,
+  and an accepted card keeps the rule of two matching daily readings before its model changes.
+- **The kit no longer counts its own engine against a paused card.** The memory held by the slot's engine is credited
+  when the kit can identify its processes.
+- **A refusal says what was read, what is needed and what to do.** The messages of the installers, the updater and the
+  miner were rewritten that way. A reading that failed says so.
+- **The miner comes back after a Docker restart.** With a local node, a restarted Docker could leave the miner stopped
+  because its network was not ready. The kit's schedule now checks every minute whether Docker restarted and starts the
+  containers that failed for that reason only. A miner you stopped with `control.sh stop` or from the app stays stopped.
+  With `--no-auto-update` this check is not scheduled: after a Docker restart, run
+  `bash deploy/mainnet-miner/network-boot.sh ~/dendra-miner/dendra` (the default folder of the installation).
+- **The project can send a short signed notice.** Once a day the kit reads `https://dendranetwork.com/notice.json`,
+  checks its signature against the release key already installed, and shows the text in the app and in
+  `dendra-miner status`, and on your alert webhook if you set one. The request carries no machine ID, and a notice
+  cannot run a command or change the kit. Add `DENDRA_NOTICES=0` to the kit's `.env` to turn it off.
+
+### The images
+
+- **The Python miner image of the former testnet is no longer built or published.** The mainnet kit never used it: it
+  runs the Go miner image that each release signs.
+
+### The network services
+
+- **The sites count cards from one public total.** The telemetry collector publishes the number of cards and their
+  memory. A miner counts as one card, the one that serves, and the explorer and the main site read that total.
+
 ## v1.0.6
 
 

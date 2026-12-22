@@ -359,9 +359,10 @@ EOF
   done
   for v in "${model_volumes[@]}"; do add "docker volume rm $v   (model weights)"; done
   managed_cron=0
-  if [ -n "$GCHAIN" ] && [ -r "$GKIT/update-cron.sh" ] && [[ $GCRON_LINES == *"# dendra-kit-update:$NETWORK:"* ]]; then
+  if [ -n "$GCHAIN" ] && [ -r "$GKIT/update-cron.sh" ] &&
+     [[ $GCRON_LINES == *"# dendra-kit-update:$NETWORK:"* || ${_t:-} == *"mainnet-miner/network-boot.sh $GCHAIN"* ]]; then
     managed_cron=1
-    add "Remove the daily update schedule for $GDIR"
+    add "Remove the kit schedule for $GDIR"
   fi
   [ "${#APP_FILES[@]}" -gt 0 ] && add "remove the application files: $(_list "${APP_FILES[@]}")"
   GWORK="$PLAN"

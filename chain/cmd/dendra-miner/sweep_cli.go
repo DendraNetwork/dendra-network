@@ -44,7 +44,7 @@ func sweepPlan(in sweepInput) (uint64, string, int) {
 		return 0, "the settings file names no wallet (wallet=): there is no owner's wallet to send this machine's balance to", exitRefused
 	}
 	if why := config.PayoutAddressWhy(in.Wallet); why != "" {
-		return 0, "the wallet " + in.Wallet + " of the settings file is refused: " + why, exitRefused
+		return 0, "the wallet of the settings file is refused: " + why, exitRefused
 	}
 	if strings.EqualFold(in.Wallet, in.Address) {
 		return 0, "the wallet of the settings file is this machine's own key: nothing to move", exitRefused

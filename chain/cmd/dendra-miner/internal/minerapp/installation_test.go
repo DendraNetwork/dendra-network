@@ -50,6 +50,12 @@ func TestBrowserOnFabricatedInstallation(t *testing.T) {
 	if !strings.Contains(menu, launcher) {
 		t.Fatal(menu)
 	}
+	kit := filepath.Join(home, "clone", "deploy", "mainnet-miner")
+	if e := os.MkdirAll(kit, 0700); e != nil {
+		t.Fatal(e)
+	}
+	put(t, kit, "notice.py", "import pathlib, sys\npathlib.Path(sys.argv[1], 'app', 'notice-visit').touch()\n")
+	put(t, filepath.Join(root, "app"), "kit-clone", filepath.Join(home, "clone"))
 	exe, e := os.Executable()
 	if e != nil {
 		t.Fatal(e)
@@ -68,6 +74,15 @@ func TestBrowserOnFabricatedInstallation(t *testing.T) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	for time.Now().Before(until) {
+		if _, e = os.Stat(filepath.Join(root, "app", "notice-visit")); e == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if e != nil {
+		t.Fatal("the running app did not start the notice reader")
 	}
 	open := func(option string) string {
 		b, e := exec.Command(launcher, option).Output()

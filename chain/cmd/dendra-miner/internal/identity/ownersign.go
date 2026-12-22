@@ -120,7 +120,7 @@ func PlanOwnerSign(c *chaincli.Chain, keydir, keyringDir, owner, payout string, 
 	case RegistryPresent:
 		p.Sub = "update-miner"
 		if !strings.EqualFold(r.Creator, owner) {
-			return p, fmt.Errorf("%s is registered by %s, not by the owner %s: only %s can change it", mid, r.Creator, owner, r.Creator)
+			return p, errors.New("this miner was registered by a different wallet, not by the owner in the settings. Verify the owner settings and check dendra-miner stake read before signing")
 		}
 	default:
 		return p, fmt.Errorf("the registration of %s could not be read (%s): nothing is signed on a guess", mid, r.Why)
@@ -177,7 +177,7 @@ func PlanOwnerSign(c *chaincli.Chain, keydir, keyringDir, owner, payout string, 
 		return p, errors.New("the prepared transaction is not a create-miner or an update-miner")
 	}
 	if !isMachineKey(mine, p.Operator) {
-		return p, fmt.Errorf("the prepared %s names the operator %s, which is not a key of this machine", p.Sub, p.Operator)
+		return p, fmt.Errorf("the prepared %s names an operator that is not a key of this machine. Check for a changed volume with docker volume ls and verify dendra-miner selftest --only C3 before signing", p.Sub)
 	}
 	all := []sdk.Msg{msgs[0]}
 	bal, read := Balance(c, p.Operator)

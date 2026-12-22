@@ -3879,7 +3879,8 @@ EOF
 # value would let a man in the middle hand over a digest-pinned image of his own, and this script
 # would pull it and run it next to the volume that holds the miner's keys. So the pin lives in the
 # clone, docker/MINER_IMAGE, which arrives over HTTPS git like docker/GENESIS_SHA256 and is written
-# after a release from that release's miner-image.txt.
+# after a release from the two lines that name the image it built (a release no longer attaches such a file:
+# the Go miner's image is the one its release signs in miner-go-image.txt, read by dendra-updater image-pin).
 # Three states, never two: `pinned` (a full digest in the official namespace) is pulled; `none` (no
 # file, or no value yet) builds and says so; `refused` (anything else) builds and warns. Building from
 # the clone is the safe direction in every case (it runs the code the clone already carries), so no
@@ -3924,8 +3925,8 @@ image_pin(){
 # The form above, then the gates (image_built_for, below): a pin whose `# built-for:` line does not name
 # exactly this tree's docker/KIT_VERSION and docker/CONSENSUS_EPOCH is refused, and the image is built from
 # the clone. The publication refuses such a pin on `main` (the image-pin guard of the development repository), but a pin can
-# reach a clone without being published: the HiveOS package writes its release's miner-image.txt into the
-# clone it installs (deploy/install.sh --miner-image-file). This is the joiner's own check, for that pin and
+# reach a clone without being published: deploy/install.sh --miner-image-file writes one into the clone it
+# installs (the HiveOS package does not pass it). This is the joiner's own check, for that pin and
 # for a clone that was edited or is older than its pin: the image would run code another kit was released with.
 miner_image_pin(){
   image_pin MINER_IMAGE DENDRA_MINER_IMAGE "$MINER_IMAGE_RE" "ghcr.io/dendranetwork/dendra-miner@sha256:<64 lowercase hex>"
