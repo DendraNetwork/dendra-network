@@ -79,8 +79,48 @@ hr_group_alive(){ # hr_group_alive <pgid> -> 0 while a process of that group liv
   return 1
 }
 
+# The web search runs beside the miners and never holds them back: it comes once they run and their logs are on the screen.
+# The flight sheet decides only when its value has changed, so that `control.sh search off` typed on the rig is not undone. What was
+# applied is kept beside the miner's choice, in the installed folder: both go together when the folder is made again.
+hr_search(){ # hr_search installed|visit (deploy/mainnet-miner/search.sh)
+  local root record applied="" repo="${DENDRA_DIR:-$HOME/dendra-network-mainnet}" word="$1"
+  local INSTALL="$repo/deploy/mainnet-miner/search.sh"
+  [ -z "$SEARCH_REFUSED" ] || hr_say "The web search does not start: $SEARCH_REFUSED. Then restart the miner. The cards work without it."
+  root="$(hive_mainnet_dir)" && [ -n "$root" ] || return 0
+  record="$root/web-search.flight-sheet"
+  # Whatever is typed on the rig reads this too, an update of the kit for example.
+  if [ -n "$SEARCH_REFUSED" ]; then printf '%s\n' "$SEARCH_REFUSED" > "$root/web-search.refused"; else rm -f -- "$root/web-search.refused"; fi
+  [ -r "$INSTALL" ] && hr_same_release "$repo" || return 0
+  read -r applied 2>/dev/null < "$record"
+  if [ -n "$SEARCH_REFUSED" ]; then
+    # The other line can still say off.
+    [ "$SEARCH" = 0 ] && [ "${applied%%|*}" != 0 ] || return 0
+    hr_install "$root" off
+    [ "$_rc" != 0 ] || printf '0|%s\n' "${applied#*|}" > "$record"
+    return 0
+  fi
+  if [ -n "$SEARCH_MACHINES" ] && [ "${applied#*|}" != "$SEARCH_MACHINES" ]; then
+    hr_install "$root" machines "$SEARCH_MACHINES"
+    [ "$_rc" = 0 ] || return 0
+  fi
+  if [ -n "$SEARCH" ] && [ "${applied%%|*}" != "$SEARCH" ]; then
+    if [ "$SEARCH" = 0 ]; then word=off; else word=on; fi
+  fi
+  hr_install "$root" "$word"
+  # A choice that was not applied is tried again at the next visit.
+  [ "$_rc" != 0 ] || printf '%s|%s\n' "$SEARCH" "$SEARCH_MACHINES" > "$record"
+}
+# Its containers are removed after each stop, when no miner is left to start them again, and before each start: `start` brings back
+# every container of the project, and one of the search that could not start would be taken for a miner that did not.
+hr_search_remove(){
+  local root script="${DENDRA_DIR:-$HOME/dendra-network-mainnet}/deploy/mainnet-miner/search.sh"
+  [ -r "$script" ] && root="$(hive_mainnet_dir)" && [ -n "$root" ] || return 0
+  bash "$script" "$root" remove || :
+}
+
 hr_compose_cards(){
   local action="$1" rows project status=0
+  [ "$action" = stop ] || hr_search_remove
   local -a projects=("$PROJECT")
   if rows="$(docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}}')"; then
     while IFS= read -r project; do
@@ -114,6 +154,7 @@ hr_compose_cards(){
       fi
     fi
   done
+  [ "$action" != stop ] || hr_search_remove
   return "$status"
 }
 
@@ -211,6 +252,7 @@ CONF_DATA="$(awk '
   }
 ' "$CONF")" || hr_wait "refused: could not read the configuration at $CONF. Nothing was started."
 WALLET=""; URL=""; YES=""; ROLE=""; LIGHT=""; OWNER_SIGNS=0; MODEL=""; GPUS=""; IGNORED=""
+SEARCH=""; SEARCH_MACHINES=""; SEARCH_REFUSED=""
 DENDRA_WAN_PORT=""; DENDRA_EXTERNAL_ADDRESS=""
 REFUSALS=()
 while IFS= read -r line; do
@@ -227,6 +269,9 @@ while IFS= read -r line; do
     MODEL) MODEL="$value" ;;
     GPUS) GPUS="$value" ;;
     IGNORED) IGNORED="$value" ;;
+    SEARCH) SEARCH="$value" ;;
+    SEARCH_MACHINES) SEARCH_MACHINES="$value" ;;
+    SEARCH_REFUSED) SEARCH_REFUSED="$value" ;;
     REFUSED) REFUSALS+=("$value") ;;
   esac
 done <<< "$CONF_DATA"
@@ -242,7 +287,7 @@ case "$LIGHT" in 0|1) : ;; *) hr_wait "refused: the configuration's LIGHT is nei
 case "$OWNER_SIGNS" in 0|1) : ;; *) hr_wait "refused: the configuration's OWNER_SIGNS is neither 0 nor 1. Nothing was started." ;; esac
 case "$WALLET" in dendra1*) : ;; *) hr_wait "refused: the configuration names no owner address. Nothing was started." ;; esac
 # The package records card readings for the next restart. The signed kit checks them again.
-card_reading='GPU-[0-9a-f-]+:(text-(8|12|24|32|48)gb|unsupported)'
+card_reading='GPU-[0-9a-f-]+:(text-(8|12|24|32|48)gb|unsupported|unread)'
 if [ "$MODEL" = auto ] || ! [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ || $MODEL =~ ^$card_reading(,$card_reading)+$ ]]; then
   hr_wait "refused: the configuration names no usable model. Apply the flight sheet to read the cards again."
 fi
@@ -253,7 +298,7 @@ if [ "$GPUS" = all ] && [ "$OWNER_SIGNS" = 1 ]; then
   [[ $installed_projects != *$'\n'* ]] || hr_wait "refused: GPUS=all requires machine registration. Set OWNER_SIGNS=0 to use all cards. Nothing was started."
 fi
 case "$WALLET$URL" in *[!A-Za-z0-9._:/@,=?%+~-]*) hr_wait "refused: the configuration carries a character this package does not pass on. Nothing was started." ;; esac
-[ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS): $IGNORED"
+[ -n "$IGNORED" ] && hr_say "Extra config keys ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS, SEARCH_MACHINES, SEARCH=0|1): $IGNORED"
 
 INSTALL="$HERE/lib/install.sh"
 [ -r "$INSTALL" ] || hr_wait "refused: $INSTALL is not in this package. Nothing was started."
@@ -264,12 +309,14 @@ ARGS+=(--ref "$DENDRA_REF" --owner "$WALLET")
 [ -z "$GPUS" ] || ARGS+=(--gpus "$GPUS")
 [ "$LIGHT" = 1 ] && ARGS+=(--no-node)
 # DENDRA_AUTO_UPDATE=0: a rig stays on the tree its package was built from, and updates by the package of a newer
-# release (HR_UPDATE_HINT), never by moving the clone under the package. deploy/install.sh passes the opt-out
-# to the mainnet installer, which removes this installation's update job.
+# release (HR_UPDATE_HINT), never by moving the clone under the package. deploy/install.sh passes the switch
+# to the mainnet installer, which leaves the visits to this package on a rig (hr_look) and turns them on everywhere else.
 # DENDRA_RENTED_HOST=1: a rig is not the miner's own computer (it is rented or shared). The kit then
 # makes and reads no wallet words here (deploy/mainnet-miner/install.sh refuses --wallet new; dendra-miner wallet
 # refuses, wallet/terminal.go::RentedHost): the wallet is made on the owner's computer and named by its address.
 ENVV=(DENDRA_HIVEOS=1 DENDRA_REF="$DENDRA_REF" DENDRA_UPDATE_HINT="$HR_UPDATE_HINT" DENDRA_AUTO_UPDATE=0 DENDRA_RENTED_HOST=1)
+# GPUS=all in the flight sheet is the owner's yes to one miner per card, for the kit's updates and card checks too.
+[ "$GPUS" != all ] || ENVV+=(DENDRA_CARDS_AGREED=all)
 if [ "$OWNER_SIGNS" = 1 ]; then
   ARGS+=(--owner-signs)
   ENVV+=(DENDRA_PAYOUT_ADDRESS="$WALLET")
@@ -280,7 +327,7 @@ hr_result(){ # the word install.sh wrote for its last action, or nothing: one li
   w="$(head -n 1 "$RESULT" 2>/dev/null)"
   case "$w" in ""|*[!a-z_]*) printf '' ;; *) printf '%s' "$w" ;; esac
 }
-hr_say "automatic update: not scheduled; $HR_UPDATE_HINT."
+hr_say "automatic update: by this package. HiveOS keeps the release of the flight sheet, so nothing updates by itself on a rig. Each day this log says whether a newer release is out. To update, $HR_UPDATE_HINT."
 hr_say "role $ROLE, light $LIGHT, owner address $WALLET, card reading $MODEL, network mainnet (network-info: ${URL:-the public one})"
 if [ "$OWNER_SIGNS" = 1 ]; then
   hr_say "owner registration: sign offline on your own computer. After installation, follow the commands in the miner's log."
@@ -379,6 +426,22 @@ hr_check_cards(){
   hr_install --check-cards --network mainnet
   [ "$_rc" = 0 ] || hr_say "The card check will retry on the next visit."
 }
+# The daily look: which release is out, read with the installed kit's signers. It moves nothing, because this package would
+# refuse a clone that left its release.
+hr_look(){
+  local repo="${DENDRA_DIR:-$HOME/dendra-network-mainnet}" root record result
+  hr_same_release "$repo" && root="$(hive_mainnet_dir)" && [ -n "$root" ] || return 0
+  grep -qE '^[[:space:]]*--look\)' "$repo/deploy/mainnet-miner/kit_update.sh" || return 0
+  local INSTALL="$repo/deploy/mainnet-miner/kit_update.sh"
+  hr_install --look --network mainnet
+  record="$root/kit-update.result"
+  result="$(sed -n 's/^result=//p' "$record" 2>/dev/null | head -n 1)"
+  case "$result" in
+    available) hr_say "automatic update: $(sed -n 's/^candidate=//p' "$record" | head -n 1) is out, and this rig runs $DENDRA_REF. To update, $HR_UPDATE_HINT." ;;
+    current) hr_say "automatic update: $DENDRA_REF is the newest release." ;;
+    *) hr_say "automatic update: the newest release could not be read today (${result:-no answer}). The end of $root/kit-update.log says why. The next look is tomorrow." ;;
+  esac
+}
 # The installed updater may already have applied this package's release. Match every flight-sheet
 # setting, omitting only the release and the hardware reading from the previous run.
 hr_updated_settings(){
@@ -420,6 +483,7 @@ hr_apply(){
   [ "$OWNER_SIGNS" != 1 ] || options+=(--owner-signs)
   hr_install --yes "${options[@]}"
 }
+search_word=visit
 resume_status=1
 prior="$(cat "$MARK" 2>/dev/null)" || prior=""
 same_settings=0
@@ -438,6 +502,7 @@ else
   # describes them (see the header), and it is written again only once this one is applied.
   rm -f "$MARK" "$RESULT"
   hr_apply
+  search_word=installed
   case "$_rc" in
     0) : ;;
     3) if [ "$(hr_result)" = join_unmeasured ]; then
@@ -455,6 +520,7 @@ if [ "$same_settings" = 1 ]; then
     printf '%s\n' "$KEY" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
   fi
 fi
+hr_look
 flock -u 9
 if [ "$OWNER_SIGNS" = 1 ]; then
   hr_say "keys: back up the rig's operator key to keep operating the same miner after a reflash."
@@ -463,8 +529,12 @@ else
 fi
 hive_backup_hint "$KEYTOOL" "${DENDRA_BACKUP_DIR:-$CONF_HOME/backups}" "$GPUS"
 
-docker compose -p "$PROJECT" logs -f --tail 100 9>&- &
+# The logs of the miner's services only: a container of the web search that dies at once would end them all.
+mapfile -t log_services < <(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.oneoff=False \
+  --format '{{.Label "com.docker.compose.service"}}' 2>/dev/null | grep -vE '^(search-door|searcher|search-tool)?$' | sort -u)
+docker compose -p "$PROJECT" logs -f --tail 100 "${log_services[@]}" 9>&- &
 LOGS_PID=$!
+hr_search "$search_word"
 while kill -0 "$LOGS_PID" 2>/dev/null; do
   sleep 86400 &
   NAP_PID=$!
@@ -476,8 +546,10 @@ while kill -0 "$LOGS_PID" 2>/dev/null; do
   fi
   NAP_PID=""
   if flock -n 9; then
-    if [ "$(cat "$RUN_LOCK")" = "$$" ]; then hr_check_cards; fi
+    search_word=""
+    if [ "$(cat "$RUN_LOCK")" = "$$" ]; then hr_check_cards; hr_look; search_word=visit; fi
     flock -u 9
+    [ -z "$search_word" ] || hr_search visit
   fi
 done
 NAP_PID=""

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -91,8 +92,9 @@ type outcome struct {
 	JobID      string
 	Model      string
 	Committee  []string
-	Answer     string // the verified answer, "" when none
+	Answer     string // "" when none
 	Verified   []string
+	OtherWords []string // the miners that sent Answer and committed to another one
 	Settled    bool
 	Escrow     uint64
 	OpenFee    uint64
@@ -463,7 +465,7 @@ func (d *device) ask(ctx context.Context, o options) (*outcome, error) {
 	// 5, 6. answers, then each miner's commitment
 	answers := d.collect(ctx, jid, delivered, sessions, o)
 	verified := d.verifyEngagement(ctx, jid, q, members, answers, o)
-	out.Verified = verified.members
+	out.Verified, out.OtherWords = verified.verified(), verified.doubted
 	if len(verified.members) == 0 {
 		if err := d.record(jid, "unverified", "no answer opened with an anchored commitment"); err != nil {
 			return out, fmt.Errorf("job %s is open and escrowed: %w. Nothing more is sent", jid, err)
@@ -637,10 +639,39 @@ func (d *device) deliver(ctx context.Context, jid string, q *quote, members []st
 	return sessions, delivered, nil
 }
 
+// openedAnswer is an answer that opened, and what its miner sent to compare it with its commitment.
+type openedAnswer struct {
+	text  string
+	bytes []byte // as they were sealed
+	salt  string // "" without a proof that opens
+	why   string // there is no salt
+}
+
+func openAnswer(jid string, s session, a *sealedAnswer) (openedAnswer, error) {
+	sealed := seal.Sealed{Nonce: a.Nonce, CT: a.CT}
+	text, err := seal.OpenAnswer(jid, s.Key, s.PromptNonce, sealed)
+	if err != nil {
+		return openedAnswer{}, err
+	}
+	aead, err := seal.AESGCM(s.Key)
+	if err != nil {
+		return openedAnswer{}, err
+	}
+	raw, _, err := seal.OpenAnswerBytes(aead, jid, s.PromptNonce, sealed)
+	if err != nil {
+		return openedAnswer{}, err
+	}
+	opened := openedAnswer{text: text, bytes: raw}
+	if opened.salt, err = a.Proof.Open(jid, s.Key, s.PromptNonce); err != nil {
+		opened.why = err.Error()
+	}
+	return opened, nil
+}
+
 // collect polls the relay for each delivered member's sealed answer and opens it. An answer that
 // does not authenticate (a relay or a miner that is not who the prompt was sealed to) is dropped.
-func (d *device) collect(ctx context.Context, jid string, delivered []string, sessions map[string]session, o options) map[string]string {
-	got := map[string]string{}
+func (d *device) collect(ctx context.Context, jid string, delivered []string, sessions map[string]session, o options) map[string]openedAnswer {
+	got := map[string]openedAnswer{}
 	rejected := map[string]bool{}
 	deadline := time.Now().Add(o.AnswerWait)
 	for {
@@ -652,13 +683,13 @@ func (d *device) collect(ctx context.Context, jid string, delivered []string, se
 			if err != nil || a == nil {
 				continue
 			}
-			text, err := seal.OpenAnswer(jid, sessions[mid].Key, sessions[mid].PromptNonce, seal.Sealed{Nonce: a.Nonce, CT: a.CT})
+			opened, err := openAnswer(jid, sessions[mid], a)
 			if err != nil {
 				d.say("job %s: the answer filed under %s does not open under the key its prompt was sealed with, or is the prompt handed back: dropped", jid, mid)
 				rejected[mid] = true
 				continue
 			}
-			got[mid] = text
+			got[mid] = opened
 		}
 		if len(got)+len(rejected) == len(delivered) || !time.Now().Before(deadline) || ctx.Err() != nil {
 			return got
@@ -672,19 +703,28 @@ func (d *device) collect(ctx context.Context, jid string, delivered []string, se
 }
 
 type verdict struct {
-	members []string
+	members []string        // the miners that answered and committed
+	other   map[string]bool // those of them that committed to other words than they sent
+	doubted []string        // the miners of the answer, when it is one of those
 	answer  string
 	why     string
+}
+
+func (v verdict) verified() []string {
+	return slices.DeleteFunc(slices.Clone(v.members), func(mid string) bool { return v.other[mid] })
 }
 
 // verifyEngagement keeps the answers whose miner has committed on chain to what it answered. What
 // the client can check is what it holds: the answer opened under a key only the miner that owns
 // the anchored encryption key could have derived, and the miner's commit for this job is anchored,
 // carries a result commitment, names the model that was asked for, and its answer hash, when it
-// has one, has the form the chain requires. The answer hash is salted with a secret of the miner
-// (x/jobs/types/answer_hash.go), so the client cannot recompute it from the plaintext; that
-// check belongs to the jurors, and this one does not claim it.
-func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, members []string, answers map[string]string, o options) verdict {
+// has one, has the form the chain requires. The answer hash is salted (x/jobs/types/answer_hash.go):
+// with the salt that the miner seals beside its answer, the client recomputes it from the bytes it
+// opened. An answer that is not the one committed to is given only when there is no other, with a
+// warning: the chain keeps the escrow of a job whose miner committed, and a miner that sends no salt
+// is paid too. Without a salt the client says that the words were not compared. Whether the answer is
+// right, and which model wrote it, is for the jurors: no check here claims it.
+func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, members []string, answers map[string]openedAnswer, o options) verdict {
 	var v verdict
 	if len(answers) == 0 {
 		v.why = "no answer opened"
@@ -693,7 +733,7 @@ func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, mem
 	deadline := time.Now().Add(o.CommitWait)
 	pending := map[string]bool{}
 	for mid, a := range answers {
-		if a != "" {
+		if a.text != "" {
 			pending[mid] = true
 		}
 	}
@@ -703,6 +743,8 @@ func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, mem
 	}
 	var problems []string
 	ok := map[string]string{}
+	compared := map[string]string{} // what was not compared, and why
+	other := map[string]bool{}      // the words are not those of the commitment
 	for {
 		for mid := range pending {
 			c, err := d.node.commit(ctx, jid+"__"+mid)
@@ -718,7 +760,16 @@ func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, mem
 				problems = append(problems, mid+": committed to another model")
 				continue
 			}
-			ok[mid] = answers[mid]
+			a := answers[mid]
+			switch {
+			case a.salt == "":
+				compared[mid] = a.why
+			case c.AnswerHash == "":
+				compared[mid] = "the commitment holds no hash of an answer"
+			case c.AnswerHash != jobstypes.AnswerHash(jid, mid, c.WeightsHash, a.salt, a.bytes):
+				other[mid] = true
+			}
+			ok[mid] = a.text
 		}
 		if len(pending) == 0 || !time.Now().Before(deadline) || ctx.Err() != nil {
 			break
@@ -732,7 +783,8 @@ func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, mem
 		problems = append(problems, mid+": no commitment on chain")
 	}
 	// The answer given is the one most verified members gave; a tie goes to the member the chain
-	// drew first, which is the primary.
+	// drew first, which is the primary. A member that committed to other words counts when all did.
+	better := len(ok) > len(other)
 	counts := map[string]int{}
 	order := []string{}
 	for _, mid := range members {
@@ -740,11 +792,14 @@ func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, mem
 		if !good {
 			continue
 		}
+		v.members = append(v.members, mid)
+		if better && other[mid] {
+			continue
+		}
 		counts[a]++
 		if counts[a] == 1 {
 			order = append(order, a)
 		}
-		v.members = append(v.members, mid)
 	}
 	best, n := "", 0
 	for _, a := range order {
@@ -752,11 +807,32 @@ func (d *device) verifyEngagement(ctx context.Context, jid string, q *quote, mem
 			best, n = a, counts[a]
 		}
 	}
-	v.answer = best
+	v.answer, v.other = best, other
+	for _, mid := range v.members {
+		if other[mid] && better {
+			d.say("job %s: the answer of %s is not the one it committed to on chain, and the answer of another miner is given", jid, mid)
+		} else if other[mid] {
+			if ok[mid] == best {
+				v.doubted = append(v.doubted, mid)
+			}
+			d.warnOfOtherWords(jid, mid)
+		} else if why := compared[mid]; why != "" {
+			d.say("job %s: the words of %s were not compared with its commitment: %s", jid, mid, why)
+		} else {
+			d.say("job %s: the words of %s are those it committed to on chain. This does not say that they are right", jid, mid)
+		}
+	}
 	if len(v.members) == 0 {
 		v.why = strings.Join(problems, "; ")
 	}
 	return v
+}
+
+// otherWords is what a reader is told of an answer that its miner did not commit to.
+const otherWords = "the answer of %s is not the one it committed to on chain. Do not rely on it"
+
+func (d *device) warnOfOtherWords(jid, miners string) {
+	d.say("job %s: warning: "+otherWords, jid, miners)
 }
 
 // settle asks the chain to pay the committee, at most maxSettleTries times and never for more

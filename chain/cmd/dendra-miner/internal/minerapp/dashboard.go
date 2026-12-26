@@ -41,6 +41,7 @@ type dashInput struct {
 	Judge        string // the judge setting: "on", "off", "auto"; "" when not read
 	JudgeSeat    string // "true", "false" or ""
 	Update       string // the result recorded by the updater; "" when none
+	Offered      int    // the cards that wait for the owner's yes to a miner of their own
 }
 
 // dashboardCards turns the readings into the cards. The thresholds are the ones the page's other rows already use:
@@ -126,7 +127,21 @@ func dashboardCards(in dashInput) []card {
 		cards = append(cards, newCard("Judge", levelUnread, "On; the seat declaration was not read."))
 	}
 
+	if in.Offered > 0 {
+		more := "One more card is supported and can have a miner of its own. It waits for your yes"
+		if in.Offered > 1 {
+			more = strconv.Itoa(in.Offered) + " more cards are supported and can have a miner each. They wait for your yes"
+		}
+		cards = append(cards, newCard("Other cards", levelWarn, more+", because a miner locks a stake. The free memory and disk decide how many start. The Updates page says how much each one locks and gives the command."))
+	}
+
 	switch in.Update {
+	case "overdue", "stuck":
+		cards = append(cards, newCard("Kit updates", levelBad, updateWarning(in.Update)))
+	case "waiting":
+		cards = append(cards, newCard("Kit updates", levelBad, updateWarning("failed")))
+	case "available":
+		cards = append(cards, newCard("Kit updates", levelWarn, "A newer release is out. Select it in the flight sheet of this rig."))
 	case "current", "updated", "checked":
 		cards = append(cards, newCard("Kit updates", levelOK, "Up to date or updated; see the Updates page."))
 	case "none":

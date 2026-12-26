@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
@@ -237,7 +238,8 @@ func physical(dir, slot string, now time.Time, prior ...string) (Decision, strin
 	return Decision{State: "decided", Model: modelFor(smallest), cached: cached, ceiling: smallest}, ids
 }
 
-const repair = "bash deploy/mainnet-miner/kit_update.sh"
+// repair measures the card again: the update does it on every run by hand.
+func repair() string { return hostcmd.Update("") }
 
 // ownClass names the class of a card larger than the smallest one and the memory that class needs, so that a
 // refused card knows what to free to get its class back, not only what to free to work at all.
@@ -255,23 +257,23 @@ func (d Decision) Notice() string {
 		return ""
 	}
 	if d.available < 0 || d.ceiling == 0 {
-		return "The kit could not read available card memory. Check the driver with nvidia-smi, then run " + repair + " and check the selected model."
+		return "The kit could not read available card memory. Check the driver with nvidia-smi, then run " + repair() + " and check the selected model."
 	}
 	if d.Model == "" {
 		minimum := classes[len(classes)-1]
 		return fmt.Sprintf("The card has %d MiB available. %s needs %d MiB. Other uses account for at least %d MiB, often a browser, a game or the desktop. Close other programs and run %s to measure again right away. Look for %s.%s",
-			d.available, minimum.id, minimum.need, d.ceiling-d.available, repair, minimum.id, ownClass(d.ceiling))
+			d.available, minimum.id, minimum.need, d.ceiling-d.available, repair(), minimum.id, ownClass(d.ceiling))
 	}
 	for _, c := range classes {
 		if d.ceiling >= c.mb {
-			return fmt.Sprintf("The kit chose %s with %d MiB available. %s needs %d MiB. Close games or other programs and run %s. Check the model after two daily readings.", d.Model, d.available, c.id, c.need, repair)
+			return fmt.Sprintf("The kit chose %s with %d MiB available. %s needs %d MiB. Close games or other programs and run %s. Check the model after two daily readings.", d.Model, d.available, c.id, c.need, repair())
 		}
 	}
 	return ""
 }
 
 func (d Decision) Refusal(configured, initializer string) string {
-	const fix = "run " + repair + " and check that both models match"
+	fix := "run " + repair() + " and check that both models match"
 	switch d.State {
 	case "decided":
 		if configured == d.Model && initializer == d.Model {
@@ -282,7 +284,7 @@ func (d Decision) Refusal(configured, initializer string) string {
 		if d.Pressure {
 			return d.Notice()
 		}
-		return fmt.Sprintf("This card has %d MiB total. Work needs at least %d MiB. Check the selected card with nvidia-smi, install a supported card and run %s. Check that a model is selected.", d.ceiling, classes[len(classes)-1].mb, repair)
+		return fmt.Sprintf("This card has %d MiB total. Work needs at least %d MiB. Check the selected card with nvidia-smi, install a supported card and run %s. Check that a model is selected.", d.ceiling, classes[len(classes)-1].mb, repair())
 	default:
 		if !d.missing && d.expected != "" && (configured != d.expected || initializer != d.expected) {
 			return modelMismatch(d.expected, configured, initializer, fix)
@@ -290,7 +292,7 @@ func (d Decision) Refusal(configured, initializer string) string {
 		if !d.missing && configured == initializer && (configured == "text-8gb" || (configured == "text-12gb" && (d.ceiling == 0 || modelFor(d.ceiling) != "text-8gb"))) {
 			return ""
 		}
-		return "The kit could not verify this card's memory for the work model. The driver may still be starting. Check nvidia-smi, then run " + repair + " and check the selected model."
+		return "The kit could not verify this card's memory for the work model. The driver may still be starting. Check nvidia-smi, then run " + repair() + " and check the selected model."
 	}
 }
 

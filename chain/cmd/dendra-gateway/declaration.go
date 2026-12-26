@@ -214,7 +214,7 @@ func (g *gateway) declarePublic(ctx context.Context, dir, id string, job publicD
 		}
 		balance := func() (int64, error) { return c.balanceUdndr(addr) }
 		if c.cfg.freeBudget && job.Client == c.cfg.subsidyClient {
-			if fail, _ := g.quota.admitExpense(ask, freeLimits{maxInflight: c.cfg.freeMaxInflight}, balance, true); fail != nil {
+			if fail, _ := g.quota.admitExpense(ask, balance); fail != nil {
 				return errDeclarationDeferred
 			}
 			held = true
@@ -236,7 +236,7 @@ func (g *gateway) declarePublic(ctx context.Context, dir, id string, job publicD
 		case txUnknown:
 			spent = ask.udndr
 		}
-		g.quota.release(ask, spent, false)
+		g.quota.book(ask, spent, false)
 	}
 	if declarationRefused(rec) {
 		job.Attempt.Final = false

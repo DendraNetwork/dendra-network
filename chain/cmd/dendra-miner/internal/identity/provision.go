@@ -73,10 +73,12 @@ func (k *Keyring) ObtainKey(name string, o ObtainOptions) (string, error) {
 		kept := filepath.Join(o.KeyDir, RecoveryName)
 		if _, err := os.Lstat(kept); err == nil {
 			whose := RecoveryHead(kept, k.OpenWith()).Address
-			if whose == "" {
+			if whose != "" {
+				fill["address"] = whose
+			} else {
 				whose = "a key this process cannot name"
 			}
-			return "", &KeyringError{Cause: CauseRecoveryPending, Why: fmt.Sprintf("the key '%s' is absent, and %s still holds the recovery phrase of %s, never confirmed as written down. No new key was created.", name, kept, whose)}
+			return "", &KeyringError{Cause: CauseRecoveryPending, Fill: fill, Why: fmt.Sprintf("the key '%s' is absent, and %s still holds the recovery phrase of %s, never confirmed as written down. No new key was created.", name, kept, whose)}
 		}
 	}
 	if !o.AllowSecond {

@@ -15,6 +15,9 @@
 #                                           The default is machine registration (OWNER_SIGNS=0).
 #                         MODEL=<id>        accepted from older flight sheets. The card policy selects the model.
 #                         GPUS=all          install one miner slot per NVIDIA card.
+#                         SEARCH=0|1        turn the web search of the rig off or on. A wrong value here never stops
+#                                           the cards: the search alone does not start.
+#                         SEARCH_MACHINES=N the number of your machines behind this internet connection.
 #                       The owner address is printed below and by h-run.sh before anything starts: check it
 #                       before YES=1.
 # A key outside the allow-list is ignored, and named. A value outside its allowed set, and any value that
@@ -47,7 +50,7 @@ sys.exit(1 if why else 0)' "$1" "$2" 2>/dev/null
 }
 
 _dendra_hive_config(){
-  local here conf tmp wallet url line k v why rc shown body back refused="" ignored="" seen=" " yes=0 external="" wan="" role=auto light=0 owner_signs=0 model="" gpus="" policy
+  local here conf tmp wallet url line k v why rc shown body back search="" machines="" search_refused="" refused="" ignored="" seen=" " yes=0 external="" wan="" role=auto light=0 owner_signs=0 model="" gpus="" policy
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
   conf="${DENDRA_HIVE_CONF:-${CUSTOM_CONFIG_FILENAME:-$here/dendra.conf}}"
   wallet="${CUSTOM_TEMPLATE:-}"
@@ -119,6 +122,16 @@ _dendra_hive_config(){
       ""|[0-9]*|*[!A-Za-z0-9_]*) refused="${refused}an Extra config line does not start with a NAME= (one KEY=VALUE per line)
 "; continue ;;
     esac
+    # The web search is judged apart: a wrong value keeps the search off, and the cards work.
+    case "$k" in SEARCH|SEARCH_MACHINES)
+      shown="$(printf '%s' "$v" | LC_ALL=C tr -cd ' -~' | cut -c1-40)"
+      if [[ $seen == *" $k "* ]]; then search_refused="$k is given twice in the Extra config. Keep one line $k="
+      elif [ "$k" = SEARCH ] && [[ $v =~ ^[01]$ ]]; then search="$v"
+      elif [ "$k" = SEARCH ]; then search_refused="the Extra config reads SEARCH=\"$shown\". Wanted: SEARCH=1 (on) or SEARCH=0 (off)"
+      elif [[ $v =~ ^(0|[1-9][0-9]{0,6})$ ]] && [ "$v" -le 1000000 ]; then machines="$v"
+      else search_refused="SEARCH_MACHINES reads \"$shown\". Wanted: a whole number from 1 to 1000000, or 0 when it is not known. Write for example SEARCH_MACHINES=5 in the Extra config"; fi
+      seen="$seen$k "; continue ;;
+    esac
     case "$k" in
       YES|ROLE|LIGHT|OWNER_SIGNS|MODEL|GPUS|WAN_PORT|EXTERNAL_ADDRESS) : ;;
       *) ignored="${ignored:+$ignored,}$k"; continue ;;
@@ -174,10 +187,12 @@ _dendra_hive_config(){
     # The runner compares this reading on restart. Only the signed installer selects the served models.
     local rows uuid mb class classes=""
     model=""
-    if rows="$(kit_card_memory)"; then
+    # One card without a reading waits as "unread", and the others work. With no reading at all, nothing can be chosen.
+    if rows="$(kit_card_memory "" partial)" && grep -Eq ' [0-9]+$' <<< "$rows"; then
       if [[ $rows == *$'\n'* ]]; then
         while read -r _ uuid mb; do
-          class="$(kit_model_for_mb "$mb")" || class=unsupported
+          if [ "$mb" = '?' ]; then class=unread
+          else class="$(kit_model_for_mb "$mb")" || class=unsupported; fi
           classes+="$uuid:$class"$'\n'
         done <<< "$rows"
         model="$(LC_ALL=C sort <<< "${classes%$'\n'}")"
@@ -198,12 +213,13 @@ _dendra_hive_config(){
 "
     fi
   fi
-  [ -n "$ignored" ] && printf '[dendra] Extra config ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS): %s\n' "$ignored"
+  [ -n "$ignored" ] && printf '[dendra] Extra config ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS, SEARCH_MACHINES, SEARCH=0|1): %s\n' "$ignored"
+  [ -n "$search_refused" ] && printf '[dendra] The web search will not start: %s. The miner is not concerned.\n' "$search_refused"
   # The file is built in memory, written once, and read back before it is reported as written. A write that
   # fails -- a full disk, a read-only directory -- leaves no usable configuration behind: never the previous
   # one, whose YES=1 h-run.sh would apply to a flight sheet that may no longer say so, and never an empty one
   # announced as written.
-  body="$(printf '# Written by h-config.sh from the flight sheet. Read by h-run.sh, never sourced.\nWALLET=%s\nCONFIG_URL=%s\nYES=%s\nROLE=%s\nLIGHT=%s\nOWNER_SIGNS=%s\nMODEL=%s\nGPUS=%s\nWAN_PORT=%s\nEXTERNAL_ADDRESS=%s\nIGNORED=%s\n' "$wallet" "$url" "$yes" "$role" "$light" "$owner_signs" "$model" "$gpus" "$wan" "$external" "$ignored"
+  body="$(printf '# Written by h-config.sh from the flight sheet. Read by h-run.sh, never sourced.\nWALLET=%s\nCONFIG_URL=%s\nYES=%s\nROLE=%s\nLIGHT=%s\nOWNER_SIGNS=%s\nMODEL=%s\nGPUS=%s\nWAN_PORT=%s\nEXTERNAL_ADDRESS=%s\nIGNORED=%s\nSEARCH=%s\nSEARCH_MACHINES=%s\nSEARCH_REFUSED=%s\n' "$wallet" "$url" "$yes" "$role" "$light" "$owner_signs" "$model" "$gpus" "$wan" "$external" "$ignored" "$search" "$machines" "$search_refused"
           printf '%s' "$refused" | while IFS= read -r line; do [ -n "$line" ] && printf 'REFUSED=%s\n' "$line"; done
           printf 'x')"
   body="${body%x}"

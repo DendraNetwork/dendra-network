@@ -17,12 +17,21 @@ case $fs in
 esac
 # Keep the former testnet identity in its own directory. Work keys are chain-specific.
 store=$workspace/dendra-mainnet
+# The web search is three programs, each with a user of its own, so root starts it (chain/cmd/dendra-miner/internal/searcher/podtool).
+# Of this environment it gets its two settings and no more. It watches this script and ends with it, and nothing here waits for it.
+web_search() {
+    local image
+    image=$(sed -n 's/^x-search-tool-image:.*:-\(.*\)}"$/\1/p' /opt/dendra/model-compose.yml 2>/dev/null) || image=""
+    exec env -i PATH="$PATH" GOMAXPROCS=4 dendra-miner search-pod --choice "${DENDRA_WEB_SEARCH:-on}" \
+        --machines "${DENDRA_WEB_SEARCH_MACHINES:-}" --image "$image" --state "$workspace/dendra-mainnet-search"
+}
 if (( EUID == 0 )); then
     if mkdir -- "$store" 2>/dev/null; then chown 65532:65532 "$store"; fi
     [[ -d $store && ! -L $store && $(stat -c %u "$store") == 65532 ]] ||
         refuse "The data directory must belong to uid 65532."
     if [[ ! -e /data && ! -L /data ]]; then ln -s -- "$store" /data; fi
     [[ /data -ef $store ]] || refuse "/data already points to another directory."
+    exec 8> >(web_search) || echo "[pod] Web search: not started, this pod gives no pipe to a program." >&2
     exec setpriv --reuid=65532 --regid=65532 --clear-groups --no-new-privs "$0"
 fi
 [[ /data -ef $store ]] || refuse "Start the image with its default user to attach the volume."
@@ -79,6 +88,12 @@ if command -v nvidia-smi >/dev/null; then
     [[ -n $cards && ( $cards != *$'\n'* || ${DENDRA_ALLOW_IDLE_GPUS:-0} == 1 ) ]] ||
         refuse "Expose one GPU, or set DENDRA_ALLOW_IDLE_GPUS=1."
 fi
+# The search waits for the work model: it starts nothing when no model of the pod may search. Started without root, it says so.
+if [[ -e /proc/self/fd/8 ]]; then ( echo "$DENDRA_MODEL_ID" >&8 ) 2>/dev/null || true
+else ( web_search <<< "$DENDRA_MODEL_ID" ) || true; fi
+exec 8>&-
+# The miner looks for the search where the image of the kit has it.
+mkdir -p /data/search && ln -sfn /run/dendra-search/ask /data/search/ask || true
 # The Go capacity sender validates this inventory before signing its report.
 cloud_store_inventory(){
     local report count

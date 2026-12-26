@@ -232,6 +232,31 @@ func TestNewestAndDrain(t *testing.T) {
 	}
 }
 
+// The gateway gives a site question a time and eight random digits. Its age counts like the age of any other job.
+func TestSiteQuestionsHaveAnAge(t *testing.T) {
+	site := func(at time.Time) string { return "job" + strconv.FormatInt(at.UnixMilli(), 10) + "x0123abcd" }
+	now := time.Now()
+	fakeCLI(t, "exit 1")
+	keys := []any{"opaque__m", "job" + strconv.FormatInt(now.Add(-time.Minute).UnixMilli(), 10) + "__m", site(now.Add(-time.Hour)) + "__m", site(now) + "__m"}
+	if got := newest(keys, "__m"); !reflect.DeepEqual(got, []string{text(keys[3]), text(keys[1]), text(keys[2]), text(keys[0])}) {
+		t.Errorf("the site's questions are not taken by age: %v", got)
+	}
+	m := miner{id: "m", dir: t.TempDir()}
+	if !m.stale(site(now.Add(-20 * time.Minute))) {
+		t.Error("a site question 20 minutes old is still served")
+	}
+	if m.stale(site(now.Add(-time.Minute))) {
+		t.Error("a site question one minute old is dropped")
+	}
+	// An entry of an earlier kit has no time: the job gives it.
+	key := site(now.Add(-8*24*time.Hour)) + "__m"
+	entry := object{"commit": "x"}
+	journal, fails := object{key: entry}, object{}
+	if gone, err := m.expireDelivery(key, entry, journal, fails, now); err != nil || !gone || len(journal) != 0 {
+		t.Errorf("a pending answer eight days old is kept: %v, %v, %v", gone, err, journal)
+	}
+}
+
 func fakeCLI(t *testing.T, body string) {
 	t.Helper()
 	dir := t.TempDir()

@@ -34,7 +34,8 @@
 #   --network    the network to join; its declaration is deploy/networks/<network>.conf of this clone
 #   --model      served model id on testnet. On mainnet each card slot selects its own model.
 #   --judge      auto, on or off. Omit it to keep a recorded choice or use auto on a new kit.
-#   --no-auto-update  turn off daily kit updates and remove this kit's crontab entry
+#   --no-auto-update  accepted and without effect: every installation and every update turns the daily signed update on. You
+#                can remove its schedule from your machine, and the next installation or update puts it back
 #   --owner      the owner's wallet (dendra1...): the address the chain pays this miner's income to, the
 #                payout_address its registration writes. This machine's own key registers the miner (it needs no
 #                coin: the account service opens its account, and the chain asks no stake in the first 30 days of
@@ -56,10 +57,12 @@
 #                miner (about two weeks of blocks, at most 3 GB of memory). On mainnet, if only the models fit on
 #                disk, the kit checks and uses the project's public RPC.
 #   --no-upnp    the node asks the router for no port (TCP 26656): it reaches its peers but receives none
-#   --gpus       select mainnet cards by index (0,2) or NVIDIA UUID. Multiple cards default to all.
-#                Card g0 keeps the existing miner. Each additional card registers and stakes separately.
+#   --gpus       select mainnet cards by index (0,2) or NVIDIA UUID. A first installation gives each card that fits its own
+#                miner, key and stake. On an installed machine, --gpus all is the yes that adds them. g0 keeps its miner.
 #   --replace-card old,new    bind the slot of an absent NVIDIA UUID to an unused replacement UUID
 #   --no-gpu     install the CPU judge without giving a card to the engine. The judge needs enough system RAM.
+#   --no-web-search  turn off the web search of this machine (mainnet). The choice is kept by every update. To turn it on again:
+#                bash deploy/mainnet-miner/control.sh search on
 #   --image      <ref>@sha256:<64 hex>, testnet only: an image built from this tree, not verified by a release
 #                signature (by default the image is read from the signed files of the release the clone sits on)
 #   --dir        where the per-chain-id directories go (default $HOME/dendra-miner)
@@ -73,13 +76,13 @@
 set -u
 export LC_ALL=C
 
-KITDIR="$(cd "${BASH_SOURCE[0]%/*}" 2>/dev/null && pwd -P)" || { printf 'install failed: cannot resolve the directory of this script. Restore the release folder and check it with bash deploy/mainnet-miner/install.sh --help.\n' >&2; exit 1; }
+KITDIR="$(cd "${BASH_SOURCE[0]%/*}" 2>/dev/null && pwd -P)" || { printf 'install failed: cannot resolve the directory of this script. Restore the release folder, then run bash deploy/mainnet-miner/install.sh --help to check it.\n' >&2; exit 1; }
 REPO="${KITDIR%/deploy/mainnet-miner}"
-[ "$REPO" != "$KITDIR" ] || { printf 'install refused: this script must run from deploy/mainnet-miner/ of the clone (%s). Restore the release layout and check it with bash deploy/mainnet-miner/install.sh --help.\n' "$KITDIR" >&2; exit 2; }
+[ "$REPO" != "$KITDIR" ] || { printf 'install refused: this script must run from deploy/mainnet-miner/ of the clone (%s). Restore the release layout, then run bash deploy/mainnet-miner/install.sh --help to check it.\n' "$KITDIR" >&2; exit 2; }
 
 say(){ printf '%s\n' "$*"; }
 install_help(){
-  local check
+  local check distro="${WSL_DISTRO:-${WSL_DISTRO_NAME:-}}" # an option is refused before the distribution is looked for
   case "${1,,}" in
     *"another run"*|*" lock"*|*locked*|*draining*) check="Another update or job may still be running. Wait for it to finish. Run docker ps and check the miner before retrying." ;;
     *passphrase*|*"key volume"*|*signing*volume*|*keyring*|*signing*key*)
@@ -101,7 +104,8 @@ install_help(){
       check="An interrupted installation or a different folder can leave settings missing. Check --dir and restore the matching settings from backup." ;;
     *) check="Check for missing, repeated or incompatible options." ;;
   esac
-  printf '%s\nRun bash %q --help for the accepted options. Retry without --yes and check the plan.\n' "$check" "${BASH_SOURCE[0]}" >&2
+  [[ $distro =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && distro="wsl.exe -d $distro --exec " || distro=''
+  printf '%s\nRun `%sbash %q --help` for the accepted options. Retry without --yes and check the plan.\n' "$check" "$distro" "${KITDIR:-deploy/mainnet-miner}/install.sh" >&2
 }
 refuse(){ printf 'install refused: %s\n' "$*" >&2; install_help "$*"; exit 2; }
 fail(){ printf 'install failed: %s\n' "$*" >&2; install_help "$*"; exit 1; }
@@ -136,7 +140,7 @@ usage(){
 
 # --- the options ------------------------------------------------------------------------------------------------
 GPUS=""; NETWORK=""; MODEL=""; JUDGE=""; OWNER=""; WALLET=""; NODE=""; STAKE=""; IMAGE=""; DIR=""; YES=0; ACCEPT_NEW_SIGNERS=0
-OWNER_SIGNS=0; NO_AUTO_STAKE=0; NO_NODE=0; NO_UPNP=0; NO_GPU=0; AUTO_UPDATE=1
+OWNER_SIGNS=0; NO_AUTO_STAKE=0; NO_NODE=0; NO_UPNP=0; NO_GPU=0; NO_WEB_SEARCH=0; AUTO_UPDATE=1; NO_AUTO_UPDATE=0
 
 # take <variable> <option> <value> -> sets the variable; an option given twice or empty is a refusal.
 take(){
@@ -153,10 +157,11 @@ while [ $# -gt 0 ]; do
     --accept-new-signers) ACCEPT_NEW_SIGNERS=1; shift ;;
     --owner-signs) OWNER_SIGNS=1; shift ;;
     --no-auto-stake) NO_AUTO_STAKE=1; shift ;;
-    --no-auto-update) AUTO_UPDATE=0; shift ;;
+    --no-auto-update) NO_AUTO_UPDATE=1; shift ;;
     --no-node) NO_NODE=1; shift ;;
     --no-upnp) NO_UPNP=1; shift ;;
     --no-gpu) NO_GPU=1; shift ;;
+    --no-web-search) NO_WEB_SEARCH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --network|--replace-card|--gpus|--model|--judge|--owner|--wallet|--node|--stake-max|--image|--dir)
       [ $# -ge 2 ] || refuse "$1 needs a value"
@@ -197,6 +202,12 @@ esac
 JUDGE_REQUEST="$JUDGE"
 # shellcheck source=deploy/mainnet-miner/hardware-policy.sh
 source "$KITDIR/hardware-policy.sh" || fail "cannot read the kit's hardware policy"
+# shellcheck source=deploy/mainnet-miner/update-schedule.sh
+source "$KITDIR/update-schedule.sh" || fail "cannot read the kit's update schedule helper"
+# shellcheck source=deploy/mainnet-miner/keep-running.sh
+source "$KITDIR/keep-running.sh" || fail "cannot read the kit's restart helper"
+# shellcheck disable=SC2034  # read by keep-running.sh::docker
+[ -n "${DENDRA_KIT_UPDATE_CRON:-}" ] || DOCKER_DOWNLOAD_LIMIT=0   # a person watches this run and can stop it
 
 # The module accounts of the chain (x/jobs/types/payee.go::ChainModuleAccounts, in its order), each the first 20 bytes
 # of the SHA-256 of its name: the chain never pays a miner there. TestInstallerModuleAccountsAreTheChains derives them
@@ -361,6 +372,27 @@ transport_ok "$D_relay" || refuse "relay in $DECL $CLEAR"
 # account_url is the account service that opens a new key's account (R273 e), a network address as the miner reads it.
 [ -z "$D_account_url" ] || http_url "$D_account_url" || refuse "account_url in $DECL is not an http(s) URL"
 [ -z "$D_account_url" ] || transport_ok "$D_account_url" || refuse "account_url in $DECL $CLEAR"
+# The commands this file advises, written the way they run on this machine. The miner writes its own in the same form
+# (chain/cmd/dendra-miner/internal/hostcmd). On Windows the reader is in PowerShell or in the WSL shell, and
+# wsl.exe is found from both. An update started by cron has no WSL_DISTRO_NAME: wslpath names the distribution.
+wsl_distro(){
+  local name="${WSL_DISTRO_NAME:-}" root
+  grep -Eiq 'microsoft|wsl' "${DENDRA_PROC_VERSION:-/proc/version}" 2>/dev/null || return 0
+  if [ -z "$name" ]; then
+    root="$(timeout 5 wslpath -m / 2>/dev/null)" || return 0
+    root="${root%/}"; name="${root##*/}"
+  fi
+  [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || return 0
+  printf '%s' "$name"
+}
+WSL_DISTRO="$(wsl_distro)"
+host_line(){ printf '%s%s' "${WSL_DISTRO:+wsl.exe -d $WSL_DISTRO --exec }" "$*"; }
+miner_line(){
+  local tty=''
+  [ "$1" != wallet ] || tty='-it '   # the words are only read on a terminal
+  host_line "docker exec $tty$PROJECT-miner-1 dendra-miner $*"
+}
+
 # statesync_rpc lists the servers a node takes its state sync trust point from (config.go::LoadNetwork): https only,
 # one to four, comma-separated. The node of this machine needs it: without it no node is started here.
 SS_N=0
@@ -436,6 +468,7 @@ lock_kit_update(){
   local lock="$ROOT_DIR/.kit-update.lock"
   # The updater passes its open lock through to the installer it replays.
   if ! [ /dev/fd/9 -ef "$lock" ]; then
+    CHAINDIR="$ROOT_DIR" own_update_lock
     exec 9>>"$lock" || fail "cannot open the update lock $lock"
   fi
   flock -xn 9 || refuse "another run holds the update lock $lock. Run the installer again when it finishes."
@@ -468,6 +501,37 @@ installed_setting(){
       if (value == "") exit 1
       print value
     }' "$1"
+}
+
+# The operator's alert address in the .env. Compose reads that whole file: at a quote or a $ sign in this line it can
+# refuse every setting, or print part of the address in the update log. Such a line is kept as a comment, which the app
+# explains, until the operator writes a correct one.
+alert_lines(){
+  LC_ALL=C awk -v aside='# Refused alert address: ' '
+    index($0, aside) == 1 { old[++kept]=$0; next }
+    /^[ \t]*(export[ \t]+)?DENDRA_MINER_ALERT_URL[ \t]*=/ {
+      line[++count]=$0
+      value=$0; sub(/^[^=]*=/, "", value); gsub(/^[ \t]+|[ \t\r]+$/, "", value)
+      if (value !~ /["\047$]/) next
+      refused=1
+      printf "DENDRA_MINER_ALERT_URL in %s reads %d characters with a quote or a $ sign; expected one HTTPS address without them. " \
+        "No alert goes to it. Write the corrected line, with %%24 for a $ sign, in place of the comment that starts with \"%s\".\n", \
+        FILENAME, length(value), substr(aside, 1, length(aside)-1) > "/dev/stderr"
+    }
+    END {
+      for (i=1; i<=count; i++) print (refused ? aside : "") line[i]
+      if (!count) for (i=1; i<=kept; i++) print old[i]
+    }' "$1"
+}
+
+# A line edited since the last install is set aside before Compose reads the installed settings again.
+set_aside_alert_line(){
+  local lines
+  lines="$(alert_lines "$ENVF")" || return 1
+  [[ $lines == '# Refused alert address: '* ]] || return 0
+  { printf '%s\n' "$lines"
+    sed -E '/^# Refused alert address: /d; /^[ \t]*(export[ \t]+)?DENDRA_MINER_ALERT_URL[ \t]*=/d' "$ENVF"
+  } | put_file "$ENVF" 0600 mounted
 }
 
 model_source_refusal(){
@@ -757,6 +821,15 @@ keep_installed_wallet_settings(){
 }
 read_wallet_options
 
+# On a HiveOS rig the flight sheet names the release, and the Dendra package refuses to start a clone that moved past it. The
+# package says so with --no-auto-update: its own daily check tells the miner when a newer release is out.
+UPDATE_CHANNEL=kit
+if [ "$NO_AUTO_UPDATE" = 1 ] && [ -n "$RENTED" ] &&
+   { [ "${DENDRA_HIVEOS:-}" = 1 ] || [ -e /etc/hive-release ] || [ -d /hive/bin ] ||
+     [ "$(CHAINDIR="$ROOT_DIR" schedule_value scheduler)" = package ]; }; then
+  UPDATE_CHANNEL=package; AUTO_UPDATE=0
+fi
+
 machine_auto_cap=0
 if [ "$NETWORK" = mainnet ]; then
   if [ "$UPDATE_REPLAY" = 0 ] && [ -n "$requested_stake" ]; then
@@ -834,10 +907,20 @@ check_cron_replay_slots(){
     slot_waiting "$ROOT_DIR" "$slot" "${cards[slot]}" && continue
     if [ -z "${present[$slot]:-}" ]; then
       slot_confirmed_absent "${cards[slot]}" && continue
+      slot_never_started "$slot" && continue
       say "Windows miner slot $slot is stopped. The scheduled update is deferred. If you want it running, start the miner in Windows and check docker ps in WSL for the slot."
       exit 75
     fi
   done
+}
+
+# A miner stopped in Windows is exited. One that Docker created and never started was left by an update that was cut, and
+# only the end of that update brings it back.
+slot_never_started(){
+  local project=dendra-miner-mainnet
+  [ "$1" = 0 ] || project="$project-g$1"
+  [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=miner \
+    --filter label=com.docker.compose.oneoff=False --filter status=created 2>/dev/null)" ]
 }
 
 # Earlier cron drivers also replay stopped containers. Check before changing their settings.
@@ -884,7 +967,11 @@ compose(){
     files+=(-f "$UPD/verified-images.yml")
   fi
   local deadline=()
-  [ -z "${COMPOSE_DEADLINE:-}" ] || deadline=(timeout -k 5 "$COMPOSE_DEADLINE")
+  if [ -n "${COMPOSE_DEADLINE:-}" ]; then
+    # On a terminal the command stays in the foreground: Compose stops when a background job touches the terminal.
+    if { : < /dev/tty; } 2>/dev/null; then deadline=(timeout --foreground -k 5 "$COMPOSE_DEADLINE")
+    else deadline=(timeout -k 5 "$COMPOSE_DEADLINE"); fi
+  fi
   env "${drop[@]}" "${deadline[@]}" docker compose -p "$PROJECT" --project-directory "$KITDIR" "${files[@]}" --env-file "$ENVF" "$@"
 }
 
@@ -894,6 +981,7 @@ judge_recheck_project(){
   PROJECT="dendra-miner-$NETWORK"
   CHAINDIR="$ROOT_DIR"
   ENVF="$ROOT_ENV"; CONF="$ROOT_DIR/dendra-miner.conf"
+  set_aside_alert_line || return 1
   NODE_MODE="$(installed_setting "$ENVF" DENDRA_NODE_MODE)" || return 1
   case "$NODE_MODE" in on|off) ;; *) return 1 ;; esac
   NODE_RPC_MODE="$(installed_setting "$ENVF" DENDRA_NODE_RPC_MODE)" || return 1
@@ -955,7 +1043,7 @@ recheck_judge(){
     fail "cannot save the installed judge settings"
   fi
   trap 'rc=$?; if [ "$rc" != 0 ]; then
-    restore_judge_recheck startup || say "The automatic judge change still needs recovery after an interrupted restart. Check docker ps -a and retry bash deploy/mainnet-miner/kit_update.sh."
+    restore_judge_recheck startup || say "The automatic judge change still needs recovery after an interrupted restart. Check $(host_line docker ps -a) and retry \`$(host_line bash "$KITDIR/kit_update.sh" --dir "$DIR")\`."
   fi; exit "$rc"' EXIT
   trap 'exit 143' TERM HUP
 
@@ -1174,6 +1262,16 @@ if [ "$UPDATE_REPLAY" = 1 ] && [ -d "$ROOT_DIR/.model-repair.pending" ]; then re
 if [ "$NETWORK:$NO_GPU:$repair_layout" = mainnet:0:0 ] && [ "$GPU_N" -gt 1 ] && [ -z "$saved_cards" ] && [[ -z $GPUS || $GPUS = all || $GPUS = *,* ]] && [ -f "$ROOT_ENV" ]; then
   moving_shared=1
 fi
+# The owner's yes to one miner per card, with one key and one stake for each (card-slots.sh::recorded_card_agreement).
+cards_agreed=""
+if [ "$NETWORK:$NO_GPU" = mainnet:0 ] && { [ -f "$ROOT_ENV" ] || [ -n "$GPUS" ] || [ "$GPU_N" -gt 1 ]; }; then
+  source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
+  if [ "$UPDATE_REPLAY" = 0 ] && [ "$GPUS" = all ]; then cards_agreed=all
+  # A list is a yes to its own cards alone. The recorded list is what the kit writes in its own commands, and changes nothing.
+  elif [ "$UPDATE_REPLAY" = 0 ] && [ -n "$GPUS" ] && [ "$GPUS" != "$saved_cards" ]; then cards_agreed=""
+  elif [ ! -f "$ROOT_ENV" ] && [ "$GPU_N" -gt 1 ]; then cards_agreed=all
+  else cards_agreed="$(recorded_card_agreement "$ROOT_ENV")" || refuse "the recorded choice of one miner per card is unreadable"; fi
+fi
 # Retry the same signed installer in the original layout before publishing any bindings.
 # The historical updater treats a successful installer exit as a completed release.
 shared_reason=""
@@ -1241,7 +1339,7 @@ if [ "$select_slots" = 1 ]; then
   source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
   selection="$GPUS"
   if [ "$GPUS" = all ] || [ -z "$GPUS$saved_cards" ]; then discover_cards=all
-  elif [ -f "$ROOT_ENV" ] && { [ -z "$GPUS" ] || { [ "$UPDATE_REPLAY" = 1 ] && [ "$GPUS" = "$saved_cards" ]; }; }; then
+  elif [ -f "$ROOT_ENV" ] && { [ -z "$GPUS" ] || [ "$GPUS" = "$saved_cards" ]; }; then
     discover_cards="$(installed_setting "$ROOT_ENV" DENDRA_SLOT_DISCOVERY)" || refuse "cannot read the card discovery setting"
     case "$discover_cards" in all) selection=all ;; "") ;; *) refuse "invalid card discovery setting" ;; esac
   fi
@@ -1253,6 +1351,9 @@ if [ "$select_slots" = 1 ]; then
     installed_owner="$(installed_setting "$ROOT_DIR/dendra-miner.conf" owner)" || card_refusal "the signing mode is unreadable"
     [ -z "$installed_owner" ] && [ "$OWNER_SIGNS" = 0 ] || card_refusal "its owner signs registrations"
     [ -n "$(installed_setting "$ROOT_ENV" DENDRA_MINER_ID)" ] || refuse "its existing identity could not be read"
+    if [ "$cards_agreed" != all ] && { [ "$UPDATE_REPLAY" = 1 ] || [ -z "$GPUS" ]; }; then
+      card_refusal "one miner for each card needs your yes"
+    fi
   fi
   if [ "$discover_cards" = all ] && [[ -n $saved_cards && $saved_cards != *,* ]] && [ "$OWNER_SIGNS" = 1 ]; then
     selection="$saved_cards"
@@ -1289,6 +1390,11 @@ if [ "$select_slots" = 1 ]; then
     fi
     [ "$selection" != "$saved_cards" ] || selection="$bindings"
   fi
+  if [ "$UPDATE_REPLAY:$discover_cards:$cards_agreed" = 0:all:all ] && [ -n "$saved_cards" ] && [ -z "$REPLACE_CARD" ] && [ "$GPUS" != all ] &&
+     rows="$(kit_card_memory "$gl" partial 2>/dev/null)"; then
+    hold_card_exchange "$ROOT_DIR" "$saved_cards" "$rows" typed
+  fi
+  card_visit_due=0
   select_card_slots "$bindings" "$selection" "$gl"
   if [ -n "$replacement_new" ]; then
     [[ ${SLOT_MODELS[$replacement_new]} == text-* ]] || refuse "the replacement cannot serve a work model"
@@ -1623,7 +1729,8 @@ print("containerd" if types else "classic")
   fi
 }
 
-# Check only the manifests and the sizes of their pinned blobs. The model-init services still verify the weights.
+# Check only the manifests and the sizes of their pinned blobs, and print those sizes added up in bytes. The model-init
+# services still verify the weights.
 # Inspect the named local volume directly when possible, or read it through the local Engine archive API.
 cached_model_store(){
   local scope="$1" service="$2" model="$3"
@@ -1671,6 +1778,7 @@ def main():
         return False
 
     def verify(read, size):
+        held = {}
         for tag, digests in tags.items():
             if not re.fullmatch(r"(?:[\w.-]+/)?[\w.-]+(?::[\w.-]+)?", tag, re.ASCII):
                 return False
@@ -1688,7 +1796,8 @@ def main():
                 return False
             if any(size("models/blobs/" + digest.replace(":", "-")) != length for digest, length in blobs.items()):
                 return False
-        return True
+            held.update(blobs)
+        return sum(held.values())
 
     def local_path(path):
         root = mount.resolve(strict=True)
@@ -1780,7 +1889,10 @@ def main():
     return verify(manifest, lambda path: file_info(path)["size"])
 
 try:
-    sys.exit(0 if main() else 1)
+    held = main()
+    if not held:
+        sys.exit(1)
+    print(held)
 except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, subprocess.SubprocessError, http.client.HTTPException, tarfile.TarError):
     sys.exit(1)
 PY
@@ -1963,7 +2075,8 @@ check_mainnet_disk(){
 
   # Verify cached models only where they could affect the decision. On WSL
   # all guest allocations can also draw on the same backing Windows drive.
-  local total=0 reserve cost
+  local total=0 reserve cost held
+  local -A cached=() measured=()
   for reserve in "${required[@]}"; do total=$((total + reserve)); done
   reserve="${explicit:-12}"
   if (( required[$root_device] < reserve )); then total=$((total + reserve - required[$root_device])); fi
@@ -1974,13 +2087,23 @@ check_mainnet_disk(){
       if [ "$device" = "$node_device" ]; then reserve=$((reserve + node_reserve)); fi
       if (( available[$device] >= reserve * gib )) &&
          { [ -z "$WSL_DISK_PATH" ] || (( WSL_DISK_BYTES >= (total + node_reserve) * gib )); }; then continue; fi
-      if cached_model_store "${scopes[$slot]}" "${services[$slot]}" "${tags[$slot]}"; then
+      if held="$(cached_model_store "${scopes[$slot]}" "${services[$slot]}" "${tags[$slot]}")"; then
+        cached[$slot]=1
+        [ "${services[$slot]}" != ollama ] || measured[${tags[$slot]}]=$(((held + gib - 1) / gib))
         cost="${costs[$slot]}"
         if [ "$device" = "$root_device" ] && [ "${services[$slot]}" = ollama ] && [ "${scopes[$slot]}" = "$NETWORK" ]; then
           cost=$((cost - 8))
         fi
         required[$device]=$((required[$device] - cost))
       fi
+    done
+    # Another copy of a model that is already here takes the measured size of that copy, not the allowance of its class.
+    for slot in "${!stores[@]}"; do
+      if [ "${services[$slot]}" != ollama ] || [ -n "${cached[$slot]:-}" ]; then continue; fi
+      cost="${measured[${tags[$slot]}]:-${costs[$slot]}}"
+      (( cost < costs[slot] )) || continue
+      device="${model_devices[$slot]}"
+      required[$device]=$((required[$device] - costs[slot] + cost))
     done
   fi
   reserve="${explicit:-12}"
@@ -2104,6 +2227,7 @@ identity_settings(){
   if [ "$SLOT" != 0 ] && { { [ "$new_secondary" = 1 ] && { [ -n "$STAKE" ] || [ "$machine_auto_cap" = 1 ]; }; } || { [ "$UPDATE_REPLAY" = 0 ] && [ -n "$requested_stake" ]; }; }; then
     STAKE=0; NO_AUTO_STAKE=1
   fi
+  if [ "$new_secondary" = 1 ] && [[ $first_staking =~ ^(off|unread)$ ]]; then NO_AUTO_STAKE=1; fi
   if [ -n "$CARD_UUID" ] && [ -e "$ENVF" ] && { [ "$SLOT" != 0 ] || [ -n "$saved_cards" ]; }; then
     local prior
     prior="$(sed -n 's/^DENDRA_GPU_UUID=//p' "$ENVF")" || refuse "cannot read the card identity in $ENVF"
@@ -2208,9 +2332,9 @@ cron_startable_unit(){
   return 1
 }
 manual_update(){
-  say "  Run by hand: $(printf 'bash %q --network %q --dir %q' "$KITDIR/kit_update.sh" "$NETWORK" "$DIR")"
+  say "  Run by hand: $(host_line "$(printf 'bash %q --network %q --dir %q' "$KITDIR/kit_update.sh" "$NETWORK" "$DIR")")"
   if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
-    say "  Check the local node upgrade by hand: $(printf 'bash %q --dir %q watch' "$KITDIR/control.sh" "$DIR")"
+    say "  Check the local node upgrade by hand: $(host_line "$(printf 'bash %q --dir %q watch' "$KITDIR/control.sh" "$DIR")")"
   fi
 }
 CRON_UNIT=""
@@ -2244,7 +2368,7 @@ show_plan(){
     say "  registration     signed offline by the owner's wallet; follow the miner's log after installation"
   elif [ "$OWNER_SIGNS" = 1 ]; then
     say "  registration     signed by the owner's wallet, not by this machine: on this terminal with its 24 words"
-    say "                   (dendra-miner wallet sign, the key held in memory only), or offline as the miner's log shows"
+    say "                   ($(miner_line wallet sign), the key held in memory only), or offline as the miner's log shows"
   else
     say "  registration     by this machine's key, which needs no word of the wallet: the account service opens its"
     say "                   account (it holds 0 DNDR before), then the miner registers with the stake the chain requires"
@@ -2298,11 +2422,13 @@ show_plan(){
     say "Private telemetry goes to $D_hw_report_url when the network registry is available."
     say "  Reports include GPU details and a hashed card identifier, CPU, RAM, system and process versions,"
     say "  model and weights, measured model speed, health and node progress."
+    say "  They say how the automatic update goes: which scheduler runs it, what its test found, when it last ran, its result, the"
+    say "  step it stopped at, the release it looked at and how many visits in a row did not end well."
     say "  When the readings are available, reports include GPU memory used beyond the engine's loaded models."
     say "  The registry uses the card identifier to spot reports of the same card from multiple miner identities."
     say "  Enrollment links reports to the registered miner operator."
   fi
-  say "Then: docker compose pull, docker compose up -d --no-build, and refresh both private inventory inputs. No image is built here."
+  say "Then it downloads the images, starts the containers and refreshes both private inventory inputs. No image is built here."
   [ "$IMAGE_FROM" != release ] || say "  (dendra-updater, the verifier, is compiled in a throwaway container of the pinned Go image, and installed with its checksum for subsequent controls.)"
   if [ "$IMAGE_FROM" = release ]; then
     say "Before any file is written, --yes reads the chain's consensus epoch over https, verifies the release tag of this"
@@ -2313,24 +2439,41 @@ show_plan(){
 }
 
 show_update_plan(){
+  local by
   if [ "$IMAGE_FROM" != release ]; then
     say "  automatic update   off for a locally supplied image"
-  elif [ "$AUTO_UPDATE" = 1 ]; then
-    if command -v crontab >/dev/null 2>&1 && cron_running; then
-      say "  automatic update   daily signed kit check"
-      if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
-        say "                     local node checks voted upgrades every minute"
-      fi
-    elif command -v crontab >/dev/null 2>&1 && CRON_UNIT="$(cron_startable_unit)"; then
-      say "  automatic update   not scheduled (cron is inactive). Run systemctl enable --now $CRON_UNIT ($SUDO_NOTE), then schedule signed updates once cron is active."
-      [ "$YES" = 1 ] || manual_update
-    else
-      say "  automatic update   not scheduled (no usable cron scheduler)"
-      manual_update
-    fi
-  else
-    say "  automatic update   off (--no-auto-update)"
+    return
   fi
+  if [ "$UPDATE_CHANNEL" = package ]; then
+    say "  automatic update   through the Dendra package of this HiveOS rig. The miner's log says when a newer release is out, and"
+    say "                     you select that release in the flight sheet."
+    return
+  fi
+  local kind=cron
+  if crontab_usable && cron_running; then by="by cron"
+  elif crontab_usable && CRON_UNIT="$(cron_startable_unit)"; then
+    by="by cron. Its service is stopped, so --yes runs systemctl enable --now $CRON_UNIT ($SUDO_NOTE)"
+  elif systemd_running; then kind=systemd; by="by a systemd timer, because cron cannot be used here ($SUDO_NOTE)"
+  else kind=loop; by="by a background process of $(id -un), because neither cron nor systemd can be used here"; fi
+  say "  automatic update   always on, $by."
+  say "                     Once a day the kit looks for a newer release, checks its signature and installs it by itself. The"
+  say "                     miner works until the new one is ready, and the previous release comes back if the new one fails."
+  say "                     Every minute it makes a visit that is late, finishes an update that was cut, and brings the miner's"
+  say "                     network back after a restart of Docker."
+  if [ "$kind" = loop ]; then
+    say "                     That process ends when this machine restarts. Updates stop then, and a miner whose update was cut by"
+    say "                     that restart stays off. The last line of the installation gives the command that starts it again."
+  fi
+  if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
+    say "                     The local node checks voted upgrades every minute."
+  fi
+  if [ -f "$ROOT_ENV" ] && grep -Fxq DENDRA_AUTO_UPDATE=0 "$ROOT_ENV"; then
+    say "                     It was turned off on this machine. This installation turns it on."
+  fi
+  [ "$NO_AUTO_UPDATE" = 0 ] || say "                     --no-auto-update no longer turns it off."
+  by="$(CHAINDIR="$ROOT_DIR" schedule_removal "$kind")"
+  [ -z "$WSL_DISTRO" ] || by="wsl.exe -d $WSL_DISTRO --exec bash -c \"$by\""
+  say "                     To take it off this machine once installed, until the next installation: $by"
 }
 
 show_node_plan(){
@@ -2367,6 +2510,29 @@ reuse_payout(){
 }
 reuse_payout
 declare -A planned_ids=()
+# The app keeps the staking choice of the first card in its key volume (internal/identity/autostake_policy.go), where the
+# settings of the kit do not show it. A new card follows that choice, and stakes nothing by itself when it cannot be read.
+# Prints on, off or unread, or none when the app has saved no choice.
+first_card_staking(){
+  local id said
+  id="$(docker ps -aq --filter "label=com.docker.compose.project.working_dir=$KITDIR" \
+    --filter label=com.docker.compose.project=dendra-miner-mainnet --filter label=com.docker.compose.service=miner \
+    --filter label=com.docker.compose.oneoff=False 2>/dev/null)" && [[ $id =~ ^[0-9a-f]{12}$ ]] || { echo unread; return 0; }
+  if ! said="$(timeout 30 docker cp "$id:/data/keys/auto-stake.json" - 2>&1 >/dev/null)"; then
+    case "$said" in *"Could not find the file"*) echo none ;; *) echo unread ;; esac
+    return 0
+  fi
+  timeout 30 docker cp "$id:/data/keys/auto-stake.json" - 2>/dev/null | python3 -I -c '
+import json, sys, tarfile
+try:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as files:
+        mode = json.loads(files.extractfile(files.next()).read(4096))["mode"]
+except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError):
+    mode = None
+print({"minimum": "on", "target": "on", "off": "off"}.get(mode, "unread") if isinstance(mode, str) else "unread")
+' 2>/dev/null || echo unread
+}
+first_staking=none
 plan_identity(){
   local WALLET="$WALLET" WALLET_FROM="$WALLET_FROM" STAKE="$STAKE" NO_AUTO_STAKE="$NO_AUTO_STAKE" JUDGE="$JUDGE" NODE_MODE="$NODE_MODE" NODE_WHY="$NODE_WHY" UPNP="$UPNP" UPNP_WHY="$UPNP_WHY"
   identity_settings "$1"
@@ -2405,6 +2571,18 @@ if [ -n "$SLOT_CARDS" ] && [ "$present_slots" -gt 0 ] && [ "$JUDGE_RECHECK" = 0 
     fit_card_slots "$bindings" || refuse "the card budget could not be verified"
   fi
 fi
+# Read once the cards that fit are known: a card that waits starts no miner.
+if [ -n "$SLOT_CARDS" ] && [ -f "$ROOT_ENV" ] && [ "$JUDGE_RECHECK" = 0 ]; then
+  for slot in "${!SLOT_UUIDS[@]}"; do
+    [ "$slot" != 0 ] && [ ! -e "$ROOT_DIR/gpu/$slot/.env" ] || continue
+    first_staking="$(first_card_staking)"
+    case "$first_staking" in
+      off) say "Automatic staking is off on the first card, so a new card starts with it off too." ;;
+      unread) say "The staking choice of the first card could not be read, so automatic staking is off on a new card. Turn it on for that card in the miner app." ;;
+    esac
+    break
+  done
+fi
 if [ "$NETWORK:$JUDGE:$JUDGE_REQUEST:$JUDGE_RECHECK:$GPU_STATE" = mainnet:on::0:seen ] && [ "$INSTALLED_JUDGE" != on ] &&
    ! (check_mainnet_disk) >/dev/null 2>&1; then
   JUDGE=off
@@ -2425,7 +2603,7 @@ if [ -n "$SLOT_CARDS" ]; then
   for slot in "${!SLOT_UUIDS[@]}"; do
     card="${SLOT_UUIDS[slot]}"
     if [ "${SLOT_MODELS[$card]}" = absent ]; then
-      say "Card g$slot is paused because $card is unavailable. Reconnect it and check nvidia-smi -L for that card. Run bash deploy/mainnet-miner/kit_update.sh --dir $DIR and check that the slot resumes."
+      say "Card g$slot is paused because $card is unavailable. Reconnect it and check nvidia-smi -L for that card. Run $(host_line bash "$KITDIR/kit_update.sh" --dir "$DIR") and check that the slot resumes."
       continue
     fi
     plan_identity "$slot"
@@ -2437,13 +2615,28 @@ if [ -n "$SLOT_CARDS" ]; then
     say "Card g0 carries the machine stake cap. Automatic staking is off on every other slot."
   fi
   say "$active_slots card slots need $model_gib GiB of model storage before cache credits and a RAM budget of $slot_ram MiB."
+  if [ "$cards_agreed:$OWNER_SIGNS" = all:0 ]; then
+    say "Each card has a miner of its own, with its own key and its own stake, taken from that card's pay. A supported card that is free later gets one the same way at a daily visit. To choose the cards yourself, use --gpus with their numbers."
+  fi
 fi
+# A machine whose owner has not agreed to one miner per card says what the other cards could do, and what each one locks.
+offer_further_cards(){ # say, after a run, or plan
+  local rows
+  [ "$NETWORK:$NO_GPU" = mainnet:0 ] && [ -f "$ROOT_ENV" ] || return 0
+  if [ "$cards_agreed" = all ] || [ "$OWNER_SIGNS" = 1 ] || ! declare -F offer_cards >/dev/null; then
+    [ "$1" = plan ] || rm -f -- "$ROOT_DIR/.cards-offered"
+    return 0
+  fi
+  rows="$(kit_card_memory "$gl" partial 2>/dev/null)" || return 0
+  offer_cards "$ROOT_ENV" "$SLOT_CARDS" "$(cards_without_miner "$rows" "$SLOT_CARDS")" "$1"
+}
 if [ "$NODE_MODE" = on ] && ! [ -r "$NODE_COMPOSE" ]; then
   refuse "the node's compose file $NODE_COMPOSE is not in this clone: pass --no-node, or use a clone of a release that ships it"
 fi
 show_node_plan
 show_update_plan
 if [ "$YES" != 1 ]; then
+  offer_further_cards plan
   say "Nothing was written and nothing was started. Run it again with --yes to apply this plan."
   exit 0
 fi
@@ -2483,7 +2676,8 @@ hold_installed_judge(){
   [ -e "$ENVF" ] || [ -L "$ENVF" ] || return 0
   profiles="$(sed -n 's/^COMPOSE_PROFILES=//p' "$ENVF")" || refuse "cannot read the installed profiles"
   case ",$profiles," in *,judge,*) ;; *) [ -e "$CHAINDIR/.judge-recheck.pending" ] || return 0 ;; esac
-  if [ ! -f "$CHAINDIR/.kit-update.pending" ] && [ "$moving_shared:${DENDRA_CARD_VISIT:-}" != 1:1 ]; then
+  # A miner that is off holds no judge. After an update that was cut, asking it would refuse every installation for ever.
+  if [ "$moving_shared:${DENDRA_CARD_VISIT:-}" != 1:1 ]; then
     running="$(docker ps -q --filter "label=com.docker.compose.project=dendra-miner-$NETWORK" \
       --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False)" ||
       refuse "Docker could not confirm whether the installed judge is running"
@@ -2498,7 +2692,7 @@ hold_installed_judge(){
   # the judge again, and Compose would replace a miner that judges.
   trap 'exit 143' TERM HUP
   if ! bash "$KITDIR/kit_update.sh" --installed-jury "$NETWORK" "$CHAIN" "$CHAINDIR" "$IMAGE"; then
-    say "Update deferred until the installed judge clears its juries. Wait for the active jobs to finish and run bash deploy/mainnet-miner/kit_update.sh --plan to check the update."
+    say "Update deferred until the installed judge clears its juries. Wait for the active jobs to finish and run $(host_line bash "$KITDIR/kit_update.sh" --dir "$DIR" --plan) to check the update."
     exit 75
   fi
 }
@@ -2589,7 +2783,9 @@ verify_release(){
 
   # 4. The signed revocations, fetched from origin into this clone; dendra-updater reads them (step 6). Never forced:
   #    a revocation already here is never replaced by another object under its name (that is a refusal to read).
-  git -C "$REPO" fetch --no-tags origin 'refs/tags/revoke-*:refs/tags/revoke-*' >/dev/null 2>"$UPD/fetch.err" \
+  local -a waits=()
+  ! command -v timeout >/dev/null 2>&1 || waits=(timeout -k 10 600)
+  "${waits[@]}" git -C "$REPO" fetch --no-tags origin 'refs/tags/revoke-*:refs/tags/revoke-*' >/dev/null 2>"$UPD/fetch.err" \
     || fail "the signed revocations could not be fetched from origin into this clone ($(grep -vE '^[[:space:]]*$' "$UPD/fetch.err" | tail -2 | tr '\n' ' ')): a revoked release cannot be ruled out; a revoke-<n> that origin now names differently is left as it is and needs a look; nothing was written"
 
   # The signed tag fixes both the verifier source and its build image.
@@ -2674,7 +2870,7 @@ check_gpu(){
   esac
 }
 if [ -n "$SLOT_CARDS" ] && [ "$inventory_unread" = 0 ]; then
-  checked="$(kit_card_memory "" "${saved_cards:+partial}")" || card_refusal "the NVIDIA inventory could not be confirmed"
+  checked="$(kit_card_memory "" partial)" || card_refusal "the NVIDIA inventory could not be confirmed"
   [ "$checked" = "$slot_readings" ] || card_refusal "the NVIDIA inventory changed during the check"
 fi
 working_cards=0
@@ -2696,7 +2892,9 @@ for slot in "${!SLOT_UUIDS[@]}"; do
     ( [ -z "$CARD_UUID" ] || { GPU_N=1; GPU_NAME="$CARD_UUID"; }; check_gpu ) || rc=$?
   fi
   if [ "$rc" != 0 ]; then
-    [ "$moving_shared" != 1 ] || card_refusal "Docker could not expose each selected card"
+    if [ "$moving_shared" = 1 ] && { [ "$rc" != 77 ] || [ "$discover_cards" != all ]; }; then
+      card_refusal "Docker could not expose each selected card"
+    fi
     if [ "$rc" = 78 ]; then
       if [[ ",$saved_cards," == *",$CARD_UUID,"* ]]; then
         unconfirmed[$CARD_UUID]=1
@@ -2715,7 +2913,7 @@ for slot in "${!SLOT_UUIDS[@]}"; do
       project=dendra-miner-mainnet; [ "$slot" = 0 ] || project="$project-g$slot"
       if [[ ",$saved_cards," != *",$CARD_UUID,"* ]] || slot_confirmed_absent "$CARD_UUID" || card_engine_failed "$project" "$CARD_UUID"; then
         SLOT_MODELS[$CARD_UUID]=absent
-        say "Card $CARD_UUID is unavailable."
+        say "Card $CARD_UUID is unavailable. Docker could not hand it to a container. Check nvidia-smi -L. The next daily visit looks at it again."
       else
         unconfirmed[$CARD_UUID]=1
         say "The probe could not confirm card $CARD_UUID. Keeping its installed binding. Check nvidia-smi -L and Docker GPU access before retrying."
@@ -2733,6 +2931,7 @@ if [ "$UPDATE_REPLAY:${DENDRA_CARD_VISIT:-}" = 1:1 ] && [ -n "$shared_reason" ];
   exit 0
 fi
 if [ -n "$SLOT_CARDS" ]; then
+  [ "$working_cards" -gt 0 ] || [ "$moving_shared" = 0 ] || card_refusal "Docker could not expose each selected card"
   [ "$working_cards" -gt 0 ] || refuse "Docker could not expose any selected card. The installed miners have been left running."
   if [ "$manual_settings" = 1 ] && [ "${#unconfirmed[@]}" -gt 0 ]; then
     refuse "Docker could not confirm every installed card for the requested settings. Run the installer again."
@@ -3110,7 +3309,7 @@ apply_identity(){
   exec 7< "$CHAINDIR" || fail "cannot open $CHAINDIR"
   flock -x 7 || fail "cannot lock $CHAINDIR"
 
-  local work_paused=0 decided=""
+  local work_paused=0 decided="" replaces=0 keep_stopped=0 engine=ollama model_wait=21600 COMPOSE_DEADLINE=""
   if [ "$NETWORK" = mainnet ] && [ "$GPU_STATE" = on ] && [ "$CPU_JUDGE" = 0 ] && [ "$primary_paused:$SLOT" != 1:0 ]; then
     # An installed identity was probed before the first write; a new slot is probed here and may start paused.
     if [ -n "${budget_decided[$SLOT]+set}" ]; then decided="${budget_decided[$SLOT]}"
@@ -3123,7 +3322,7 @@ apply_identity(){
       else
         say "Work is paused on this card. Close games or other programs using card memory."
       fi
-      say "Run $(printf 'bash %q --dir %q' "$KITDIR/kit_update.sh" "$DIR") to measure again. Check that the selected model starts."
+      say "Run $(host_line "$(printf 'bash %q --dir %q' "$KITDIR/kit_update.sh" "$DIR")") to measure again. Check that the selected model starts."
       decided="$MODEL"
     fi
     if [ "$work_paused:$decided" != 1:auto ]; then
@@ -3230,6 +3429,8 @@ apply_identity(){
       if [ -f "$ROOT_ENV" ] && [ "$(installed_setting "$ROOT_ENV" DENDRA_NOTICES | tr -d "\"'")" = 0 ]; then
         echo DENDRA_NOTICES=0
       fi
+      # The operator's own alert line survives the rewrite. The app checks the address and says what to correct.
+      if [ "$SLOT" = 0 ] && [ -f "$ROOT_ENV" ]; then alert_lines "$ROOT_ENV"; fi
       app_lan="${DENDRA_APP_LAN-}"
       if [ -z "${DENDRA_APP_LAN+x}" ] && [ -f "$ROOT_ENV" ]; then app_lan="$(installed_setting "$ROOT_ENV" DENDRA_APP_LAN)"; fi
       if [[ $app_lan =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$ ]]; then printf 'DENDRA_APP_LAN=%s\n' "$app_lan"; fi
@@ -3237,9 +3438,12 @@ apply_identity(){
       printf 'DENDRA_APP_PUBLIC=%s/app-public\n' "$ROOT_DIR"
     fi
     printf 'DENDRA_NETWORK=%s\n' "$NETWORK"
+    printf 'DENDRA_KIT_DIR=%s\n' "$KITDIR"
+    [ -z "$WSL_DISTRO" ] || printf 'DENDRA_WSL_DISTRO=%s\n' "$WSL_DISTRO"
     [ "$primary_paused:$SLOT" != 1:0 ] || echo DENDRA_CARD_PAUSED=1
     [ "$SLOT:$recover_shared" != 0:1 ] || echo DENDRA_SLOT_MIGRATING=1
     [ "$SLOT:$discover_cards" != 0:all ] || echo DENDRA_SLOT_DISCOVERY=all
+    [ "$SLOT:$cards_agreed:$OWNER_SIGNS" != 0:all:0 ] || echo DENDRA_CARDS_AGREED=all
     if [ -n "$CARD_UUID" ]; then
       printf 'DENDRA_GPU_UUID=%s\nDENDRA_SLOT_SUFFIX=%s\n' "$CARD_UUID" "$SUFFIX"
       if [ "$SLOT" = 0 ] && [ -n "$primary_signer" ]; then printf 'DENDRA_SLOT_PRIMARY_SIGNER=%s\n' "$primary_signer"; fi
@@ -3322,6 +3526,12 @@ apply_identity(){
     # shellcheck disable=SC2174  # mode 0755 is wanted on app-public only: its parent, ROOT_DIR, was created above
     [ ! -L "$ROOT_DIR/app-public" ] && mkdir -p -m 0755 "$ROOT_DIR/app-public" || fail "cannot prepare the app address directory"
   fi
+  [ "$primary_paused:$SLOT" = 1:0 ] || [ -z "$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" \
+    --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False 2>/dev/null)" ] || replaces=1
+  # An update that comes by itself renews a miner stopped in the app or with control.sh stop, and leaves it stopped.
+  if [ "$UPDATE_REPLAY:$replaces:${DENDRA_KIT_UPDATE_CRON:-}" = 1:0:1 ] && [ -e "$ROOT_DIR/app/stopped-$SLOT" ]; then keep_stopped=1; fi
+  # From here a wait ends by itself: this machine's schedule and its miner wait for this run.
+  [ "$UPDATE_REPLAY" = 0 ] || COMPOSE_DEADLINE=7200
   if ! compose pull; then
     # The shared project needs these release images too. Let the updater roll back.
     if [ "$recover_shared:$SLOT" = 1:0 ]; then
@@ -3342,9 +3552,17 @@ apply_identity(){
         say "The import for $service failed. Check df -h and the download error above. Free space or restore the connection, then retry and check docker ps -a."
     done
   fi
-  if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ] && [ -f "$CHAINDIR/.work-model-paused" ]; then
-    compose up -d --no-build ollama && compose up --no-deps --exit-code-from model-init model-init ||
-      fail "Cannot finish the paused model pull. Run this installer again."
+  # The new miner starts only once its engine answers and its model is there and verified. Both are done here, while the old
+  # miner works: a download that hangs, a full disk or an engine that does not start then stops nothing.
+  if [ "$primary_paused:$SLOT" != 1:0 ] && { [ "$replaces" = 1 ] || [ "$UPDATE_REPLAY" = 1 ] ||
+     { [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ] && [ -f "$CHAINDIR/.work-model-paused" ]; }; }; then
+    [ "$CPU_JUDGE" = 0 ] || engine=ollama-cpu
+    # The release an update goes back to has its model on this machine already: it is read again, not downloaded.
+    ! grep -qsx phase=rollback "$CHAINDIR/.kit-update.pending" || model_wait=3600
+    COMPOSE_DEADLINE=900 compose up -d --no-build "$engine" </dev/null &&
+      COMPOSE_DEADLINE="$model_wait" compose up --no-deps --exit-code-from model-init model-init </dev/null ||
+      fail "the engine or its model could not be made ready, so the running miner was left as it is. The lines above say why. Check df -h, then run this command again"
+    COMPOSE_DEADLINE=1200
   fi
   # --remove-orphans: a reinstall with the node off (--no-node, or the judge first) removes the node's container that an
   # earlier install started, since its compose file is no longer given; its volumes are kept.
@@ -3358,13 +3576,22 @@ apply_identity(){
     remove_orphans=()
     [ "${DISK_REMOTE:-}" != 1 ] || remove_orphans=(--remove-orphans)
     compose up -d --no-build --no-deps "${remove_orphans[@]}" miner || fail "cannot start the primary miner"
+  elif [ "$keep_stopped" = 1 ]; then
+    mapfile -t node_services < <(compose config --services | grep -vx miner)
+    { compose create --no-build --remove-orphans && compose up -d --no-build "${node_services[@]}"; } ||
+      fail "the containers of slot $SLOT could not be renewed. Check docker ps -a"
+    say "The miner of slot $SLOT was stopped by its owner and stays stopped on this release. Start it in the miner app."
   else
-    compose up -d --no-build --remove-orphans || fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+    if ! compose up -d --no-build --remove-orphans; then
+      # Compose has removed the old miner by now. The container it created is started rather than left waiting.
+      [ "$replaces" = 0 ] || start_left_containers "$KITDIR" "$SLOT" || say "The miner does not run. Check docker ps -a."
+      fail "docker compose up failed: the files are written; read the compose output above and run this command again"
+    fi
   fi
   if [ "$NETWORK" = mainnet ]; then
     # shellcheck source=deploy/mainnet-miner/card-slots.sh
     source "$KITDIR/card-slots.sh" || fail "cannot read the card slot installer"
-    miner_stop_marker "$ROOT_DIR" "$SLOT" start || fail "cannot remove $ROOT_DIR/app/stopped-$SLOT, the stop request of slot $SLOT. Check its permissions with ls -l and run this command again"
+    [ "$keep_stopped" = 1 ] || miner_stop_marker "$ROOT_DIR" "$SLOT" start || fail "cannot remove $ROOT_DIR/app/stopped-$SLOT, the stop request of slot $SLOT. Check its permissions with ls -l and run this command again"
   fi
   if [ "$NETWORK" = mainnet ] && [ -n "$decided" ] && [ "$work_paused" = 0 ]; then
     rm -f -- "$CHAINDIR/.work-model-paused" || fail "Cannot finish recording the model pull. Run this installer again."
@@ -3376,40 +3603,28 @@ apply_identity(){
   compose run --rm --no-deps -T inventory-init || echo "The initial capacity snapshot is unavailable. The miner refreshes it during operation." >&2
 
   # Even the v1.0.0 updater commits the transaction on this installer's exit code.
-  if [ "$UPDATE_REPLAY" = 1 ] && [ -f "$ROOT_DIR/.kit-update.pending" ] &&
+  if [ "$UPDATE_REPLAY:$keep_stopped" = 1:0 ] && [ -f "$ROOT_DIR/.kit-update.pending" ] &&
      ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending" 2>/dev/null; then
-    timeout -k 2 120 bash "$KITDIR/miner-ready.sh" "$KITDIR" "$NETWORK$SUFFIX" "$IMAGE" ||
-      fail "the miner did not report a fresh heartbeat for the expected image after startup."
+    timeout -k 2 300 bash "$KITDIR/miner-ready.sh" "$KITDIR" "$NETWORK$SUFFIX" "$IMAGE" ||
+      fail "the miner did not report a fresh heartbeat for the expected image within 300 seconds of its start."
   fi
 
 
-  # shellcheck source=deploy/mainnet-miner/update-cron.sh
   if [ "$IMAGE_FROM" = release ] && [ "$SLOT" = 0 ]; then
-    schedule_update=0
-    if [ "$AUTO_UPDATE" = 1 ]; then
-      if [ -n "$CRON_UNIT" ] && ! cron_running; then
-        priv systemctl enable --now "$CRON_UNIT" || say "[!] systemctl could not enable and start $CRON_UNIT."
+    local schedule_rc=0
+    start_schedule || schedule_rc=$?
+    if [ "$schedule_rc" = 0 ]; then
+      case "$SCHEDULER" in
+        systemd) say "[ok] daily automatic update scheduled by the systemd timer $(timer_unit).timer. Log: $CHAINDIR/kit-update.log" ;;
+        loop) say "[ok] daily automatic update scheduled by a background process of $(id -un). Log: $CHAINDIR/kit-update.log" ;;
+      esac
+      [ "$SCHEDULER" = package ] || request_proof || say "[!] The test visit of the update schedule could not be asked for in $CHAINDIR. Check df -h."
+    else
+      manual_update
+      if [ "$NETWORK:$NODE_MODE" = mainnet:on ]; then
+        say "Could not schedule the daily update, node watch and Docker recovery."
+        say "Run $(host_line bash "$KITDIR/network-boot.sh" "$CHAINDIR")"
       fi
-      if command -v crontab >/dev/null 2>&1 && cron_running; then
-        schedule_update=1
-      else
-        say "[!] automatic update: not scheduled (no active cron scheduler)."
-        manual_update
-      fi
-    fi
-    source "$KITDIR/update-cron.sh"
-    local cron_rc=0
-    install_kit_update_cron "$schedule_update" || cron_rc=$?
-    if [ "$cron_rc" != 0 ] && [ "$schedule_update" = 1 ]; then manual_update; fi
-    if [ "$NETWORK:$NODE_MODE:$AUTO_UPDATE" = mainnet:on:0 ]; then
-      say "The daily update, node watch and Docker recovery are not scheduled (--no-auto-update)."
-    fi
-    if [ "$NETWORK:$NODE_MODE:$AUTO_UPDATE" = mainnet:on:1 ] && [ "$schedule_update:$cron_rc" != 1:0 ]; then
-      say "Could not schedule the daily update, node watch and Docker recovery."
-      say "Run bash $KITDIR/network-boot.sh $CHAINDIR"
-    elif [ "$cron_rc" = 1 ]; then
-      if [ "$NETWORK" = mainnet ]; then say "The automatic update schedule could not be verified. Check crontab -l."
-      else fail "The automatic update schedule could not be verified. Check crontab -l."; fi
     fi
   fi
   if [ -s "$CHAINDIR/.model-retirement" ]; then
@@ -3420,17 +3635,17 @@ apply_identity(){
   say "[ok] the miner of network $NETWORK is started on g$SLOT: project $PROJECT"
   if [ "$SLOT:$DISK_REMOTE" = 0:1 ]; then say "The full node on g0 is off: $NODE_WHY"; fi
   if [ "$GPU_ON" = 1 ]; then
-    say "The card goes to the engine. Check it from the container: docker compose -p $PROJECT exec ollama nvidia-smi -L"
+    say "The card goes to the engine. Check it from the container: $(host_line docker exec "$PROJECT-ollama-1" nvidia-smi -L)"
   fi
   if [ "$OWNER_SIGNS" = 1 ]; then
     say "The miner waits for its registration, which the wallet $OWNER signs. The wallet needs enough for the stake and fee."
     if [ -n "$RENTED" ]; then
       say "  Sign offline on your own computer using the procedure in the miner's log:"
-      say "    docker compose -p $PROJECT logs miner"
+      say "    $(host_line docker logs "$PROJECT-miner-1")"
     else
       say "  Sign on this machine's terminal (the 24 words are typed, never shown; the key is held in memory only):"
-      say "    docker compose -p $PROJECT exec miner dendra-miner wallet sign"
-      say "  or offline, with the procedure the miner's log prints (docker compose -p $PROJECT logs miner)."
+      say "    $(miner_line wallet sign)"
+      say "  or offline, with the procedure the miner's log prints ($(host_line docker logs "$PROJECT-miner-1"))."
     fi
     say "Back up, together: the Docker volume dendra-$NETWORK$SUFFIX-miner-keys and the file $PF."
     say "  They hold this machine's key only: the miner, its stake and its income belong to the wallet."
@@ -3442,16 +3657,29 @@ apply_identity(){
       say "  the stake the chain requires at that time (none in the first days). Its income stays on this machine's key,"
       say "  which stakes it each day, until the stake reaches the role's minimum (or --stake-max, when lower); from then"
       say "  on it goes to $WALLET. What the key holds beyond the stake still missing moves to the wallet when you run:"
-      say "    docker compose -p $PROJECT exec miner dendra-miner sweep"
+      say "    $(miner_line sweep)"
     fi
-    say "  Its progress, and the reason when it waits: docker compose -p $PROJECT exec miner dendra-miner status --json"
+    say "  Its progress, and the reason when it waits: $(miner_line status --json)"
     say "Back up, together: the Docker volume dendra-$NETWORK$SUFFIX-miner-keys and the file $PF."
     say "  They hold this machine's key, which registered the miner and holds its stake."
   fi
   say "  Read the passphrase for the backup with: sudo cat $PF"
   say "If this machine, its passphrase or the wallet's device is lost, the guided recovery says what to do:"
-  say "    docker compose -p $PROJECT exec miner dendra-miner wallet recover"
-  say "Logs: docker compose -p $PROJECT logs -f miner"
+  say "    $(miner_line wallet recover)"
+  say "Logs: $(host_line docker logs -f "$PROJECT-miner-1")"
+}
+
+# start_schedule -> the schedule of this release, in place of any other.
+start_schedule(){
+  local rc=0
+  # shellcheck source=deploy/mainnet-miner/update-cron.sh
+  source "$KITDIR/update-cron.sh"
+  if [ "$UPDATE_CHANNEL" = kit ] && [ -n "$CRON_UNIT" ] && ! cron_running; then
+    priv systemctl enable --now "$CRON_UNIT" || say "[!] systemctl could not enable and start $CRON_UNIT."
+  fi
+  schedule_kit || rc=$?
+  publish_visits || :
+  return "$rc"
 }
 
 restore_shared_layout(){
@@ -3512,14 +3740,37 @@ done
 
 # If the primary is already running or its card is absent, append bindings without recreating it.
 if [ -n "$saved_cards" ] && [ "$saved_cards" != "$SLOT_CARDS" ] && [[ " ${apply_slots[*]} " != *" 0 "* ]]; then
-  settings="$(sed -e "s/^DENDRA_SLOT_CARDS=.*/DENDRA_SLOT_CARDS=$SLOT_CARDS/" \
+  # The judge keeps running. Its lower limit is recorded for its next start, so that it leaves the new cards their memory.
+  judge_limit=()
+  [ "$JUDGE" != on ] || judge_limit=(-e "s/^DENDRA_JUDGE_MEMORY=.*/DENDRA_JUDGE_MEMORY=${JUDGE_AVAILABLE}m/")
+  settings="$(sed -e "s/^DENDRA_SLOT_CARDS=.*/DENDRA_SLOT_CARDS=$SLOT_CARDS/" "${judge_limit[@]}" \
     -e "/^DENDRA_INSTALL_ARGS=/s/ --gpus $saved_cards / --gpus $SLOT_CARDS /" "$ROOT_ENV")" &&
     printf '%s\n' "$settings" | put_file "$ROOT_ENV" 0600 || fail "cannot record the new card bindings"
 fi
+# Written before anything starts, so that no later visit starts the search either.
+if [ "$NETWORK:$NO_WEB_SEARCH" = mainnet:1 ]; then
+  bash "$KITDIR/search.sh" "$ROOT_DIR" off </dev/null || say "The web search is not turned off yet. The lines above say why."
+fi
+# This tree is on the disk before a miner is replaced, and its schedule is there: a run that is cut from here on is finished within
+# minutes, whatever the release that started it. An earlier kit has the daily visit only. The installation it goes back to when
+# this one fails writes its own schedule again.
+finishes_update=0
+if [ "$UPDATE_REPLAY:$IMAGE_FROM" = 1:release ] && [ -f "$ROOT_DIR/.kit-update.pending" ] &&
+   ! grep -Fxq 'phase=rollback' "$ROOT_DIR/.kit-update.pending"; then
+  finishes_update=1
+  sync -f "$KITDIR" 2>/dev/null || :
+  { next_visit 600 && start_schedule; } || say "[!] The schedule that finishes an interrupted update could not be written before the miner is replaced."
+fi
+# What a slot does when this run is told to stop: a miner that was already removed comes back from the container Compose created.
+leave_running(){
+  trap '' PIPE
+  [ "${replaces:-0}" = 0 ] || start_left_containers "$KITDIR" "$SLOT" >/dev/null 2>&1 || :
+  exit 143
+}
 for slot in "${apply_slots[@]}"; do
   # The existing project names and volumes bind each identity across every replay.
   rc=0
-  ( trap 'exit 143' TERM HUP; identity_settings "$slot"; apply_identity ) || { rc=$?; [ "$rc" -lt 128 ] || exit "$rc"; }
+  ( trap leave_running TERM HUP; identity_settings "$slot"; apply_identity ) || { rc=$?; [ "$rc" -lt 128 ] || exit "$rc"; }
   if [ "$rc" != 0 ]; then
     [ "$rc" != 79 ] || exit 1
     [ "$recover_shared" = 1 ] || exit "$rc"
@@ -3539,7 +3790,11 @@ if [ "$NETWORK" = mainnet ] && { [[ " ${apply_slots[*]} " == *" 0 "* ]] || [ "$r
   source "$KITDIR/app-service.sh" || fail "cannot read the miner app installer"
   install_miner_app
   # shellcheck disable=SC2181  # a plain call keeps errexit live inside install_miner_app; `|| fail` would switch it off there
-  [ "$?" = 0 ] || fail "the miner app installation failed"
+  if [ "$?" != 0 ]; then
+    [ "$UPDATE_REPLAY" = 1 ] || fail "the miner app installation failed"
+    # The miner has reported its heartbeat on this release. Going back would stop it twice for a page.
+    say "[!] The miner works on ${TAG:-this release}, but its local app did not come back. Check port 47860 and journalctl -u dendra-miner-app.service, then run \`$(host_line bash "$KITDIR/kit_update.sh" --dir "$DIR")\`."
+  fi
   if [ -n "$shared_reason" ]; then
     printf '%s\n' "$shared_reason" | put_file "$ROOT_DIR/.card-layout-reason" 0600 || fail "cannot record the card layout decision"
   elif [ -n "$SLOT_CARDS" ]; then
@@ -3566,3 +3821,28 @@ if [[ " ${apply_slots[*]} " == *" 0 "* ]] && [ -f "$ROOT_DIR/.judge-recheck.pend
 fi
 
 if [ -n "$REPLACE_CARD" ]; then rm -f -- "$replacement_record" || fail "cannot finish recording the card replacement"; fi
+# An updater of an earlier release leaves no date for the next visit. The cards that wait for a miner are looked at first.
+if [ "$finishes_update" = 1 ]; then
+  if [ "${card_visit_due:-0}" = 1 ]; then : > "$ROOT_DIR/.card-visit-due"; next_visit 600 || :
+  else rm -f -- "$ROOT_DIR/.card-visit-due"; next_visit 87300 || :; fi
+fi
+[[ " ${apply_slots[*]} " != *" 0 "* ]] || offer_further_cards say
+# The web search comes last, and its outcome is not the installer's: the miner runs. An update brings it itself, once it has
+# succeeded (kit_update.sh::bring_search), and the package of HiveOS once the logs are on the screen.
+if [ "$NETWORK:$NO_WEB_SEARCH:$UPDATE_REPLAY:${DENDRA_HIVEOS:-}" = mainnet:0:0: ]; then
+  # It can download for minutes, so the locks are given back first: a judge stays out of the juries while its lock is held.
+  release_installed_judge || say "The miner is still draining. Wait for pending jobs and check docker ps before retrying."
+  exec 7<&- 8>&- 9>&-
+  timeout -k 10 900 bash "$KITDIR/search.sh" "$ROOT_DIR" installed </dev/null || :
+fi
+# The last line says whether updates will come by themselves. An installation never fails for that alone.
+if [ "$IMAGE_FROM" = release ] && [[ " ${apply_slots[*]} " == *" 0 "* ]]; then
+  if [ "$UPDATE_REPLAY" = 1 ]; then
+    [ "$(schedule_value scheduler)" = package ] ||
+      say "Automatic update: a test visit of the new schedule comes within two minutes. The miner app shows what it found."
+  else
+    release_installed_judge || :
+    exec 7<&- 8>&- 9>&-
+    verify_schedule "${DENDRA_SCHEDULE_WAIT_S:-150}" || :
+  fi
+fi

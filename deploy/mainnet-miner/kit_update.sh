@@ -30,13 +30,24 @@
 # signs and starts the kit. That installer refuses revoked tags.
 # The first installation is never this file: it stays downloaded, read, run (deploy/install.sh).
 #
-# With cron running, the installer schedules a daily run unless given --no-auto-update. To update by hand:
+# Every installation and every update schedules a daily visit (update-schedule.sh) and asks the scheduler for a test visit. An
+# owner can remove the schedule (README.md, Updates): no release installs by itself then, and nothing puts the schedule back
+# before the next installation. To update by hand:
 #   bash deploy/mainnet-miner/kit_update.sh --plan    # print the plan
 #   bash deploy/mainnet-miner/kit_update.sh           # apply it
 # --cron records its visit in kit-update.last and appends to the kit's log. Use the same --dir as the installer if you changed it.
 #
-# Usage: bash deploy/mainnet-miner/kit_update.sh [--dir <dir>] [--network mainnet|testnet] [--plan | --cron]
+# A miner that runs before a visit runs after it, and one stopped in the app stays stopped when a release comes by itself. The
+# installer fetches and checks everything while the old miner works, each wait has a limit, and a run that was cut is finished by
+# the next pass of the schedule. A release that failed here is tried again after 1 hour, 6 hours, then 1, 2, 4 and 7 days, or at
+# once when you type the update.
+#
+# Usage: bash deploy/mainnet-miner/kit_update.sh [--dir <dir>] [--network mainnet|testnet] [--plan | --cron | --due]
 #   --check-cards   check the running mainnet card slots on the installed release only
+#   --due           what the schedule runs between two daily visits: a visit that is late, or the test visit
+#   --verify-schedule   ask the scheduler for a test visit, which changes nothing, and say what it found
+#   --look          read whether a newer release is out and record it, for a rig that updates by its package
+#   --rehearse      the part of the test visit that is a whole visit: --plan without a log, which ends with the step it reached
 #   --dir      where the per-chain-id directories are (default $HOME/dendra-miner, as install.sh)
 #   --network  the network of the kit (default mainnet): its chain id is read from deploy/networks/<network>.conf
 # Exit codes: 0 completed, 1 update failed (see the log for recovery), 2 refused, 3 could not measure.
@@ -50,17 +61,87 @@ RELEASE_TAG_RE='^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
 # The alphabet of a recorded installation: install.sh writes DENDRA_INSTALL_ARGS on plain tokens. A line with any
 # other character is refused rather than handed to a shell.
 ARGS_RE='^[A-Za-z0-9 :/._~%?=+@,-]+$'
-MODE=apply; DIR=""; NET=mainnet; LOG=""; PENDING=""; ENVF=""
+MODE=apply; DIR=""; NET=mainnet; LOG=""; PENDING=""; ENVF=""; DUE=0; LOOK=0; REHEARSE=0
+# What the run is doing. A run that stops records it as the reason, a word and never the text of a log.
+STEP=settings
+# A visit waits for a run that holds the lock, the node watch above all, which starts in the same second.
+LOCK_WAIT=900
+# A jury seat lasts 180 blocks, about 15 minutes. The judge takes no new seat while a scheduled visit waits.
+JURY_WAIT=180
+# The slots whose miner ran before this run, and whether the miner of the first card, which holds the judge, is off.
+MINERS_BEFORE=""; NO_MINER=0
 
 # Only an evaluated candidate is named. Record the outcome while the update lock is held.
 APP_RESULT=skipped; APP_CANDIDATE=""
 # shellcheck disable=SC2329  # finish_update calls it, and finish_update runs from the EXIT trap
 app_update_result(){
-  local outcome="$APP_RESULT" f
-  case "$1" in 0) ;; 1) outcome=failed ;; 2) outcome=refused ;; *) outcome=unmeasured ;; esac
+  local outcome="$APP_RESULT" reason="$STEP" f
+  case "$1" in 0) [ "$outcome" = waiting ] || reason="" ;; 1) outcome=failed ;; 2) outcome=refused ;; *) outcome=unmeasured ;; esac
   f="$(mktemp "$CHAINDIR/.kit-update.result.XXXXXX")" || return 1
   { printf 'at=%s\nresult=%s\ncandidate=%s\n' "$(ts)" "$outcome" "$APP_CANDIDATE" > "$f" &&
+    { [ -z "$reason" ] || printf 'reason=%s\n' "$reason" >> "$f"; } &&
     mv -fT -- "$f" "$CHAINDIR/kit-update.result"; } || { rm -f -- "$f"; return 1; }
+}
+
+# --- the tries ---
+# .kit-update.retry: the release that failed here, how many times, when it may be tried again and at which step it stopped.
+# misses counts the visits in a row that did not end well, whatever the release.
+retry_value(){ sed -n "s/^$1=//p" "$CHAINDIR/.kit-update.retry" 2>/dev/null | head -1; }
+retry_count(){
+  local n; n="$(retry_value "$1")"
+  [[ $n =~ ^[0-9]{1,12}$ ]] || n=0
+  printf '%s' "$((10#$n))"
+}
+write_retry(){ # <candidate> <attempts> <due> <reason> <misses>
+  local f
+  f="$(mktemp "$CHAINDIR/.kit-update.retry.XXXXXX")" || return 1
+  { printf 'candidate=%s\nattempts=%s\ndue=%s\nreason=%s\nmisses=%s\n' "$@" > "$f" &&
+    mv -fT -- "$f" "$CHAINDIR/.kit-update.retry"; } || { rm -f -- "$f"; return 1; }
+}
+# A try of a release can stop the miner twice, so the time to the next one grows.
+count_failure(){
+  local n=0 delay
+  [ "$(retry_value candidate)" != "$CAND" ] || n="$(retry_count attempts)"
+  n=$((n + 1))
+  case "$n" in 1) delay=3600 ;; 2) delay=21600 ;; 3) delay=86400 ;; 4) delay=172800 ;; 5) delay=345600 ;; *) delay=604800 ;; esac
+  write_retry "$CAND" "$n" "$(($(date -u +%s) + delay))" "$STEP" "$(retry_count misses)"
+}
+held_release(){ [ -n "${CAND:-}" ] && [ "$(retry_value candidate)" = "$CAND" ] && still_ahead "$(retry_count due)"; }
+# plan_next_visit <exit code>: a visit that ended well leaves the next one to the daily hour, a quarter of an hour late at most.
+# Any other comes back in minutes, then later and later.
+# shellcheck disable=SC2329  # the exit trap calls it
+plan_next_visit(){
+  local misses delay=87300 left
+  if [ "$1" = 0 ]; then
+    if [ "$APP_RESULT" = updated ]; then rm -f -- "$CHAINDIR/.kit-update.retry"
+    elif [ "$(retry_count misses)" != 0 ]; then
+      write_retry "$(retry_value candidate)" "$(retry_count attempts)" "$(retry_count due)" "$(retry_value reason)" 0 || return 1
+    fi
+    # An update adds no miner. The cards that wait for one are looked at in ten minutes, once the release is confirmed.
+    if [ "$APP_RESULT" = updated ] && [ -e "$CHAINDIR/.card-visit-due" ]; then delay=600; fi
+    [ "$APP_RESULT" = waiting ] || { next_visit "$delay"; return; }
+  fi
+  if held_release && [ ! -e "$PENDING" ]; then
+    left=$(($(retry_count due) - $(date -u +%s)))
+    [ "$left" -ge "$delay" ] || delay="$left"
+  else
+    misses=$(($(retry_count misses) + 1))
+    case "$misses" in 1|2) delay=600 ;; 3) delay=1800 ;; 4) delay=3600 ;; 5) delay=10800 ;; 6) delay=21600 ;; *) delay=86400 ;; esac
+    write_retry "$(retry_value candidate)" "$(retry_count attempts)" "$(retry_count due)" "$(retry_value reason)" "$misses" || return 1
+  fi
+  next_visit "$delay"
+}
+# The web search comes last, once the result is recorded: it can download for minutes, so the locks are given back first. What
+# happens to it changes neither the exit code nor the miner (search.sh). An update that ran away from its new kit brings none.
+# shellcheck disable=SC2329  # finish_update calls it
+bring_search(){
+  local how=visit line
+  # On HiveOS the package does it, once the miner's logs are on the screen.
+  [ "$NET:${DENDRA_HIVEOS:-}" = mainnet: ] && [ -f "$KITDIR/search.sh" ] && [ ! -e "$PENDING" ] || return 0
+  [ "$MODE:$APP_RESULT" != apply:updated ] || how=installed   # the miner typed this update
+  exec 8>&- 9>&-
+  while IFS= read -r line; do say "[kit-update] $line"; done < <(
+    timeout -k 10 900 bash "$KITDIR/search.sh" "$CHAINDIR" "$how" </dev/null 2>&1)
 }
 # shellcheck disable=SC2329  # runs from the EXIT trap, whose command is a quoted string
 finish_update(){
@@ -68,14 +149,64 @@ finish_update(){
   [ -z "$SIGNERS" ] || rm -f -- "$SIGNERS"
   if [ "$MODE" != plan ]; then
     release_jury || say "[kit-update] the miner is still draining. A job may be finishing. Check docker ps and run bash deploy/mainnet-miner/kit_update.sh again after it finishes."
-    [ "$MODE" = cards ] || app_update_result "$rc" || echo "Could not record update result." >&2
+    if [ "$MODE" != cards ]; then
+      if [ "$rc" != 0 ] && ! start_left_containers "$KITDIR" "$MINERS_BEFORE"; then
+        say "[kit-update] the miner does not run, and its container could not be started. The next visit tries again within minutes. Check docker ps -a and the end of $LOG."
+      fi
+      app_update_result "$rc" || echo "Could not record update result." >&2
+      plan_next_visit "$rc" || echo "Could not record the next visit." >&2
+      publish_visits || :
+    fi
+    case "$rc" in 0|2|3) bring_search || : ;; esac
+    # The installer asked for a test visit. It is answered once this run has let go of its locks.
+    if [ "$MODE:$APP_RESULT:$rc" = apply:updated:0 ] && [ "$NET" = mainnet ]; then
+      exec 8>&- 9>&-
+      WSL_DISTRO="$(kitval DENDRA_WSL_DISTRO)" verify_schedule "${DENDRA_SCHEDULE_WAIT_S:-150}" || :
+    fi
+  elif [ "${LOOK:-0}" = 1 ]; then
+    app_update_result "$rc" || :
+    publish_visits || :
+  elif [ "$REHEARSE" = 1 ]; then printf 'step=%s\n' "$STEP"
   fi
   exit "$rc"
 }
 ts(){ date -u +%FT%TZ 2>/dev/null; }
+# The log is read away from the clone, and on Windows from PowerShell: an advised run of this file names the installed
+# clone, its installation folder and the distribution that holds them, once they are known.
+advised(){
+  local text="$*" kit='bash deploy/mainnet-miner' here=''
+  if [ -n "${KITDIR:-}" ] && [ -n "$DIR" ]; then
+    here="$(wsl_host)bash $KITDIR"
+    text="${text//"$kit/kit_update.sh --dir"/"$here/kit_update.sh --dir"}"
+    text="${text//"$kit/kit_update.sh"/"$here/kit_update.sh --dir $DIR"}"
+    text="${text//"$kit/install.sh"/"$here/install.sh"}"
+  fi
+  printf '%s' "$text"
+}
 say(){
-  if [ "$MODE" = cron ]; then printf '%s %s\n' "$(ts)" "$*"
-  else printf '%s\n' "$*"; [ -z "$LOG" ] || printf '%s %s\n' "$(ts)" "$*" >> "$LOG" 2>/dev/null; fi
+  local text; text="$(advised "$*")"
+  if [ "${LOOK:-0}" = 1 ]; then [ -z "$LOG" ] || printf '%s %s\n' "$(ts)" "$text" >> "$LOG" 2>/dev/null
+  elif [ "$MODE" = cron ]; then printf '%s %s\n' "$(ts)" "$text"
+  else printf '%s\n' "$text"; [ -z "$LOG" ] || printf '%s %s\n' "$(ts)" "$text" >> "$LOG" 2>/dev/null; fi
+}
+# On a Windows PC a command starts with wsl.exe, which PowerShell and the WSL shell both find. The installer recorded the
+# distribution; before the settings are read, or when an older kit wrote them, WSL names its own.
+wsl_host(){
+  local distro=''
+  [ ! -r "${ENVF:-}" ] || distro="$(kitval DENDRA_WSL_DISTRO)"
+  distro="${distro:-${WSL_DISTRO_NAME:-}}"
+  [[ ! $distro =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || printf 'wsl.exe -d %s --exec ' "$distro"
+}
+# this_script <options>: this script again, the way it is typed on the machine.
+this_script(){
+  local path="${BASH_SOURCE[0]:-deploy/mainnet-miner/kit_update.sh}"
+  [ -z "${KITDIR:-}" ] || path="$KITDIR/kit_update.sh"
+  printf '%sbash %q' "$(wsl_host)" "$path"
+  printf ' %q' "$@"
+}
+# An owner may remove the schedule. The kit says so when a person runs it, and leaves the schedule to the next installation.
+missing_schedule(){
+  say "[kit-update] the daily visit is not scheduled on this machine any more, so no update comes by itself. To schedule it again: $(wsl_host)bash -c 'bash $KITDIR/install.sh \$(sed -n s/^DENDRA_INSTALL_ARGS=//p $CHAINDIR/.env) --yes'"
 }
 update_help(){
   local check
@@ -90,7 +221,7 @@ update_help(){
     *) check="Check the installation folder and network against the original installation. Run bash deploy/mainnet-miner/kit_update.sh --help for the options." ;;
   esac
   say "[kit-update] $check"
-  say "[kit-update] Check the proposed release with $(printf 'bash %q --plan --network %q --dir %q' "${BASH_SOURCE[0]:-deploy/mainnet-miner/kit_update.sh}" "${NET:-mainnet}" "${DIR:-${HOME:-~}/dendra-miner}")."
+  say "[kit-update] Check the proposed release with \`$(this_script --plan --network "${NET:-mainnet}" --dir "${DIR:-${HOME:-~}/dendra-miner}")\`."
 }
 refuse(){ say "[kit-update] refused: $*"; update_help "$*"; say "[kit-update] nothing moved."; exit 2; }
 unmeasured(){ say "[kit-update] not measured: $*"; update_help "$*"; say "[kit-update] nothing moved."; exit 3; }
@@ -102,6 +233,67 @@ gate(){
   printf '%s' "$value"
 }
 kitval(){ tr -d '\r' < "$ENVF" | sed -n "s/^$1=//p" | head -1; }
+# end_visit <exit code>: a scheduled visit that ends before the exit trap is set leaves its result and its next date too.
+end_visit(){
+  [ "$MODE" = cron ] || return 0
+  app_update_result "$1" || :
+  if [ "$STEP" = lock ] && [ "$1" = 2 ]; then next_visit 600 || :; else plan_next_visit "$1" || :; fi
+  publish_visits || :
+}
+
+# --- a checkout that was cut ---
+# Git works in this clone under the update lock. A lock of its own that is that old was left by a git that did not end.
+drop_git_locks(){ # <minutes>
+  local dir
+  dir="$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null)" && [ -d "$dir/refs" ] || return 0
+  find "$dir/index.lock" "$dir/HEAD.lock" "$dir/packed-refs.lock" "$dir/refs" -name '*.lock' -type f -mmin "+$1" -delete 2>/dev/null || :
+}
+# part_of <file> <tree> <path> -> 0 when the file is what a checkout of that tree leaves: its content, the start of it, or the zeros
+# that a power cut puts in the place of a content which had not reached the disk.
+part_of(){
+  local size
+  if [ -L "$1" ]; then [ "$(readlink -- "$1")" = "$(git -C "$REPO" cat-file blob "$2:$3" 2>/dev/null)" ]; return; fi
+  [ -f "$1" ] && size="$(stat -c %s -- "$1")" || return 1
+  if git -C "$REPO" cat-file -e "$2:$3" 2>/dev/null && cmp -s <(git -C "$REPO" cat-file blob "$2:$3" | head -c "$size") "$1"; then return 0; fi
+  [ "$(tr -d '\0' < "$1" | head -c 1 | wc -c)" = 0 ]
+}
+# repair_checkout <previous commit> <candidate commit>: a run cut inside git checkout leaves the files of two releases. The clone
+# stays on the one HEAD names: the files that differ between the two are put back, and those that only the other one has go. It
+# was clean when the marker was written, so a file that neither release explains is its owner's. That one stays as it is.
+repair_checkout(){
+  local head other path file moved=0
+  local -A differs=()
+  [[ $1 =~ ^[0-9a-f]{40,64}$ && $2 =~ ^[0-9a-f]{40,64}$ ]] || return 0
+  head="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null)"
+  case "$head" in "$1") other="$2" ;; "$2") other="$1" ;; *) return 0 ;; esac
+  drop_git_locks 1
+  while IFS= read -r -d '' path; do differs[$path]=1; done < <(git -C "$REPO" diff-tree -r -z --name-only --no-renames "$head" "$other")
+  git -C "$REPO" read-tree "$head" 2>/dev/null || return 1
+  git -C "$REPO" update-index -q --refresh >/dev/null 2>&1 || :
+  while IFS= read -r -d '' path; do
+    file="$REPO/$path"
+    [ -n "${differs[$path]:-}" ] || continue
+    if [ -e "$file" ] || [ -L "$file" ]; then part_of "$file" "$other" "$path" || part_of "$file" "$head" "$path" || continue; fi
+    git -C "$REPO" checkout-index -q -f -- "$path" || return 1
+    moved=$((moved + 1))
+  done < <(git -C "$REPO" diff-files -z --name-only)
+  while IFS= read -r -d '' path; do
+    file="$REPO/$path"
+    { [ -e "$file" ] || [ -L "$file" ]; } && [ ! "$PENDING" -nt "$file" ] && part_of "$file" "$other" "$path" || continue
+    rm -f -- "$file" || return 1
+    (cd "$REPO" && rmdir -p --ignore-fail-on-non-empty -- "$(dirname -- "$path")" 2>/dev/null) || :
+    moved=$((moved + 1))
+  done < <(git -C "$REPO" diff-tree -r -z --name-only --no-renames --diff-filter=A "$head" "$other")
+  git -C "$REPO" update-index -q --refresh >/dev/null 2>&1 || :
+  [ "$moved" = 0 ] || say "[kit-update] an earlier run was cut while git wrote the files of a release. $moved of them were put back."
+}
+# settle <path>: on the disk before what comes next. A power cut soon after a checkout leaves empty files otherwise.
+settle(){ sync -f "$1" 2>/dev/null || :; }
+
+# A connection that stalls must not hold the lock for ever.
+net_git(){
+  if command -v timeout >/dev/null 2>&1; then timeout -k 10 600 git "$@"; else git "$@"; fi
+}
 
 skip_stopped_windows_kit(){
   [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ "$RESUMING" = 0 ] &&
@@ -133,6 +325,23 @@ skip_stopped_windows_kit(){
       exit 0
     fi
   done
+}
+
+# skip_stopped_kit: a miner stopped in the app or with control.sh stop stays stopped. When every miner of this kit is, a release
+# waits until one works again, because its installation would replace them for nothing.
+skip_stopped_kit(){
+  local slot dir any=0
+  [ "$MODE" = cron ] && [ "$RESUMING" = 0 ] || return 0
+  while read -r slot dir; do
+    if [ ! -e "$CHAINDIR/app/stopped-$slot" ]; then return 0; fi
+    any=1
+  done < <(kit_slots)
+  [ "$any" = 1 ] || return 0
+  dir="$(docker ps -q --filter "label=com.docker.compose.project.working_dir=$KITDIR" --filter label=com.docker.compose.service=miner \
+    --filter label=com.docker.compose.oneoff=False)" || return 0
+  [ -z "$dir" ] || return 0
+  say "[kit-update] every miner of this kit was stopped in the app or with control.sh stop, so nothing is installed. The daily visit goes on once you start one."
+  exit 0
 }
 
 # Read the running kit with its own CLI, including versions that predate this updater.
@@ -169,7 +378,7 @@ wait_for_jury(){
   rc=3 diagnostics=""
   if { : >&1; } 2>/dev/null; then exec 3>&1; else exec 3>/dev/null; fi
   {
-    diagnostics="$(python3 - "$NET" "$CHAIN" "$node" "${1:-180}" "$ticket" "${JURY_IMAGE:-}" "$CHAINDIR/.jury-drain" <<'PY'
+    diagnostics="$(python3 - "$NET" "$CHAIN" "$node" "${1:-$JURY_WAIT}" "$ticket" "${JURY_IMAGE:-}" "$CHAINDIR/.jury-drain" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -344,7 +553,7 @@ def check_jury():
         raw = docker("exec", container, *args, missing=missing)
         return None if raw is None else json.loads(raw)
 
-    with check("judge status", "readable judge status from dendra-miner status --json", "Check whether the miner is responding"):
+    with check("judge status", "readable judge status from the miner", "Check whether the miner is responding"):
         blocks = read("dendra-miner", "status", "--json")["blocks"]
         mid = blocks["identity"]["id"]
     with check("withdrawal height", "a positive withdrawal height", "Check the judge's withdrawal status and retry") as fail:
@@ -484,7 +693,7 @@ PY
          return 0
        fi
        unmeasured "older judge drain: read no installer image; required a verified image to request and release the drain. Run the kit installer." ;;
-    2) refuse "the jury drain is still in progress" ;;
+    2) STEP=judge_seat; refuse "the jury drain is still in progress" ;;
     *) # A rollback that waited on a judge it cannot read would leave a miner that does not run on the candidate.
        if [ "${ROLLING_BACK:-0}" = 1 ]; then
          say "[kit-update] the judge's withdrawal and seats could not be confirmed; the rollback goes on without."
@@ -492,6 +701,20 @@ PY
        fi
        unmeasured "the jury drain wait ended before all checks passed (exit $rc). The judge could not confirm it was safe to stop." ;;
   esac
+}
+
+# hold_judge: the miner of the first card holds the judge. When that one is off there is nothing to hold, and asking it would
+# end every run here, with the other cards on the old release.
+hold_judge(){
+  local rc=0
+  judge_miner_runs "$KITDIR" "$NET" || rc=$?
+  NO_MINER=0
+  if [ "$rc" = 1 ]; then
+    NO_MINER=1
+    say "[kit-update] the miner of the first card does not run, so no judge has to leave its juries first."
+    return 0
+  fi
+  wait_for_jury
 }
 
 # release_jury -- let the judge declare itself again: remove the drain request wait_for_jury left in the keys
@@ -518,7 +741,7 @@ release_jury(){
 
 # run_install -> the exit code of the recorded installation, from the tree the clone sits on now (output to the log).
 run_install(){
-  local rc
+  local rc bound=()
   # Bash waits for the installer before it stops: finish_update takes back the withdrawal the installer relies on.
   trap 'exit 143' TERM HUP
   # A cron run and an interrupted update recover the network settings from the installed kit.
@@ -534,7 +757,9 @@ run_install(){
     export DENDRA_EXTERNAL_ADDRESS="${DENDRA_EXTERNAL_ADDRESS:-$(kitval DENDRA_EXTERNAL_ADDRESS)}"
   fi
   if [ "$MODE" = cron ]; then
-    ( cd "$REPO" && DENDRA_KIT_UPDATE_CRON=1 bash deploy/mainnet-miner/install.sh "$@" --yes ); rc=$?
+    # Each step of the installer has its own limit. This one ends a run that none of them caught.
+    ! command -v timeout >/dev/null 2>&1 || bound=(timeout -k 120 43200)
+    ( cd "$REPO" && DENDRA_KIT_UPDATE_CRON=1 "${bound[@]}" bash deploy/mainnet-miner/install.sh "$@" --yes ); rc=$?
   elif [ "${quiet_shared_visit:-0}" = 1 ]; then
     ( cd "$REPO" && bash deploy/mainnet-miner/install.sh "$@" --yes ); rc=$?
   else
@@ -554,7 +779,7 @@ recheck_judge(){
       return 0
     fi
   fi
-  (( now >= due )) || return 0
+  ! still_ahead "$due" || return 0
   case "$attempts" in 0) attempts=1; delay=1 ;; 1) attempts=2; delay=2 ;; *) attempts=3; delay=7 ;; esac
   tmp="$(mktemp "$retry.XXXXXX")" || return 0
   if ! printf '%s %s\n' "$attempts" "$((now + delay * 86400))" > "$tmp" || ! mv -fT -- "$tmp" "$retry"; then
@@ -592,17 +817,61 @@ retry_judge_model(){
   esac
 }
 
+# kit_slots -> the slots that have a miner: "<slot> <settings folder>" for each. A card that is paused or was never set up has none.
+kit_slots(){
+  local cards slot dir
+  local -a uuids=("")
+  cards="$(kitval DENDRA_SLOT_CARDS)"
+  [ -z "$cards" ] || IFS=, read -ra uuids <<< "$cards"
+  for slot in "${!uuids[@]}"; do
+    dir="$CHAINDIR"; [ "$slot" = 0 ] || dir="$dir/gpu/$slot"
+    [ -f "$dir/.env" ] && [ ! -e "$dir/.card-slot-paused" ] || continue
+    printf '%s %s\n' "$slot" "$dir"
+  done
+}
+# slots_on <release> -> 0 when the settings of the kit and of every card name that release.
+slots_on(){
+  local slot dir
+  grep -Fq "# Image of release $1," "$ENVF" || return 1
+  while read -r slot dir; do
+    grep -Fq "# Image of release $1," "$dir/.env" ||
+      { say "[kit-update] the settings of card slot g$slot are not back on $1 yet."; return 1; }
+  done < <(kit_slots)
+}
+# slots_report <probe> -> 0 when the miner of every slot reports on the image its settings name. One that its owner stopped in the
+# app reports nothing: its container has to be the one of that image.
+slots_report(){
+  local slot dir suffix expected found
+  while read -r slot dir; do
+    suffix=""; [ "$slot" = 0 ] || suffix="-g$slot"
+    expected="$(awk '/^DENDRA_MINER_GO_IMAGE=/{sub(/^[^=]*=/,""); sub(/\r$/,""); print; n++} END{if(n!=1)exit 1}' "$dir/.env")" || expected=""
+    if [ -n "$expected" ] && [ -e "$CHAINDIR/app/stopped-$slot" ]; then
+      found="$(docker ps -aq --filter "label=com.docker.compose.project=dendra-miner-$NET$suffix" \
+        --filter label=com.docker.compose.service=miner --filter label=com.docker.compose.oneoff=False)" && [ -n "$found" ] &&
+        found="$(docker inspect --type container --format '{{.State.Status}} {{.Config.Image}} {{.State.StartedAt}}' "$found")" &&
+        [[ $found == *" $expected "* ]] && continue
+    elif [ -n "$expected" ] && timeout -k 2 300 bash -s -- "$KITDIR" "$NET$suffix" "$expected" <<< "$1"; then continue; fi
+    say "[kit-update] the miner of slot g$slot is not back on the previous release yet."
+    return 1
+  done < <(kit_slots)
+}
+
 rollback(){ # Record recovery and return failure after an unsuccessful installer replay.
-  local rc out probe expected rollback_windows rollback_external rollback_network=1
+  local rc code out probe rollback_windows rollback_external rollback_network=1 previous
   if [ "${CROSS_EPOCH:-0}" = 1 ]; then
     failed "$1. The node has already migrated. Keeping the signed successor checkout and the pending installer replay."
   fi
   say "[kit-update] $1: going back to kit-before-update ($HEAD_NOW)."
+  # A rollback that goes on after a cut is the same try of the release.
+  [ "${phase:-}" = rollback ] || count_failure || say "[kit-update] the failed release could not be recorded. Check df -h and write access in $CHAINDIR."
+  STEP=rollback
   write_pending rollback || failed "the rollback could not be recorded in $PENDING."
+  # After a cut the old miner is gone and the new one never started. Docker does not start it at boot. It works meanwhile.
+  start_left_containers "$KITDIR" "$MINERS_BEFORE" || :
   # The candidate's installer gave the judge back when it ended, and a candidate judge that runs can take a seat before
   # the previous installation replaces it: hold it again for the whole rollback. The marker above stays
   # when a seat is open, so the next pass comes back here. The hold is best effort for a judge that cannot be read.
-  ROLLING_BACK=1 wait_for_jury
+  ROLLING_BACK=1 hold_judge
   # The restored tag may predate the probe. Keep the current copy across checkout.
   probe="$(cat -- "$KITDIR/miner-ready.sh" 2>/dev/null)" || probe=""
   if ! out="$(
@@ -613,29 +882,41 @@ rollback(){ # Record recovery and return failure after an unsuccessful installer
   fi
   [ "$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null)" = "$HEAD_NOW" ] ||
     failed "the previous checkout does not match $HEAD_NOW. The pending marker stays in place."
+  settle "$REPO"
   say "[kit-update] the previous tree is back. Replaying the recorded installation from it."
-  run_install "${ORIGINAL_WORDS[@]}"; rc=$?
+  previous="$(git -C "$REPO" describe --exact-match --tags "$HEAD_NOW" 2>/dev/null | head -1)"
+  # The previous installer asks for a running judge too. With none, it reads this word and goes on (wait_for_jury).
+  if [ "$NO_MINER" = 1 ]; then ROLLING_BACK=1 run_install "${ORIGINAL_WORDS[@]}"; rc=$?
+  else run_install "${ORIGINAL_WORDS[@]}"; rc=$?; fi
+  code="$rc"
+  # Its exit code covers more than the miners, the local app for one. The settings of each card name the release that wrote
+  # them, and the heartbeats below say whether that release runs on all of them.
+  if [ "$rc" != 0 ] && [ -n "$previous" ] && slots_on "$previous"; then
+    say "[kit-update] the rollback installation exited $rc after it had written the settings of $previous. Its miners are checked."
+    rc=0
+  fi
   if [ "$rc" = 0 ]; then
-    expected="$(awk '/^DENDRA_MINER_GO_IMAGE=/{sub(/^[^=]*=/,""); sub(/\r$/,""); print; n++} END{if(n!=1)exit 1}' "$ENVF")" &&
-      [ -n "$probe" ] &&
-      timeout -k 2 120 bash -s -- "$KITDIR" "$NET" "$expected" <<< "$probe" ||
+    [ -n "$probe" ] && slots_report "$probe" ||
       failed "the restored miner did not report a fresh heartbeat for its image. The pending marker stays in place. Read $LOG."
     rm -f -- "$PENDING" || failed "the completed rollback marker could not be removed."
   else
     failed "the rollback installation exited $rc. The pending marker stays in place. Read $LOG."
   fi
-  say "[kit-update] the rollback installation exited $rc. The update to $CAND failed and was undone. Check docker ps -a and the installer failure in $LOG. Fix it and run bash deploy/mainnet-miner/kit_update.sh --plan to verify the next attempt."
+  say "[kit-update] the rollback installation exited $code. The update to $CAND failed and was undone. Check docker ps -a and the installer failure in $LOG. Fix it and run bash deploy/mainnet-miner/kit_update.sh --plan to verify the next attempt."
+  STEP="$(retry_value reason)"; STEP="${STEP:-start}"
+  say "[kit-update] the miner runs on the previous release. The schedule tries $CAND again after $(date -u -d "@$(retry_count due)" +%FT%TZ 2>/dev/null)."
   exit 1
 }
 
 # replay <candidate> -- the clone sits on the candidate: the recorded installation is replayed from its tree.
 replay(){
   local rc
+  STEP=start
   run_install "${IWORDS[@]}"; rc=$?
   say "[kit-update] the recorded installation exited $rc."
   case "$rc" in
     0) rm -f -- "$PENDING" || failed "the completed update marker could not be removed."; APP_RESULT=updated; say "[kit-update] updated to $CAND. Done."; exit 0 ;;
-    75) say "[kit-update] the installer deferred this update. The marker stays for the next run. Wait for active jobs to finish and check bash deploy/mainnet-miner/kit_update.sh --plan."; exit 3 ;;
+    75) STEP=judge_seat; say "[kit-update] the installer deferred this update. The marker stays for the next run. Wait for active jobs to finish and check \`bash deploy/mainnet-miner/kit_update.sh --plan\`."; exit 3 ;;
     2) rollback "the installation refused on the new tree (exit 2)" ;;
     *) rollback "the installation failed on the new tree (exit $rc)" ;;
   esac
@@ -643,18 +924,20 @@ replay(){
 
 verify_candidate(){
   local a e epoch tmp tag_object cand_hdr sig_fmt why d='-----'
+  STEP=release
   tag_object="$(git -C "$REPO" rev-parse -q --verify "refs/tags/$CAND" 2>/dev/null)" || refuse "the tag object of $CAND cannot be read."
   [ "$(git -C "$REPO" cat-file -t "$tag_object" 2>/dev/null)" = tag ] || refuse "$CAND is not an annotated tag: it carries no signature to verify."
   # The tag object must name itself and a commit: a signature covers the header, not the name a forge publishes it
   # under, so the signed object of an older release republished under a newer name would otherwise pass.
   cand_hdr="$(git -C "$REPO" cat-file tag "$tag_object" 2>/dev/null | tr -d '\r' | awk 'NF == 0 { exit } $1 == "tag" || $1 == "type" { print $1 "=" $2 }')"
-  { printf '%s\n' "$cand_hdr" | grep -qxF -- "tag=$CAND" && printf '%s\n' "$cand_hdr" | grep -qxF -- "type=commit"; } \
+  { printf '%s\n' "$cand_hdr" | grep -xF -- "tag=$CAND" >/dev/null && printf '%s\n' "$cand_hdr" | grep -xF -- "type=commit" >/dev/null; } \
     || refuse "the tag object published as $CAND does not name itself as a release tag of a commit (its header: $(printf '%s' "$cand_hdr" | tr '\n' ' ')): the signed object of another release under a newer name is not followed."
   CAND_COMMIT="$(git -C "$REPO" rev-parse -q --verify "$tag_object^{commit}" 2>/dev/null)"
   [ -n "$CAND_COMMIT" ] || refuse "the commit of $CAND cannot be read."
   if [ "$RESUMING" = 1 ]; then
     [ "$CAND_COMMIT" = "$resume_commit" ] || refuse "$CAND no longer names the recorded candidate commit."
   elif [ "$CAND_COMMIT" = "$HEAD_NOW" ]; then
+    STEP=cards
     maintain_cards || failed "The card check did not finish. Check nvidia-smi -L and run bash deploy/mainnet-miner/kit_update.sh again."
     say "[kit-update] this clone already carries the tree of $CAND: nothing to do."
     exit 0
@@ -694,10 +977,21 @@ verify_candidate(){
   # Both candidate and rollback probes run on the host. Check the cron PATH before
   # recording a transaction or replaying one that was interrupted.
   if [ "$MODE" != plan ]; then
+    STEP=tools
     command -v timeout >/dev/null || unmeasured "The timeout command is missing. Install coreutils and check timeout --version before updating the miner."
     python3 -IB -c 'from time import time_ns; import calendar, datetime, json, re' 2>/dev/null ||
       unmeasured "install python3 (3.7 or later) on the updater PATH to check the miner after an update."
   fi
+}
+
+# <what is written with the marker> -> the slots whose miner runs now, which a cut run gives back to the next one.
+note_miners(){
+  local rows
+  MINERS_BEFORE=""
+  rows="$(docker ps --filter "label=com.docker.compose.project.working_dir=$KITDIR" --filter label=com.docker.compose.service=miner \
+    --filter label=com.docker.compose.oneoff=False --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null)" || return 0
+  MINERS_BEFORE="$(sed -nE 's/^dendra-miner-(mainnet|testnet)$/0/p; s/^dendra-miner-(mainnet|testnet)-g([0-9]{1,2})$/\2/p' <<< "$rows" | sort -nu | tr '\n' ' ')"
+  MINERS_BEFORE="${MINERS_BEFORE% }"
 }
 
 pending_value(){ sed -n "s/^$1=//p" <<< "$pending" | head -1; }
@@ -717,8 +1011,8 @@ write_pending(){
     external="$(set -o pipefail; kitval DENDRA_EXTERNAL_ADDRESS)" || return 1
   fi
   tmp="$(mktemp "$CHAINDIR/.kit-update.XXXXXX")" || return 1
-  if ! printf 'candidate=%s\ncandidate_commit=%s\nfrom=%s\nbranch=%s\noriginal_args=%s\nphase=%s\nwritten=%s\nwindows_port_forward=%s\nexternal_address=%s\n' \
-    "$CAND" "$CAND_COMMIT" "$HEAD_NOW" "$BRANCH_NOW" "$RERUN" "$1" "$(ts)" "$windows" "$external" > "$tmp" ||
+  if ! printf 'candidate=%s\ncandidate_commit=%s\nfrom=%s\nbranch=%s\noriginal_args=%s\nphase=%s\nwritten=%s\nwindows_port_forward=%s\nexternal_address=%s\nminers=%s\n' \
+    "$CAND" "$CAND_COMMIT" "$HEAD_NOW" "$BRANCH_NOW" "$RERUN" "$1" "$(ts)" "$windows" "$external" "$MINERS_BEFORE" > "$tmp" ||
     ! mv -fT -- "$tmp" "$PENDING"; then
     rm -f -- "$tmp"
     return 1
@@ -739,13 +1033,15 @@ maintain_cards(){
 }
 
 reconcile_card_slots(){
-  local cards rows uuid mb slot dir project discovery changed=0 primary=0
+  local cards rows uuid mb slot dir project discovery agreed changed=0 primary=0 busy_reason="" busy_detail=""
   local -a slots=()
   local -A present=() recorded=()
   [ "$NET" = mainnet ] && [ "$MODE" != plan ] && [ -n "$TAG_NOW" ] || return 0
+  rm -f -- "$CHAINDIR/.card-visit-due"
   cards="$(kitval DENDRA_SLOT_CARDS)"
   discovery="$(kitval DENDRA_SLOT_DISCOVERY)"
   [ "$(kitval DENDRA_GPU)" = on ] || [ "$discovery" = all ] || return 0
+  agreed="$(recorded_card_agreement "$ENVF")" || return 1
   if [ -n "$cards" ]; then
     [[ $cards =~ ^GPU-[a-f0-9-]+(,GPU-[a-f0-9-]+)*$ ]] || return 1
     IFS=, read -ra slots <<< "$cards"
@@ -756,6 +1052,12 @@ reconcile_card_slots(){
     [ -n "$uuid" ] || continue
     present[$uuid]="$mb"
   done <<< "$rows"
+  if [ "$agreed" != all ] && { [ -n "$cards" ] || [ "${#present[@]}" -gt 1 ]; } &&
+     ! grep -Eq '^[[:space:]]*owner[[:space:]]*=' "$CHAINDIR/dendra-miner.conf" 2>/dev/null; then
+    # The offer comes once for the same cards. Until the owner says yes, no visit adds a miner.
+    offer_cards "$ENVF" "$cards" "$(cards_without_miner "$rows" "$cards")" once
+    [ -n "$cards" ] || return 0
+  else rm -f -- "$CHAINDIR/.cards-offered"; fi
   if [ -z "$cards" ]; then
     [ "${#present[@]}" -gt 1 ] || return 0
     # The installer withdraws the shared judge after migration preflight succeeds.
@@ -782,10 +1084,15 @@ reconcile_card_slots(){
     fi
   done
   if [ "$discovery" = all ]; then
+    [ "$agreed" != all ] || hold_card_exchange "$CHAINDIR" "$cards" "$rows" visit
     for uuid in "${!present[@]}"; do
       [ -z "${recorded[$uuid]:-}" ] || continue
       if [ "${present[$uuid]}" = '?' ]; then say "Card $uuid is waiting for a memory reading. Check the driver with nvidia-smi and retry when memory is shown."
-      elif kit_model_for_mb "${present[$uuid]}" >/dev/null; then changed=1
+      elif kit_model_for_mb "${present[$uuid]}" >/dev/null; then
+        [ "$agreed" = all ] || continue
+        if [[ " ${DENDRA_CARD_HOLD:-} " == *" $uuid "* ]]; then continue
+        elif card_busy "$uuid"; then say "Card $uuid is waiting because $busy_reason ($busy_detail). The next daily visit looks at it again."
+        else changed=1; fi
       else say "Card $uuid has no supported model at ${present[$uuid]} MiB and will be left out. A work card needs at least 8029 MiB total. Check the installed cards with nvidia-smi."; fi
     done
   fi
@@ -819,7 +1126,7 @@ repair_work_model(){
     IFS=, read -ra slots <<< "$cards"
     [ "${#slots[@]}" -le 64 ] || return 1
   fi
-  rows="$(kit_card_memory "" partial)" || { say "[kit-update] Card memory is unread. Check the driver with nvidia-smi -L. When the card appears, run bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner}."; [ ! -d "$marker" ]; return; }
+  rows="$(kit_card_memory "" partial)" || { say "[kit-update] Card memory is unread. Check the driver with nvidia-smi -L. When the card appears, run \`bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner}\`."; [ ! -d "$marker" ]; return; }
   while read -r _ uuid mb; do
     [ -n "$uuid" ] || continue
     memory[$uuid]="$mb"
@@ -834,7 +1141,7 @@ repair_work_model(){
       mb="${memory[$uuid]:-}"
     fi
     if [ -z "$mb" ]; then
-      say "[kit-update] No supported card was read for slot $slot. Check the driver with nvidia-smi -L. When the card appears, run bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner}."
+      say "[kit-update] No supported card was read for slot $slot. Check the driver with nvidia-smi -L. When the card appears, run \`bash deploy/mainnet-miner/kit_update.sh --dir ${DIR:-~/dendra-miner}\`."
       [ ! -d "$marker" ] || return 1
       continue
     fi
@@ -868,7 +1175,7 @@ repair_work_model(){
   [ "$repair" = 1 ] || [ -d "$marker" ] || return 0
   wait_for_jury || return 1
   local staged="$marker" name active saved snapshot_file
-  local operator_fields='/^[[:space:]]*(wallet|owner|stake_max|auto_stake|DENDRA_INSTALL_ARGS)[[:space:]]*=/'
+  local operator_fields='/^[[:space:]]*(export[[:space:]]+)?(wallet|owner|stake_max|auto_stake|DENDRA_INSTALL_ARGS|DENDRA_NOTICES|DENDRA_MINER_ALERT_URL)[[:space:]]*=/'
   if [ ! -e "$marker" ]; then
     staged="$(mktemp -d "$CHAINDIR/.model-repair.XXXXXX")" || return 1
   fi
@@ -877,7 +1184,7 @@ repair_work_model(){
     dir="$CHAINDIR"; [ "$slot" = 0 ] || dir="$CHAINDIR/gpu/$slot"
     [ -e "$dir/.env" ] || continue
     if [ "$staged" = "$marker" ]; then
-      # A failed retry must not undo payout or staking changes made since the original repair.
+      # A failed retry must not undo payout, staking or alert changes made since the original repair.
       active="$(awk "$operator_fields" "$dir/dendra-miner.conf" "$dir/.env")" &&
         saved="$(awk "$operator_fields" "$marker/$slot-dendra-miner.conf" "$marker/$slot-.env")" || return 1
       [ "$active" != "$saved" ] || continue
@@ -902,7 +1209,7 @@ repair_work_model(){
         done
       done
     }
-    trap 'rc=$?; if [ "$rc" != 0 ]; then restore_pair || say "[kit-update] Run kit_update.sh to finish restoring the model settings."; fi' EXIT
+    trap 'rc=$?; if [ "$rc" != 0 ]; then restore_pair || say "[kit-update] Run bash deploy/mainnet-miner/kit_update.sh to finish restoring the model settings."; fi' EXIT
     trap 'exit 143' TERM HUP INT
     say "[kit-update] Restoring the work model selected by the cards."
     run_install "${IWORDS[@]}" || exit 1
@@ -940,7 +1247,8 @@ retry_model_cleanup(){
 }
 
 main(){
-  local t n e tags installed auto_update tmp from bb pending phase resume_commit RESUMING=0
+  local t n e tags installed tmp from bb pending phase resume_commit RESUMING=0
+  local -a given=("$@")
   if [ "${1:-}" = --release-jury ]; then
     [ "$#" = 2 ] || refuse "the installer did not identify its judge"
     CHAINDIR="$2"
@@ -954,10 +1262,13 @@ main(){
       refuse "the installer must keep the judge lock through restart"
     KITDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 3
     REPO="${KITDIR%/deploy/mainnet-miner}"
+    # A scheduled visit outlasts a seat here too: this wait comes back when the judge took one in between.
+    [ -z "${DENDRA_KIT_UPDATE_CRON:-}" ] || JURY_WAIT=1200
     wait_for_jury "" "${6:-}"
     return 0
   fi
   unset JURY_UPDATE_TICKET JURY_IMAGE DENDRA_KIT_RECHECK_JUDGE ROLLING_BACK rollback_network
+  local lib; lib="$(dirname "${BASH_SOURCE[0]}")"
   local package_tag="" package_clone=""
   if [ "${1:-}" = --hive-release ]; then
     [ "$#" = 3 ] && [[ $2 =~ $RELEASE_TAG_RE && $3 = /* ]] || refuse "the package must name its release and installed clone"
@@ -967,15 +1278,21 @@ main(){
     --check-cards) MODE=cards; shift ;;
     --plan) MODE=plan; shift ;;
     --cron) MODE=cron; shift ;;
-    --dir) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --dir needs a directory. Check the original folder and run bash deploy/mainnet-miner/kit_update.sh --help for the options.\n' >&2; exit 2; }; DIR="$2"; shift 2 ;;
-    --network) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --network needs a name. Check the installed network with bash deploy/mainnet-miner/kit_update.sh --help for the choices.\n' >&2; exit 2; }; NET="$2"; shift 2 ;;
+    --due) MODE=cron; DUE=1; shift ;;
+    --look) MODE=plan; LOOK=1; shift ;;
+    --rehearse) MODE=plan; REHEARSE=1; shift ;;
+    --verify-schedule) MODE=verify; shift ;;
+    --dir) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --dir needs a directory. Check the original folder and run `%s` for the options.\n' "$(this_script --help)" >&2; exit 2; }; DIR="$2"; shift 2 ;;
+    --network) [ $# -ge 2 ] && [ -n "$2" ] || { printf '[kit-update] --network needs a name. Check the installed network with `%s` for the choices.\n' "$(this_script --help)" >&2; exit 2; }; NET="$2"; shift 2 ;;
     -h|--help) awk 'NR>1{ if ($0 !~ /^#/) exit; print }' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) name='(value hidden)'; case $1 in -*) name="$(printf '%s' "${1%%=*}" | tr -cd 'A-Za-z0-9-' | cut -c1-40)" ;; esac
-       printf '[kit-update] unknown argument %s. Nothing after an equals sign is printed. Check the spelling with bash deploy/mainnet-miner/kit_update.sh --help.\n' "$name" >&2; exit 2 ;;
+       printf '[kit-update] unknown argument %s. Nothing after an equals sign is printed. Run `%s` to check the spelling.\n' "$name" "$(this_script --help)" >&2; exit 2 ;;
   esac; done
-  case "$NET" in mainnet|testnet) : ;; *) printf '[kit-update] --network value (%s characters) is not mainnet or testnet. Check the options with bash deploy/mainnet-miner/kit_update.sh --help.\n' "${#NET}" >&2; exit 2 ;; esac
+  case "$NET" in mainnet|testnet) : ;; *) printf '[kit-update] --network value (%s characters) is not mainnet or testnet. Run `%s` to check the options.\n' "${#NET}" "$(this_script --help)" >&2; exit 2 ;; esac
   for t in $(compgen -e); do case "$t" in GIT_*) unset "$t" ;; esac; done
   export GIT_NO_REPLACE_OBJECTS=1
+  SIGNERS=""
+  [ "$REHEARSE" = 0 ] || trap 'finish_update "$?"' EXIT
 
   KITDIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd -P)"
   if [ -n "$package_clone" ]; then
@@ -992,35 +1309,96 @@ main(){
   CHAIN="$(tr -d '\r' < "$REPO/deploy/networks/$NET.conf" 2>/dev/null | sed -n 's/^chain_id=//p' | head -1 | tr -d '[:space:]')"
   [[ $CHAIN =~ ^[a-z0-9][a-z0-9-]{2,49}$ ]] || refuse "deploy/networks/$NET.conf of this clone declares no chain id: no kit can be named"
   CHAINDIR="$DIR/$CHAIN"; ENVF="$CHAINDIR/.env"; LOG="$CHAINDIR/kit-update.log"; PENDING="$CHAINDIR/.kit-update.pending"
+  [ "$REHEARSE" = 0 ] || LOG=""
   [ -r "$ENVF" ] || { LOG=""; refuse "no kit here: $ENVF is not readable (a kit installed with another --dir? pass the same --dir)"; }
-  if [ "$MODE" = cron ]; then
+  # Read before the clone moves: the tree it goes back to may not have these files.
+  if ! source "$lib/keep-running.sh" 2>/dev/null || ! source "$lib/update-schedule.sh" 2>/dev/null ||
+     ! declare -F start_left_containers schedule_present >/dev/null; then
+    # A checkout that was cut can leave this file without the ones beside it. They come back first, then the visit starts again.
+    if [ "$MODE" != plan ] && [ -z "$package_clone${DENDRA_KIT_REPAIRED:-}" ] && [ -f "$PENDING" ] && pending="$(cat -- "$PENDING")" &&
+       exec 9>> "$CHAINDIR/.kit-update.lock" && flock -w 60 9 && repair_checkout "$(pending_value from)" "$(pending_value candidate_commit)"; then
+      exec 9>&-
+      DENDRA_KIT_REPAIRED=1 exec bash "$KITDIR/kit_update.sh" "${given[@]}"
+    fi
+    echo "[kit-update] keep-running.sh or update-schedule.sh is missing beside this script, or not whole. Restore the release files with git checkout -- deploy/mainnet-miner and try again." >&2
+    exit 3
+  fi
+  # shellcheck disable=SC2034  # read by update-schedule.sh
+  NETWORK="$NET"
+  if [ "$DUE" = 1 ]; then
+    if [ -e "$CHAINDIR/.kit-update.probe" ]; then answer_proof; exit 0; fi
+    visit_due || exit 0
+    # A run at work moves the date itself when it ends. The node watch starts in this same second and holds the lock for a moment.
+    own_update_lock
+    ! command -v flock >/dev/null 2>&1 || ( flock -w 30 9 ) 9>> "$CHAINDIR/.kit-update.lock" || exit 0
+    visit_due || exit 0
+    # An owner who took the daily line away wants no release to come by itself. What is left of the schedule finishes an update
+    # that was cut, and nothing else.
+    if [ "$(schedule_value scheduler)" = cron ] && [ ! -e "$PENDING" ]; then
+      t=0; cron_line_present || t=$?
+      if [ "$t" = 1 ]; then next_visit 87300 || :; exit 0; fi
+    fi
+  fi
+  if [ "$MODE" = verify ]; then
+    LOG=""
+    # The owner typed this, so the background process that ended with the machine may start again.
+    if [ "$(schedule_value scheduler)" = loop ] && [ -f "$CHAINDIR/schedule-tick.sh" ]; then schedule_loop on || :; fi
+    if ! schedule_present && [ "$(schedule_value scheduler)" != none ]; then missing_schedule; exit 2; fi
+    request_proof || failed "the test visit could not be asked for in $CHAINDIR."
+    WSL_DISTRO="$(kitval DENDRA_WSL_DISTRO)" verify_schedule "${DENDRA_SCHEDULE_WAIT_S:-150}" || exit 3
+    exit 0
+  fi
+  if [ "$MODE" = cron ] || [ "$LOOK" = 1 ]; then
     # The mtime records the visit even when the log, the update lock or origin is unavailable.
     tmp="$(mktemp "$CHAINDIR/.kit-update.last.XXXXXX")" || failed "could not create the visit record." >&2
     if ! ts > "$tmp" || ! mv -fT -- "$tmp" "$CHAINDIR/kit-update.last"; then
       rm -f -- "$tmp"
       failed "could not record the scheduled visit." >&2
     fi
-    exec >> "$LOG" 2>&1 || exit 1
+    if [ "$MODE" = cron ]; then
+      JURY_WAIT=1200
+      exec >> "$LOG" 2>&1 || exit 1
+    fi
   fi
-  for t in git ssh-keygen sha256sum flock; do command -v "$t" >/dev/null 2>&1 || unmeasured "$t is not installed: without it no tag can be read or verified."; done
-  exec 9>> "$CHAINDIR/.kit-update.lock" || refuse "the lock $CHAINDIR/.kit-update.lock cannot be made"
-  flock -n 9 || refuse "another run holds the update lock $CHAINDIR/.kit-update.lock"
+  STEP=tools
+  for t in git ssh-keygen sha256sum flock; do
+    command -v "$t" >/dev/null 2>&1 || { end_visit 3; unmeasured "$t is not installed, or not in the PATH of this run ($PATH). Without it no tag can be read or verified."; }
+  done
+  STEP=lock
+  own_update_lock
+  exec 9>> "$CHAINDIR/.kit-update.lock" || { end_visit 3; refuse "the lock $CHAINDIR/.kit-update.lock cannot be made"; }
+  if ! flock -n 9; then
+    [ "$MODE" = cron ] || LOCK_WAIT=30
+    say "[kit-update] another run holds the update lock $CHAINDIR/.kit-update.lock. This one waits for it, up to $LOCK_WAIT seconds."
+    if ! flock -w "$LOCK_WAIT" 9; then
+      end_visit 2
+      refuse "another run holds the update lock $CHAINDIR/.kit-update.lock"
+    fi
+  fi
+  # Until this visit ends and writes its own date, a cut computer finds it due again ten minutes from now.
+  [ "$MODE" != cron ] || next_visit 600 || :
+  STEP=settings
 
   if [ "$MODE:$NET" = cron:mainnet ] && [ -f "$KITDIR/notice.py" ]; then
     timeout -k 1 18 python3 -IB "$KITDIR/notice.py" "$CHAINDIR" >/dev/null 2>&1 || :
   fi
-  SIGNERS=""
   trap 'finish_update "$?"' EXIT
   if [ "$MODE" != plan ]; then
     if [ "$NET" = mainnet ] && [ -x "$CHAINDIR/app/dendra-miner" ] && [ -s "$CHAINDIR/app-public/url" ] &&
        [ -f "$CHAINDIR/app/install_app.sh" ]; then
-      bash "$CHAINDIR/app/install_app.sh" "$CHAINDIR" || failed "could not renew the miner app launcher."
+      # The launcher opens the app from a menu. An update does not wait for it.
+      bash "$CHAINDIR/app/install_app.sh" "$CHAINDIR" ||
+        say "[kit-update] the launcher of the miner app could not be renewed. The visit goes on. Check who owns ~/.local with ls -ld ~/.local ~/.local/bin ~/.local/share."
     fi
   fi
-  auto_update="$(kitval DENDRA_AUTO_UPDATE)"
-  if [ "$MODE" = cron ] && [ "$auto_update" = 0 ]; then
-    say "[kit-update] automatic updates are off."
+  # The setting of an earlier kit no longer turns the visit off. Only the package of a HiveOS rig makes its own.
+  if [ "$MODE" = cron ] && [ "$(schedule_value scheduler)" = package ]; then
+    say "[kit-update] this rig updates through its Dendra package. Select the new release in the flight sheet."
     exit 0
+  fi
+  if [ "$REHEARSE" = 0 ] && { [ "$MODE:$NET" = plan:mainnet ] || [ "$MODE:$NET" = apply:mainnet ]; }; then
+    t=0; schedule_present || t=$?
+    [ "$t" != 1 ] || missing_schedule
   fi
 
   # --network locates the directory. Only its installed record authorizes a project.
@@ -1029,9 +1407,19 @@ main(){
     [ "$installed_net" = "$NET" ] || refuse "$ENVF must name the requested network once in DENDRA_NETWORK."
 
   # This clone.
+  STEP=clone
   git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || refuse "$REPO is not a git clone: the kit cannot be moved to a tag."
+  if [ "$MODE" != plan ]; then
+    drop_git_locks 60
+    if [ -f "$PENDING" ] && [ ! -L "$PENDING" ] && pending="$(cat -- "$PENDING")"; then
+      repair_checkout "$(pending_value from)" "$(pending_value candidate_commit)" ||
+        say "[kit-update] an earlier run was cut while git wrote the files of a release, and they could not be put back. Check df -h and the owner of $REPO with ls -ld."
+    fi
+  fi
   tmp="$(git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" || refuse "the state of the clone could not be read."
+  STEP=local_changes
   [ -z "$tmp" ] || refuse "the clone carries local changes to tracked files; an update would carry or lose them:$(printf '\n%s' "$tmp" | head -5)"
+  STEP=clone
   HEAD_NOW="$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null)"
   [ -n "$HEAD_NOW" ] || refuse "the clone has no readable HEAD."
   BRANCH_NOW="$(git -C "$REPO" symbolic-ref -q --short HEAD 2>/dev/null || true)"
@@ -1040,15 +1428,17 @@ main(){
   KIT_NOW="$(gate "$(cat "$REPO/docker/KIT_VERSION" 2>/dev/null)")"
   EPOCH_NOW="$(gate "$(cat "$REPO/docker/CONSENSUS_EPOCH" 2>/dev/null)")"
   [ -n "$KIT_NOW" ] && [ -n "$EPOCH_NOW" ] || refuse "the gates of this clone (docker/KIT_VERSION, docker/CONSENSUS_EPOCH) cannot be read."
+  STEP=signers
   SIGNERS="$(mktemp "$CHAINDIR/.release-signers.XXXXXX")" || unmeasured "cannot save the installed release signers."
   cat "$REPO/docker/RELEASE_SIGNERS" > "$SIGNERS" || refuse "docker/RELEASE_SIGNERS is absent from this clone."
 
   [ -r "$SIGNERS" ] || refuse "docker/RELEASE_SIGNERS is absent from this clone: a release tag cannot be verified, and a signature is required before anything moves."
   SIG_SHA="$(sha256sum "$SIGNERS" | cut -d' ' -f1)"
   SIG_REC="$(kitval DENDRA_RELEASE_SIGNERS_SHA256)"
-  [ -n "$SIG_REC" ] || refuse "this kit recorded no signers file (DENDRA_RELEASE_SIGNERS_SHA256 is absent from $ENVF): there is no trust root to verify a tag with. Run install.sh by hand; it records the file."
+  [ -n "$SIG_REC" ] || refuse "this kit recorded no signers file (DENDRA_RELEASE_SIGNERS_SHA256 is absent from $ENVF): there is no trust root to verify a tag with. Run bash deploy/mainnet-miner/install.sh by hand; it records the file."
   [ "$SIG_REC" = "$SIG_SHA" ] || refuse "docker/RELEASE_SIGNERS of this clone (sha256 $SIG_SHA) is not the file this kit recorded ($SIG_REC): the trust root changed under the kit. install.sh --accept-new-signers records a new one on purpose; nothing is verified with a file the kit did not record."
 
+  STEP=interrupted
   # A marker names the transaction. Only the tag and the saved rollback tree can authorize replay.
   if [ -e "$PENDING" ] || [ -L "$PENDING" ]; then
     [ "$MODE" != cards ] || refuse "A release update is still pending. Finish it with bash deploy/mainnet-miner/kit_update.sh --dir $DIR before checking the cards."
@@ -1072,6 +1462,8 @@ main(){
         refuse "the signers of the saved rollback tree could not be read."
       [ "$tmp" = "$SIG_SHA" ] || refuse "the saved rollback tree does not carry the recorded signers."
       BRANCH_NOW="$bb"; RESUMING=1
+      MINERS_BEFORE="$(pending_value miners)"
+      [[ $MINERS_BEFORE =~ ^[0-9\ ]{0,200}$ ]] || MINERS_BEFORE=""
       RERUN="$(pending_value original_args)"
       # v1.0.0 and v1.0.1 save neither options nor phase. The candidate's installer saves the options before it replaces
       # .env, so a run cut earlier left them there.
@@ -1082,6 +1474,7 @@ main(){
     fi
   fi
   CROSS_EPOCH=0
+  STEP=node
   if [ -e "$CHAINDIR/node-upgrade.json" ] || [ -e "$CHAINDIR/node-pin.json" ] || [ -n "$(kitval DENDRA_NODE_GO_IMAGE)" ]; then
     local confirmed applied node_pin extra
     confirmed="$(bash "$KITDIR/control.sh" --dir "$DIR" replay-pin)" || refuse "the governed node state could not be confirmed."
@@ -1094,17 +1487,18 @@ main(){
       EPOCH_NOW="$applied"
     fi
   fi
+  STEP=settings
   # The recorded installation, read under the lock.
   if [ "$RESUMING" = 0 ]; then RERUN="$(kitval DENDRA_INSTALL_ARGS)"; fi
-  [ -n "$RERUN" ] || refuse "no recorded installation in $ENVF (DENDRA_INSTALL_ARGS): this kit was installed by an install.sh older than this file. Run deploy/mainnet-miner/install.sh once by hand, with your options; it records them."
-  [[ $RERUN =~ $ARGS_RE ]] || refuse "the recorded installation holds a character this file does not hand to a shell (allowed: letters, digits, space and : / . _ ~ % ? = + @ , -). Run install.sh by hand."
+  [ -n "$RERUN" ] || refuse "no recorded installation in $ENVF (DENDRA_INSTALL_ARGS): this kit was installed by an install.sh older than this file. Run bash deploy/mainnet-miner/install.sh once by hand, with your options; it records them."
+  [[ $RERUN =~ $ARGS_RE ]] || refuse "the recorded installation holds a character this file does not hand to a shell (allowed: letters, digits, space and : / . _ ~ % ? = + @ , -). Run bash deploy/mainnet-miner/install.sh by hand."
   read -r -a RWORDS <<< "$RERUN"
   IWORDS=(); ORIGINAL_WORDS=()
   local automatic_judge=1
   for ((n = 0; n < ${#RWORDS[@]}; n++)); do
     case "${RWORDS[$n]}" in
-      --accept-new-signers) refuse "the recorded installation carries --accept-new-signers, a gesture of one run that is never replayed: replayed it would accept any docker/RELEASE_SIGNERS without an operator reading the fingerprints. Run install.sh by hand without it; it records the installation again." ;;
-      --image) refuse "the recorded installation carries --image, which a mainnet kit refuses: run install.sh by hand." ;;
+      --accept-new-signers) refuse "the recorded installation carries --accept-new-signers, a gesture of one run that is never replayed: replayed it would accept any docker/RELEASE_SIGNERS without an operator reading the fingerprints. Run bash deploy/mainnet-miner/install.sh by hand without it; it records the installation again." ;;
+      --image) refuse "the recorded installation carries --image, which a mainnet kit refuses: run bash deploy/mainnet-miner/install.sh by hand." ;;
       --yes) continue ;;
       --judge) [ "${RWORDS[n + 1]:-}" = auto ] || automatic_judge=0 ;;
       --model)
@@ -1114,9 +1508,7 @@ main(){
           n=$((n + 1))
           continue
         fi ;;
-      --no-auto-update)
-        [ "$MODE" != cron ] || { say "[kit-update] automatic updates are off."; exit 0; } ;;
-      --wallet) [ "${RWORDS[$((n + 1))]:-}" != new ] || refuse "the recorded installation carries --wallet new: replayed, it would make another wallet. Run install.sh by hand with the wallet's address." ;;
+      --wallet) [ "${RWORDS[$((n + 1))]:-}" != new ] || refuse "the recorded installation carries --wallet new: replayed, it would make another wallet. Run bash deploy/mainnet-miner/install.sh by hand with the wallet's address." ;;
       --network) [ "${RWORDS[$((n + 1))]:-}" = "$NET" ] || refuse "the recorded installation names network ${RWORDS[$((n + 1))]:-none}, not $NET (--network)" ;;
     esac
     IWORDS+=("${RWORDS[$n]}"); ORIGINAL_WORDS+=("${RWORDS[$n]}")
@@ -1125,13 +1517,14 @@ main(){
     source "$KITDIR/card-slots.sh" || failed "cannot read the installed card slot policy."
   fi
   skip_stopped_windows_kit
+  skip_stopped_kit
   if [ "$MODE" = cards ]; then
     [ "$NET" = mainnet ] && [ -n "$TAG_NOW" ] && [ "$TAG_NOW" = "$(kitval DENDRA_APP_RELEASE)" ] ||
       refuse "the installed mainnet release must match this checkout to check the cards."
     source "$KITDIR/hardware-policy.sh" || failed "cannot read the installed hardware policy."
     running="$(running_kit_miners "$KITDIR")" || unmeasured "cannot confirm the running miner projects."
     [ -n "$running" ] || compgen -G "$CHAINDIR/.card-slot-*.pending" >/dev/null || exit 0
-    maintain_cards || { rc=$?; say "[kit-update] The card check stopped (exit $rc). Check the driver with nvidia-smi -L and retry bash deploy/mainnet-miner/kit_update.sh --check-cards --dir $DIR."; exit "$rc"; }
+    maintain_cards || { rc=$?; say "[kit-update] The card check stopped (exit $rc). Check the driver with nvidia-smi -L and retry \`bash deploy/mainnet-miner/kit_update.sh --check-cards --dir $DIR\`."; exit "$rc"; }
     exit 0
   fi
 
@@ -1143,6 +1536,7 @@ main(){
     fi
   fi
 
+  STEP=docker
   # Uninstall can keep the settings for a later reinstall. A managed cron entry must not revive it.
   if [ "$MODE" = cron ]; then
     installed="$(docker ps -aq --filter "label=com.docker.compose.project=dendra-miner-$installed_net" \
@@ -1155,6 +1549,9 @@ main(){
     verify_candidate
     APP_CANDIDATE="$CAND"; APP_RESULT=checked
     [ "$MODE" != plan ] || { say "[kit-update] --plan: verified the interrupted update to $CAND. Nothing moved."; exit 0; }
+    STEP=interrupted
+    next_visit 600 || :
+    start_left_containers "$KITDIR" "$MINERS_BEFORE" || :
     if [ "$phase" = rollback ]; then
       HEAD_NOW="$from"
       rollback "resuming the interrupted rollback"
@@ -1162,7 +1559,8 @@ main(){
     if [ "$HEAD_NOW" = "$CAND_COMMIT" ]; then
       HEAD_NOW="$from"
       say "[kit-update] the clone sits on verified release $CAND. Replaying the recorded installation."
-      wait_for_jury
+      STEP=judge
+      hold_judge
       replay
     fi
     refuse "the current checkout does not match the verified release."
@@ -1179,7 +1577,8 @@ main(){
     source "$KITDIR/hardware-policy.sh" || failed "cannot read the installed card policy."
   fi
   # The candidate: the newest release tag origin publishes at this clone's epoch.
-  if ! tmp="$(git -C "$REPO" ls-remote --tags origin 2>/dev/null)"; then
+  STEP=origin
+  if ! tmp="$(net_git -C "$REPO" ls-remote --tags origin 2>/dev/null)"; then
     if [ -d "$CHAINDIR/.model-repair.pending" ]; then
       repair_work_model || say "[kit-update] The work model repair could not finish. Check docker ps -a for stopped services and run bash deploy/mainnet-miner/kit_update.sh again."
     fi
@@ -1199,11 +1598,12 @@ main(){
     exit 0
   fi
   CAND=""; HIGHER=""
+  STEP=release
   for t in $tags; do
     if [ "$t" = "$TAG_NOW" ]; then break; fi
     # The tag alone, fetched by its full name: git refuses to move a tag this clone already holds under that name, so a
     # tag that changed upstream is a refusal here, never a silent update.
-    if ! tmp="$(git -C "$REPO" fetch --no-tags origin "refs/tags/$t:refs/tags/$t" 2>&1)"; then
+    if ! tmp="$(net_git -C "$REPO" fetch --no-tags origin "refs/tags/$t:refs/tags/$t" 2>&1)"; then
       refuse "the tag $t could not be fetched, or it differs from the $t this clone already holds (a tag that moved upstream is not followed). git said: $(printf '%s' "$tmp" | grep -v '^From ' | head -3 | tr '\n' ' ')"
     fi
     e="$(gate "$(git -C "$REPO" show "refs/tags/$t:docker/CONSENSUS_EPOCH" 2>/dev/null)")"
@@ -1213,7 +1613,9 @@ main(){
     CAND="$t"; break
   done
   if [ -z "$CAND" ]; then
+    STEP=epoch
     [ -z "$HIGHER" ] || refuse "$HIGHER changes the network rules this clone runs: the governed upgrade has not been confirmed on this local node."
+    STEP=cards
     maintain_cards || failed "The card check did not finish. Check nvidia-smi -L and run bash deploy/mainnet-miner/kit_update.sh again."
     APP_RESULT=current; [ "$TAG_NOW" != "$(kitval DENDRA_APP_RELEASE)" ] || APP_CANDIDATE="$TAG_NOW"
     if [ "$MODE" = cron ] && [ "$NET" = mainnet ] && [ "$automatic_judge" = 1 ] && [ -n "$TAG_NOW" ] &&
@@ -1230,6 +1632,19 @@ main(){
   [ -z "$HIGHER" ] || say "[kit-update] note: skipped, they change the network rules (a governed upgrade the local node has not confirmed): $HIGHER"
   verify_candidate
   APP_CANDIDATE="$CAND"; APP_RESULT=checked
+  if [ "$LOOK" = 1 ]; then
+    APP_RESULT=available
+    say "[kit-update] the newer release $CAND is out. This rig updates through its Dendra package."
+    exit 0
+  fi
+  if [ "$MODE" = cron ] && held_release; then
+    say "[kit-update] $CAND failed here $(retry_count attempts) time(s) (step: $(retry_value reason)). The schedule tries it again after $(date -u -d "@$(retry_count due)" +%FT%TZ 2>/dev/null). To try it now, run \`bash deploy/mainnet-miner/kit_update.sh\`."
+    STEP=cards
+    maintain_cards || failed "The card check did not finish. Check nvidia-smi -L and run bash deploy/mainnet-miner/kit_update.sh again."
+    STEP="$(retry_value reason)"; STEP="${STEP:-start}"
+    APP_RESULT=waiting
+    exit 0
+  fi
 
   say "[kit-update] plan:"
   say "  from   ${TAG_NOW:-$HEAD_NOW}${BRANCH_NOW:+ (branch $BRANCH_NOW)}"
@@ -1246,15 +1661,25 @@ main(){
   say "  log    $LOG"
   [ "$MODE" != plan ] || { say "[kit-update] --plan: nothing moved."; exit 0; }
 
-  wait_for_jury
-  git -C "$REPO" branch -f kit-before-update "$HEAD_NOW" >/dev/null 2>&1 || refuse "the tree the clone leaves could not be kept on kit-before-update."
+  STEP=judge
+  hold_judge
+  STEP=clone
+  note_miners
+  next_visit 600 || :
+  # The marker comes first: whatever is cut after it, the next run knows both trees.
   write_pending install ||
     refuse "the marker $PENDING could not be written: an interrupted update could not be finished by the next run."
+  settle "$PENDING"
+  git -C "$REPO" branch -f kit-before-update "$HEAD_NOW" >/dev/null 2>&1 ||
+    { rm -f -- "$PENDING"; refuse "the tree the clone leaves could not be kept on kit-before-update."; }
   if ! tmp="$(git -C "$REPO" checkout -q --no-overwrite-ignore --detach "$CAND_COMMIT" 2>&1)"; then
-    rm -f "$PENDING"
+    # Git may have written some files before it stopped. The marker goes only when none of them is left.
+    repair_checkout "$HEAD_NOW" "$CAND_COMMIT" || :
+    if [ "$(git -C "$REPO" status --porcelain --untracked-files=no 2>&1)" = "" ]; then rm -f -- "$PENDING"; fi
     refuse "the tree of $CAND would overwrite files git does not track, or cannot be checked out. git said: $(printf '%s' "$tmp" | head -4 | tr '\n' ' ')"
   fi
   [ "$(git -C "$REPO" rev-parse -q --verify HEAD 2>/dev/null)" = "$CAND_COMMIT" ] || failed "the clone is not on $CAND_COMMIT after the checkout (the marker $PENDING stays: the next run brings the clone back)."
+  settle "$REPO"
   say "[kit-update] the clone sits on $CAND. Replaying the recorded installation."
   replay
 }

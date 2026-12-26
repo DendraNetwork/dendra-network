@@ -125,6 +125,20 @@ def named_by_code(repo, commit, paths):
     return [path for path in paths if any(path in line for line in lines)]
 
 
+def lines_reading(repo, commit, path):
+    """The code lines that name this sheet of a chantier, or its folder (then the path ends with a slash), as `file:line`,
+    for the one who has to move it. A script may keep the folder in a variable without its slash, or give the parts of the
+    path one by one, so the parent and the name are looked for together. Comment lines do not count."""
+    parent, name = path.rstrip("/").split("/")[-2:]
+    found = subprocess.run(["git", "-C", repo, "grep", "-nIF", "-e", parent, "--and", "-e", name, commit, "--", ".", ":(exclude)docs", ":(exclude)*.md"],
+                           capture_output=True)
+    require(found.returncode in (0, 1), f"cannot read which files the code of {commit} names")
+    end = r"(?![\w-]|\.md\b)" if path.endswith("/") else r"(?![\w-])"
+    named = re.compile(re.escape(parent) + r"""["']?\s*[,/]\s*["']?""" + re.escape(name) + end)
+    rows = [row.removeprefix(f"{commit}:").split(":", 2) for row in found.stdout.decode(errors="replace").splitlines()]
+    return [f"{row[0]}:{row[1]}" for row in rows if named.search(row[-1]) and not re.match(r"\s*(#|//|\*)", row[-1])]
+
+
 def steering(entries, path):
     return any(path.startswith(entry) if entry.endswith("/") else path == entry for entry in entries)
 
@@ -419,6 +433,13 @@ def main():
         # The paths that closing a chantier writes and that a release does not need the battery to have played.
         require(not args, "close-paths takes no argument")
         print("\n".join(CLOSE_WRITES))
+        return
+    elif mode == "named-by-code":
+        # chantier.sh close asks it before it moves the files of a chantier: `<path><TAB><file:line>` for each line that reads one.
+        repo, commit, *paths = args
+        for path in paths:
+            for where in lines_reading(repo, commit, path):
+                print(f"{path}\t{where}")
         return
     elif mode == "source":
         repo, verdict, version = args

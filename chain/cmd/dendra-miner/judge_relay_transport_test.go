@@ -14,7 +14,7 @@ import (
 
 // relayGet carries the relay token: a relay declared without TLS off this machine is refused by the transport rule
 // before anything is sent, even when the environment names a proxy that would read the request whole (second
-// review K3: the judge's relay read put back on httpJSON, the engines' client, passed every other test). The
+// review K3: the judge's relay read put back on wire.HTTPJSON, the engines' client, passed every other test). The
 // proxy settings are read once per process: the case runs in a child process that starts with them set.
 func TestJudgeRelayGetRefusesAClearRemoteRelay(t *testing.T) {
 	if os.Getenv("KIT_TLS_RELAYGET_CHILD") == "1" {

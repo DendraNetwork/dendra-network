@@ -1,0 +1,48 @@
+# The words that the searcher sorts a query with, in the languages the chat is used in. They are data: no line of this kit speaks
+# them. Capitals and accents do not count. The lists need not be complete: a word they lack makes a search narrower, never wrong.
+
+[say nothing of the subject]
+a an the of in at on for to from by with and or is are was will be it its this that what when where who how which does do did can i my me you your s t
+le la les l un une des du de d au aux en dans a pour par sur avec et ou est sont sera il elle ce cette ces que qui quoi quel quelle quels quelles quand comment y t fait fera va se on
+el los las lo una uno del al por para con y o es son sera hay como que cual cuando donde hace hara se
+il lo gli i uno di da della dello dei nel nella per con e che quale quando come fa sara
+o os as um uma do da dos das no na em por com e ou qual quando como
+der die das den dem des ein eine einen einem im in am an auf fur mit und oder ist sind wird es was wann wie wo zu von
+het een van op te en of is zijn wordt wat wanneer hoe waar
+в на и с о по за из к у что как когда где какой какая какая будет есть
+w na i z o do jest jaki jaka bedzie
+
+[time]
+today tonight tomorrow yesterday now current currently week weekend morning evening afternoon night day days next last latest recent hour hours monday tuesday wednesday thursday friday saturday sunday
+january february march april may june july august september october november december
+aujourd hui demain hier ce soir matin apres midi nuit semaine week end jour jours prochain prochaine prochains dernier derniere dernieres derniers maintenant actuel actuelle lundi mardi mercredi jeudi vendredi samedi dimanche
+janvier fevrier mars avril mai juin juillet aout septembre octobre novembre decembre
+hoy manana ayer noche tarde semana fin dia dias proximo proxima ultimo ultima ultimas ultimos ahora actual lunes martes miercoles jueves viernes sabado domingo
+oggi domani ieri stasera sera mattina notte settimana giorno giorni prossimo prossima ultime ultima adesso lunedi martedi mercoledi giovedi venerdi sabato domenica
+hoje amanha ontem noite manha dia dias proxima ultimas agora segunda terca quarta quinta sexta feira
+heute morgen gestern abend nacht woche wochenende tag tage nachste letzte aktuell aktuelle jetzt montag dienstag mittwoch donnerstag freitag samstag sonntag
+vandaag morgen gisteren avond nacht dag dagen volgende laatste nu maandag dinsdag woensdag donderdag vrijdag zaterdag zondag
+сегодня завтра вчера сейчас неделя неделю неделе выходные ночь утро вечер день дня последние
+dzis jutro wczoraj teraz tydzien weekend dzien
+
+[weather]
+weather forecast forecasts temperature temperatures rain raining rainy snow snowing wind windy sunny sun cloud cloudy storm storms humidity hot cold warm climate degrees celsius fahrenheit umbrella
+meteo temps prevision previsions pluie pleut pleuvoir pleuvra neige neiger vent soleil nuage nuages orage orages froid chaud degres humidite climat parapluie
+tiempo clima pronostico temperatura lluvia llueve llover llovera nieve viento sol nube nubes tormenta frio calor grados
+tempo previsioni pioggia piove neve vento sole nuvole temporale freddo caldo gradi
+previsao chuva chover neve vento sol nuvens tempestade graus
+wetter wettervorhersage vorhersage temperatur regen regnet schnee wind sonne wolken gewitter kalt warm grad
+weer weersverwachting verwachting temperatuur regen sneeuw zon wolken onweer
+погода погоду погоды прогноз температура дождь снег ветер градусов
+pogoda prognoza deszcz snieg wiatr
+
+[news]
+news headline headlines happening happened update updates world breaking story stories event events
+actualite actualites actu actus info infos nouvelle nouvelles informations titres monde evenement evenements
+noticia noticias actualidad titulares mundo eventos notizie notizia attualita mondo titoli
+noticias mundo manchetes nachrichten neuigkeiten schlagzeilen welt nieuws wereld
+новости новость мире события wiadomosci swiat
+news 新闻 最新 今天 ニュース 最新ニュース 今日 뉴스 최신 오늘 اخبار اليوم
+
+[before a place]
+in at near around for of a en au aux de du des dans pour vers em no na zu nach bei fur te op per ad la el в на во w we

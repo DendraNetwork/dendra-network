@@ -56,7 +56,8 @@ opened from your own account (WSL, the clone and the logon task belong to the ac
                          model runs on the CPU; deploy/hw_probe.sh --role decides)      ... -Yes -Validator
   ... -Yes -NoJudge      decline the judge seat on a PC that can judge (on the testnet the seat is on by default
                          there; recorded)                            ... -Yes -Judge (outside the testnet)
-  ... -Yes -NoAutoUpdate turn off the daily automatic update of the kit (on by default; DENDRA_AUTO_UPDATE=0)
+  ... -Yes -NoAutoUpdate accepted and without effect on the mainnet, where the daily signed update is always on
+                         (on the testnet it turns the update off)
   ... -Yes -PayoutLock   (testnet) declare the payout address locked with its first declaration (cannot be
                          corrected later)
   ... -NoKeepAlive       do not register the logon task              ... -Distro <name>   (default Ubuntu)

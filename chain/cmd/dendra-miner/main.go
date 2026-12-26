@@ -12,6 +12,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
@@ -70,19 +71,19 @@ func applyNetwork(verb string) error {
 func refusalHelp(verb string) string {
 	switch verb {
 	case "exit":
-		return "An unfinished exit or a running service can block this step. Check docker ps and review the stop sequence with dendra-miner exit --help."
+		return "An unfinished exit or a running service can block this step. Check " + hostcmd.Docker("ps") + " and review the stop sequence with " + hostcmd.Stopped("exit --help") + "."
 	case "wallet":
-		return "Check the account and terminal on your own computer. Run dendra-miner wallet recover for the recovery options. Keep recovery words private."
+		return "Check the account and terminal on your own computer. Run " + hostcmd.Miner("wallet recover") + " for the recovery options. Keep recovery words private."
 	case "stake":
-		return "Check the registration, balance and limits with dendra-miner stake read. Verify the amount and signing account before retrying."
+		return "Check the registration, balance and limits with " + hostcmd.Miner("stake read") + ". Verify the amount and signing account before retrying."
 	case "sweep":
-		return "Check the installed wallet and registration. Run dendra-miner sweep without --yes and verify the proposed destination before sending anything."
+		return "Check the installed wallet and registration. Run " + hostcmd.Miner("sweep") + " without --yes and verify the proposed destination before sending anything."
 	case "tune":
-		return "Check the card with nvidia-smi and compare the model settings with dendra-miner tune --help."
+		return "Check the card with nvidia-smi and compare the model settings with " + hostcmd.Miner("tune --help") + "."
 	case "volumes":
-		return "An older installation may have used a different user. Check the mounts with docker volume ls and restore write access for user 65532."
+		return "An older installation may have used a different user. Check the mounts with " + hostcmd.Docker("volume ls") + " and restore write access for user 65532."
 	case "node-init":
-		return "Check the installed user and signed network files. Run docker ps -a and check that the node starts after the original settings are restored."
+		return "Check the installed user and signed network files. Run " + hostcmd.Docker("ps -a") + " and check that the node starts after the original settings are restored."
 	}
 	return ""
 }
@@ -136,7 +137,7 @@ func main() {
 	once := flag.Bool("once", false, "run one pass")
 	flag.Parse()
 	if *id == "" || *relay == "" || *dir == "" || !safeKey.MatchString(*id) || *poll <= 0 {
-		fmt.Fprintln(os.Stderr, "--id, --relay, --keydir and a positive --poll are required. Check for missing options with dendra-miner --help")
+		fmt.Fprintln(os.Stderr, "--id, --relay, --keydir and a positive --poll are required. Check for missing options with "+hostcmd.Miner("--help"))
 		os.Exit(2)
 	}
 	if !strings.HasPrefix(*id, "dm1") {
@@ -162,7 +163,7 @@ func main() {
 	m, err := openMiner(*id, *relay, *dir, *backend)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		fmt.Fprintln(os.Stderr, "Check the original keys volume and model settings. Run dendra-miner selftest to check the registration and engine.")
+		fmt.Fprintln(os.Stderr, "Check the original keys volume and model settings. Run "+hostcmd.Stopped("selftest")+" to check the registration and engine.")
 		os.Exit(1)
 	}
 	defer clear(m.sk)
@@ -174,7 +175,7 @@ func main() {
 	for {
 		if err := m.pass(); err != nil {
 			fmt.Fprintln(os.Stderr, "miner pass:", err)
-			told.tell(err, "Check the engine and node with dendra-miner selftest and look for a successful pass in dendra-miner status --json.")
+			told.tell(err, "Check the engine and node with "+hostcmd.Miner("selftest")+" and look for a successful pass in "+hostcmd.Miner("status --json")+".")
 		} else {
 			told.tell(nil, "")
 		}

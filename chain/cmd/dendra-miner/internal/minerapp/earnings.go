@@ -91,12 +91,21 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 		g.add("Payment destination at this block", pay)
 	}
 	if requested == "" && pay != "" && mode != "" {
-		command := `read -r -p 'New payout address: ' payout && [[ "$payout" == dendra1* ]] && bash deploy/mainnet-miner/install.sh --network mainnet --dir ` + shellQuote(filepath.Dir(i.root))
+		on, review := i.commands(t), "This prints the installer's plan and changes nothing. Add --yes to apply it to the rig's installed slots."
+		kit := on.Kit
+		if kit == "" {
+			kit = "deploy/mainnet-miner"
+			review = "Run it from the signed kit clone. " + review
+		}
+		if on.Distro != "" {
+			review = "Open the Linux shell with wsl.exe -d " + on.Distro + " and run it there. " + review
+		}
+		command := `read -r -p 'New payout address: ' payout && [[ "$payout" == dendra1* ]] && bash ` + shellQuote(kit+"/install.sh") + ` --network mainnet --dir ` + shellQuote(filepath.Dir(i.root))
 		if mode == "Owner wallet" {
 			command += " --owner-signs --owner " + owner
 		}
 		g.add("Change payment destination", command+` --wallet "$payout"`)
-		g.add("Review before applying", "Run this plan from the signed kit clone. The installer applies the wallet setting to the rig's installed slots.")
+		g.add("Review before applying", review)
 		if mode == "Owner wallet" {
 			g.add("Owner signature", "The owner must sign the change on chain.")
 		}

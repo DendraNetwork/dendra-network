@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -264,25 +265,26 @@ func Shell(argv []string) string {
 }
 
 // OwnerBlock is the printed procedure for one owner transaction, complete: no placeholder to fill in
-// (miner.py::_owner_block).
-func OwnerBlock(keydir, sub string, p OwnerPrepared, owner, chainID, hostName, title string, nodeFlags []string, project string) string {
-	if project == "" {
-		project = "dendra-miner"
-	}
-	compose := Shell([]string{"docker", "compose", "-p", project})
+// (miner.py::_owner_block). The first and last commands are typed on this miner's machine, so hostcmd writes
+// them: they name this card's own container and run in PowerShell too. The image is distroless
+// (docker/Dockerfile.miner-go): Docker copies the file out, there is no cat to exec.
+func OwnerBlock(keydir, sub string, p OwnerPrepared, owner, chainID, hostName, title string, nodeFlags []string) string {
+	here := hostcmd.Here()
 	signed := strings.ReplaceAll(hostName, ".json", ".signed.json")
+	copyOut := here.CopyOut(filepath.Join(keydir, OwnerTxFile[sub]), hostName)
+	// The node's address may carry a character a shell reads, so its words are written for the command they enter
+	// (hostcmd.Words): on Windows that command already stands between quotes.
+	broadcast := here.Feed("tx broadcast - "+hostcmd.Words(nodeFlags), signed)
 	return strings.Join([]string{
 		"         " + title,
 		"         1. copy out the unsigned " + sub + " this daemon prepared (nothing was signed or sent):",
-		// The image is distroless (docker/Dockerfile.miner-go): no cat to exec, so the file is copied out by the
-		// daemon. A named difference with miner.py::_owner_block, whose image has a shell.
-		"              " + compose + " " + Shell([]string{"cp", "miner:" + filepath.Join(keydir, OwnerTxFile[sub]), hostName}),
+		"              " + copyOut,
 		"            (produced by: " + Shell(p.Generate) + ")",
 		"         2. sign it on the machine that holds the owner key, offline (dendrad of the release binaries;",
 		"            add the --keyring-backend / --keyring-dir of that machine's keyring):",
 		"              " + Shell(OwnerSignArgv(hostName, owner, chainID, p.AccountNumber, p.Sequence, signed)),
-		"         3. broadcast it from this host, through the miner's container:",
-		"              " + compose + " exec -T miner " + Shell(OwnerBroadcastArgv(nodeFlags)) + " < " + Shell([]string{signed}),
+		"         3. broadcast it from this host, through the miner's container, in the folder of the signed file:",
+		"              " + broadcast,
 	}, "\n")
 }
 
@@ -294,7 +296,7 @@ func OwnerBlock(keydir, sub string, p OwnerPrepared, owner, chainID, hostName, t
 // chain never exempts it: an update-miner is not a work message, and a create-miner the owner signs names a
 // miner id derived from the machine's key, not from the signer (x/jobs/keeper/free_work.go::freeWorkMiner).
 // Outside the running testnet a price that is not declared is a refusal (chaincli.GasPrice).
-func OwnerPrepare(c *chaincli.Chain, keydir, sub string, positionals []string, owner, mid string, extra []string, project string) (bool, string) {
+func OwnerPrepare(c *chaincli.Chain, keydir, sub string, positionals []string, owner, mid string, extra []string) (bool, string) {
 	price, err := chaincli.GasPrice(c.ChainID, os.Getenv(chaincli.GasPriceEnv))
 	if err != nil {
 		return false, "         the " + sub + " pays a fee and is not prepared: " + err.Error()
@@ -314,7 +316,7 @@ func OwnerPrepare(c *chaincli.Chain, keydir, sub string, positionals []string, o
 		return false, "         the unsigned " + sub + " could not be written: " + err.Error()
 	}
 	title := fmt.Sprintf("%s for %s, signed by the owner %s (gas %d, from a simulation the chain accepted):", sub, mid, owner, p.Gas)
-	return true, OwnerBlock(keydir, sub, p, owner, c.ChainID, sub+".json", title, c.NodeFlags(), project)
+	return true, OwnerBlock(keydir, sub, p, owner, c.ChainID, sub+".json", title, c.NodeFlags())
 }
 
 // OwnerWait is the owner mode's wait: the machine never sends create-miner; it prepares the registration
@@ -323,7 +325,6 @@ func OwnerPrepare(c *chaincli.Chain, keydir, sub string, positionals []string, o
 type OwnerWait struct {
 	Chain                 *chaincli.Chain
 	KeyDir, ID, Addr      string
-	Project               string
 	Owner, EncPub, VRFPub string
 	// Payout is the wallet the prepared create-miner writes as payout_address (--payout-address): the setting wallet,
 	// else the owner (run_verb.go::payoutOf). "" writes none, and the chain pays this machine's key.
@@ -380,31 +381,31 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 	switch {
 	case r.State == RegistryPresent && due:
 		w.printedAt = now
-		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "update-miner", []string{w.ID, w.Addr, NoRegion, "0"}, w.Owner, w.ID, w.alignFlags(), w.Project)
+		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "update-miner", []string{w.ID, w.Addr, NoRegion, "0"}, w.Owner, w.ID, w.alignFlags())
 		w.Prepared = &ok
 		if operatorMatches {
-			logf(w.Log, "[daemon] OWNER MODE -- the saved payout and the registered payout differ. Check the original wallet settings. Mining waits for the owner to confirm the payout. Check dendra-miner status --json after signing.\n%s", text)
+			logf(w.Log, "[daemon] OWNER MODE -- the saved payout and the registered payout differ. Check the original wallet settings. Mining waits for the owner to confirm the payout. Check "+hostcmd.Miner("status --json")+" after signing.\n%s", text)
 			break
 		}
 		operator := "different from this machine"
 		if r.Operator == "" {
 			operator = "missing"
 		}
-		logf(w.Log, "[daemon] OWNER MODE -- %s is registered, but its OPERATOR is %s. Mining is paused. Check docker volume ls for a different volume. After the owner confirms this machine, verify with dendra-miner selftest --only C3.\n%s", w.ID, operator, text)
+		logf(w.Log, "[daemon] OWNER MODE -- %s is registered, but its OPERATOR is %s. Mining is paused. Check "+hostcmd.Docker("volume ls")+" for a different volume. After the owner confirms this machine, verify with "+hostcmd.Miner("selftest --only C3")+".\n%s", w.ID, operator, text)
 	case r.State == RegistryAbsent && due:
 		minStake, read := w.minimumStake()
 		stake, why := Stake(minStake, w.StakeMax)
 		if !read {
 			if unreadDue {
 				w.unreadSaidAt = now
-				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake could not be read: the registration of %s is not prepared; read again in %.0f s. Check that the node is current with dendra-miner selftest --only C1,C2.", w.ID, OwnerPoll.Seconds())
+				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake could not be read: the registration of %s is not prepared; read again in %.0f s. Check that the node is current with "+hostcmd.Miner("selftest --only C1,C2")+".", w.ID, OwnerPoll.Seconds())
 			}
 			break
 		}
 		if why != "" {
 			if unreadDue {
 				w.unreadSaidAt = now
-				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake is %d and stake_max is %d: no create-miner is prepared outside 0 < stake <= stake_max (%s). Check the requirement and cap with dendra-miner stake read. Review the saved cap before retrying.", minStake, w.StakeMax, why)
+				logf(w.Log, "[daemon] OWNER MODE -- the role's minimum stake is %d and stake_max is %d: no create-miner is prepared outside 0 < stake <= stake_max (%s). Check the requirement and cap with "+hostcmd.Miner("stake read")+". Review the saved cap before retrying.", minStake, w.StakeMax, why)
 			}
 			break
 		}
@@ -414,7 +415,7 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 			extra = []string{"--vrf-pubkey", w.VRFPub}
 		}
 		extra = append(extra, w.payoutFlags()...)
-		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "create-miner", []string{w.ID, w.Addr, NoRegion, strconv.FormatInt(stake, 10), w.EncPub}, w.Owner, w.ID, extra, w.Project)
+		ok, text := OwnerPrepare(w.Chain, w.KeyDir, "create-miner", []string{w.ID, w.Addr, NoRegion, strconv.FormatInt(stake, 10), w.EncPub}, w.Owner, w.ID, extra)
 		if b, ok := Balance(w.Chain, w.Addr); ok && b == 0 {
 			logf(w.Log, "[daemon] this machine's key %s has no funds, so no account on chain: it cannot sign a commit until it receives some (any amount), by a transfer.", w.Addr)
 		}
@@ -429,7 +430,7 @@ func (w *OwnerWait) Pass(now time.Time) (bool, Registration, string) {
 		w.Prepared = &ok
 	case r.State == RegistryUnread && unreadDue:
 		w.unreadSaidAt = now
-		logf(w.Log, "[daemon] OWNER MODE -- the registration of %s could not be read (%s); read again in %.0f s. Check the node and registration with dendra-miner selftest --only C3.", w.ID, r.Why, OwnerPoll.Seconds())
+		logf(w.Log, "[daemon] OWNER MODE -- the registration of %s could not be read (%s); read again in %.0f s. Check the node and registration with "+hostcmd.Miner("selftest --only C3")+".", w.ID, r.Why, OwnerPoll.Seconds())
 	}
 	return false, r, phase
 }

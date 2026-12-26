@@ -181,13 +181,14 @@ func TestStakeActionNeedsARunningVerifiedMiner(t *testing.T) {
 	}
 }
 
-// The page's script runs against a simulated browser document: the miner controls (controls.cjs) and the stake buttons (stake.cjs).
+// The page's script runs against a simulated browser document: the miner controls (controls.cjs) and the stake buttons (stake.cjs),
+// the refresh of the readings (refresh.cjs) and the notice notifications (notice.cjs).
 func TestBrowserScripts(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
 	}
-	for _, script := range []string{"controls.cjs", "stake.cjs", "refresh.cjs"} {
+	for _, script := range []string{"controls.cjs", "stake.cjs", "refresh.cjs", "notice.cjs"} {
 		out, err := exec.Command(node, filepath.Join("testdata", script)).CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "passed") {
 			t.Fatalf("%s: %v %s", script, err, out)

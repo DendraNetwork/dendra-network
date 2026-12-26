@@ -100,6 +100,24 @@ func TestDumpPagesForTheBrowserCheck(t *testing.T) {
 	for _, n := range []int{1, 16} {
 		write(fmt.Sprintf("rig-%d.html", n), exchange(captureRig(t, n), "GET", "/", "", "", "", nil).Body.String())
 	}
+	for name, last := range map[string]string{
+		"on":      lastSearch("on", "", "Web search: on. To turn it off: "+typedSearch+"off"),
+		"failed":  lastSearch("failed", "a", "Web search: did not start. Docker said: failed to register layer: write /var/lib/docker/overlay2/"+strings.Repeat("0123456789abcdef", 4)+"/diff: no space left on device. The next daily visit tries again. To try now: "+typedSearch+"retry"),
+		"missing": "",
+	} {
+		c := captureRig(t, 1)
+		w := &searchWorld{}
+		if name == "on" {
+			w = &searchWorld{id: searcherID, status: answering}
+		}
+		w.in(c)
+		env, _ := os.ReadFile(filepath.Join(c.install.root, ".env"))
+		put(t, c.install.root, ".env", string(env)+"\nDENDRA_WSL_DISTRO=Ubuntu-24.04\nDENDRA_KIT_DIR=/srv/miner/dendra-miner/releases/v1.1.0/deploy/mainnet-miner\n")
+		if last != "" {
+			put(t, c.install.root, "web-search.last", last)
+		}
+		write("search-"+name+".html", exchange(c, "GET", "/", "", "", "", nil).Body.String())
+	}
 	for _, name := range []string{"app.css", "app.js"} {
 		write(name, exchange(s, "GET", "/"+name, "", "", "", nil).Body.String())
 	}

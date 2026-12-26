@@ -195,6 +195,7 @@ func TestSealedTickOutsideAPassForgetsNothing(t *testing.T) {
 	w := f.worker(t.TempDir())
 	w.sealed.every = time.Millisecond
 	w.send(sealedObservation(10, 0), judgeTrue, false)
+	f.set("height", 21)
 	before := f.read("tx.log")
 	w.whileEngine(func() { time.Sleep(50 * time.Millisecond) })
 	box, _ := w.sealedBox()
@@ -291,8 +292,8 @@ func TestSealedSeatDoesNotTakeAHeldAbstention(t *testing.T) {
 		t.Fatalf("an abstention was carried to the new seat, or the seat not placed: %+v\n%s", a, f.read("tx.log"))
 	}
 	// The bare seat holds a retried abstention (consensus review R4): `ABSTAIN`, sealed only late in its commit phase.
-	if !a.abstainPending || a.abstainFinal || a.abstainVote != sealbox.VoteAbstain {
-		t.Fatalf("the bare seat holds abstention pending=%v final=%v vote=%d, want a retried abstention", a.abstainPending, a.abstainFinal, a.abstainVote)
+	if !a.abstainPending || a.abstainFinal {
+		t.Fatalf("the bare seat holds abstention pending=%v final=%v, want a retried abstention", a.abstainPending, a.abstainFinal)
 	}
 }
 

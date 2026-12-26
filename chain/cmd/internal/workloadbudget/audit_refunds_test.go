@@ -64,13 +64,9 @@ func TestAuditRefundAfterIndexedSettlement(t *testing.T) {
 		{"negative_amount", "job", "50", "-1", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var o Receipt
-			if err := json.Unmarshal([]byte(`{"height":"40","code":0,"txhash":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","tx":{"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":"owner","job_id":"job","fee":"100"}]}}}`), &o); err != nil {
-				t.Fatal(err)
-			}
-			o.Time = at.AddDate(0, 0, tc.dayOffset)
+			o := Opening{Hash: strings.Repeat("A", 64), Day: at.AddDate(0, 0, tc.dayOffset).Format(time.DateOnly), Fee: 100, Debit: 105, Height: 40}
 			h := History{Head: 60, Time: at, Total: 110, Today: 110, Network: "fixture"}
-			if err := h.recordOpening(o, "owner", 105); err != nil {
+			if err := h.recordOpening("job", o); err != nil {
 				t.Fatal(err)
 			}
 			delete(h.Openings, "job") // The signer's successful settlement removed the active opening.
@@ -124,9 +120,9 @@ func TestAuditRefundAfterIndexedSettlement(t *testing.T) {
 
 func TestAuditRefundPagesSkipCreditedHeights(t *testing.T) {
 	at := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
-	h := History{Head: 20, Time: at, Network: "fixture", Total: 300, Today: 300, allOpenings: map[string]Opening{}}
+	h := History{Head: 20, Time: at, Network: "fixture", Total: 300, Today: 300}
 	for _, id := range []string{"credited", "early", "tail"} {
-		h.allOpenings[id] = Opening{Hash: id, Height: 10, Day: at.Format(time.DateOnly), Fee: 100}
+		h.allOpenings = append(h.allOpenings, jobOpening{id, Opening{Hash: id, Height: 10, Day: at.Format(time.DateOnly), Fee: 100}})
 	}
 	proofs := AuditRefunds{"credited": {Height: 11, Amount: 80}}
 	reader := AuditRefundReader{}

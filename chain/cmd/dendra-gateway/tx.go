@@ -9,6 +9,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -280,10 +281,13 @@ func networkOfStatus(doc map[string]any) string {
 	return ""
 }
 
-// networkFromStatus reads the network field of `dendrad status`: whole text first, then every
-// line that looks like a JSON object, since a warning line printed by a newer toolchain once
-// made the whole text unparsable.
-func networkFromStatus(cfg *config) string {
+// networkFromStatus reads the network field of `dendrad status`.
+func networkFromStatus(cfg *config) string { return statusField(cfg, networkOfStatus) }
+
+// statusField reads one field of `dendrad status`: whole text first, then every line that looks
+// like a JSON object, since a warning line printed by a newer toolchain once made the whole text
+// unparsable.
+func statusField(cfg *config, read func(doc map[string]any) string) string {
 	argv := append([]string{"dendrad", "status"}, nodeFlags(cfg)...)
 	text, err := runCommand(argv, 20)
 	if err != nil {
@@ -300,8 +304,8 @@ func networkFromStatus(cfg *config) string {
 		if err := json.Unmarshal([]byte(cand), &doc); err != nil {
 			continue
 		}
-		if net := networkOfStatus(doc); net != "" {
-			return net
+		if value := read(doc); value != "" {
+			return value
 		}
 	}
 	return ""
@@ -370,6 +374,10 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 		}
 		extraFlags = append(extraFlags, "--broadcast-mode", "sync", "--timeout-height", "")
 	}
+	unordered := sub == "settle-semantic" && !private
+	if unordered { // never beside a sequence, which the chain refuses on such a transaction
+		extraFlags = append(extraFlags, "--unordered", "--timeout-duration", c.lifetime().String())
+	}
 	bounded := price != ""
 	if bounded && c.cfg.gasReserve <= 0 {
 		return "", notSent(fmt.Errorf("%s carries a fee and DENDRA_GAS_RESERVE_UDNDR is not above zero: nothing bounds "+
@@ -387,6 +395,11 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 	}
 	var out string
 	lock := signLock(client)
+	if sub == "open-job" {
+		lock.openings.Add(1)
+		defer lock.openings.Add(-1)
+	}
+	aside := sub == "settle-semantic" && meter != nil && meter.patience > 0
 	lock.Lock()
 	defer lock.Unlock()
 	openingStopped := func() bool {
@@ -402,6 +415,19 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 	for attempt := 0; attempt < 6; attempt++ {
 		if openingStopped() {
 			return "", notSent(errGatewayStopping)
+		}
+		// Signing takes the key for a second or so, and a payment nobody waits for leaves it to the
+		// openings; when openings never stop coming, one payment goes each time the patience is over.
+		for aside && lock.openings.Load() > 0 && (lock.held.IsZero() || time.Since(lock.held) < meter.patience) {
+			if lock.held.IsZero() {
+				lock.held = time.Now()
+			}
+			lock.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			lock.Lock()
+		}
+		if aside {
+			lock.held = time.Time{}
 		}
 		var quoteHead, signedUntil int64
 		if private {
@@ -488,7 +514,10 @@ func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []strin
 		if openingStopped() {
 			return "", notSent(errGatewayStopping)
 		}
-		out, err = runCommand(argvWith(client, fee), 120)
+		if unordered && meter != nil && meter.sending != nil {
+			meter.sending(time.Now().Add(signingLimit*time.Second + c.lifetime()))
+		}
+		out, err = runCommand(argvWith(client, fee), signingLimit)
 		if err != nil {
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) {
@@ -557,11 +586,12 @@ const (
 // txRecord is one broadcast as the ledger counts it. fee is the fee read from the included
 // transaction (tx.auth_info.fee.amount, udndr only), or -1 when it was not read.
 type txRecord struct {
-	code  *int64
-	sub   string
-	class txClass
-	fee   int64
-	hash  string
+	code   *int64
+	sub    string
+	class  txClass
+	fee    int64
+	hash   string
+	height int64 // the block that holds it, 0 when it was not read
 }
 
 // txMeter collects the broadcasts of one question, in order. A nil meter records nothing.
@@ -579,11 +609,19 @@ type txMeter struct {
 	tokensPerSecond           *float64
 	firstTokenAt              *time.Time
 	inputTokens, outputTokens *int64
+	saysSearch                bool // the miner left the word that it can search beside its answer
 	workloadID                string
 	drawTime                  *time.Time
 	primary                   string
+	closed                    func()                // the settlement queue calls it once, when nothing is left to pay
+	patience                  time.Duration         // how long the openings of the key go before its settlement; 0, it takes its turn
+	sending                   func(until time.Time) // told before an unordered settlement is sent: no block takes it after until
+	uncompared                *expectedCommit       // the payment compares it with the commit (proof.go)
 	mu                        sync.Mutex
 	recs                      []txRecord
+	asked                     time.Time // stage_log.go
+	model                     string
+	stages                    [stageCount]time.Duration
 }
 
 func (m *txMeter) add(r txRecord) {
@@ -636,10 +674,13 @@ func (c *chainClient) txVerdict(out string, timeout int) (txRecord, string) {
 			fee := txFeeUdndr(q)
 			qc, ok := txCode(text)
 			if ok && qc == 0 {
-				return txRecord{class: txIncludedOK, fee: fee, hash: d.txhash}, ""
+				return txRecord{class: txIncludedOK, fee: fee, hash: d.txhash, height: q.height}, ""
 			}
 			if ok {
-				return txRecord{code: &qc, class: txIncludedFailed, fee: fee, hash: d.txhash}, txReason(text)
+				if qc == txTimeoutCode && q.codespace == "sdk" {
+					fee = 0
+				}
+				return txRecord{code: &qc, class: txIncludedFailed, fee: fee, hash: d.txhash, height: q.height}, txReason(text)
 			}
 			return txRecord{class: txUnknown, fee: -1, hash: d.txhash}, txReason(text)
 		}
@@ -731,6 +772,7 @@ func (c *chainClient) openJobModel(jid string, fee int64, client, model string, 
 		}
 		return "", err
 	}
+	meter.reached(stageSent)
 	rec, why := c.txVerdict(out, 24)
 	rec.sub = "open-job"
 	meter.add(rec)
@@ -744,6 +786,7 @@ func (c *chainClient) openJobModel(jid string, fee int64, client, model string, 
 		}
 		return "", err
 	}
+	meter.reached(stageIncluded)
 	if len(modelFlags) == 0 {
 		return modelID, nil
 	}
@@ -779,28 +822,48 @@ func failedRunRecord(sub, out string, err error) txRecord {
 // commitAnchored says whether the miner's commit for this job is anchored on chain, read
 // from the text of a get-commit query. The marker is searched in the output, as the
 // prototype does: the command is judged by its return code and its text together.
-func (c *chainClient) commitAnchored(key string) bool {
+func (c *chainClient) commitAnchored(key string) bool { return c.readCommit(key) == readThere }
+
+func (c *chainClient) readCommit(key string) reading {
+	_, got := c.anchoredCommit(key)
+	return got
+}
+
+// anchoredCommit is the record that commitAnchored reads.
+func (c *chainClient) anchoredCommit(key string) (map[string]any, reading) {
+	rec, got := c.commitOf(key, 120)
+	if got != readThere {
+		return nil, got
+	}
+	value, _ := gField(rec, "resultCommit", "result_commit")
+	if result, _ := value.(string); result == "" {
+		return nil, readFailed
+	}
+	return rec, readThere
+}
+
+// commitOf reads the record of a commit, <job>__<miner>.
+func (c *chainClient) commitOf(key string, timeoutS int) (map[string]any, reading) {
 	var doc map[string]any
+	var got reading
 	if c.useREST() {
 		segment, ok := restSegment(key)
 		if !ok {
-			return false
+			return nil, readFailed
 		}
-		doc = c.restJSON(jobsPath+"commit/"+segment, 120)
+		doc, got = c.readJSON(c.restBase(), jobsPath+"commit/"+segment, timeoutS)
 	} else {
 		argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "get-commit", []string{key}, append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
-		text, err := runCommand(argv, 120)
-		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
-			return false
-		}
+		doc, got = queryJSON(runCommand(argv, timeoutS))
 	}
-	rec, ok := doc["commit"].(map[string]any)
-	if !ok {
-		return false
+	if got != readThere {
+		return nil, got
 	}
-	value, _ := gField(rec, "resultCommit", "result_commit")
-	result, ok := value.(string)
-	return ok && result != ""
+	rec, _ := doc["commit"].(map[string]any)
+	if rec == nil {
+		return nil, readFailed
+	}
+	return rec, readThere
 }
 
 // settle pays the winners out of the escrow and slashes the divergent answers, on the
@@ -813,11 +876,23 @@ func (c *chainClient) settle(jid string, reward int64, client string, thresholdB
 // settleMetered is settle that records what its broadcast did in the meter.
 func (c *chainClient) settleMetered(jid string, reward int64, client string, thresholdBps int64, meter *txMeter) (*settleOut, error) {
 	out, err := c.txFrom(client, "settle-semantic", []string{jid, strconv.FormatInt(reward, 10), strconv.FormatInt(thresholdBps, 10)}, nil, meter)
-	accepted := false
+	until := time.Now().Add(c.lifetime()) // at the latest: the command dated the transaction before it ended
+	accepted, over := false, true
 	why := ""
 	if err == nil {
+		looks := 24
+		if !c.cfg.workloadGate {
+			looks = max(1, int(c.lifetime()/(2*time.Second))) // one every 2 s, up to its timeout
+		}
 		var rec txRecord
-		rec, why = c.txVerdict(out, 24)
+		rec, why = c.txVerdict(out, looks)
+		if !c.cfg.workloadGate && rec.class == txUnknown {
+			if over = c.outlived(until); over && rec.hash != "" { // it may have entered a block after the last look
+				if last, reason := c.txVerdict(out, 1); last.class != txUnknown {
+					rec, why = last, reason
+				}
+			}
+		}
 		rec.sub = "settle-semantic"
 		meter.add(rec)
 		if c.cfg.workloadGate && rec.class == txCheckRefused {
@@ -833,6 +908,9 @@ func (c *chainClient) settleMetered(jid string, reward int64, client string, thr
 			}
 			return &settleOut{Reason: workloadbudget.DeferredSettlement + err.Error()}, nil
 		}
+		if !c.cfg.workloadGate && rec.class == txUnknown {
+			over = c.outlived(until)
+		}
 		why = errTypeName(err)
 		var stopped *notSentError
 		if errors.As(err, &stopped) {
@@ -840,6 +918,7 @@ func (c *chainClient) settleMetered(jid string, reward int64, client string, thr
 		}
 	}
 	if accepted {
+		meter.reached(stageSettled)
 		return &settleOut{Settled: true}, nil
 	}
 	if c.cfg.workloadGate {
@@ -860,39 +939,59 @@ func (c *chainClient) settleMetered(jid string, reward int64, client string, thr
 	if known && !paid {
 		c.warnSettleFailure(jid, why)
 	}
-	return &settleOut{Settled: paid, Unknown: !known, Reason: why}, nil
+	result := &settleOut{Settled: paid, Unknown: !known, Reason: why}
+	if !over && !paid {
+		result.Unknown, result.until = true, until
+	}
+	return result, nil
 }
 
 func (c *chainClient) jobSettlementStatus(jid string) (bool, bool) {
+	state := c.jobState(jid)
+	return jobPaid(state), state != ""
+}
+
+// jobState is the state of a job on chain, "" when it was not read.
+func (c *chainClient) jobState(jid string) string {
+	state, _ := c.readJob(jid)
+	return state
+}
+
+// readJob is jobState that tells a job the chain does not hold from one that could not be read.
+func (c *chainClient) readJob(jid string) (string, reading) {
 	var doc map[string]any
+	var got reading
 	if c.useREST() {
-		doc = c.restJSON(jobsPath+"job/"+jid, 60)
+		doc, got = c.readJSON(c.restBase(), jobsPath+"job/"+jid, 60)
 	} else {
 		argv := append([]string{"dendrad", "query", "jobs", "get-job", jid, "--output", "json"}, nodeFlags(c.cfg)...)
-		text, err := runCommand(argv, 60)
-		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
-			return false, false
-		}
+		doc, got = queryJSON(runCommand(argv, 60))
 	}
-	rec, ok := doc["job"].(map[string]any)
-	if !ok {
-		return false, false
+	if got != readThere {
+		return "", got
 	}
+	rec, _ := doc["job"].(map[string]any)
 	id, _ := gField(rec, "jobId", "job_id")
-	if id != jid {
-		return false, false
+	state, _ := rec["state"].(string)
+	if id != jid || state == "" {
+		return "", readFailed
 	}
-	state, ok := rec["state"].(string)
-	if !ok || state == "" {
-		return false, false
-	}
+	return state, readThere
+}
+
+func stateHas(state string, markers ...string) bool {
 	for _, marker := range strings.Split(state, "+") {
-		if marker == "paid" || marker == "settled" {
-			return true, true
+		if slices.Contains(markers, marker) {
+			return true
 		}
 	}
-	return false, true
+	return false
 }
+
+// jobPaid says that the escrow went to the miner. jobClosed adds the escrow returned to the client:
+// the chain refuses any settlement of the two (x/jobs/keeper/job_state.go).
+func jobPaid(state string) bool   { return stateHas(state, "paid", "settled") }
+func jobClosed(state string) bool { return jobPaid(state) || stateHas(state, "refunded") }
 
 // settleWarned holds the jobs whose settlement refusal was already printed, once per job.
 var settleWarned sync.Map

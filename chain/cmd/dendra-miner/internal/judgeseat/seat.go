@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 )
 
@@ -118,7 +119,7 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 	if s.CLI.Has([]string{"tx", "jobs"}, "declare-judge", "") == 0 {
 		s.stopped = "kit_cli_predates_plan"
 		s.CLI.Predates(s.ID, "`tx jobs declare-judge`")
-		s.note(clock(), with(map[string]any{"state": s.stopped, "why": "the kit's dendrad predates the plan: update the kit"}))
+		s.note(clock(), with(map[string]any{"state": s.stopped, "why": "the kit's dendrad predates the plan: update the kit with " + hostcmd.Update("")}))
 		return ""
 	}
 	node := s.Chain.NodeFlags()

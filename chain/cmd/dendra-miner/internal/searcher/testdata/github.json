@@ -1,0 +1,36 @@
+{
+ "total_count": 2,
+ "incomplete_results": false,
+ "items": [
+  {
+   "id": 1,
+   "name": "marker",
+   "full_name": "example/marker",
+   "private": false,
+   "html_url": "https://github.com/example/marker",
+   "description": "A small Markdown parser",
+   "fork": false,
+   "pushed_at": "2026-12-01T09:00:00Z",
+   "stargazers_count": 1234,
+   "language": "Go",
+   "topics": [
+    "markdown"
+   ],
+   "score": 1.0
+  },
+  {
+   "id": 2,
+   "name": "md",
+   "full_name": "example/md",
+   "private": false,
+   "html_url": "https://github.com/example/md",
+   "description": null,
+   "fork": false,
+   "pushed_at": "2025-01-31T09:00:00Z",
+   "stargazers_count": 7,
+   "language": null,
+   "topics": [],
+   "score": 1.0
+  }
+ ]
+}

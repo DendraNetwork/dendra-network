@@ -98,3 +98,50 @@ func TestNoticeWithoutUpdateCron(t *testing.T) {
 		}
 	}
 }
+
+// The browser notification reads this route. It carries a text only while the last verified notice is current.
+func TestNoticeForBrowser(t *testing.T) {
+	s := rig(t)
+	dir := filepath.Join(s.install.root, "app-public")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	read := func() string {
+		return strings.TrimSpace(exchange(s, "GET", "/notice", "", "", "", nil).Body.String())
+	}
+	if got := read(); got != "{}" {
+		t.Fatalf("no record: %s", got)
+	}
+	stamp := func(days int) string { return time.Now().UTC().AddDate(0, 0, days).Format(time.RFC3339) }
+	digest := strings.Repeat("a", 64)
+	const shown = `{"serial":"9007199254740993","severity":"warning","text":"Fixes are out."}`
+	for _, c := range []struct {
+		name, serial, severity, digest, text, why string
+		from, to                                  int
+		want                                      string
+	}{
+		{"current", "9007199254740993", "warning", digest, "Fixes are out.", "", -1, 1, shown},
+		{"last check failed", "9007199254740993", "warning", digest, "Fixes are out.", "signature refused", -1, 1, shown},
+		{"expired", "8", "info", digest, "old", "", -3, -2, "{}"},
+		{"not issued yet", "8", "info", digest, "soon", "", 1, 2, "{}"},
+		{"empty", "8", "info", digest, "", "", -1, 1, "{}"},
+		{"no serial", "0", "info", digest, "text", "", -1, 1, "{}"},
+		{"no verified digest", "8", "info", "", "text", "", -1, 1, "{}"},
+		{"damaged digest", "8", "info", digest[1:] + "g", "text", "", -1, 1, "{}"},
+		{"unknown severity", "8", "urgent", digest, "text", "", -1, 1, "{}"},
+		{"too long", "8", "info", digest, strings.Repeat("a", 501), "", -1, 1, "{}"},
+		{"control character", "8", "info", digest, `a\u001b[31m`, "", -1, 1, "{}"},
+		{"text direction reversed", "8", "info", digest, `a\u202etxt`, "", -1, 1, "{}"},
+	} {
+		put(t, dir, "notice.json", fmt.Sprintf(`{"checked":%q,"error":%q,"digest":%q,"body":{"serial":%s,"severity":%q,"issued":%q,"expires":%q,"text":"%s"}}`,
+			stamp(0), c.why, c.digest, c.serial, c.severity, stamp(c.from), stamp(c.to), c.text))
+		if got := read(); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+	for _, path := range []string{"/", "/?slot=0"} {
+		if page := exchange(s, "GET", path, "", "", "", nil).Body.String(); strings.Count(page, `id="notice-alert"`) != 1 {
+			t.Errorf("%s has no button for notice notifications", path)
+		}
+	}
+}

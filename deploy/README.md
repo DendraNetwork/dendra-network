@@ -16,8 +16,10 @@ The install examples below install the newest signed release, listed under
 do not join the mainnet.
 
 A machine of the mainnet kit serves a model on an **NVIDIA card**. A judge is added beside the miner on a machine with
-enough system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). The kit picks the model that fits
-the smallest card by default. Pass `--gpus all` (`-Gpus all` on Windows) for one identity per card, with its own model, key and stake. Only the first slot can run the judge and node. The kit checks RAM, CPU and disk before enabling the judge. Use `--judge` or `--no-judge` to set the judge
+enough system RAM (`bash deploy/hw_probe.sh --judge-floor-mb` prints the floor in MB). On a machine with
+several cards, a first installation gives each card that has room a miner of its own, with its own model, key and stake
+([several cards](mainnet-miner/README.md#several-cards)). On an installed machine, `--gpus all` (`-Gpus all` on Windows)
+adds the further cards. Only the first slot can run the judge and node. The kit checks RAM, CPU and disk before enabling the judge. Use `--judge` or `--no-judge` to set the judge
 seat explicitly. A host with enough RAM can run a CPU judge without a usable card; mining still needs the card, and
 `deploy/install.sh` refuses a host that can do neither. On Linux, pass `--no-gpu --judge` to run a CPU judge on a
 machine whose NVIDIA card cannot serve a supported model.
@@ -65,11 +67,12 @@ bash deploy/mainnet-miner/kit_update.sh           # plan, then apply
 
 It moves to the newest signed release tag of the same consensus epoch, replays the options of your install and goes
 back to the previous release if that fails. A release of a higher epoch belongs to a governed upgrade and is not
-taken. The installer adds one daily entry to your crontab when cron is running, so the kit updates itself. It checks
-for a running cron daemon and can enable and start the cron service through systemd with `--yes`. If scheduling is
-unavailable, the plan prints the manual command for your installation. Pass `--no-auto-update` (`-NoAutoUpdate` on
-Windows) at installation to update by hand instead. The local miner application shows the age of the last scheduled
-visit and reports a missed schedule after 48 hours.
+taken. The installer schedules one visit a day, tests it and says on its last line whether it works, so the kit updates itself.
+The visits are made by cron, which `--yes` can enable and start through systemd, by a systemd timer where no cron runs, or
+by a background process where neither exists. Every installation and every update turns the schedule on:
+`--no-auto-update` (`-NoAutoUpdate` on Windows) is still accepted and no longer turns it off on the mainnet. A computer
+that was off at the hour makes its visit when it comes back. The local miner application shows the last visit and its
+result, and says when no visit has come for 48 hours.
 
 A kit installed before the daily update existed does not update itself: run the updater by hand once, and the daily
 update takes over. The [update guide](https://miner.dendranetwork.com/update/#update) shows the manual steps.
@@ -754,9 +757,11 @@ be read. A validator's node joined by `join.sh --validator` replays from the gen
 
 ## Wallet
 
-Hosted at [Dendra Wallet](https://app.dendranetwork.com/wallet/): create or import an account, check your balance, send `DNDR`. Keys stay in that browser tab and never leave it.
+Hosted at [Dendra Wallet](https://wallet.dendranetwork.com/), an address that holds nothing else, and still at [its first address](https://app.dendranetwork.com/wallet/): create or import an account, check your balance, send `DNDR`. Keys stay in that browser tab and never leave it.
 
-The same page ships here as [`../wallet/web/index.html`](../wallet/web/index.html) — open it locally if you would rather not depend on a host for a page that touches keys. See [`../wallet/README.md`](../wallet/README.md).
+The same page ships here as [`../wallet/web/index.html`](../wallet/web/index.html) — serve that folder from your own machine if you would rather not depend on a host for a page that touches keys. It then needs your own node too, because the public address of the chain refuses a page served from elsewhere (opened as a file, it signs nothing). See [`../wallet/README.md`](../wallet/README.md).
+
+It is one of the six Dendra sites (main, app, miner, docs, explorer, wallet). A release that touches it goes out in this order: the front of the public host first, because it answers 403 to an address it does not know; then the wallet site and its domain; then the app, whose page leads to the new address.
 
 ---
 

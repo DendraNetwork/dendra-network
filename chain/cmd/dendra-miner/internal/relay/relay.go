@@ -30,6 +30,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/live"
 )
 
 // Domain is the chain id of a relay write: a document signed under it cannot be broadcast to any chain.
@@ -117,19 +118,33 @@ func transportError(prefix, target string, status int, err error) error {
 	return fmt.Errorf("%s: %s: %w", prefix, target, err)
 }
 
+// validator is what a listing request sends and reads beside the list itself.
+type validator struct {
+	tag  string // the ETag known before the request, then the one of the answer
+	wait int    // seconds the relay may hold the request, 0 for none
+	held bool   // the relay says it kept to that wait
+}
+
 // Relay transport errors report the URL and outcome without printing response data.
-func (c *Client) readRelayObject(ctx context.Context, path string, limit int64, tag *string) (wire.Object, int, error) {
+func (c *Client) readRelayObject(ctx context.Context, path string, limit int64, v *validator) (wire.Object, int, error) {
 	target := c.URL + path
 	headers := Headers(c.URL)
-	if tag != nil && *tag != "" {
-		headers["If-None-Match"] = *tag
+	known := v != nil && v.tag != ""
+	if known {
+		headers["If-None-Match"] = v.tag
+		if v.wait > 0 {
+			headers[live.WaitHeader] = live.Wait(v.wait)
+		}
 	}
 	b, status, responseHeaders, err := call(ctx, "GET", target, nil, headers, 15*time.Second, limit, "")
 	if err != nil {
 		return nil, status, transportError("relay transport failed", target, status, err)
 	}
-	if status == http.StatusNotModified && tag != nil && *tag != "" {
-		return nil, status, nil
+	if known {
+		v.held = v.wait > 0 && live.WaitSeconds(responseHeaders.Values(live.AppliedHeader)) > 0
+		if status == http.StatusNotModified {
+			return nil, status, nil
+		}
 	}
 	if status < 200 || status >= 300 {
 		return nil, status, fmt.Errorf("%w: %s", fmt.Errorf("relay returned HTTP %d", status), target)
@@ -138,27 +153,37 @@ func (c *Client) readRelayObject(ctx context.Context, path string, limit int64, 
 	if err != nil || len(d) == 0 {
 		return nil, status, errors.New("invalid relay JSON object")
 	}
-	if tag != nil {
-		*tag = responseHeaders.Get("ETag")
+	if v != nil {
+		v.tag = responseHeaders.Get("ETag")
 	}
 	return d, status, nil
 }
 
+// ReadListing reads the miner's queue as it is now.
 func (c *Client) ReadListing() (wire.Object, error) {
+	d, _, err := c.HoldListing(context.Background(), 0)
+	return d, err
+}
+
+// HoldListing reads the miner's queue and lets the relay keep the request up to seconds while the queue is the one of
+// the last reading, so that a new question is told at once. held says that the relay kept to it: the caller may ask again
+// without a pause of its own. A relay that does not know the preference answers at once and says nothing.
+func (c *Client) HoldListing(ctx context.Context, seconds int) (d wire.Object, held bool, err error) {
 	c.listingMu.Lock()
 	defer c.listingMu.Unlock()
 	// A slow suffix probe and its fallback share the time before pending deposits run.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	path := ListingPath(c.ID)
 	target := c.URL + path
 	if c.fallbackURL != target || !time.Now().Before(c.recheckSuffix) {
-		d, status, err := c.readListing(ctx, path)
+		v := validator{wait: seconds}
+		d, status, err := c.readListing(ctx, path, &v)
 		if !ListingSuffixRefused(status) {
 			if err == nil {
 				c.fallbackURL = ""
 			}
-			return d, err
+			return d, v.held && err == nil, err
 		}
 		const retrySuffixAfter = 10 * time.Minute
 		if c.fallbackURL != target {
@@ -168,17 +193,16 @@ func (c *Client) ReadListing() (wire.Object, error) {
 		c.fallbackURL = target
 		c.recheckSuffix = time.Now().Add(retrySuffixAfter)
 	}
-	d, _, err := c.readListing(ctx, "/list")
-	return d, err
+	d, _, err = c.readListing(ctx, "/list", &validator{})
+	return d, false, err
 }
 
-func (c *Client) readListing(ctx context.Context, path string) (wire.Object, int, error) {
+func (c *Client) readListing(ctx context.Context, path string, v *validator) (wire.Object, int, error) {
 	target := c.URL + path
-	tag := ""
 	if c.listing.url == target && c.listing.id == c.ID {
-		tag = c.listing.etag
+		v.tag = c.listing.etag
 	}
-	d, status, err := c.readRelayObject(ctx, path, wire.MaxHTTPBody, &tag)
+	d, status, err := c.readRelayObject(ctx, path, wire.MaxHTTPBody, v)
 	if err != nil {
 		return nil, status, err
 	}
@@ -189,8 +213,8 @@ func (c *Client) readListing(ctx context.Context, path string) (wire.Object, int
 	if err != nil {
 		return nil, status, err
 	}
-	c.listing.url, c.listing.id, c.listing.etag, c.listing.doc = target, c.ID, tag, nil
-	if tag != "" {
+	c.listing.url, c.listing.id, c.listing.etag, c.listing.doc = target, c.ID, v.tag, nil
+	if v.tag != "" {
 		c.listing.doc = copyListing(d)
 	}
 	return d, status, nil

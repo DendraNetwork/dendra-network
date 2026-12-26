@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"io"
 	"strings"
 	"sync"
@@ -393,8 +394,16 @@ func identityOf(opts Options, env Env) (string, string) {
 	return "", ""
 }
 
-// SLOT0Compose is the command that reaches slot 0's compose project, in the fixes the report prints.
+// SLOT0Compose reaches slot 0's compose project where the kit did not name the slot.
 const SLOT0Compose = "docker compose -p dendra-miner-mainnet "
+
+// slotCompose is the command that reaches this slot's compose project, in the fixes the report prints.
+func slotCompose() string {
+	if w := hostcmd.Here(); w.Container != "" {
+		return w.Compose("") + " "
+	}
+	return SLOT0Compose
+}
 
 const (
 	slot0NewIDFix = ", or join under a new identity: deploy/join.sh --id <new-id>"
@@ -407,7 +416,7 @@ func (r *Report) Retarget(prefix string) {
 	if prefix == "" {
 		return
 	}
-	rep := strings.NewReplacer(SLOT0Compose, strings.TrimRight(prefix, " \t\n\r\v\f")+" ")
+	rep := strings.NewReplacer(slotCompose(), strings.TrimRight(prefix, " \t\n\r\v\f")+" ")
 	for i := range r.Checks {
 		for _, f := range []*string{&r.Checks[i].Measured, &r.Checks[i].Reason, &r.Checks[i].Fix} {
 			*f = strings.ReplaceAll(rep.Replace(*f), slot0NewIDFix, slotKKeyFix)

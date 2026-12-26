@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -351,7 +352,7 @@ func (k *KitCLI) Predates(mid, what string) {
 		k.Note("kit_cli", map[string]any{"predates_plan": append([]string{}, k.said...)})
 	}
 	if k.Log != nil {
-		k.Log(fmt.Sprintf("[daemon] %s: the installed dendrad predates the plan %s and lacks %s. Run bash deploy/mainnet-miner/kit_update.sh or wait for the next automatic update if enabled. The miner checks again on restart.", mid, Epoch15Plan, what))
+		k.Log(fmt.Sprintf("[daemon] %s: the installed dendrad predates the plan %s and lacks %s. Run "+hostcmd.Update("")+" or wait for the next automatic update if enabled. The miner checks again on restart.", mid, Epoch15Plan, what))
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,12 +12,20 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
 const defaultJudgeModel = "qwen3:30b-a3b-instruct-2507-q4_K_M"
 
 var errJudgeContextFull = judgeHold{"context-full", "the judge's context cannot hold the full input and its reply"}
 var errJudgeContextUnreadable = judgeHold{"context-unreadable", "the judge's context or input token count could not be read"}
+
+// errJudgeOutOfTime ends the engine calls of a judgement whose time is over (judge_sealed.go::boundJudgement).
+var errJudgeOutOfTime = judgeHold{"out-of-time", "the judgement did not end before its seat had to be sealed"}
+
+// errJudgeCommitOver ends a judgement whose seat can no longer be sealed. It counts apart from the abstentions sealed late.
+var errJudgeCommitOver = judgeHold{"commit-over", "the commit phase ended before this seat held a vote, so nothing was sealed; check that this judge and its node stay up"}
 
 type judgeContextOverflow struct{ promptTokens any }
 
@@ -32,6 +41,7 @@ type judgeEngine struct {
 	used            bool
 	strikes, numCtx int // numCtx: the context of the judge's calls (serve_gate.go::judgeServes), 0 for none
 	pause           time.Time
+	ctx             context.Context // the time of the judgement under way; nil outside one
 }
 
 type judgeHold struct{ stage, why string }
@@ -123,11 +133,11 @@ func judgeListed(d object, model string) object {
 }
 
 func (e *judgeEngine) get(path string) object {
-	d, _ := judgeEngineCall("GET", e.endpoint, path, nil, 5*time.Second)
+	d, _ := e.call("GET", e.endpoint, path, nil, 5*time.Second)
 	return d
 }
 
-func judgeEngineCall(method, endpoint, path string, payload object, timeout time.Duration) (object, error) {
+func (e *judgeEngine) call(method, endpoint, path string, payload object, timeout time.Duration) (object, error) {
 	var b []byte
 	if payload != nil {
 		var err error
@@ -136,8 +146,15 @@ func judgeEngineCall(method, endpoint, path string, payload object, timeout time
 			return nil, err
 		}
 	}
-	out, status, err := httpJSON(method, endpoint+path, b, nil, timeout)
+	ctx := e.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, status, err := wire.HTTPJSONContext(ctx, method, endpoint+path, b, nil, timeout)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errJudgeOutOfTime
+		}
 		return nil, errors.New("judge engine request failed")
 	}
 	if status < 200 || status >= 300 {
@@ -165,6 +182,14 @@ func judgeEngineCall(method, endpoint, path string, payload object, timeout time
 		return nil, errors.New("judge engine response unreadable")
 	}
 	return d, nil
+}
+
+// cut names the end of the judgement's time as the cause of a call that failed after it, wherever the call was.
+func (e *judgeEngine) cut(err error) error {
+	if err != nil && e.ctx != nil && e.ctx.Err() != nil {
+		return errJudgeOutOfTime
+	}
+	return err
 }
 
 func judgeResponse(d object) (string, error) {
@@ -196,7 +221,8 @@ func (e *judgeEngine) calls(c *chain) judgeCalls {
 
 // chat makes one stage call through the engine's chat route: the rules and the fence of
 // the call in the system turn, the fenced data in the user turn. The reply is one verdict word or unreadable.
-func (e *judgeEngine) chat(rules string, fields ...judgeField) (judgeTruth, error) {
+func (e *judgeEngine) chat(rules string, fields ...judgeField) (reading judgeTruth, err error) {
+	defer func() { err = e.cut(err) }()
 	system, user, err := judgeChatTurns(rules, fields)
 	if errors.Is(err, errJudgeFence) {
 		return judgeUnknown, nil
@@ -218,7 +244,7 @@ func (e *judgeEngine) chat(rules string, fields ...judgeField) (judgeTruth, erro
 		"messages": []any{object{"role": "system", "content": system}, object{"role": "user", "content": user}},
 		"options":  options}
 	started := time.Now()
-	d, err := judgeEngineCall("POST", e.endpoint, "/api/chat", payload, e.timeout)
+	d, err := e.call("POST", e.endpoint, "/api/chat", payload, e.timeout)
 	if err != nil {
 		return judgeUnknown, err
 	}
@@ -278,7 +304,7 @@ func (e *judgeEngine) count(answer string) (int, bool, error) {
 		payload["keep_alive"] = keep
 	}
 	started := time.Now()
-	d, err := judgeEngineCall("POST", e.reference.Endpoint, "/api/generate", payload, judgeReferenceTimeout())
+	d, err := e.call("POST", e.reference.Endpoint, "/api/generate", payload, judgeReferenceTimeout())
 	value := d["prompt_eval_count"]
 	if err != nil {
 		var overflow judgeContextOverflow
@@ -310,7 +336,8 @@ func judgeClip(s string) string {
 	return judgeArrow.ReplaceAllString(s, "->")
 }
 
-func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (string, error) {
+func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (answer string, err error) {
+	defer func() { err = e.cut(err) }()
 	n := 0
 	if cap != nil {
 		n = *cap
@@ -331,11 +358,11 @@ func (e *judgeEngine) generate(prompt string, cap *int, temperature float64) (st
 		}
 		payload["keep_alive"] = keep
 	}
-	d, err := judgeEngineCall("POST", e.reference.Endpoint, "/api/generate", payload, judgeReferenceTimeout())
+	d, err := e.call("POST", e.reference.Endpoint, "/api/generate", payload, judgeReferenceTimeout())
 	if err != nil {
 		return "", err
 	}
-	models, err := judgeEngineCall("GET", e.reference.Endpoint, "/api/ps", nil, 5*time.Second)
+	models, err := e.call("GET", e.reference.Endpoint, "/api/ps", nil, 5*time.Second)
 	if err != nil {
 		return "", errJudgeContextUnreadable
 	}

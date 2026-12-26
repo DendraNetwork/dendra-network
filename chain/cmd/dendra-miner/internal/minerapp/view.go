@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const unknown = "Not read"
@@ -51,8 +53,11 @@ type page struct {
 	GPUControls, JudgeControls               bool
 	JudgeSetting, JudgeResult                string
 	HasLocalNode, AlertsOn, AlertFailed      bool
+	AlertsInKit                              bool
+	AlertIssue                               string
 	Stake                                    *stakeControls
 	Cards                                    []card
+	Search                                   *searchPanel
 }
 
 func item(v map[string]any, keys ...string) any {
@@ -173,7 +178,25 @@ func (i *installation) updateResult() string {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return "none"
 	}
+	switch cause := i.updateReading(time.Now(), uptime()).Cause; cause {
+	case "overdue", "stuck":
+		return cause
+	}
 	return word(settings(path)["result"])
+}
+
+// visits reads the kit's own record of its updates (deploy/mainnet-miner/update-schedule.sh::publish_visits). The date of the
+// last visit is read from its file: a visit that was cut has published nothing.
+func (i *installation) visits(now time.Time) (telemetry.UpdateVisits, bool) {
+	raw, err := readSmall(filepath.Join(i.root, "app-public", "kit-update.json"))
+	if err != nil {
+		return telemetry.UpdateVisits{}, false
+	}
+	v, ok := telemetry.ReadUpdateVisits([]byte(raw), now)
+	if f, err := os.Lstat(filepath.Join(i.root, "kit-update.last")); err == nil && f.Mode().IsRegular() && !f.ModTime().After(now) {
+		v.Visit = max(v.Visit, f.ModTime().Unix())
+	}
+	return v, ok
 }
 func (i *installation) view(ctx context.Context, slot int, view, service, height, jobID string, batch *readings) page {
 	p := page{Slot: slot, View: view, Service: service}
@@ -210,6 +233,13 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		p.Groups, p.Stake = i.stakeView(ctx, t)
 	case "updates":
 		p.Groups = []group{i.updates(t)}
+		if more, stake, yes := i.offer(); more > 0 {
+			g := group{Title: "Cards without a miner"}
+			g.add("Supported cards", strconv.Itoa(more)+", each with a miner of its own, which has its own key to back up. The memory and disk that are free then decide how many start")
+			g.add("What each one locks", stake)
+			g.add("To say yes", yes)
+			p.Groups = append(p.Groups, g)
+		}
 	case "logs":
 		p.Log = i.logs(ctx, t, service)
 		if p.Log == nil {
@@ -347,12 +377,13 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		}
 		presenceAt, _ := strconv.ParseInt(value(blocks, "presence", "at"), 10, 64)
 		hourlyAt, _ := strconv.ParseInt(value(h, "generated_epoch"), 10, 64)
+		offered, _, _ := i.offer()
 		p.Cards = dashboardCards(dashInput{Now: time.Now(), Container: t.State, WrittenAt: stamp,
 			Registration: word(value(blocks, "registration", "state")), OwnerWait: item(blocks, "registration", "owner_wait") == true,
 			Presence: phrase(value(blocks, "presence", "result")), PresenceAt: presenceAt,
 			HourlyRC: value(h, "rc"), HourlyAt: hourlyAt, HourlyKO: count(value(h, "summary", "ko")),
 			Judge: word(t.Conf["judge"]), JudgeSeat: boolean(item(blocks, "judge", "judge_declaration", "read", "declared")),
-			Update: i.updateResult()})
+			Update: i.updateResult(), Offered: offered})
 		if reading := relayQueueReading(d, time.Now()); reading.State == "failed" {
 			p.Cards = append(p.Cards, newCard("Relay queue", levelBad, reading.message()))
 		}
@@ -414,16 +445,52 @@ func release(s string) string {
 	}
 	return ""
 }
+
+// offer reads the cards that wait for the owner's yes to a miner of their own, what each one locks and how to say yes, as
+// deploy/mainnet-miner/card-slots.sh::offer_cards leaves them. 0: there is nothing to offer, or the record is not whole.
+func (i *installation) offer() (more int, stake, yes string) {
+	record := settings(filepath.Join(i.root, ".cards-offered"))
+	more, err := strconv.Atoi(record["more"])
+	stake, yes = record["stake"], record["yes"]
+	unprintable := func(r rune) bool { return !unicode.IsPrint(r) }
+	if err != nil || more < 1 || more > 64 || stake == "" || yes == "" || strings.ContainsFunc(stake+yes, unprintable) {
+		return 0, "", ""
+	}
+	return more, stake, yes
+}
+
 func (i *installation) updates(t target) group {
 	g := group{Title: "Kit updates"}
 	env := settings(filepath.Join(i.root, ".env"))
 	g.add("Installed release", release(env["DENDRA_APP_RELEASE"]))
 	record := settings(filepath.Join(i.root, "kit-update.result"))
 	g.add("Verified eligible release", release(record["candidate"]))
-	g.add("Last result", map[string]string{"current": "Up to date", "updated": "Updated", "skipped": "Skipped", "failed": "Installation failed", "refused": "Verification or precondition refused", "unmeasured": "Check incomplete", "checked": "Checked"}[record["result"]])
+	g.add("Last result", map[string]string{"current": "Up to date", "updated": "Updated", "skipped": "Skipped", "failed": "Installation failed", "refused": "Verification or precondition refused", "unmeasured": "Check incomplete", "checked": "Checked",
+		"waiting": "This release did not install here and is tried again later", "available": "A newer release is out. Select it in the flight sheet of this rig"}[record["result"]])
+	if why := updateReason[record["reason"]]; why != "" {
+		g.add("Why it stopped", why)
+	}
 	tm, _ := time.Parse(time.RFC3339, record["at"])
 	g.add("Result recorded", dated(tm, 48*time.Hour))
-	g.add("Automatic checks", map[string]string{"1": "Enabled", "0": "Off"}[env["DENDRA_AUTO_UPDATE"]])
+	now := time.Now()
+	test := i.commands(t).Update("--verify-schedule")
+	v, recorded := i.visits(now)
+	if recorded {
+		g.add("Automatic checks", map[string]string{"cron": "Every day, by cron", "systemd": "Every day, by a systemd timer",
+			"loop": "Every day, by a background process that ends when this computer restarts", "package": "Every day, by the Dendra package of this rig",
+			"none": "Not scheduled. Run the installer again, or start cron first"}[v.Schedule])
+		g.add("Schedule tested", map[string]string{"ok": "Yes, the schedule ran a test visit", "package": "By the package"}[v.Proof])
+		if why := updateReason[v.Proof]; why != "" {
+			g.add("What the test found", why)
+		} else if v.Proof == "no_write" {
+			g.add("What the test found", "The kit cannot write its own log or lock. An earlier run with sudo may own them")
+		}
+		if v.Proof != "ok" && v.Proof != "package" {
+			g.add("To test the schedule", test)
+		}
+	} else {
+		g.add("Automatic checks", map[string]string{"1": "Enabled", "0": "Off"}[env["DENDRA_AUTO_UPDATE"]])
+	}
 	passage := ""
 	if f, err := os.Lstat(filepath.Join(i.root, "kit-update.last")); err == nil && f.Mode().IsRegular() {
 		passage = dated(f.ModTime(), 48*time.Hour)
@@ -431,10 +498,37 @@ func (i *installation) updates(t target) group {
 		passage = "No scheduled visit recorded"
 	}
 	g.add("Last scheduled visit", passage)
+	if reading := i.updateReading(now, uptime()); reading.State == "failed" {
+		g.add("Warning", updateWarning(reading.Cause))
+		if reading.Cause == "overdue" {
+			g.add("What to do", "Check that this computer is on for a few minutes each day and that cron runs. To see what stops the visits: "+test)
+		}
+	}
 	if env["DENDRA_RENTED_HOST"] == "1" {
 		g.add("Update channel", "Rig management package")
 	}
 	return g
+}
+
+// updateReason says the step that stopped a visit (deploy/mainnet-miner/kit_update.sh writes the word), and the gesture.
+var updateReason = map[string]string{
+	"settings":      "The settings of the kit could not be read",
+	"tools":         "A program it needs is missing: git, ssh-keygen, sha256sum, flock, timeout or python3",
+	"lock":          "Another update or the node check held the lock for 15 minutes",
+	"clone":         "The kit's folder is no git clone that can be read",
+	"local_changes": "Files of the kit were changed on this machine, and an update never overwrites them. Run git status in the kit's folder",
+	"signers":       "The release signers are not the ones this kit recorded",
+	"interrupted":   "The record of an update that was cut cannot be read",
+	"node":          "The local node did not confirm which network rules it runs. Check that it runs and has caught up with the network",
+	"epoch":         "The release is for another epoch of the network",
+	"docker":        "Docker did not answer. Check that it runs",
+	"origin":        "The project's repository did not answer. Check the connection",
+	"release":       "The release could not be verified",
+	"cards":         "The card check did not finish. Check nvidia-smi -L",
+	"judge":         "The judge did not answer",
+	"judge_seat":    "The judge sits on a jury. The update comes back by itself in a few minutes",
+	"start":         "The new release did not start. The end of kit-update.log says why",
+	"rollback":      "The previous release did not come back. The end of kit-update.log says why",
 }
 
 var nodeLag = regexp.MustCompile(`^(?:caught up \(its own flag\)|catching up), [0-9]+ block\(s\) behind the network`)

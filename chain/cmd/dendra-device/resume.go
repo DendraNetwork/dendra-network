@@ -64,6 +64,7 @@ type settlementHistory struct {
 	attempts                    []signedEntry
 	verified, settled, reported bool
 	saved, shownOnTerminal      bool
+	otherWords                  string // the miners of the saved answer, when they committed to another one
 }
 
 type signedEntry struct {
@@ -218,6 +219,8 @@ func (j *journal) settlement(jid string) (settlementHistory, error) {
 				return h, fmt.Errorf("read delivery preparation %q with opened=%t and previous preparation %q. Expected one nonempty preparation after a confirmed opening", p[3], h.opened, h.prepared)
 			}
 			h.prepared = p[3]
+		case otherWordsStep:
+			h.otherWords = p[3]
 		case savedVerificationStep, "verified", "verified-terminal", "settle-pending", "settled":
 			if !h.opened || strings.TrimSpace(p[3]) == "" {
 				return h, errors.New("incomplete settlement evidence")
@@ -281,6 +284,9 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 	}
 	var savedAnswer []byte
 	showSavedAnswer := func() error {
+		if h.otherWords != "" {
+			d.warnOfOtherWords(jid, h.otherWords)
+		}
 		if err := printAnswer(out, string(savedAnswer), false); err != nil {
 			return fmt.Errorf("print saved answer: %w. Read the answer in %q", err, d.journal.jobFile(jid, ".answer"))
 		}

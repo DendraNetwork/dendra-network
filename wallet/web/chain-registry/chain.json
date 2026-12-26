@@ -1,16 +1,26 @@
 {
   "$schema": "https://raw.githubusercontent.com/cosmos/chain-registry/master/chain.schema.json",
   "chain_name": "dendra",
+  "chain_type": "cosmos",
   "chain_id": "dendra",
   "pretty_name": "Dendra",
+  "website": "https://dendranetwork.com/",
+  "status": "live",
   "network_type": "mainnet",
   "bech32_prefix": "dendra",
+  "daemon_name": "dendrad",
+  "key_algos": [
+    "secp256k1"
+  ],
   "slip44": 118,
   "fees": {
     "fee_tokens": [
       {
         "denom": "udndr",
-        "fixed_min_gas_price": 0.0025
+        "fixed_min_gas_price": 0.0025,
+        "low_gas_price": 0.0025,
+        "average_gas_price": 0.0025,
+        "high_gas_price": 0.0025
       }
     ]
   },
@@ -22,6 +32,7 @@
     ]
   },
   "codebase": {
+    "git_repo": "https://github.com/DendraNetwork/dendra-network",
     "genesis": {
       "genesis_url": "https://api.dendranetwork.com/genesis.json"
     }

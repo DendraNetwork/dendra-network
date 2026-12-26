@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
@@ -110,7 +111,7 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 		}
 		return result(id, name, KO, "not running: "+strings.Join(missing, ", "),
 			strings.Join(parts, "; ")+". The process stays up: only the daemon stops it",
-			SLOT0Compose+"restart miner, then "+SLOT0Compose+"logs --tail 80 miner")
+			slotCompose()+"restart miner, then "+slotCompose()+"logs --tail 80 miner")
 	}
 	running := strings.Join(expected, ", ") + " running"
 	if daemon == nil || daemon.IsZero() {
@@ -121,7 +122,7 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 	if age > bound {
 		return result(id, name, KO, fmt.Sprintf("%s, but the daemon's heartbeat is %d s old", running, age),
 			fmt.Sprintf("the heartbeat is older than its %d-second limit", bound),
-			SLOT0Compose+"logs --tail 80 miner, then "+SLOT0Compose+"restart miner")
+			slotCompose()+"logs --tail 80 miner, then "+slotCompose()+"restart miner")
 	}
 	jobs := block(doc, "jobs")
 	if je := wire.Obj(jobs[JournalErrorKey]); je != nil && truthy(je["path"]) {
@@ -133,13 +134,13 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 		if je["kind"] == "write" {
 			return result(id, name, KO, fmt.Sprintf("%s, but the commitment journal %s cannot be written (%s): no job is served", running, path, jwhy),
 				"the daemon journals each commitment before it deposits the answer, and deposits nothing it could not journal",
-				"free the disk or make the miner-keys volume writable ("+SLOT0Compose+"exec miner df -h /data/keys). "+
+				"free the disk or make the miner-keys volume writable ("+hostcmd.Docker("system df")+" shows what Docker holds). "+
 					"the daemon serves again at its next pass")
 		}
 		return result(id, name, KO, fmt.Sprintf("%s, but the commitment journal %s is unreadable (%s): no job is served", running, path, jwhy),
 			"the daemon never reads an unreadable journal as empty, since a commitment is never guessed",
-			fmt.Sprintf("move it aside with %sexec miner mv %s %s.unreadable, then run %srestart miner. A pending commitment in that journal will not be retried",
-				SLOT0Compose, path, path, SLOT0Compose))
+			fmt.Sprintf("move it aside with "+hostcmd.Move(path, path+".unreadable")+", then run %srestart miner. A pending commitment in that journal will not be retried",
+				slotCompose()))
 	}
 	notes := []string{}
 	ca, okA := count(jobs["commits_anchored"])
@@ -447,7 +448,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	doc, hbWhy := c.heartbeat()
 	now := c.now()
 	state, jm, why := judgeMemoryBlock(doc, now)
-	restart := SLOT0Compose + "restart miner; then " + SLOT0Compose + "logs --tail 80 miner"
+	restart := slotCompose() + "restart miner; then " + slotCompose() + "logs --tail 80 miner"
 	switch {
 	case state == "unreadable" && doc == nil:
 		return result(id, name, Unmeasured, "the daemon's heartbeat was not read", hbWhy, "")
@@ -487,11 +488,11 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 		if fpOK && limit != nil && fp > *limit {
 			faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model (%d MB) is larger than the judge container's memory limit (%d MB)", fp, *limit),
 				"no amount of free memory changes this; the judge answers no audit and " + drawnUntil,
-				"give the machine more memory or review the memory settings with bash deploy/mainnet-miner/install.sh --network mainnet"})
+				"give the machine more memory or review the memory settings with " + hostcmd.Reinstall("")})
 		} else if jm["footprint_source"] == "file" && fpOK {
 			faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model's footprint is known only as a lower bound (its file, %d MB), since the engine gives no context-cache metadata for it and no figure is declared for it", fp),
 				"the gate never lets a load through on a lower bound, so no load can measure the model; the judge answers no audit and " + drawnUntil,
-				"check the judge's memory gate with dendra-miner selftest --judge-memory and verify the configured judge model"})
+				"check the judge's memory gate with " + hostcmd.Miner("selftest --judge-memory") + " and verify the configured judge model"})
 		}
 		height := c.chainHeight(ctx)
 		var prev any
@@ -514,7 +515,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 			} else if *height-prevN > *window {
 				faults = append(faults, fault{fmt.Sprintf("the gate has been closed for %d blocks, beyond judge_verdict_window_blocks (%d blocks, the longest time the chain draws a judge that does not answer)", *height-prevN, *window),
 					"the room the model needs has not come back in that time",
-					"give the judge enough memory to answer audits, then check its declaration in dendra-miner status --json"})
+					"give the judge enough memory to answer audits, then check its declaration in " + hostcmd.Miner("status --json")})
 			}
 		}
 	}
@@ -531,7 +532,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 		if missedMax != nil && missed >= *missedMax {
 			faults = append(faults, fault{fmt.Sprintf("the chain no longer draws this judge: it was seated on %d concluded audit(s) without an answer (judge_missed_draws_max %d)", missed, *missedMax),
 				"it comes back when it answers an audit it is still seated on, or when it is declared again",
-				"resolve the fault that keeps the judge from answering. Restart the miner and check the declaration in dendra-miner status --json"})
+				"resolve the fault that keeps the judge from answering. Restart the miner and check the declaration in " + hostcmd.Miner("status --json")})
 		}
 	}
 	if jm["footprint_source"] == "declared" {
@@ -555,7 +556,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	if dUnloads != 0 || dOOM != 0 {
 		faults = append([]fault{{fmt.Sprintf("%d emergency unload(s) and %d out-of-memory error(s) %s", dUnloads, dOOM, sinceText),
 			"the memory watch took the judge's model out of memory because the machine ran short, or the engine was killed loading it: the guard worked, and the machine is still short of room for the judge",
-			"check the guard counters with dendra-miner selftest --judge-memory and give the judge more memory"}}, faults...)
+			"check the guard counters with " + hostcmd.Miner("selftest --judge-memory") + " and give the judge more memory"}}, faults...)
 	}
 	if len(faults) > 0 {
 		var ms, rs, fs []string
@@ -580,7 +581,7 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	}
 	if unknown != "" {
 		return result(id, name, Unmeasured, line+"; no emergency unload or out-of-memory error "+sinceText, unknown+note,
-			"check the judge declaration in dendra-miner status --json")
+			"check the judge declaration in "+hostcmd.Miner("status --json"))
 	}
 	reason := ""
 	if gateClosed {

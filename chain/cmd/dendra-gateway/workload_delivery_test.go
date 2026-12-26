@@ -20,15 +20,22 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 )
 
 const deliveryID = "w0123456789abcdef0123456789abcdef"
 
-func deliveryGateway(t *testing.T, dir string) *gateway {
+func deliveryGateway(t *testing.T, dir string, over ...map[string]string) *gateway {
 	t.Helper()
-	cfg, err := loadConfig(envReader(map[string]string{"DENDRA_WORKLOAD_GATE": "1", "DENDRA_WORKLOAD_FLOOR_UDNDR": "100000", "DENDRA_WORKLOAD_DAY_BUDGET_UDNDR": "50000000", "DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR": "10000000000", "DENDRA_FREE_TIER": "0", "DENDRA_DYN_PRICING": "0", "DENDRA_FEE": "2000", "DENDRA_GAS_RESERVE_UDNDR": "10", "DENDRA_MIN_GAS_PRICES": "0.001udndr", "DENDRA_API_KEY": "fixture-only-private-key"}))
+	env := map[string]string{"DENDRA_WORKLOAD_GATE": "1", "DENDRA_WORKLOAD_FLOOR_UDNDR": "100000", "DENDRA_WORKLOAD_DAY_BUDGET_UDNDR": "50000000", "DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR": "10000000000", "DENDRA_FREE_TIER": "0", "DENDRA_DYN_PRICING": "0", "DENDRA_FEE": "2000", "DENDRA_GAS_RESERVE_UDNDR": "10", "DENDRA_MIN_GAS_PRICES": "0.001udndr", "DENDRA_API_KEY": "fixture-only-private-key"}
+	for _, more := range over {
+		for k, v := range more {
+			env[k] = v
+		}
+	}
+	cfg, err := loadConfig(envReader(env))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +176,13 @@ func deliveryNetwork(t *testing.T, g *gateway, dir string, readable bool, answer
 				answer = answers[0]
 			}
 			encrypted := aead.Seal(nil, nonce, []byte(answer), []byte(deliveryID))
-			reply, _ = json.Marshal(map[string]any{"in_tok": 17, "out_tok": 2, "tokens_per_second": 7.5, "nonce": hex.EncodeToString(nonce), "ct": hex.EncodeToString(encrypted)})
+			promptNonce, _ := hex.DecodeString(strField(doc, "nonce"))
+			proof, err := seal.SealProof(deliveryID, hkdfSha256Key(secret, []byte(deliveryID)), promptNonce, benchSalt)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			reply, _ = json.Marshal(map[string]any{"proof": proof.Field(), "in_tok": 17, "out_tok": 2, "tokens_per_second": 7.5, "nonce": hex.EncodeToString(nonce), "ct": hex.EncodeToString(encrypted)})
 		case strings.HasPrefix(r.URL.Path, "/res/") && len(reply) > 0:
 			readCount.Add(1)
 			if _, err := os.Stat(filepath.Join(dir, "relay-online")); !readable && err != nil {

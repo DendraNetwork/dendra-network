@@ -259,6 +259,13 @@ type workload struct {
 	commitJobs        map[string]bool
 }
 
+// openWorkload keeps the running total of the signer's debits next to its budget.
+func openWorkload(cfg config, logf func(string, ...any)) *workload {
+	w := &workload{cfg: cfg, prompts: requestForms, http: workloadHTTP(nil), now: time.Now, logf: logf}
+	w.historyReader.Keep(filepath.Join(cfg.dataDir, "history.jsonl"), logf)
+	return w
+}
+
 // readBalance reads the client key's udndr balance from the node's REST. Anything that is not a whole number is an
 // error: an unread balance stops the questions, it is never a zero nor a full key.
 func (w *workload) readBalance(ctx context.Context) (int64, error) {
@@ -804,7 +811,7 @@ func main() {
 		logger.Printf("refusing to start: %v", err)
 		os.Exit(2)
 	}
-	w := &workload{cfg: cfg, prompts: requestForms, http: workloadHTTP(nil), now: time.Now, logf: logger.Printf}
+	w := openWorkload(cfg, logger.Printf)
 	scope := telemetry.Scope{Network: os.Getenv("DENDRA_TELEMETRY_NETWORK"), Genesis: os.Getenv("DENDRA_TELEMETRY_GENESIS")}
 	w.cfg.network = scope.Network
 	if !scope.Valid() {

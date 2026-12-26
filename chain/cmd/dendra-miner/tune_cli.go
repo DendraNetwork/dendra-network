@@ -14,6 +14,7 @@ import (
 
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/fit"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/tune"
@@ -318,7 +319,7 @@ func confirmTuningContext(stderr io.Writer, numCtx int) {
 	}
 	if ctx, ok := enginepkg.TuningContext(); ok && ctx != numCtx {
 		enginepkg.SetTuning(nil)
-		fmt.Fprintf(stderr, "tuning dropped: it was measured at a context of %d tokens, the registry pins %d (measure again with dendra-miner tune --measure)\n", ctx, numCtx)
+		fmt.Fprintf(stderr, "tuning dropped: it was measured at a context of %d tokens, the registry pins %d (measure again with "+hostcmd.Miner("tune --measure")+")\n", ctx, numCtx)
 	}
 }
 

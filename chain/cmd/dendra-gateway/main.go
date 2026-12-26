@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/contentfloor"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/credfile"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
@@ -52,6 +53,7 @@ type config struct {
 	fee            int64
 	reward         int64
 	timeout        int
+	timeoutSet     bool // the operator set DENDRA_TIMEOUT: nothing waits longer for an answer
 	apiKey         string
 	maxBody        int64
 	maxMessages    int
@@ -111,6 +113,12 @@ type config struct {
 	keysPerBucket     int64
 	keysPerNet48      int64
 	trustedProxy      *net.IPNet
+
+	webSearch        string // DENDRA_WEB_SEARCH: webSearchAny, webSearchSources, or "" for off
+	webSearchUnknown string // its value when it is none of the three
+	webSearchModels  string // DENDRA_WEB_SEARCH_MODELS, the models that may search (search_share.go::searchModels)
+	networkInfoURL   string // DENDRA_CONFIG_URL, the network file the miners read too
+	webSearchCounts  string // DENDRA_WEB_SEARCH_COUNTS, the folder where the workload gateway counts its miners for the public one
 
 	// env is the reader the overrides and the keyring path come from, so a test can name
 	// its own environment.
@@ -176,7 +184,19 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 		guardEndpoint:     withDefault("OLLAMA_ENDPOINT", "http://localhost:11434"),
 		guardFail:         env("DENDRA_GUARD_FAILCLOSED") == "1",
 		refusalLog:        env("DENDRA_REFUSAL_LOG"),
+		networkInfoURL:    strings.TrimSpace(env("DENDRA_CONFIG_URL")),
+		webSearchModels:   env("DENDRA_WEB_SEARCH_MODELS"),
+		webSearchCounts:   env("DENDRA_WEB_SEARCH_COUNTS"),
 		env:               env,
+	}
+	switch raw := env("DENDRA_WEB_SEARCH"); strings.ToLower(strings.TrimSpace(raw)) {
+	case webSearchAny:
+		c.webSearch = webSearchAny
+	case webSearchSources:
+		c.webSearch = webSearchSources
+	case "", "off":
+	default:
+		c.webSearchUnknown = raw
 	}
 	// The key and the relay's token may be files mounted as secrets (G77): a file is read in place of the variable,
 	// and both at once refuse. A refusal names the variable, never the file's path or content.
@@ -221,7 +241,7 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 	if err != nil {
 		return nil, err
 	}
-	c.timeout = int(t)
+	c.timeout, c.timeoutSet = int(t), env("DENDRA_TIMEOUT") != ""
 	if c.maxBody, err = envInt(env, "DENDRA_MAX_BODY", 256*1024); err != nil {
 		return nil, err
 	}
@@ -439,7 +459,13 @@ type gateway struct {
 	freeKeySeal string
 	speed       *freeSpeed
 	bodies      *bodySlots
+	resumes     *bodySlots   // the requests that take an answer up again (resume.go)
+	keeper      *replyKeeper // and the answers they find
 	status      *statusCache
+	settlements *settleQueue // the payments that follow a free answer (settle_queue.go)
+
+	share  *searchShare // who can search the web (search_share.go), nil while the host lets no model search
+	asking *searchAsk   // the search of the one question this gateway was copied for (search_answer.go)
 }
 
 func newGateway(c *config, logf func(string, ...any)) *gateway {
@@ -452,8 +478,8 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 		payer:  chain,
 		cfg:    c,
 		logf:   logf,
-		bodies: &bodySlots{},
-		quota:  newQuotaState(c.quotaFile, c.freeTokDay, c.freeTokIP, logf),
+		bodies: &bodySlots{}, resumes: &bodySlots{}, keeper: newReplyKeeper(),
+		quota: newQuotaState(c.quotaFile, c.freeTokDay, c.freeTokIP, logf),
 		filter: &contentFilter{
 			cfg: filterCfg{
 				guardModel:    c.guardModel,
@@ -476,6 +502,30 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 			signer: signer,
 			logf:   logf,
 		},
+	}
+	if !c.workloadGate { // the paid mode too: a free run before it may have left payments on disk
+		g.settlements = newSettleQueue(chain, c.subsidyClient)
+		g.settlements.reserve = g.reserveSettlement
+		jobs := g.jobs.(*networkJobs)
+		jobs.settlements, jobs.onlyAnswered = g.settlements, settleOnlyAnswered
+	}
+	if c.webSearchUnknown != "" {
+		logf("DENDRA_WEB_SEARCH=%q is not web, sources or off: the web search is off", c.webSearchUnknown)
+	}
+	if c.webSearch != "" && !c.workloadGate {
+		if models, wrong := searchModels(c.webSearchModels); wrong != "" {
+			logf("DENDRA_WEB_SEARCH_MODELS %s: no model may search the web", wrong)
+		} else {
+			g.share = newSearchShare(c.webSearch, models, c.networkInfoURL, chain.webSearchDir(), logf)
+			g.share.workloadDir = c.webSearchCounts
+		}
+	} else if c.webSearchCounts != "" && c.workloadGate { // it offers no search, and its miners say all the same what they can do
+		g.share = newSearchShare(webSearchSources, nil, "", c.webSearchCounts, logf)
+		g.share.forOthers = true
+	}
+	if g.share != nil {
+		g.share.load()
+		g.jobs.(*networkJobs).share = g.share
 	}
 	g.run = g.runDendra
 	g.status = &statusCache{}
@@ -508,18 +558,18 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 	return g
 }
 
-// compileBuiltinPatterns compiles the floor with the case-insensitive flag, skipping a
-// pattern that does not compile, and reporting it: a skipped pattern is a silent hole unless
-// a line says so.
+// compileBuiltinPatterns compiles the floor, contentfloor.Patterns, with the case-insensitive
+// flag, skipping a pattern that does not compile, and reporting it: a skipped pattern is a
+// silent hole unless a line says so. A miner reads the same floor in the query of a search.
 func compileBuiltinPatterns(extra []compiledPattern, logf func(string, ...any)) []compiledPattern {
 	out := extra
-	for _, p := range builtinPatterns {
-		re, err := regexp.Compile(`(?i)` + strings.ReplaceAll(p.pat, `\b`, ""))
+	for _, p := range contentfloor.Patterns {
+		re, err := regexp.Compile(`(?i)` + strings.ReplaceAll(p.Expr, `\b`, ""))
 		if err != nil {
-			logf("invalid pattern ignored (%s: %v)", p.cat, err)
+			logf("invalid pattern ignored (%s: %v)", p.Category, err)
 			continue
 		}
-		out = append(out, compiledPattern{cat: p.cat, re: re, unicodeBounds: true})
+		out = append(out, compiledPattern{cat: p.Category, re: re, unicodeBounds: true})
 	}
 	return out
 }
@@ -630,6 +680,10 @@ func (g *gateway) serveGateway(srv *http.Server, listener net.Listener) error {
 	if !g.cfg.workloadGate && g.cfg.gasReserve > 0 {
 		go g.runDeclarations(stopping)
 	}
+	g.settlements.resume()
+	if g.cfg.freeBudget {
+		go g.share.follow(stopping)
+	}
 	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if stopping.Err() != nil {
 			http.Error(w, errGatewayStopping.Error(), http.StatusServiceUnavailable)
@@ -637,6 +691,7 @@ func (g *gateway) serveGateway(srv *http.Server, listener net.Listener) error {
 		}
 		g.ServeHTTP(w, r)
 	})
+	srv.ConnContext = withConn
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(listener) }()
 	select {
@@ -646,7 +701,9 @@ func (g *gateway) serveGateway(srv *http.Server, listener net.Listener) error {
 		// Keep admitted handlers alive so broadcasts already underway and relay deposits can finish.
 		deadline, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
-		if err := srv.Shutdown(deadline); err != nil {
+		err := srv.Shutdown(deadline)
+		g.settlements.drain(deadline)
+		if err != nil {
 			return fmt.Errorf("gateway shutdown: %w", err)
 		}
 		return nil

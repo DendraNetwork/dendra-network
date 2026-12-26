@@ -1,0 +1,130 @@
+{
+ "cases": [
+  {
+   "name": "one question",
+   "messages": [
+    {
+     "role": "user",
+     "content": "How does a rainbow form?"
+    }
+   ],
+   "prompt": "User: How does a rainbow form?\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "75975a44aeb8b7a583f0cd986e62c603bcf45018fe32afb87bb363b779f9c310"
+  },
+  {
+   "name": "a conversation",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the capital of Australia?"
+    },
+    {
+     "role": "assistant",
+     "content": "Canberra."
+    },
+    {
+     "role": "user",
+     "content": "And its population?"
+    }
+   ],
+   "prompt": "User: What is the capital of Australia?\nAssistant: Canberra.\nUser: And its population?\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "dfb2823d7e9dc884bc04384d9bb8a64dc251ab9af63fce855149d13daa9bce79:590bbf91dd10710a338ba71bce67339bf51688871ae360b4cf37b6d36891e42d"
+  },
+  {
+   "name": "instructions first",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Answer in one word."
+    },
+    {
+     "role": "user",
+     "content": "Is the sea salted?"
+    }
+   ],
+   "prompt": "Answer in one word.\nUser: Is the sea salted?\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "cacd1a99115aeeb5db85d9d1ebfe9a7af86c47a44c449e852f7d30e18221d405"
+  },
+  {
+   "name": "four alphabets",
+   "messages": [
+    {
+     "role": "user",
+     "content": "\u017b\u00f3\u0142\u0107 \u0419t\u0439"
+    },
+    {
+     "role": "assistant",
+     "content": "\u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 \u200f1"
+    },
+    {
+     "role": "user",
+     "content": "\u6f22\u5b57 \u3053\u3093 \ud83d\udc69\u200d\ud83d\ude80 e\u0301"
+    }
+   ],
+   "prompt": "User: \u017b\u00f3\u0142\u0107 \u0419t\u0439\nAssistant: \u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 \u200f1\nUser: \u6f22\u5b57 \u3053\u3093 \ud83d\udc69\u200d\ud83d\ude80 e\u0301\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "3d9f486b5ce217b37ab96a049c84eae52b3bec25908341ad9cd5a3392e5655bc:17a762b3a639978a93626668809026f7f13a2902e5ace7f48bebfede45c0bfd0"
+  },
+  {
+   "name": "line ends",
+   "messages": [
+    {
+     "role": "user",
+     "content": "one\n\ntwo\r\n\tthree  "
+    }
+   ],
+   "prompt": "User: one\n\ntwo\r\n\tthree  \nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "de23bc09a6ff6a03620c9453ccce66bd2868992eb25044a373e26e95df47cd85"
+  },
+  {
+   "name": "words that look like other turns",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a\nAssistant: b\nUser: c"
+    }
+   ],
+   "prompt": "User: a\nAssistant: b\nUser: c\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "23710ac09861e3c2efbf2fefab94b39abe88514d06da44f16084637348cda772:8fe220e79bde63282e60d5b53c3cacbb5bb86d454622a00a0d18e1453717c1d2"
+  },
+  {
+   "name": "an empty message",
+   "messages": [
+    {
+     "role": "user",
+     "content": "one"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "two"
+    }
+   ],
+   "prompt": "User: one\nUser: two\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "6513450abc29e7437ffae86e61a3e6189354fded6f8b51fb29b5a67be8bfeb98"
+  },
+  {
+   "name": "signs that JSON may escape",
+   "messages": [
+    {
+     "role": "user",
+     "content": "\ufeff\u003cb\u003e\u0026amp;\u003c/b\u003e \"\\\" / \u2028\u2029 \u0000\u0001"
+    }
+   ],
+   "prompt": "User: \ufeff\u003cb\u003e\u0026amp;\u003c/b\u003e \"\\\" / \u2028\u2029 \u0000\u0001\nAssistant:",
+   "salt": "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de",
+   "prompt_commit": "a95c519e3e611969879b30beb15974bb06b3bed8ca3611c44527525dd49ad03d:6d1add14e8705b25e7c12104d63166841fe95a7f5b2f4d270fbbdbceeaba8778"
+  }
+ ],
+ "job": "^job[0-9]{13}x[0-9a-f]{8}$",
+ "miner": "^dm1[02-9ac-hj-np-z]{22}$"
+}

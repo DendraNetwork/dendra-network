@@ -11,11 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
 // The chat-completions API and its errors. Routes, status codes, bodies and the order of the
@@ -301,7 +304,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *gateway) handleGet(w http.ResponseWriter, r *http.Request, p string) {
 	if p == "/" || p == "/health" || p == "/v1" { // public health, no secret in it
-		g.writeJSON(w, 200, map[string]any{"status": "ok", "service": "dendra-gateway", "relay": g.cfg.relay})
+		search, models := g.share.serves()
+		g.writeJSON(w, 200, map[string]any{"status": "ok", "service": "dendra-gateway", "relay": g.cfg.relay, "web_search": search, "web_search_models": models})
 		return
 	}
 	// The models are public with the free budget: the page reads them before it holds a token,
@@ -337,6 +341,10 @@ func (g *gateway) handleGet(w http.ResponseWriter, r *http.Request, p string) {
 		if listed {
 			infos = g.modelInfos(ids)
 		}
+		searches := g.cfg.freeBudget && g.share != nil
+		if jobs, ok := g.jobs.(*networkJobs); searches && ok && jobs.chain.verificationMode() != 1 {
+			searches = false // runFreeSearch would refuse each of them
+		}
 		for _, id := range ids {
 			entry := modelEntry{
 				ID: id, Object: "model", Created: 0, OwnedBy: "dendra",
@@ -345,6 +353,9 @@ func (g *gateway) handleGet(w http.ResponseWriter, r *http.Request, p string) {
 			}
 			if info, ok := infos[id]; ok {
 				g.priceEntry(&entry, info)
+			}
+			if _, priced := infos[id]; searches && (priced || !listed) && g.searchFits(listed, infos[id]) {
+				entry.WebSearch, entry.WebSearchEngines = g.share.announced(id)
 			}
 			entries = append(entries, entry)
 		}
@@ -374,6 +385,9 @@ type modelEntry struct {
 	// With the free budget: whether a free question may run on it, and the escrow of a full one.
 	Free                 *bool  `json:"free,omitempty"`
 	FreeQuestionMaxUdndr *int64 `json:"free_question_max_udndr,omitempty"`
+	// The search a free question on it can ask for now, and the web engines that are open (search_share.go).
+	WebSearch        string   `json:"web_search,omitempty"`
+	WebSearchEngines []string `json:"web_search_engines,omitempty"`
 }
 
 // modelInfos is what the registry says of the listed models, read with the list (same cache);
@@ -498,11 +512,8 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		var slotKeys []string
 		var slotCaps []int
 		if credential != "" {
-			bucket, net48 := addressBucket(g.clientIP(r))
-			slotKeys, slotCaps = []string{"b:" + bucket, credential}, []int{g.cfg.freeMaxInflightIP, g.cfg.freeMaxInflightIP}
-			if net48 != "" {
-				slotKeys, slotCaps = append(slotKeys, "n:"+net48), append(slotCaps, 2*g.cfg.freeMaxInflightIP)
-			}
+			slotKeys, slotCaps = g.bodyKeys(r)
+			slotKeys, slotCaps = append(slotKeys, credential), append(slotCaps, g.cfg.freeMaxInflightIP)
 			if !g.bodies.take(slotKeys, slotCaps, 4*g.cfg.freeMaxInflight) {
 				g.freeError(w, 503, "free_busy", "[Free tier] too many questions are being sent from here now (please retry).")
 				return
@@ -550,8 +561,18 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 	}
 	if len(refused) > 0 {
-		g.chatError(w, 400, "unsupported_parameters", "unsupported parameters: "+strings.Join(refused, ", "))
+		message := "unsupported parameters: " + strings.Join(refused, ", ")
+		if raw := req[searchParam]; raw != nil && !jsonNull(raw) && slices.Contains(refused, "tools") {
+			message += ". " + searchParam + " cannot be used with tools"
+		}
+		g.chatError(w, 400, "unsupported_parameters", message)
 		return
+	}
+	if raw := req[searchParam]; raw != nil && !jsonNull(raw) && !g.cfg.workloadGate {
+		if _, ok := searchOptions(raw); !ok {
+			g.chatError(w, 400, "invalid_web_search_options", searchParam+" must be an object. {} asks for a web search")
+			return
+		}
 	}
 	limit := g.outputLimit()
 	clamped := false
@@ -646,6 +667,8 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	var answer string
 	var out outcome
 	var private *workloadReceipt
+	var words *liveReply  // nil: the answer is shown when it is there
+	var search *searchAsk // nil: no web search was asked for
 	if g.cfg.workloadGate {
 		if buf, ok := w.(*replyBuffer); ok {
 			buf.ran = true
@@ -655,7 +678,15 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		private = &receipt
 	} else if g.cfg.freeBudget {
 		bucket, _ := addressBucket(g.clientIP(r))
-		answer, out = g.runFree(msgs, model, g.quota.privateKey(bucket), credential, limit)
+		if stream {
+			words = g.liveReplyFor(w, r, req[liveParam], limit)
+			defer words.close()
+		}
+		search = g.readSearch(req[searchParam], g.quota.privateKey(bucket), credential)
+		if words != nil {
+			words.search = search
+		}
+		answer, out = search.with(words.with(g)).runFree(msgs, model, g.quota.privateKey(bucket), credential, limit)
 	} else if _, present := req["max_tokens"]; present {
 		copyGateway := *g
 		copyConfig := *g.cfg
@@ -670,6 +701,9 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	} else {
 		answer, out = g.run(msgs, model, g.clientIP(r), g.acct(r))
 	}
+	if !g.cfg.freeBudget && !g.cfg.workloadGate {
+		search = g.readSearch(req[searchParam], "", "")
+	}
 	if g.filter != nil && out.fail == nil && (out.res == nil || !out.res.screened) { // the output screen: an illegal answer despite a benign prompt
 		ov := g.filter.screenOutput(answer)
 		if ov.blocked {
@@ -681,6 +715,10 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 			}
 			if private != nil {
 				meta["workload"] = private
+			}
+			if words.isBegun() {
+				words.fail(meta, answer)
+				return
 			}
 			g.writeJSON(w, 403, meta)
 			return
@@ -700,12 +738,20 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 			g.writeJSON(w, out.fail.http, map[string]any{"workload": private, "error": map[string]string{"code": out.fail.code, "message": answer}})
 			return
 		}
-		g.writeJSON(w, out.fail.http, map[string]any{"error": map[string]any{
+		failure := map[string]any{"error": map[string]any{
 			"message": answer,
 			"type":    typ,
 			"code":    out.fail.code,
 			"param":   nil,
-		}})
+		}}
+		if search != nil && search.unreadable {
+			failure["dendra"] = map[string]any{"search": search.meta(g, "")}
+		}
+		if words.isBegun() {
+			words.fail(failure, "")
+			return
+		}
+		g.writeJSON(w, out.fail.http, failure)
 		return
 	}
 
@@ -721,10 +767,29 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	} else if out.res != nil && out.res.ServedModel != "" {
 		served = out.res.ServedModel
 	}
+	if words.isBegun() {
+		delete(req, liveParam) // not an ignored one
+	}
+	if search != nil { // what it asks is told in dendra.search, and only its options are ignored
+		names, _ := searchOptions(req[searchParam])
+		delete(req, searchParam)
+		for _, name := range names {
+			req[searchParam+"."+name] = nil
+		}
+	}
 	dmeta := g.contractMeta(req, out.res, stream, limit, clamped, served)
+	dmeta.Search = search.meta(g, answer)
+	dmeta.Proof = g.proofMeta(out.res, answer)
+	if private == nil && !search.offered() && websearch.IsEnvelope([]byte(answer)) {
+		dmeta.Notice = strings.TrimSpace(unaskedNotice + " " + dmeta.Notice)
+	}
 	finish := "stop"
 	if out.res != nil && out.res.Truncated {
 		finish = "length"
+	}
+	if words.isBegun() {
+		words.finish(answer, finish, usage{PromptTokens: inTok, CompletionTokens: outTok, TotalTokens: inTok + outTok}, dmeta)
+		return
 	}
 	if !stream {
 		resp := completionResp{
@@ -857,10 +922,13 @@ type verifyInfo struct {
 	Query         string `json:"query"`
 }
 
-// dendraMeta is the non-secret verifiability block: job id, committee, beacon and fees are
-// already on chain, and the plaintext and the session keys never appear. audit_state is the
+// dendraMeta is the verifiability block. Job id, committee, beacon and fees are already on chain,
+// and the session keys never appear. proof is for the one who asked and nobody else: it holds the
+// salt of the commit and, with a search, all that the miner sealed. So the block is never logged nor
+// kept on disk whole (workload_delivery.go keeps the replies of paid jobs, which have no proof).
+// audit_state is the
 // documented constant: the sampled audit lands after settlement; follow it on the Proof feed
-// with the job id.
+// with the job id. settled is null while the payment is still to come (settle_queue.go) or unknown.
 type dendraMeta struct {
 	ContractOnly     bool           `json:"-"`
 	Truncated        bool           `json:"truncated"`
@@ -878,6 +946,9 @@ type dendraMeta struct {
 	EscrowUdndr      *int64         `json:"escrow_udndr"`
 	GasUdndr         *int64         `json:"gas_udndr,omitempty"`
 	Verify           verifyInfo     `json:"verify"`
+	Live             *liveVerdict   `json:"live,omitempty"`   // when words were shown before the answer (live.go)
+	Search           *searchMeta    `json:"search,omitempty"` // when the reader asked for a web search (search_answer.go)
+	Proof            *proofMeta     `json:"proof,omitempty"`  // what the reader compares the answer with (proof.go)
 }
 
 // dendraMeta extracts the block from a completed job, nil when the job did not complete
@@ -1062,6 +1133,15 @@ func (m dendraMeta) MarshalJSON() ([]byte, error) {
 		"max_tokens_clamped": m.MaxTokensClamped, "served_as": m.ServedAs}
 	if m.Notice != "" {
 		doc["notice"] = m.Notice
+	}
+	if m.Live != nil {
+		doc["live"] = m.Live
+	}
+	if m.Search != nil {
+		doc["search"] = m.Search
+	}
+	if m.Proof != nil {
+		doc["proof"] = m.Proof
 	}
 	return json.Marshal(doc)
 }

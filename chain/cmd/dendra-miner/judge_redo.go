@@ -112,6 +112,12 @@ func (w *judgeWorker) redoInTheOpen(o judgeObservation) (open, settled bool, err
 	if req == nil || err != nil {
 		return true, false, errors.New("the request's output cap is unreadable")
 	}
+	if search, cap := w.searchOf(o, req, &limit); cap == nil {
+		return true, false, errors.New("the request is unreadable")
+	} else if search != nil {
+		fmt.Printf("[judge] %s redo jury of %s: the answer was made with a web search: not re-executed\n", w.chain.ID, o.id)
+		return true, true, nil
+	}
 	// One generation on the work engine, which can outlast a sealed jury's reveal phase: it runs beside the sealed
 	// duties (whileEngine).
 	var vec string
@@ -140,6 +146,9 @@ func (w *judgeWorker) redoInTheOpen(o judgeObservation) (open, settled bool, err
 	}
 	if status == "refused" {
 		w.ledger.refusal(o.id, detail)
+	}
+	if judgeVoteRefused(status, detail) {
+		w.ledger.tally.refused(o.id, "redo")
 	}
 	return true, false, fmt.Errorf("redo commit %s: %s", status, detail)
 }
@@ -182,6 +191,7 @@ func (w *judgeWorker) postRedoVerdict(o judgeObservation, vote judgeTruth) {
 	switch status {
 	case "anchored", "already-set":
 		o.audit.redoVector = true
+		w.ledger.tally.posted(o.id, vote)
 		fmt.Printf("[judge] %s redo jury of %s: verdict=%s %s\n", w.chain.ID, o.id, v, status)
 		if w.options.adjudicate && !o.audit.redoAdjudicated {
 			state, detail := w.chain.judgeAdjudicate(o.id)
@@ -192,6 +202,9 @@ func (w *judgeWorker) postRedoVerdict(o judgeObservation, vote judgeTruth) {
 	}
 	if status == "refused" {
 		w.ledger.refusal(o.id, detail)
+	}
+	if judgeVoteRefused(status, detail) {
+		w.ledger.tally.refused(o.id, "redo")
 	}
 	fmt.Printf("[judge] %s redo verdict %s for %s: %s\n", w.chain.ID, status, o.id, detail)
 }

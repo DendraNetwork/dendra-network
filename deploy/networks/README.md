@@ -17,7 +17,7 @@ without `=` is a refusal that names the line.
 | `relay` | yes for the Go miner | The relay the miner talks to: an `https://` URL, or `http://` for a local relay only. |
 | `capacity_url` | no | The capacity registry URL, when the network has one; `https://`, or `http://` for a local one only. |
 | `config_url` | no | The network-info file the network serves: the address `deploy/install.sh` and `deploy/install.ps1` default to for that network. |
-| `hw_report_url` | no | The hardware registry the Go miner's private hardware report goes to (`internal/hwsend`); none sends no report. |
+| `hw_report_url` | no | The hardware registry the Go miner's private hardware report goes to (`internal/hwsend`); none sends no report. On a machine that judges, the report also says how many audits ended valid, invalid or abstained and how many votes were turned down, by stage (`internal/telemetry/judge.go`): numbers and the names of the stages, never a question, an answer or a job. |
 | `min_gas_price` | no | The minimum gas price the Go miner pays at, in the node's grammar: a plain decimal above zero, at most 18 decimals, then `udndr` (`chain/cmd/dendra-miner/internal/chaincli/chain.go::GasPrice`). None declared is the running testnet's, which pays nothing; any other chain refuses to pay without it. |
 | `statesync_rpc` | no | The servers the node of the Go kit takes its state sync trust point from: one to four `https://` URLs, separated by commas. Never read from the network-info file. With fewer than two independent servers, a full node replays verified blocks from genesis. |
 | `account_url` | no | The service that opens the account of a new machine key (`chain/cmd/dendra-miner/internal/account`): an `https://` URL, or `http://` for a local one only. |

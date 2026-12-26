@@ -108,7 +108,7 @@ UNIT
     install -m 0644 "$REPO/deploy/app/$file" "$tmp/$file"
     mv -fT "$tmp/$file" "$app/$file"
   done
-  bash "$app/install_app.sh" "$root"
+  bash "$app/install_app.sh" "$root" || say "[!] The launcher of the miner app could not be written. Check who owns ~/.local with ls -ld ~/.local ~/.local/bin ~/.local/share. The app itself works in a browser."
   binary_id="$(stat -Lc '%d:%i' "$app/dendra-miner")"
   for ((n=0; n<30; n++)); do
     if [ "$(cat "$app/started" 2>/dev/null)" = "$binary_id" ] && [ -s "$root/app-public/url" ] && [ -s "$app/fingerprint" ] &&

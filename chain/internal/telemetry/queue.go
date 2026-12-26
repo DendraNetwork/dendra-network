@@ -172,10 +172,19 @@ func checkQueueDisk(freeDisk func(string) (uint64, error), dir string) error {
 }
 
 func (q *Queue) Append(scope Scope, kind Kind, at time.Time, window time.Duration, p Payload) (Report, error) {
+	return q.sign(scope, kind, at, window, p, true)
+}
+
+// Stamp signs a report under the next counter and does not queue it.
+func (q *Queue) Stamp(scope Scope, kind Kind, at time.Time, p Payload) (Report, error) {
+	return q.sign(scope, kind, at, 0, p, false)
+}
+
+func (q *Queue) sign(scope Scope, kind Kind, at time.Time, window time.Duration, p Payload, keep bool) (Report, error) {
 	var r Report
 	err := q.db.Update(func(tx *bolt.Tx) error {
 		meta, queue := tx.Bucket(metaBucket), tx.Bucket(pendingBucket)
-		if queue.Stats().KeyN >= maxPending || tx.Size() > maxQueueBytes-queueWriteBudget {
+		if keep && queue.Stats().KeyN >= maxPending || tx.Size() > maxQueueBytes-queueWriteBudget {
 			return errQueueFull
 		}
 		if err := checkQueueDisk(q.freeDisk, filepath.Dir(q.db.Path())); err != nil {
@@ -206,8 +215,10 @@ func (q *Queue) Append(scope Scope, kind Kind, at time.Time, window time.Duratio
 			return errors.New("signed report exceeds the transport limit")
 		}
 		k := binary.BigEndian.AppendUint64(nil, counter)
-		if err := queue.Put(k, raw); err != nil {
-			return err
+		if keep {
+			if err := queue.Put(k, raw); err != nil {
+				return err
+			}
 		}
 		return meta.Put(counterKey, k)
 	})

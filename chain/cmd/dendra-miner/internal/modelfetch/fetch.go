@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"io"
 	"net"
 	"net/http"
@@ -331,7 +332,7 @@ func (f *fetcher) install(ctx context.Context, tag, weight, indexPin string, pin
 }
 
 func (f *fetcher) exhausted(tag string, cause error) error {
-	gesture := "Run docker compose up -d again after addressing the refusals, or rerun the installer for a manual import"
+	gesture := "After addressing the refusals, run " + hostcmd.Reinstall("--yes") + ". It downloads again, or takes a manual import"
 	if errors.Is(cause, context.DeadlineExceeded) {
 		gesture = fmt.Sprintf("Increase %s in the .env if the transfer needs more time. %s", timeoutEnv, gesture)
 	}

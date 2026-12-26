@@ -13,7 +13,7 @@ func TestMissingInventoryUsesMainnetInstructions(t *testing.T) {
 	s := &Sender{Keydir: dir, Env: map[string]string{"DENDRA_CAPACITY_URL": "https://capacity.example/capacity"}, Deps: Deps{Now: time.Now}}
 	res, delay := s.Round()
 	want := "not sent (no-inventory): no hardware inventory at " + filepath.Join(dir, InventoryName) +
-		"; re-run bash deploy/mainnet-miner/install.sh --network mainnet with your installation options and --yes to regenerate it. " +
+		"; re-run `bash deploy/mainnet-miner/install.sh --network mainnet --yes` to regenerate it. " +
 		"The capacity report is informational and does not affect mainnet pay; next round in 5 min"
 	if got := LineOf(res, delay); got != want {
 		t.Fatalf("capacity log = %q, want %q", got, want)

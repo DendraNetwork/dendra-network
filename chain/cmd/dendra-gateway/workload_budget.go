@@ -41,6 +41,11 @@ func (c *chainClient) budgetSnapshotWithHash(address, job, hash string) (workloa
 	if err != nil {
 		return h, err
 	}
+	life := c.stopping
+	if life == nil {
+		life = context.Background()
+	}
+	c.historyReader.CheckDaily(life, get)
 	if time.Now().UTC().Format(time.DateOnly) != day {
 		return h, errors.New("UTC day changed during signer admission")
 	}

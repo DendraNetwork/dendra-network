@@ -47,9 +47,11 @@ jobs:
           node-version: "26.15.0"
       - name: Check the recorded digest and source bundle
         run: bash wallet/build-vendor.sh --check-source
+      # Every address a wallet page loads the library from: the wallet's own site, its first address, and the name that
+      # the pages of older releases import.
       - name: Check the bytes served to wallet users
         if: ${{ !cancelled() }}
-        run: bash wallet/build-vendor.sh --check-served https://app.dendranetwork.com/wallet/vendor/cosmjs-0.39.0.js
+        run: bash wallet/build-vendor.sh --check-served https://wallet.dendranetwork.com/vendor/cosmjs-0.39.0-b4d0b4fc5de9.js https://app.dendranetwork.com/wallet/vendor/cosmjs-0.39.0-b4d0b4fc5de9.js https://app.dendranetwork.com/wallet/vendor/cosmjs-0.39.0.js
 
   chain:
     name: Chain build, vet and test (Go)

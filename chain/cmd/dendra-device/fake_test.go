@@ -28,6 +28,7 @@ import (
 	authsigning "github.com/cosmos/cosmos-sdk/x/auth/signing"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
+	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
@@ -57,7 +58,10 @@ type fakeJob struct {
 	committee                 []string
 }
 
-type fakeCommit struct{ result, answerHash, model string }
+// fakeSalt is the salt of the commitments of the fake miners.
+const fakeSalt = "5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de5a17c0de"
+
+type fakeCommit struct{ result, answerHash, model, weights string }
 
 type seenTx struct {
 	msgs   []sdk.Msg
@@ -117,9 +121,10 @@ type fakeNet struct {
 	height  int
 
 	// behaviour of the miners
-	answerMode  string // "", "wrongkey", "nocommit", "badhash", "othermodel", "garbage", "reflect"
-	relayRefuse string // a reason: the relay refuses every deposit with 401 and this text
-	dropReply   bool   // the node processes a broadcast and the answer is lost on the way back
+	answerMode  string                                        // "", "wrongkey", "nocommit", "badhash", "othermodel", "garbage", "reflect", "otherwords", "nohash", "padded"
+	proof       func(jid string, key, promptNonce []byte) any // the field of the proof; nil is an older miner
+	relayRefuse string                                        // a reason: the relay refuses every deposit with 401 and this text
+	dropReply   bool                                          // the node processes a broadcast and the answer is lost on the way back
 	// a lying node: it relays and includes the transaction but answers the broadcast with a CheckTx
 	// refusal (code 5) for the kinds named here, or loses the answer to a settlement every time
 	lieAtCheck        func(settle bool) bool
@@ -324,7 +329,7 @@ func (f *fakeNet) serveREST(w http.ResponseWriter, r *http.Request, p string, bo
 			jsonOut(w, 404, map[string]any{"message": "not found"})
 			return
 		}
-		jsonOut(w, 200, map[string]any{"commit": map[string]any{"result_commit": c.result, "answer_hash": c.answerHash, "model_id": c.model}})
+		jsonOut(w, 200, map[string]any{"commit": map[string]any{"result_commit": c.result, "answer_hash": c.answerHash, "model_id": c.model, "weights_hash": c.weights}})
 	case p == "/cosmos/tx/v1beta1/simulate" && r.Method == http.MethodPost:
 		f.simulate(w, body)
 	case p == "/cosmos/tx/v1beta1/txs" && r.Method == http.MethodPost:
@@ -777,6 +782,10 @@ func (f *fakeNet) minerServes(key string, body []byte) {
 		return // sealed to another key: this miner cannot read it
 	}
 	answer := "answer from " + mid + " to: " + prompt
+	if mode == "padded" {
+		frame, _ := pseudonym.Pad([]byte(answer))
+		answer = string(frame)
+	}
 	if mode == "garbage" {
 		answer = "\x1b[2Jowned"
 	}
@@ -795,15 +804,27 @@ func (f *fakeNet) minerServes(key string, body []byte) {
 	if mode == "reflect" { // a hostile relay hands the deposited prompt back as the result
 		f.results[key] = map[string]any{"nonce": req.Nonce, "ct": req.CT, "in_tok": 5, "out_tok": 9}
 	}
+	committed := fakeCommit{result: "rc", answerHash: strings.Repeat("a", 64), model: j0(f, jid)}
+	if f.proof != nil {
+		f.results[key]["proof"] = f.proof(jid, sessionKey, nonce)
+		committed.weights = strings.Repeat("4f", 32)
+		committed.answerHash = jobstypes.AnswerHash(jid, mid, committed.weights, fakeSalt, []byte(answer))
+	}
 	switch mode {
+	case "otherwords":
+		committed.answerHash = jobstypes.AnswerHash(jid, mid, committed.weights, fakeSalt, []byte(answer+"."))
+		f.commits[key] = committed
 	case "nocommit":
 		return
+	case "nohash":
+		committed.answerHash = ""
+		f.commits[key] = committed
 	case "badhash":
 		f.commits[key] = fakeCommit{result: "r", answerHash: "NOT-A-HASH", model: j0(f, jid)}
 	case "othermodel":
 		f.commits[key] = fakeCommit{result: "r", answerHash: strings.Repeat("a", 64), model: "another-model"}
 	default:
-		f.commits[key] = fakeCommit{result: "rc", answerHash: strings.Repeat("a", 64), model: j0(f, jid)}
+		f.commits[key] = committed
 	}
 }
 

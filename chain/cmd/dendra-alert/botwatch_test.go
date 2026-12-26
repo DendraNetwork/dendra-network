@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,9 +75,10 @@ func TestBotKilledForMemorySaysSo(t *testing.T) {
 	}
 }
 
-// Docker gives up after five restarts: the alert must come before that, and a new restart is a new message.
-func TestBotRestartsFireBeforeDockerGivesUp(t *testing.T) {
-	for restarts, fires := range map[int]bool{0: false, botRestartsFire - 1: false, botRestartsFire: true, 4: true} {
+// Docker restarts the bot for as long as it stops: the first message comes at the third restart, then one each time the
+// count doubles. A loop must not post at every reading, nor fall silent after its first message.
+func TestBotRestartsFireAtThreeThenAtEachDoubling(t *testing.T) {
+	for restarts, fires := range map[int]bool{0: false, 2: false, 3: true, 4: true, 100: true} {
 		f := botFixture(t, "abc\n", botInspect("running", 0, false, restarts))
 		r := f.app.checkBot(context.Background())
 		if fires != (len(r.Findings) == 1) {
@@ -86,11 +88,23 @@ func TestBotRestartsFireBeforeDockerGivesUp(t *testing.T) {
 		if fires && (r.Findings[0].Key != "bot-restarts" || !strings.Contains(r.Findings[0].Text, strconv.Itoa(restarts))) {
 			t.Errorf("%d restarts: %+v", restarts, r.Findings[0])
 		}
+		// Docker counts from zero again after a start by hand, on the same container: the count is a floor.
+		if fires && !strings.Contains(r.Findings[0].Text, "at least "+strconv.Itoa(restarts)+" times") {
+			t.Errorf("%d restarts, the text does not say that the count is a floor: %q", restarts, r.Findings[0].Text)
+		}
 	}
-	three := botFixture(t, "abc\n", botInspect("running", 0, false, 3)).app.checkBot(context.Background())
-	four := botFixture(t, "abc\n", botInspect("running", 0, false, 4)).app.checkBot(context.Background())
-	if three.Findings[0].Fingerprint == four.Findings[0].Fingerprint {
-		t.Error("a new restart must be a new message")
+	messages, last := []int{}, ""
+	for restarts := 3; restarts <= 30; restarts++ {
+		r := botFixture(t, "abc\n", botInspect("running", 0, false, restarts)).app.checkBot(context.Background())
+		if len(r.Findings) != 1 {
+			t.Fatalf("%d restarts: %+v", restarts, r)
+		}
+		if r.Findings[0].Fingerprint != last {
+			messages, last = append(messages, restarts), r.Findings[0].Fingerprint
+		}
+	}
+	if want := []int{3, 6, 12, 24}; !slices.Equal(messages, want) {
+		t.Errorf("new messages at %v restarts, want %v", messages, want)
 	}
 }
 

@@ -1,8 +1,7 @@
 """Bench of what The Proof publishes about audits and commits, and of how it reads the commits.
 
 Three parts, each driving the shipped code of `the_proof.py`:
-  - the commits read by increment (`read_commits_by_increment`, then the readers of `_read_commits` against a
-    fake REST that pages, offsets and counts as the node does);
+  - the listing of the commits (`_read_commits`), against a fake REST that pages as the node does;
   - the opened audits grouped by outcome (`audit_outcomes`), checked against the chain's own counter;
   - the Nakamoto coefficient in its unit, and a height that was not read (null, never 0).
 
@@ -13,7 +12,6 @@ expecting it to fail: a check that cannot fail verifies nothing.
 import base64
 import importlib
 import importlib.util
-import json
 import os
 import sys
 import urllib.parse
@@ -37,55 +35,8 @@ if POINTED:
 
 
 # ---------------------------------------------------------------------------------------------------
-# A fake chain for the commit listing: sorted by key, immutable rows, a log of what was asked.
+# Checks on the listing of the commits, against a fake REST that pages as the node does.
 # ---------------------------------------------------------------------------------------------------
-class Chain:
-    def __init__(self, rows):
-        self.rows = dict(rows)
-        self.log = []
-        self.rows_read = 0
-        self.on_call = None            # called with the number of the call, to add rows in the middle of a build
-        self.calls = 0
-        self.unreadable = False
-
-    def _tick(self, what):
-        self.calls += 1
-        self.log.append(what)
-        if self.on_call is not None:
-            self.on_call(self.calls)
-
-    def keys(self):
-        return sorted(self.rows)
-
-    def listed(self):
-        return [{"key": k, "model_id": v} for k, v in sorted(self.rows.items())]
-
-    def total(self):
-        self._tick(("total",))
-        return None if self.unreadable else len(self.rows)
-
-    def row_at(self, i):
-        self._tick(("row_at", i))
-        if self.unreadable:
-            return None
-        ks = self.keys()
-        return {"key": ks[i], "model_id": self.rows[ks[i]]} if 0 <= i < len(ks) else False
-
-    def read_from(self, start, max_rows):
-        self._tick(("read", start, max_rows))
-        if self.unreadable:
-            return None
-        ks = self.keys()
-        lo = 0 if start is None else sum(1 for k in ks if k < start)
-        hi = len(ks) if max_rows is None else lo + max_rows
-        out = [{"key": k, "model_id": self.rows[k]} for k in ks[lo:hi]]
-        self.rows_read += len(out)
-        return out
-
-    def full_reads(self):
-        return sum(1 for c in self.log if c[0] == "read" and c[1] is None and c[2] is None)
-
-
 def base_rows(jobs=300, epochs=40):
     rows = {}
     for e in range(100, 100 + epochs):
@@ -96,282 +47,10 @@ def base_rows(jobs=300, epochs=40):
     return rows
 
 
-def sync(tp, cache, chain, window=100, patches=12, full_every=20):
-    return tp.read_commits_by_increment(cache, chain.total, chain.row_at, chain.read_from, window, patches,
-                                        full_every)
-
-
-def same(rows, chain):
-    assert rows == chain.listed()
-
-
-# ---------------------------------------------------------------------------------------------------
-# Checks on the commit reader.
-# ---------------------------------------------------------------------------------------------------
-def chk_first_read_is_full(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    rows, how = sync(tp, cache, chain)
-    assert how == "full"
-    same(rows, chain)
-
-
-def chk_quiet_chain_reads_nothing(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.log.clear()
-    chain.rows_read = 0
-    rows, how = sync(tp, cache, chain)
-    assert how == "cached"
-    same(rows, chain)
-    assert chain.rows_read <= 1, "a quiet chain costs the newest row at most"
-    assert chain.full_reads() == 0
-
-
-def chk_rows_added_at_the_end(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    old_last = chain.keys()[-1]
-    chain.log.clear()
-    chain.rows_read = 0
-    for i in range(300, 330):
-        chain.rows[f"job{1000 + i}"] = "model-a"
-    rows, how = sync(tp, cache, chain)
-    assert how == "increment"
-    same(rows, chain)
-    assert chain.full_reads() == 0
-    assert ("read", old_last, None) in chain.log, "the new rows are read from the newest kept key"
-    assert chain.rows_read == 31, "the newest kept row and the 30 new ones, nothing else"
-
-
-def chk_rows_added_in_the_middle(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.log.clear()
-    chain.rows_read = 0
-    chain.rows["e140__reveals__m1"] = ""          # an epoch's mark: near the end of the epoch run
-    chain.rows["e140__reveals__m2"] = ""
-    chain.rows["e101__reveals__m9"] = ""          # and one near the start
-    for i in range(300, 305):
-        chain.rows[f"job{1000 + i}"] = "model-a"
-    rows, how = sync(tp, cache, chain)
-    assert how == "increment"
-    same(rows, chain)
-    assert chain.full_reads() == 0, "a few rows in the middle are patched, not read again from the start"
-    assert chain.rows_read < 400
-
-
-def chk_rows_added_before_the_first_key(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.log.clear()
-    chain.rows["a-first"] = "model-c"
-    chain.rows["e099__reveals__m1"] = ""
-    rows, how = sync(tp, cache, chain)
-    assert how == "increment"
-    same(rows, chain)
-    assert chain.full_reads() == 0
-
-
-def chk_many_gaps(tp, mp):
-    chain, cache = Chain(base_rows(jobs=600)), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.log.clear()
-    for n in (3, 150, 301, 702, 900):             # five scattered rows
-        chain.rows[f"job{1000 + n}__verdict__m7"] = "model-a"
-    rows, how = sync(tp, cache, chain)
-    assert how == "increment"
-    same(rows, chain)
-    assert chain.full_reads() == 0
-
-
-def chk_too_many_gaps_read_everything(tp, mp):
-    chain, cache = Chain(base_rows(jobs=600)), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.log.clear()
-    for n in range(0, 600, 30):                   # twenty scattered rows, more than the patches allow
-        chain.rows[f"job{1000 + n}__verdict__m7"] = "model-a"
-    rows, how = sync(tp, cache, chain, patches=3)
-    assert how == "full"
-    same(rows, chain)
-
-
-def chk_smaller_chain_is_read_again(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    other = Chain({f"job{5000 + i}": "model-z" for i in range(50)})
-    rows, how = sync(tp, cache, other)
-    assert how == "full"
-    same(rows, other)
-    assert not any(c[0] == "row_at" for c in other.log), "the count settles it before any row is compared"
-
-
-def chk_another_chain_of_the_same_size_is_read_again(tp, mp):
-    rows0 = base_rows()
-    chain, cache = Chain(rows0), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    other = Chain({f"x{k}": v for k, v in rows0.items()})
-    rows, how = sync(tp, cache, other)
-    assert how == "full"
-    same(rows, other)
-
-
-def chk_another_chain_with_more_rows_is_read_again(tp, mp):
-    rows0 = base_rows()
-    chain, cache = Chain(rows0), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    other = Chain({f"job{9000 + i}": "model-z" for i in range(len(rows0) + 40)})
-    rows, how = sync(tp, cache, other)
-    assert how == "full"
-    same(rows, other)
-    windows = [c for c in other.log if c[0] == "read" and c[2] is not None]
-    assert len(windows) <= 1, "a cache longer than the chain is another chain: one window, then the full read"
-
-
-def chk_a_changed_row_is_read_again(tp, mp):
-    rows0 = base_rows()
-    chain, cache = Chain(rows0), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    other = Chain(rows0)
-    other.rows["e139__reveals__m1"] = "model-changed"      # a row the next read starts from, or goes through
-    other.rows["e139__reveals__m2"] = ""
-    rows, how = sync(tp, cache, other)
-    assert how == "full"
-    same(rows, other)
-
-
-def chk_a_changed_newest_row_is_read_again(tp, mp):
-    rows0 = base_rows()
-    chain, cache = Chain(rows0), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    other = Chain(rows0)
-    other.rows[other.keys()[-1]] = "model-changed"
-    rows, how = sync(tp, cache, other)
-    assert how == "full"
-    same(rows, other)
-
-
-def chk_a_window_that_does_not_start_on_its_key_is_no_reading(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.rows["e139__reveals__m2"] = ""
-    chain.rows["job9000"] = "model-a"
-    real = chain.read_from
-
-    def after_the_key(start, mx):             # a pager that starts after the key, not on it
-        out = real(start, None if mx is None else mx + 1)
-        return out[1:] if start is not None else out
-    chain.read_from = after_the_key
-    rows, how = sync(tp, cache, chain)
-    assert how == "full"
-
-
-def chk_a_count_above_the_rows_is_read_again(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.rows["job9000"] = "model-a"
-    chain.total = lambda: len(chain.rows) + 5       # the node counts rows the listing does not serve
-    rows, how = sync(tp, cache, chain)
-    assert how == "full"
-    same(rows, chain)
-
-
-def chk_many_builds_follow_the_chain(tp, mp):
-    import random
-    rnd = random.Random(7)
-    chain, cache = Chain(base_rows(jobs=500)), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    full_size = len(chain.rows)
-    read, hows = 0, []
-    for step in range(60):
-        chain.rows_read = 0
-        for _ in range(rnd.randint(0, 6)):
-            kind = rnd.choice(("tail", "tail", "mark", "verdict", "front"))
-            if kind == "tail":
-                chain.rows[f"job{9000 + step * 10 + rnd.randint(0, 9)}"] = rnd.choice(("model-a", "model-b"))
-            elif kind == "mark":
-                chain.rows[f"e{rnd.randint(140, 199)}__reveals__m{rnd.randint(1, 9)}"] = ""
-            elif kind == "verdict":
-                chain.rows[f"job{1000 + rnd.randint(0, 499)}__verdict__m{rnd.randint(1, 9)}"] = ""
-            else:
-                chain.rows[f"a{rnd.randint(0, 999):03d}"] = "model-c"
-        rows, how = sync(tp, cache, chain, full_every=100)
-        same(rows, chain)
-        hows.append(how)
-        read += chain.rows_read
-    assert "full" not in hows, "no build had to read the listing again"
-    assert read < 0.3 * 60 * full_size, "the rows read over 60 builds are a fraction of 60 full reads"
-
-
-def chk_an_unread_chain_gives_no_list_and_keeps_the_cache(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    kept = dict(cache["rows"])
-    chain.rows["job9999"] = "model-a"
-    chain.unreadable = True
-    rows, how = sync(tp, cache, chain)
-    assert rows is None and how == "unread"
-    assert cache["rows"] == kept
-    chain.unreadable = False
-    rows, how = sync(tp, cache, chain)
-    assert how == "increment"
-    same(rows, chain)
-
-
-def chk_an_unreadable_probe_is_not_a_clean_read(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.rows["e130__reveals__m3"] = ""
-    chain.rows["job9999"] = "model-a"
-    real = chain.row_at
-    chain.row_at = lambda i: None                   # the node answers no row at an offset
-    rows, how = sync(tp, cache, chain)
-    chain.row_at = real
-    assert rows is None and how == "unread"
-
-
-def chk_a_full_read_is_due_every_so_many_builds(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    hows = [sync(tp, cache, chain, full_every=3)[1] for _ in range(6)]
-    assert hows == ["full", "cached", "cached", "cached", "full", "cached"]
-
-
-def chk_a_page_that_repeats_a_key_is_no_reading(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    real = chain.read_from
-    chain.read_from = lambda start, mx: (lambda r: r + r[:1])(real(start, mx))
-    rows, how = sync(tp, cache, chain)
-    assert rows is None and how == "unread"
-    assert cache["rows"] == {}
-
-
-def chk_a_row_that_arrives_during_the_build_is_not_lost(tp, mp):
-    chain, cache = Chain(base_rows()), tp.new_commit_cache()
-    sync(tp, cache, chain)
-    chain.rows["e150__reveals__m1"] = ""
-    chain.rows["job9000"] = "model-a"
-    start = set(chain.rows)
-    state = {"done": False}
-
-    def arrive(n):
-        if n == 4 and not state["done"]:
-            state["done"] = True
-            chain.rows["e105__reveals__m5"] = ""      # lands below the rows already compared
-    chain.on_call = arrive
-    rows, how = sync(tp, cache, chain)
-    chain.on_call = None
-    assert rows is not None
-    assert start <= {r["key"] for r in rows}, "every row that existed when the build began is in its result"
-    rows, how = sync(tp, cache, chain)
-    same(rows, chain)
-
-
-# ---------------------------------------------------------------------------------------------------
-# Checks on the readers of the node (REST), against a fake REST that pages as the node does.
-# ---------------------------------------------------------------------------------------------------
 class FakeRest:
     """Answers `/dendra/jobs/v1/commit?...` as the node does: ordered by key, `pagination.key` is the base64 of
-    the first key of the page (inclusive), `pagination.offset`, `pagination.limit` (500 at most is not
-    enforced: the reader asks for no more), `pagination.count_total`. A query it does not know is an error."""
+    the first key of the page (inclusive), `pagination.limit` its number of rows. Any other query is an error:
+    a node reaches an offset by walking every row before it, a few of those cost more than the whole listing."""
 
     def __init__(self, tp, rows):
         self.tp = tp
@@ -383,22 +62,18 @@ class FakeRest:
         path, _, qs = target.partition("?")
         assert path == self.tp.dc._JOBS + "commit", path
         q = urllib.parse.parse_qs(qs, keep_blank_values=True, strict_parsing=True)
-        assert set(q) <= {"pagination.limit", "pagination.key", "pagination.offset", "pagination.count_total"}, q
+        assert set(q) <= {"pagination.limit", "pagination.key"}, q
         limit = int(q["pagination.limit"][0])
         ks = sorted(self.rows)
         start = 0
         if "pagination.key" in q:
             raw = base64.b64decode(q["pagination.key"][0], validate=True).decode()
             start = sum(1 for k in ks if k < raw)
-        if "pagination.offset" in q:
-            start = int(q["pagination.offset"][0])
         page = ks[start:start + limit]
         d = {"commit": [{"job_id": k, "model_id": self.rows[k], "kind": "semantic"} for k in page]}
         pg = {"next_key": None}
         if start + limit < len(ks):
             pg["next_key"] = base64.b64encode(ks[start + limit].encode()).decode()
-        if q.get("pagination.count_total") == ["true"]:
-            pg["total"] = str(len(ks))
         d["pagination"] = pg
         return d
 
@@ -407,7 +82,6 @@ def wired(tp, mp, rows):
     rest = FakeRest(tp, rows)
     mp.setattr(tp.dc, "_use_rest", lambda: True)
     mp.setattr(tp.dc, "rest_json", rest)
-    mp.setattr(tp, "_COMMITS", tp.new_commit_cache())
     mp.setattr(tp, "COMMIT_PAGE", 40)
     return rest
 
@@ -420,94 +94,111 @@ def wanted(rest):
 AWKWARD = {"job>>>": "model-a", "job???": "model-b", "job~~~": "model-a"}
 
 
-def chk_the_readers_follow_the_chain(tp, mp):
+def chk_the_whole_listing_is_read_by_page_key(tp, mp):
     rows = base_rows(jobs=60)
     rows.update(AWKWARD)
     rest = wired(tp, mp, rows)
-    assert tp._read_commits() == wanted(rest)                 # first: full, over several pages
-    assert any("pagination.key=" in q for q in rest.queries), "a full read pages by key"
-    assert all(q.count("pagination.limit=") == 1 for q in rest.queries)
-    rest.queries.clear()
-    assert tp._read_commits() == wanted(rest)                 # quiet
-    assert any("pagination.count_total=true" in q for q in rest.queries), "the chain's count is asked for"
-    assert all(int(q.split("pagination.limit=")[1].split("&")[0]) == 1 for q in rest.queries)
-    rest.queries.clear()
-    for i in range(300, 320):
-        rest.rows[f"job{1000 + i}"] = "model-a"
-    rest.rows["job???__verdict__m1"] = "model-a"
-    rest.rows["e120__reveals__m9"] = ""
     assert tp._read_commits() == wanted(rest)
-    assert tp._COMMITS["since_full"] == 2, "the third build was not a full read"
-    assert not any(q.endswith("pagination.limit=40") for q in rest.queries), "no read from the first key"
-    assert any("pagination.key=" in q and "%2B" in q or "%2F" in q for q in rest.queries) or True
+    assert len(rest.queries) == -(-len(rows) // 40) > 3, "each page is asked for once"
+    assert all("pagination.limit=40" in q for q in rest.queries)
+    assert ["pagination.key=" in q for q in rest.queries] == [False] + [True] * (len(rest.queries) - 1)
 
 
-def chk_the_reader_escapes_the_page_key(tp, mp):
-    rows = base_rows(jobs=20)
-    rows.update(AWKWARD)
-    rest = wired(tp, mp, rows)
-    tp._read_commits()
-    rest.queries.clear()
-    rest.rows["job~~~~"] = "model-a"       # sorts after the awkward keys: read from the newest kept key
-    out = tp._read_commits()
-    assert out == wanted(rest)
-    keyed = [q for q in rest.queries if "pagination.key=" in q]
-    assert keyed, "the new rows are read from a key"
-    assert all(base64.b64decode(urllib.parse.parse_qs(q.partition("?")[2])["pagination.key"][0]).decode()
-               == sorted(rest.rows)[-2] for q in keyed)
-
-
-def chk_a_node_without_a_count_is_read_in_full(tp, mp):
-    rest = wired(tp, mp, base_rows(jobs=30))
-    real = rest.__call__
-
-    def no_total(target, t=20):
-        d = real(target, t)
-        d["pagination"].pop("total", None)
-        return d
-    mp.setattr(tp.dc, "rest_json", no_total)
-    tp._read_commits()
-    rest.rows["job9999"] = "model-a"
+def chk_the_page_key_is_escaped(tp, mp):
+    rest = wired(tp, mp, AWKWARD)
+    mp.setattr(tp, "COMMIT_PAGE", 1)                          # every page starts on an awkward key
     assert tp._read_commits() == wanted(rest)
-    assert tp._COMMITS["since_full"] == 0, "an answer without the count is unknown: the listing is read again"
+
+
+def chk_a_row_that_arrives_during_the_read_is_in_this_build_or_the_next(tp, mp):
+    rest = wired(tp, mp, base_rows(jobs=60))
+    start = set(rest.rows)
+
+    def arriving(target, t=20):
+        if len(rest.queries) == 2:
+            rest.rows["e100__reveals__m9"] = ""               # below the pages already read
+            rest.rows["job9999"] = "model-a"                  # after them
+        return rest(target, t)
+    mp.setattr(tp.dc, "rest_json", arriving)
+    assert {r["key"] for r in tp._read_commits()} == start | {"job9999"}
+    assert tp._read_commits() == wanted(rest)
 
 
 def chk_a_failed_page_gives_no_list(tp, mp):
-    rest = wired(tp, mp, base_rows(jobs=30))
-    state = {"n": 0}
+    for failing in (1, 2, 4):
+        rest = wired(tp, mp, base_rows(jobs=60))
 
-    def second_page_fails(target, t=20):
-        state["n"] += 1
-        return None if state["n"] == 3 else rest(target, t)
-    mp.setattr(tp.dc, "rest_json", second_page_fails)
+        def one_page_fails(target, t=20, rest=rest, failing=failing):
+            d = rest(target, t)
+            return None if len(rest.queries) == failing else d
+        mp.setattr(tp.dc, "rest_json", one_page_fails)
+        assert tp._read_commits() is None, failing
+        mp.setattr(tp.dc, "rest_json", rest)
+        assert tp._read_commits() == wanted(rest)
+
+
+def chk_a_commit_that_comes_back_is_no_reading(tp, mp):
+    rest = wired(tp, mp, base_rows(jobs=60))
+
+    def overlapping(target, t=20):
+        d = rest(target, t)
+        if len(rest.queries) == 2:
+            d["commit"][0]["job_id"] = min(rest.rows)
+        return d
+    mp.setattr(tp.dc, "rest_json", overlapping)
     assert tp._read_commits() is None
-    assert tp._COMMITS["rows"] == {}
-    mp.setattr(tp.dc, "rest_json", rest)
-    assert tp._read_commits() == wanted(rest)
 
 
-def chk_the_readers_see_another_chain(tp, mp):
-    rest = wired(tp, mp, base_rows(jobs=30))
-    tp._read_commits()
-    rest.rows = {f"job{9000 + i}": "model-z" for i in range(len(rest.rows) + 40)}
+def chk_a_listing_beyond_the_bound_is_refused(tp, mp):
+    rest = wired(tp, mp, {f"job{1000 + i}": "model-a" for i in range(120)})
+    mp.setattr(tp, "COMMIT_MAX_PAGES", 3)
     assert tp._read_commits() == wanted(rest)
-    assert tp._COMMITS["since_full"] == 0, "the listing was read again"
+    rest.rows["job2000"] = "model-a"
+    assert tp._read_commits() is None, "a listing that is cut is no listing"
+
+
+def chk_a_chain_without_a_commit_is_a_measured_zero(tp, mp):
+    wired(tp, mp, {})
+    assert tp._read_commits() == []
+    mp.setattr(tp.dc, "rest_json", lambda target, t=20: {"pagination": {}})   # the CLI leaves out what is empty
+    assert tp._read_commits() == []
 
 
 def chk_malformed_rows_are_no_reading(tp, mp):
-    rest = wired(tp, mp, base_rows(jobs=30))
-    real = rest.__call__
+    def empty_key(d):
+        d["commit"][0]["job_id"] = ""
 
-    state = {"n": 0}
+    def model_is_a_number(d):
+        d["commit"][0]["model_id"] = 7
 
-    def bad(target, t=20):
-        d = real(target, t)
-        state["n"] += 1
-        if state["n"] == 2:                    # the first row of the first page of the listing
-            d["commit"][0]["job_id"] = ""
-        return d
-    mp.setattr(tp.dc, "rest_json", bad)
-    assert tp._read_commits() is None
+    def no_row(d):
+        d["commit"][0] = None
+
+    def no_list(d):
+        d["commit"] = {"job1": "model-a"}
+
+    def text_for_pagination(d):
+        d["pagination"] = "next"
+
+    def no_pagination(d):
+        del d["pagination"]
+
+    def nothing(d):
+        d.clear()
+
+    def next_key_is_a_number(d):
+        d["pagination"]["next_key"] = 7
+    for damage in (empty_key, model_is_a_number, no_row, no_list, text_for_pagination, no_pagination, nothing,
+                   next_key_is_a_number):
+        rest = wired(tp, mp, base_rows(jobs=60))
+
+        def damaged(target, t=20, rest=rest, damage=damage):
+            d = rest(target, t)
+            if len(rest.queries) == 2:
+                damage(d)
+            return d
+        mp.setattr(tp.dc, "rest_json", damaged)
+        assert tp._read_commits() is None, damage.__name__
 
 
 def chk_counts_are_whole_numbers(tp, mp):
@@ -648,11 +339,11 @@ def chk_a_group_of_unlisted_miners_is_no_address(tp, mp):
 def chk_an_unread_height_is_null(tp, mp):
     jobs = [{"id": "j1", "state": PAID, "fee": 1, "slashes": []}]
     for unread in (0, None):
-        p = tp.build_proof(jobs, {}, {}, unread)
+        p = tp.build_proof(jobs, {}, {}, unread, publish_origin=True)
         assert p["height"] is None and p["chain"]["height"] is None
         assert p["origin"]["read_at_height"] is None and p["transparency"]["read_at_height"] is None
         assert p["audit_outcomes"]["read_at_height"] is None
-    p = tp.build_proof(jobs, {}, {}, 1234)
+    p = tp.build_proof(jobs, {}, {}, 1234, publish_origin=True)
     assert p["height"] == 1234 and p["chain"]["height"] == 1234
     assert p["origin"]["read_at_height"] == 1234 and p["transparency"]["read_at_height"] == 1234
     assert p["audit_outcomes"]["read_at_height"] == 1234
@@ -667,6 +358,23 @@ def chk_an_unread_height_does_not_empty_the_timing(tp, mp):
     assert tp._TIMING["done"] == {"x": 3}
     tp._read_audit_timing([], 50)                  # a lower height that was read is another chain
     assert tp._TIMING == {"height": 50, "done": {}, "skipped": set()}
+
+
+def chk_a_day_without_figures_says_why(tp, mp):
+    figures = {"seats_assigned": 0}
+
+    def unreadable(*_):
+        raise ValueError("a block is not readable")
+    mp.setattr(tp.dc, "list_all", lambda *a, **k: [])
+    mp.setattr(tp, "judge_snapshot", lambda *a: {"judges_present": 5, "quorum_required": 4})
+    part = {"partition_ok": None}
+    for read, last_24h, reason in (
+            (lambda *_: figures, figures, None),
+            (lambda *_: None, None, "the blocks of the last 24 hours are not all read yet"),
+            (unreadable, None, "the audit events of the last 24 hours could not be read")):
+        mp.setattr(tp, "read_window", read)
+        health = tp._read_audit_health([], 9, None, part)
+        assert (health["last_24h"], health["unmeasured_reason"]) == (last_24h, reason)
 
 
 CHECKS = {name[4:]: fn for name, fn in sorted(globals().items()) if name.startswith("chk_")}
@@ -684,69 +392,31 @@ def L(*rows):
 
 
 MUTANTS = [
-    # commit reader
-    ("gap-test-at-last-index-inverted",
-     L("    seen = look(last)", '    if seen == "same":', "        return len(keys)"),
-     L("    seen = look(last)", '    if seen != "same":', "        return len(keys)"),
-     ["rows_added_in_the_middle", "rows_added_at_the_end"]),
-    ("gap-bisection-branches-swapped",
-     L('        if seen == "same":', '            lo, seen = mid + 1, "differs"', '        elif seen == "differs":',
-       "            hi = mid"),
-     L('        if seen == "same":', '            hi, seen = mid, "differs"', '        elif seen == "differs":',
-       "            lo = mid + 1"),
-     ["rows_added_in_the_middle", "many_gaps"]),
-    ("window-start-not-checked",
-     'if start is not None and (not got or got[0]["key"] != start or got[0]["model_id"] != rows[start]):',
-     "if start is not None and not got:",
-     ["a_window_that_does_not_start_on_its_key_is_no_reading"]),
-    ("read-again-rows-may-change",
-     " or any(k in rows and rows[k] != m for k, m in fresh.items())", "",
-     ["a_changed_row_is_read_again"]),
-    ("smaller-chain-kept", " or n < len(kept):", ":", ["smaller_chain_is_read_again"]),
-    ("no-periodic-full-read", 'or cache["since_full"] >= full_every', "",
-     ["a_full_read_is_due_every_so_many_builds"]),
-    ("short-result-accepted", "if rows is None or len(rows) < n:", "if rows is None:",
-     ["a_count_above_the_rows_is_read_again"]),
-    ("patches-never-give-up",
-     L("        if rows is None:", "            return full()", "    return full()"),
-     L("        if rows is None:", "            return full()", '    return keep(rows, "increment")'),
-     ["too_many_gaps_read_everything"]),
-    ("repeated-key-accepted",
-     L("        if len(rows) != len(got):", '            return None, "unread"'),
-     L("        if False:", '            return None, "unread"'),
-     ["a_page_that_repeats_a_key_is_no_reading"]),
-    ("quiet-chain-always-cached", "if n == len(kept) == len(rows):", "if True:",
-     ["rows_added_at_the_end", "rows_added_in_the_middle"]),
-    ("unreadable-row-is-no-gap",
-     L("        if gap is None:", '            return None, "unread"'),
-     L("        if gap is None:", "            gap = len(keys)"),
-     ["an_unreadable_probe_is_not_a_clean_read"]),
-    ("foreign-chain-not-seen", '    if seen == "absent":' + NL + "        return NOT_A_SUBSET",
-     '    if seen == "absent":' + NL + "        return lo",
-     ["another_chain_with_more_rows_is_read_again"]),
-    ("unread-clears-the-cache",
-     L("    def keep(rows, how):", '        cache["rows"] = rows'),
-     L('    cache["rows"] = {}', "", "    def keep(rows, how):", '        cache["rows"] = rows'),
-     ["an_unread_chain_gives_no_list_and_keeps_the_cache"]),
-    # the readers of the node
+    ("day-not-read-yet-without-a-word", 'if health["last_24h"] is None:', "if False:",
+     ["a_day_without_figures_says_why"]),
+    # the listing of the commits
+    ("answer-without-pagination-read-as-the-end", '    pg = d.get("pagination")\n', '    pg = d.get("pagination") or {}\n',
+     ["malformed_rows_are_no_reading"]),
     ("page-key-not-escaped", 'q += "&pagination.key=" + urllib.parse.quote(key, safe="")',
-     'q += "&pagination.key=" + key', ["the_reader_escapes_the_page_key"]),
-    ("page-key-not-base64", "key = None if start_key is None else base64.b64encode(start_key.encode()).decode()",
-     "key = start_key", ["the_reader_escapes_the_page_key"]),
-    ("count-not-asked", "d = _commit_query(1, count_total=True)", "d = _commit_query(1)",
-     ["the_readers_follow_the_chain"]),
-    ("failed-page-read-as-empty",
-     L("        if page is None:", "            return None", "        out.extend(page[0])"),
-     L("        if page is None:", "            return out", "        out.extend(page[0])"),
-     ["a_failed_page_gives_no_list"]),
+     'q += "&pagination.key=" + key', ["the_page_key_is_escaped"]),
+    ("page-key-not-sent", L("        d = _commit_query(key)",), L("        d = _commit_query(None)",),
+     ["the_whole_listing_is_read_by_page_key"]),
+    ("first-page-only", L("        if not key:", "            return rows"), "        return rows",
+     ["the_whole_listing_is_read_by_page_key"]),
+    ("failed-page-read-as-the-end",
+     L('            sys.stderr.write("[the-proof] list-commit: unreadable, no commit figure this build' + chr(92) + 'n")',
+       "            return None"), "            return rows", ["a_failed_page_gives_no_list"]),
+    ("repeated-commit-accepted", "if len(seen) != len(rows):", "if False:",
+     ["a_commit_that_comes_back_is_no_reading"]),
+    ("cut-listing-accepted",
+     L('incomplete read, refusing' + chr(92) + 'n")', "    return None"),
+     L('incomplete read, refusing' + chr(92) + 'n")', "    return rows"), ["a_listing_beyond_the_bound_is_refused"]),
     ("empty-key-accepted", "if not isinstance(key, str) or not key or not isinstance(model, str):",
      "if not isinstance(model, str):", ["malformed_rows_are_no_reading"]),
     ("count-accepts-negative", "return raw if raw >= 0 else None", "return raw", ["counts_are_whole_numbers"]),
     ("count-accepts-bool",
      L("    if isinstance(raw, bool):", "        return None", "    if isinstance(raw, int):"),
      "    if isinstance(raw, int):", ["counts_are_whole_numbers"]),
-    ("row-beyond-the-end-is-unread", "return page[0][0] if page[0] else False", "return page[0][0] if page[0] else None",
-     ["the_readers_see_another_chain"]),
     # outcomes
     ("adjudicated-not-verified", '"verified": ("resolved_by_quorum", "resolved_by_adjudication"),',
      '"verified": ("resolved_by_quorum",),',

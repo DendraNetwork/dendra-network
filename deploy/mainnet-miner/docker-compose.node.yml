@@ -125,6 +125,7 @@ services:
   # refused (security_opt items equal).
   miner:
     environment:
+      DENDRA_MINER_NETWORK: "container:dendra-miner-${DENDRA_NETWORK}-node-net-1"
       DENDRA_NODE_DISK_SAMPLE: /run/dendra-observations/node-disk.json
     volumes:
       - "mesh-status:/data/mesh:ro"

@@ -158,6 +158,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, _ := assets.ReadFile("ui/" + name)
 		w.Write(b)
 		return
+	case "/notice":
+		s.noticeReply(w)
+		return
 	case "/":
 	default:
 		http.NotFound(w, r)
@@ -222,7 +225,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if view == "rig" || view == "status" {
 		p.Notice = status.Notice(filepath.Join(s.install.root, "app-public"))
-		p.AlertsOn = s.alertURL() != ""
+		alerts := s.alertSource()
+		p.AlertsOn, p.AlertsInKit, p.AlertIssue = alerts.dest != "", alerts.kit, alerts.issue
 		p.AlertFailed = p.AlertsOn && s.alertFailed.Load()
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

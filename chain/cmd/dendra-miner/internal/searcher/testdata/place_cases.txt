@@ -1,0 +1,50 @@
+# A question, a tab, and the place it is about. A question that names no town has no second part.
+# A region the list does not have for sure is left out: "Cairo, Egypt" also stands for "Cairo, Cairo Governorate, Egypt".
+weather in Lyon tomorrow	Lyon, Auvergne-Rhône-Alpes, France
+météo Lyon demain	Lyon, Auvergne-Rhône-Alpes, France
+quel temps fera-t-il à Saint-Étienne 	Saint-Étienne, Auvergne-Rhône-Alpes, France
+meteo st etienne ce week-end	Saint-Étienne, Auvergne-Rhône-Alpes, France
+weather St. Louis	St. Louis, Missouri, United States
+Paris weather	Paris, Île-de-France, France
+weather Paris Texas	Paris, Texas, United States
+weather in Paris, TX	Paris, Texas, United States
+Portland weather this weekend	Portland, Oregon, United States
+Portland Maine weather	Portland, Maine, United States
+Portland ME weather	Portland, Maine, United States
+weather London Ontario	London, Ontario, Canada
+weather in London, Canada	London, Ontario, Canada
+London weather	London, England, United Kingdom
+weather Birmingham UK	Birmingham, England, United Kingdom
+weather Birmingham Alabama	Birmingham, Alabama, United States
+weather in New York	New York City, New York, United States
+nice weather in Grenoble	Grenoble, Auvergne-Rhône-Alpes, France
+weather in Nice	Nice, Provence-Alpes-Côte d'Azur, France
+weather Santiago de Compostela	Santiago de Compostela, Galicia, Spain
+tiempo en Santiago de Chile	Santiago, Santiago Metropolitan, Chile
+el tiempo mañana en Córdoba Argentina	Córdoba, Argentina
+clima en São Paulo hoje	São Paulo, Brazil
+Wetter in München morgen	Munich, Bavaria, Germany
+Wetter Köln Wochenende	Köln, North Rhine-Westphalia, Germany
+che tempo fa a L'Aquila	L'Aquila, Abruzzo, Italy
+weer in Den Haag	The Hague, South Holland, The Netherlands
+погода Москва завтра	Moscow, Russia
+الطقس في القاهرة	Cairo, Egypt
+東京の天気	Tokyo, Japan
+上海天气预报	Shanghai, China
+서울 날씨	Seoul, South Korea
+weather in La Paz Bolivia	La Paz, Bolivia
+will it rain in Singapore tonight	Singapore
+weather Mexico City	Mexico City, Mexico
+weather
+weather in Lebanon
+weather tomorrow morning
+quel temps fait il
+météo demain matin
+will it rain this week
+weather in France
+weather in Germany next week
+is it hot or cold now
+wie wird das wetter morgen
+¿qué tiempo hace hoy?
+что с погодой
+天気

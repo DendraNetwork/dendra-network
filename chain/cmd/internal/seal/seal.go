@@ -81,6 +81,15 @@ func Prompt(jobID string, minerPub []byte, prompt string) (*Submission, []byte, 
 // miner of the committee strips. An error of the padding (a payload the frame cannot name) is
 // returned, and nothing is sealed.
 func PromptPadded(jobID string, minerPub []byte, prompt string, pad bool) (*Submission, []byte, error) {
+	return PromptOffering(jobID, minerPub, prompt, pad, OfferText)
+}
+
+// PromptOffering is PromptPadded with another offer than text alone: OfferSearch or OfferSearchAny
+// lets the miner search, and says that the requester opens the answer with OpenAnswerForm.
+func PromptOffering(jobID string, minerPub []byte, prompt string, pad bool, offer Offer) (*Submission, []byte, error) {
+	if offerLabels[offer] == "" {
+		return nil, nil, fmt.Errorf("offer %d does not exist", offer)
+	}
 	if len(minerPub) != 32 {
 		return nil, nil, fmt.Errorf("miner public key of %d bytes, 32 expected", len(minerPub))
 	}
@@ -88,12 +97,12 @@ func PromptPadded(jobID string, minerPub []byte, prompt string, pad bool) (*Subm
 	if err != nil {
 		return nil, nil, err
 	}
-	return sealWith(jobID, minerPub, eph, nil, prompt, pad)
+	return sealWith(jobID, minerPub, eph, nil, prompt, pad, offer)
 }
 
-// PromptPadded supplies a fresh ephemeral key for each call: the offer nonce depends only on
+// PromptOffering supplies a fresh ephemeral key for each call: the offer nonce depends only on
 // the resulting session key. Legacy wire vectors supply their nonce explicitly.
-func sealWith(jobID string, minerPub []byte, eph *ecdh.PrivateKey, nonce []byte, prompt string, pad bool) (*Submission, []byte, error) {
+func sealWith(jobID string, minerPub []byte, eph *ecdh.PrivateKey, nonce []byte, prompt string, pad bool, offer Offer) (*Submission, []byte, error) {
 	peer, err := ecdh.X25519().NewPublicKey(minerPub)
 	if err != nil {
 		return nil, nil, fmt.Errorf("miner public key is not a valid X25519 point: %w", err)
@@ -108,7 +117,7 @@ func sealWith(jobID string, minerPub []byte, eph *ecdh.PrivateKey, nonce []byte,
 		return nil, nil, err
 	}
 	if nonce == nil {
-		nonce = offerNonce(key)
+		nonce = offerNonce(key, offer)
 	}
 	plain := []byte(prompt)
 	if pad {
@@ -154,61 +163,154 @@ func unpad(pt []byte) (string, error) {
 // ErrReflected is an answer that carries the nonce of the prompt it answers.
 var ErrReflected = errors.New("the answer reuses the prompt's nonce: it is the prompt handed back, not an answer")
 
-// offerNonce advertises the answer domain in the authenticated prompt. Each prompt has a
+// Offer is the form of answer a requester says it can read. It is hidden in the nonce of the prompt,
+// so the relay can neither read it nor forge it, and the miner reads it with OfferOf. An older miner
+// takes the nonce of an offer it does not know for a random one and answers with text.
+type Offer byte
+
+const (
+	// OfferNone is a nonce that holds no offer: a client older than the offers, or another key.
+	OfferNone Offer = iota
+	// OfferText is what every request offers unless it asks otherwise.
+	OfferText
+	// OfferSearch accepts an envelope (package websearch) and lets the miner search open sources only.
+	OfferSearch
+	// OfferSearchAny accepts an envelope and lets the miner use any search it has.
+	OfferSearchAny
+)
+
+// Envelope says that the requester can read an envelope, so that the miner may search.
+func (o Offer) Envelope() bool { return o == OfferSearch || o == OfferSearchAny }
+
+var offerLabels = map[Offer]string{
+	OfferText:      "dendra/accept-answer/v1",
+	OfferSearch:    "dendra/accept-answer/v2",
+	OfferSearchAny: "dendra/accept-answer/v2-any",
+}
+
+// offerNonce advertises an offer in the authenticated prompt. Each prompt has a
 // fresh ephemeral key. A legacy miner accepts this nonce just like its old random nonce.
-// A random legacy nonce matches the offer with probability 2^-96.
-func offerNonce(key []byte) []byte {
+// A random legacy nonce matches an offer with probability 2^-96.
+func offerNonce(key []byte, offer Offer) []byte {
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte("dendra/accept-answer/v1"))
+	mac.Write([]byte(offerLabels[offer]))
 	return mac.Sum(nil)[:nonceSize]
 }
 
-// AnswerAAD selects the answer domain offered by the authenticated prompt. Its fixed-width
-// nonce identifies the session and delimits the end of the variable-length job id.
+// OfferOf reads the offer of a request from its session key and the nonce of its prompt. It says
+// nothing of the key: a juror who is handed one first opens the prompt with it (Open), which proves
+// that it is the key of that request.
+func OfferOf(key, promptNonce []byte) Offer {
+	for offer := range offerLabels {
+		if hmac.Equal(promptNonce, offerNonce(key, offer)) {
+			return offer
+		}
+	}
+	return OfferNone
+}
+
+// Form is how an answer was sealed, whatever its bytes look like. Zero is no answer.
+type Form byte
+
+const (
+	FormText Form = iota + 1
+	FormEnvelope
+)
+
+var (
+	// ErrNotOffered is an envelope for a request that did not offer to read one.
+	ErrNotOffered = errors.New("the request did not offer to read an envelope")
+	// ErrEnvelope is an envelope given to a reader of plain text.
+	ErrEnvelope = errors.New("the answer is an envelope, not text")
+)
+
+// AnswerAAD selects the domain of a text answer, as offered by the authenticated prompt. Its
+// fixed-width nonce identifies the session and delimits the end of the variable-length job id.
 func AnswerAAD(jobID string, key, promptNonce []byte) []byte {
-	if hmac.Equal(promptNonce, offerNonce(key)) {
+	if hmac.Equal(promptNonce, offerNonce(key, OfferText)) {
 		return answerAADv1(jobID, promptNonce)
 	}
 	return []byte(jobID)
+}
+
+// EnvelopeAAD is the domain of an envelope. It is refused when the prompt did not offer to read one.
+func EnvelopeAAD(jobID string, key, promptNonce []byte) ([]byte, error) {
+	if !OfferOf(key, promptNonce).Envelope() {
+		return nil, ErrNotOffered
+	}
+	return answerAADv2(jobID, promptNonce), nil
 }
 
 func answerAADv1(jobID string, promptNonce []byte) []byte {
 	return append([]byte("dendra/answer/v1\x00"+jobID), promptNonce...)
 }
 
-// OpenAnswer authenticates the result of the original request before reading its padding frame.
-func OpenAnswer(jobID string, key, promptNonce []byte, answer Sealed) (string, error) {
-	aead, err := AESGCM(key)
-	if err != nil {
-		return "", err
-	}
-	pt, err := OpenAnswerBytes(aead, jobID, promptNonce, answer)
-	if err != nil {
-		return "", err
-	}
-	return unpad(pt)
+func answerAADv2(jobID string, promptNonce []byte) []byte {
+	return append([]byte("dendra/answer/v2\x00"+jobID), promptNonce...)
 }
 
-// OpenAnswerBytes also serves the reveal worker, which needs the original answer bytes.
-// Old miners answer in the prompt domain even when the requester advertised the new one.
-func OpenAnswerBytes(aead cipher.AEAD, jobID string, promptNonce []byte, answer Sealed) ([]byte, error) {
+// OpenAnswer authenticates the result of the original request before reading its padding frame.
+// It reads text only: a requester that offered a search uses OpenAnswerForm.
+func OpenAnswer(jobID string, key, promptNonce []byte, answer Sealed) (string, error) {
+	text, form, err := OpenAnswerForm(jobID, key, promptNonce, answer)
+	if err != nil {
+		return "", err
+	}
+	if form != FormText {
+		return "", ErrEnvelope
+	}
+	return text, nil
+}
+
+// OpenAnswerForm is OpenAnswer for a requester that may have offered a search. FormEnvelope comes
+// back only when it did; the text is then what websearch.ReadEnvelope reads. FormText is shown as it
+// is, even when it looks like an envelope.
+func OpenAnswerForm(jobID string, key, promptNonce []byte, answer Sealed) (string, Form, error) {
+	aead, err := AESGCM(key)
+	if err != nil {
+		return "", 0, err
+	}
+	pt, form, err := OpenAnswerBytes(aead, jobID, promptNonce, answer)
+	if err != nil {
+		return "", 0, err
+	}
+	if form == FormEnvelope && !OfferOf(key, promptNonce).Envelope() {
+		return "", 0, ErrNotOffered
+	}
+	text, err := unpad(pt)
+	if err != nil {
+		return "", 0, err
+	}
+	return text, form, nil
+}
+
+// OpenAnswerBytes also serves the reveal worker, which needs the original answer bytes. It says
+// which form it opened and not whether the request offered it: that takes the key (OfferOf).
+// Old miners answer in the prompt domain even when the requester advertised another one.
+func OpenAnswerBytes(aead cipher.AEAD, jobID string, promptNonce []byte, answer Sealed) ([]byte, Form, error) {
 	if len(promptNonce) == 0 {
-		return nil, errors.New("the nonce of the prompt is unknown: an answer cannot be told from the prompt")
+		return nil, 0, errors.New("the nonce of the prompt is unknown: an answer cannot be told from the prompt")
 	}
 	if bytes.Equal(answer.Nonce, promptNonce) {
-		return nil, ErrReflected
+		return nil, 0, ErrReflected
 	}
 	if aead.NonceSize() != nonceSize {
-		return nil, fmt.Errorf("answer cipher expects a %d-byte nonce, the protocol requires %d", aead.NonceSize(), nonceSize)
+		return nil, 0, fmt.Errorf("answer cipher expects a %d-byte nonce, the protocol requires %d", aead.NonceSize(), nonceSize)
 	}
 	if len(answer.Nonce) != aead.NonceSize() {
-		return nil, fmt.Errorf("nonce of %d bytes, %d expected", len(answer.Nonce), aead.NonceSize())
+		return nil, 0, fmt.Errorf("nonce of %d bytes, %d expected", len(answer.Nonce), aead.NonceSize())
 	}
 	if len(promptNonce) == nonceSize {
-		pt, err := aead.Open(nil, answer.Nonce, answer.CT, answerAADv1(jobID, promptNonce))
-		if err == nil {
-			return pt, nil
+		if pt, err := aead.Open(nil, answer.Nonce, answer.CT, answerAADv1(jobID, promptNonce)); err == nil {
+			return pt, FormText, nil
+		}
+		if pt, err := aead.Open(nil, answer.Nonce, answer.CT, answerAADv2(jobID, promptNonce)); err == nil {
+			return pt, FormEnvelope, nil
 		}
 	}
-	return aead.Open(nil, answer.Nonce, answer.CT, []byte(jobID))
+	pt, err := aead.Open(nil, answer.Nonce, answer.CT, []byte(jobID))
+	if err != nil {
+		return nil, 0, err
+	}
+	return pt, FormText, nil
 }

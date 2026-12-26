@@ -241,7 +241,7 @@ func (e *judgeEngine) beforeAudit(l *judgeLedger) error {
 	}
 	payload := object{"model": e.model, "prompt": "", "stream": false, "keep_alive": c.keep(d), "options": e.loadOptions()}
 	start := time.Now()
-	response, err := judgeEngineCall("POST", e.endpoint, "/api/generate", payload, judgeReferenceTimeout())
+	response, err := e.call("POST", e.endpoint, "/api/generate", payload, judgeReferenceTimeout())
 	after, _, _ := judgeMemRead()
 	row, _ = e.loaded(e.model)
 	if err == nil && text(response["error"]) != "" {
@@ -317,7 +317,7 @@ func (e *judgeEngine) afterPass() {
 		return
 	}
 	payload := object{"model": e.model, "prompt": "", "stream": false, "keep_alive": 0, "options": e.loadOptions()}
-	if _, err := judgeEngineCall("POST", e.endpoint, "/api/generate", payload, 30*time.Second); err != nil {
+	if _, err := e.call("POST", e.endpoint, "/api/generate", payload, 30*time.Second); err != nil {
 		fmt.Println("[judge] model unload failed, it will leave at its keep-alive")
 	}
 }
@@ -367,7 +367,7 @@ func (e *judgeEngine) footprint(model string) (uint64, bool) {
 		return 0, true
 	}
 	file := bytes / (1 << 20)
-	d, _ := judgeEngineCall("POST", e.endpoint, "/api/show", object{"model": model}, 5*time.Second)
+	d, _ := e.call("POST", e.endpoint, "/api/show", object{"model": model}, 5*time.Second)
 	info := obj(d["model_info"])
 	context, err1 := strconv.ParseUint(e.contextOf(model), 10, 64)
 	parallel, err2 := strconv.ParseUint(judgeSlots(), 10, 64)

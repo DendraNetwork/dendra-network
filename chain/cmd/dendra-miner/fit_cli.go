@@ -11,6 +11,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/fit"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 )
@@ -58,9 +59,9 @@ func fitMain(d fitDeps, args []string) (code int) {
 	defer func() {
 		switch code {
 		case exitRefused:
-			fmt.Fprintln(d.stderr, "Check for missing or conflicting options with dendra-miner fit --help. Retry with dendra-miner fit --json and check the selected model.")
+			fmt.Fprintln(d.stderr, "Check for missing or conflicting options with "+hostcmd.Miner("fit --help")+". Retry with "+hostcmd.Miner("fit --json")+" and check the selected model.")
 		case exitFailed, exitUnproven:
-			fmt.Fprintln(d.stderr, "Check the driver and memory with nvidia-smi. After correcting the problem, run dendra-miner fit --json and check the model and free memory.")
+			fmt.Fprintln(d.stderr, "Check the driver and memory with nvidia-smi. After correcting the problem, run "+hostcmd.Miner("fit --json")+" and check the model and free memory.")
 		}
 	}()
 	flags := flag.NewFlagSet("dendra-miner fit", flag.ContinueOnError)
@@ -150,7 +151,7 @@ func fitMain(d fitDeps, args []string) (code int) {
 		fmt.Fprintf(d.stderr, "nothing is chosen: %v\nthe choice is made among the models of the registry, which this machine could not read: check that the node answers (--node <rpc>, or DENDRA_NODE) and run fit again\n", err)
 		return exitUnproven
 	case errors.Is(err, fit.ErrRegistryEmpty):
-		fmt.Fprintf(d.stderr, "nothing is chosen: %v\nthis is no verdict on the card: update the kit (install.sh) and run fit again; if it stays so, the registry lists no model for this network yet\n", err)
+		fmt.Fprintf(d.stderr, "nothing is chosen: %v\nthis is no verdict on the card: run "+hostcmd.Update("")+" and then fit again; if it stays so, the registry lists no model for this network yet\n", err)
 		return exitUnproven
 	case errors.As(err, &nf) && nf.IfEmpty != nil && display[nf.IfEmptyCard.Fingerprint]:
 		// R227: the headroom stays, and a card that drives a display gives up what the display holds for as

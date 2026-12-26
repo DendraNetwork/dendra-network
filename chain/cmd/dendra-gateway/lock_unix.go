@@ -12,7 +12,8 @@ import (
 // letting the collector finalize it, would release the lock.
 var heldQuotaFiles []*os.File
 
-func openFreeKeySeal(path string) (*os.File, error) {
+// openNoFollow opens a file to read it. It follows no link in the last part of the path, and does not wait on a pipe.
+func openNoFollow(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 

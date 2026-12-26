@@ -84,6 +84,11 @@ func (j *journal) readJobFile(jid, suffix string) ([]byte, error) {
 }
 
 func (d *device) keepAnswer(jid string, v verdict) (saved bool, err error) {
+	if len(v.doubted) > 0 { // before the answer is there: settle may be the one that shows it
+		if err := d.record(jid, otherWordsStep, strings.Join(v.doubted, ",")); err != nil {
+			return false, fmt.Errorf("job %s: %w. Restore journal write access, then run settle %s", jid, err, jid)
+		}
+	}
 	if err := d.journal.saveJobFile(jid, ".answer", []byte(v.answer)); err != nil {
 		return false, fmt.Errorf("job %s: saving the verified answer failed (%w). To finish, run settle %s", jid, err, jid)
 	}
@@ -103,6 +108,9 @@ func (d *device) removeDelivery(jid string) {
 
 const savedVerificationStep = "verified-saved"
 const recoveredSavedAnswer = "saved answer"
+
+// otherWordsStep names the miners of a saved answer that committed to another one.
+const otherWordsStep = "other-words"
 
 func (d *device) recordSavedAnswer(jid, evidence string) error {
 	err := d.record(jid, savedVerificationStep, evidence)

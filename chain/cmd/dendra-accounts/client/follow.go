@@ -63,7 +63,9 @@ func (w *workload) followRange(ctx context.Context, db *sql.DB, scope telemetry.
 	if err != nil || height < after || head.Block.Header.Chain != scope.Network {
 		return errors.New("invalid stage index head")
 	}
-	if height == after {
+	// The head is shown before its transactions are indexed: leave it to a later turn. A cursor may already be at the
+	// head, so this comes after the check above.
+	if height--; height <= after {
 		return nil
 	}
 	end := after + min(height-after, 64)

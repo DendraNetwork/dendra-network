@@ -19,8 +19,9 @@ exposes counters and public states that anyone can already query over RPC.
                   `audit_outcomes` groups the opened audits by how they ended and publishes its counts only when they
                   add up to `jobs.audits_opened` (`audit_outcomes`). The by-miner, by-judge and by-operator parts of
                   `transparency` carry a Nakamoto coefficient in the unit they count (`_concentration`). A height that
-                  was not read is null, never 0 (`_known_height`). The commit listing is read by increment, so a build
-                  reads the rows the chain gained since the last one (`read_commits_by_increment`).
+                  was not read is null, never 0 (`_known_height`). The jobs are listed right after a new block, while the
+                  node still serves that height from its flat index (`_mainnet_jobs_head`), and the commits
+                  whole at each build, by page key (`_read_commits`).
   GET /health  -> {"status":"ok"}
 
 Run: python3 the_proof.py   (binds 127.0.0.1:8090 by default -- put behind a reverse proxy for
@@ -374,10 +375,12 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
                 prune_window_blocks=None, max_recent=10, block_epoch=None, now=None, unwind_origin=None,
                 chain_moved=False, season_generator=None, gateway_address=None, miners=None, commits=None,
                 audit_timing=None, read_at=None, demand=None, workload_address=None, jobs_height=None,
-                audit_health=None):
+                audit_health=None, publish_origin=False):
     """The Proof payload (pure). `jobs` = list_jobs_full() (id/state/miner_id/fee/audit_*/slashes).
     `block_epoch` and `read_at` come from the same status read: the block's time and the epoch second
     the read was made. None for `read_at` means the status was read at `now`.
+    `publish_origin`: who asked for the jobs is followed inside the project. Only True puts `origin` and
+    `external_demand` in the payload; otherwise neither key is there.
     `deferred` = client.audit_deferred(): {"job_ids": [...], "audits_opened": N}, measured
     on-chain. `unwind_origin` = read_unwind_origin(): {"noseed_unwound": [ids unwound in a block where
     the no-seed loop unwound], "drawn": [ids carrying an audit_draw_deferred event], "unknown": [ids no
@@ -532,11 +535,11 @@ def build_proof(jobs, pools, seed_health, height, deferred=None, held=None,
         # (miner_prune_blocks): funds retained longer than that mean the network is not healing.
         # null means not measurable on this binary, never an invented zero.
         "held": held_out,
-        # Who asked for the jobs, and how the work and the verdicts are spread (see `origin_partition` and
-        # `transparency`). Each is read from the same listings as `jobs`, at `height`.
-        "origin": origin_partition(jobs, season_generator, gateway_address,
-                                   height if jobs_height is None else jobs_height, workload_address),
-        "external_demand": demand,
+        # Who asked for the jobs (see `origin_partition`), only for an operator who turned it on.
+        **({"origin": origin_partition(jobs, season_generator, gateway_address,
+                                       height if jobs_height is None else jobs_height, workload_address),
+            "external_demand": demand} if publish_origin else {}),
+        # How the work and the verdicts are spread, read from the same listings as `jobs`, at `height`.
         "transparency": transparency(jobs, miners, commits, audit_timing, height),
         "slashes": {"events": len(slash_events), "total_udndr": slashed_total_u,
                     "recent": slash_events[-max_recent:]},
@@ -819,151 +822,6 @@ def publish_chain(cache, chain):
         cache["doc"] = {**doc, "chain": chain}
         cache["payload"] = json.dumps(served, ensure_ascii=False).encode()
         return True
-
-
-# ---------------------------------------------------------------------------
-# The commits, read by increment
-# ---------------------------------------------------------------------------
-# A commit is written once and never replaced or deleted (msg_server_commit.go::CreateCommit refuses an
-# existing key, and the delete message refuses by design), so a row read once stays true and the chain's
-# listing, ordered by key, only ever gains rows. Where a new row lands depends on its key: a job id, a
-# commit `<job>__<miner>` or a verdict `<job>__verdict__<miner>` lands near the end, and an epoch's reveal
-# mark (`e<epoch>__reveals__<miner>`) lands in the middle. So a build does not trust the end of the order
-# alone: it finds the first place where the chain holds a row the cache does not, by comparing the rows at
-# a few offsets (one row each), reads a short window there, and repeats; when no row is missing below the
-# newest cached key, it reads what follows that key.
-#
-# Rows read in the window at a gap, the gaps one build may patch before it reads everything again, and
-# builds between two full reads. All three are orders of magnitude, not derivations: the window must cover
-# a run of rows that arrive together, the patch count bounds the requests of a build, and the full read is
-# a net for whatever the offsets of the node's listing could not show.
-COMMIT_WINDOW = 100
-COMMIT_PATCHES = 12
-COMMIT_FULL_EVERY = 20
-
-
-def new_commit_cache():
-    """The commits kept between builds: `rows` {key: model_id} and the builds since the last full read."""
-    return {"rows": {}, "since_full": 0}
-
-
-def _listed(rows):
-    return [{"key": k, "model_id": v} for k, v in sorted(rows.items())]
-
-
-# What `_first_gap` answers when the chain has no row at an index the cache has one at: a chain that only
-# gains rows cannot do that, so the cache belongs to another chain.
-NOT_A_SUBSET = -1
-
-
-def _first_gap(keys, rows, row_at):
-    """The first index where the chain holds a row the cache lacks, or len(keys) when it holds none below
-    the newest cached key; None when a row could not be read; NOT_A_SUBSET (see above).
-
-    With the cache a subset of the chain and its keys distinct, the chain's row at index i is the cache's
-    row at index i exactly when no uncached row sorts below it, so the test is true up to the gap and false
-    after it. One read at the last index settles the common case (rows added at the end only); otherwise a
-    bisection finds the gap. `row_at(i)` is the chain's row at offset i, False when the listing has no row
-    there, or None when it could not be read."""
-    def look(i):
-        row = row_at(i)
-        if row is None:
-            return "unread"
-        if row is False:
-            return "absent"
-        return "same" if row["key"] == keys[i] and row["model_id"] == rows[keys[i]] else "differs"
-
-    last = len(keys) - 1
-    seen = look(last)
-    if seen == "same":
-        return len(keys)
-    lo, hi = 0, last                     # the test is false at hi
-    while seen == "differs" and lo < hi:
-        mid = (lo + hi) // 2
-        seen = look(mid)
-        if seen == "same":
-            lo, seen = mid + 1, "differs"
-        elif seen == "differs":
-            hi = mid
-    if seen == "unread":
-        return None
-    if seen == "absent":
-        return NOT_A_SUBSET
-    return lo
-
-
-def read_commits_by_increment(cache, total, row_at, read_from, window, patches, full_every):
-    """([{key, model_id}] in key order, or None) and how it was read, from `cache` and the chain.
-
-    `total()` is the number of commits the chain holds, or None. `row_at(i)` is the row at offset i of the
-    listing, False when there is none, or None when it could not be read. `read_from(start_key, max_rows)` is the rows from `start_key` (None = the first key;
-    the key itself is included) to the end, or the first `max_rows` of them, or None when they could not
-    be read. How it was read:
-      full       every row was read again: nothing was kept, the count fell below what was kept, a full
-                 read was due, a kept row is not on the chain as it was, or the patches did not settle
-      cached     the count is the one kept and the newest kept row is where it was
-      increment  rows were added to the kept ones, at the gaps found and after the newest kept key
-      unread     a read failed; the cache is left as it was and the result is None
-    The rows are trusted only after these checks: a window starts on the kept row it should start on, no
-    row read again differs from the one kept, no key comes twice in a read, and at the end no gap was found
-    below the newest kept key and the rows add up to at least the count read first. A failed check is a
-    full read, never a smaller list. A row inserted in the middle between two reads of one build is found
-    by the next build."""
-
-    def keep(rows, how):
-        cache["rows"] = rows
-        cache["since_full"] = 0 if how == "full" else cache["since_full"] + 1
-        return _listed(rows), how
-
-    def full():
-        got = read_from(None, None)
-        if got is None:
-            return None, "unread"
-        rows = {r["key"]: r["model_id"] for r in got}
-        if len(rows) != len(got):
-            return None, "unread"          # a key twice: the pages overlapped, the listing is not a reading
-        return keep(rows, "full")
-
-    def merge(rows, got, start):
-        """The rows after reading `got`, which must start on the kept `start` row (None: the first key), or
-        None when a check fails."""
-        if start is not None and (not got or got[0]["key"] != start or got[0]["model_id"] != rows[start]):
-            return None
-        fresh = {r["key"]: r["model_id"] for r in got}
-        if len(fresh) != len(got) or any(k in rows and rows[k] != m for k, m in fresh.items()):
-            return None
-        return {**rows, **fresh}
-
-    kept = cache["rows"]
-    n = total()
-    if n is None or not kept or cache["since_full"] >= full_every or n < len(kept):
-        return full()
-    rows = dict(kept)
-    for _ in range(patches + 1):
-        keys = sorted(rows)
-        gap = _first_gap(keys, rows, row_at)
-        if gap is None:
-            return None, "unread"
-        if gap == NOT_A_SUBSET:
-            return full()
-        if gap == len(keys):
-            if n == len(kept) == len(rows):
-                return keep(kept, "cached")          # the newest kept row is where it was: nothing was added
-            got = read_from(keys[-1], None)
-            if got is None:
-                return None, "unread"
-            rows = merge(rows, got, keys[-1])
-            if rows is None or len(rows) < n:
-                return full()
-            return keep(rows, "increment")
-        start = keys[gap - 1] if gap > 0 else None
-        got = read_from(start, window + (0 if start is None else 1))
-        if got is None:
-            return None, "unread"
-        rows = merge(rows, got, start)
-        if rows is None:
-            return full()
-    return full()
 
 
 def _selftest():
@@ -1595,26 +1453,30 @@ def _selftest():
           {"id": "o3", "state": "open", "miner_id": "m2", "client": "dendra1gw"},
           {"id": "o4", "state": "open", "miner_id": "m3", "client": "dendra1ext"},
           {"id": "o5", "state": "open", "miner_id": "", "client": "dendra1other"}]
-    og = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gw", workload_address="dendra1work")["origin"]
+    og = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gw", workload_address="dendra1work", publish_origin=True)["origin"]
     chk("origin: 2 generator + 1 gateway + 2 others = 5, partition_ok, read at height 77",
         og["season_generator"] == 2 and og["chat_gateway"] == 1 and og["other_clients"] == 2
         and og["partition_ok"] is True and og["total"] == 5 and og["read_at_height"] == 77
         and og["unmeasured_reason"] is None)
-    unread_h = build_proof(oj, {}, {}, None, season_generator="dendra1gen", gateway_address="dendra1gw", workload_address="dendra1work")
+    closed = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gw",
+                         workload_address="dendra1work", demand={"external_jobs": 2})
+    chk("origin: known addresses alone publish neither the origin nor the outside demand",
+        "origin" not in closed and "external_demand" not in closed and "dendra1" not in json.dumps(closed))
+    unread_h = build_proof(oj, {}, {}, None, season_generator="dendra1gen", gateway_address="dendra1gw", workload_address="dendra1work", publish_origin=True)
     chk("origin and transparency: an unknown height reads null, never 0 (read_at_height 0 would pass for a reading)",
         unread_h["origin"]["read_at_height"] is None and unread_h["transparency"]["read_at_height"] is None
         and og["read_at_height"] == 77)
-    both = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gen", workload_address="dendra1work")["origin"]
+    both = build_proof(oj, {}, {}, 77, season_generator="dendra1gen", gateway_address="dendra1gen", workload_address="dendra1work", publish_origin=True)["origin"]
     chk("origin: one address given to both sources double counts, the sum is not the total, partition_ok false",
         both["partition_ok"] is False)
-    nogen = build_proof(oj, {}, {}, 77, gateway_address="dendra1gw")["origin"]
+    nogen = build_proof(oj, {}, {}, 77, gateway_address="dendra1gw", publish_origin=True)["origin"]
     chk("origin: generator address unread -> its count and the rest are null (not 0), partition_ok null, reason said",
         nogen["season_generator"] is None and nogen["other_clients"] is None and nogen["chat_gateway"] == 1
         and nogen["partition_ok"] is None and "generator" in nogen["unmeasured_reason"])
-    noaddr = build_proof(oj, {}, {}, 77, season_generator="", gateway_address=None)["origin"]
+    noaddr = build_proof(oj, {}, {}, 77, season_generator="", gateway_address=None, publish_origin=True)["origin"]
     chk("origin: an empty address is no address (null counts), never a match on empty clients",
         noaddr["season_generator"] is None and noaddr["chat_gateway"] is None and noaddr["partition_ok"] is None)
-    noclient = build_proof([{"id": "x", "state": "open"}], {}, {}, 1, season_generator="a", gateway_address="b")["origin"]
+    noclient = build_proof([{"id": "x", "state": "open"}], {}, {}, 1, season_generator="a", gateway_address="b", publish_origin=True)["origin"]
     chk("origin: a row with no client field makes the origin unmeasured, never a count of 'others'",
         noclient["partition_ok"] is None and noclient["other_clients"] is None and "client" in noclient["unmeasured_reason"])
 
@@ -1679,7 +1541,6 @@ if "--selftest" in sys.argv:  # Before the heavy imports (client may be absent i
     raise SystemExit(_selftest())
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import base64
 import urllib.parse
 import urllib.request
 
@@ -1808,10 +1669,10 @@ def _read_audit_health(jobs, height, origin, part):
     try:
         health["last_24h"] = read_window(_event_rpc(), height, models, without_jury, _AUDIT_WINDOW, time.monotonic)
     except (AttributeError, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
-        health["unmeasured_reason"] = "the audit event index could not be read"
+        health["unmeasured_reason"] = "the audit events of the last 24 hours could not be read"
     else:
         if health["last_24h"] is None:
-            health["unmeasured_reason"] = "the audit event index does not yet cover the requested window"
+            health["unmeasured_reason"] = "the blocks of the last 24 hours are not all read yet"
     return health
 
 # Who asked for the jobs (`origin_partition`). An active season provides its generator in status.
@@ -1821,6 +1682,9 @@ SEASON_STATUS = os.environ.get("DENDRA_PROOF_SEASON_STATUS", "http://final-seaso
 SEASON_GENERATOR = os.environ.get("DENDRA_PROOF_SEASON_GENERATOR", "")
 GATEWAY_ADDRESS = os.environ.get("DENDRA_PROOF_GATEWAY_ADDRESS", "")
 WORKLOAD_ADDRESS = os.environ.get("DENDRA_PROOF_WORKLOAD_ADDRESS", "")
+# The page is public, so it says nothing of who asked for the jobs unless this is exactly 1. The addresses
+# above are not enough: a host that passes them must not publish the figures by doing so.
+PUBLIC_ORIGIN = os.environ.get("DENDRA_PROOF_PUBLIC_ORIGIN") == "1"
 # Audits timed per refresh: each one costs a job read and an event search, so the median fills in over
 # several refreshes and says how many audits it covers.
 TIMING_BUDGET = int(os.environ.get("DENDRA_PROOF_TIMING_BUDGET", "12"))
@@ -1857,40 +1721,32 @@ def _read_miners():
 LIST_BOUNDS = {"max_pages": 400, "page_limit": 500, "t": 5} if MAINNET else {}
 COMMIT_PAGE = 500          # rows per page of a long read
 COMMIT_MAX_PAGES = 400     # as client.list_all: a longer listing is refused, not cut
-_COMMITS = new_commit_cache()
 
 
-def _commit_query(limit, key=None, offset=None, count_total=False):
-    """One page of the commit listing as the node answers it, or None. `key` is the base64 page key,
-    `offset` a row offset, `count_total` asks for the number of rows. On the CLI path (DENDRA_CHAIN_READ=cli)
-    the same query is made with the flags of the listing command."""
+def _commit_query(key):
+    """One page of the commit listing as the node answers it, or None. `key` is the base64 key the page starts
+    at, None for the first page. On the CLI path (DENDRA_CHAIN_READ=cli) the same query is made with the flags
+    of the listing command."""
     if dc._use_rest():
-        q = f"{dc._JOBS}commit?pagination.limit={limit}"
+        q = f"{dc._JOBS}commit?pagination.limit={COMMIT_PAGE}"
         if key:
             q += "&pagination.key=" + urllib.parse.quote(key, safe="")   # base64 holds + / =
-        if offset is not None:
-            q += f"&pagination.offset={offset}"
-        if count_total:
-            q += "&pagination.count_total=true"
         return dc.rest_json(q, 5 if MAINNET else 180)
-    cmd = ["dendrad", "query", "jobs", "list-commit", "--page-limit", str(limit), "--output", "json", *dc._node()]
+    cmd = ["dendrad", "query", "jobs", "list-commit", "--page-limit", str(COMMIT_PAGE), "--output", "json",
+           *dc._node()]
     if key:
         cmd += ["--page-key", key]
-    if offset is not None:
-        cmd += ["--page-offset", str(offset)]
-    if count_total:
-        cmd += ["--page-count-total"]
     return dc.read_json(cmd, 180)
 
 
 def _commit_page(d):
     """([{key, model_id}], next page key or None) of one answer, or None when its shape is not a page of
-    commits. An answer with no list is a page of zero rows: proto3 omits an empty repeated field."""
+    commits. Every page carries `pagination`, the last one included: an answer without it is no page, never the
+    end of the listing. On the CLI path an empty list and an empty next key are left out."""
     rows = d["commit"] if "commit" in d else d.get("Commit")
     if rows is None:
         rows = []
     pg = d.get("pagination")
-    pg = {} if pg is None else pg
     if not isinstance(rows, list) or not isinstance(pg, dict):
         return None
     nxt = pg.get("next_key") or pg.get("nextKey")
@@ -1918,59 +1774,29 @@ def _count_of(raw):
     return None
 
 
-def _commit_total():
-    """How many commits the chain holds, or None when the node did not say. An answer without the count is
-    unknown, not zero."""
-    d = _commit_query(1, count_total=True)
-    pg = d.get("pagination") if isinstance(d, dict) else None
-    return _count_of(pg.get("total")) if isinstance(pg, dict) else None
+def _read_commits():
+    """[{key, model_id}] or None when the commits could not be read (never a shorter list).
 
-
-def _commit_row_at(i):
-    """The commit at offset `i` of the listing, False when the listing has none there, None when the node
-    could not be read."""
-    d = _commit_query(1, offset=i)
-    page = _commit_page(d) if isinstance(d, dict) else None
-    if page is None:
-        return None
-    return page[0][0] if page[0] else False
-
-
-def _commit_rows_from(start_key, max_rows):
-    """The commits from `start_key` (None = the first; the key itself included) to the end of the listing,
-    or the first `max_rows` of them, or None when a page could not be read (never a shorter list)."""
-    out, pages = [], 0
-    key = None if start_key is None else base64.b64encode(start_key.encode()).decode()
-    while pages < COMMIT_MAX_PAGES:
-        want = COMMIT_PAGE if max_rows is None else min(COMMIT_PAGE, max_rows - len(out))
-        if want <= 0:
-            return out
-        d = _commit_query(want, key=key)
+    The listing is read whole at each build, by page key: the node goes straight to a key, and reaches an
+    offset by walking every row before it. A commit is written once and never replaced; the chain deletes it
+    with its job when it prunes. A row that comes or goes during the read counts in this build or in the next."""
+    rows, seen, key = [], set(), None
+    for _ in range(COMMIT_MAX_PAGES):
+        d = _commit_query(key)
         page = _commit_page(d) if isinstance(d, dict) else None
         if page is None:
+            sys.stderr.write("[the-proof] list-commit: unreadable, no commit figure this build\n")
             return None
-        out.extend(page[0])
+        rows.extend(page[0])
+        seen.update(r["key"] for r in page[0])
+        if len(seen) != len(rows):
+            sys.stderr.write("[the-proof] list-commit: a commit came back twice, no commit figure this build\n")
+            return None
         key = page[1]
-        pages += 1
-        if not key or (max_rows is not None and len(out) >= max_rows):
-            return out[:max_rows] if max_rows is not None else out
+        if not key:
+            return rows
     sys.stderr.write(f"[the-proof] list-commit: more than {COMMIT_MAX_PAGES} pages -> incomplete read, refusing\n")
     return None
-
-
-def _read_commits():
-    """[{key, model_id}] or None when the commits could not be read. Only the rows the chain gained since
-    the last build are read (`read_commits_by_increment`); the full listing is read again when the cache
-    cannot be trusted, and every COMMIT_FULL_EVERY builds."""
-    def total():
-        n = _commit_total()
-        return None if MAINNET and n is not None and n > COMMIT_PAGE * COMMIT_MAX_PAGES else n
-
-    rows, how = read_commits_by_increment(_COMMITS, total, _commit_row_at, _commit_rows_from,
-                                          COMMIT_WINDOW, COMMIT_PATCHES, COMMIT_FULL_EVERY)
-    if how == "unread":
-        sys.stderr.write("[the-proof] list-commit: unreadable, no commit figure this build\n")
-    return rows
 
 
 def _read_audit_timing(jobs, height):
@@ -2016,10 +1842,35 @@ def _read_audit_timing(jobs, height):
             "median_blocks": timed[(len(timed) - 1) // 2] if timed else None}
 
 
+NEXT_BLOCK_S = 15         # three blocks: past it the chain has stopped and is listed where it stands
+NEXT_BLOCK_POLL_S = 0.1
+
+
+def _applied_height():
+    """The last height the listing's own node has applied, or None when it did not say."""
+    status = dc.rest_json("/cosmos/base/node/v1beta1/status", 5)
+    return _known_height(_count_of(status.get("height"))) if isinstance(status, dict) else None
+
+
 def _mainnet_jobs_head():
+    """The height the jobs are listed at: the next one the listing's own node applies.
+
+    A node serves its last height from a flat index and an older one by walking its tree, about ten times
+    slower, so a listing started just before a block spends its pages on the slow path. This one starts right
+    after a block. The RPC counts a block as soon as it is stored, a moment before the application answers at
+    that height, so the node that lists says itself what it has applied."""
     height, _, network = dc.head_with_network()
     if network != "dendra" or _known_height(height) is None:
         raise Unmeasured("RPC does not report a mainnet block height")
+    before = applied = _applied_height()
+    deadline = time.monotonic() + NEXT_BLOCK_S
+    while before is not None and applied == before and time.monotonic() < deadline:
+        time.sleep(NEXT_BLOCK_POLL_S)
+        applied = _applied_height() or before
+    if applied is not None:
+        if applied < height - 1:        # one block may be stored and not applied yet, no more
+            raise Unmeasured("the node that lists the jobs is behind the mainnet RPC")
+        height = applied
     # REST and RPC may be configured independently. Check the listing's own node as well.
     block = dc.rest_json(f"/cosmos/base/tendermint/v1beta1/blocks/{height}", 60)
     try:
@@ -2027,7 +1878,7 @@ def _mainnet_jobs_head():
     except cs.Unread as err:
         raise Unmeasured("REST mainnet block header unreadable") from err
     if chain != "dendra" or block_height != height:
-        raise Unmeasured("REST block does not match the mainnet RPC height and chain")
+        raise Unmeasured("REST block does not match the mainnet height and chain")
     return height
 
 
@@ -2077,8 +1928,9 @@ def _read_inputs():
             break
     demand = audit_health = None
     if mainnet:
-        demand = external_demand(jobs, GATEWAY_ADDRESS, WORKLOAD_ADDRESS, h_listed,
-                                 os.environ.get("DENDRA_PROOF_PROJECT_PAYERS"))
+        if PUBLIC_ORIGIN:
+            demand = external_demand(jobs, GATEWAY_ADDRESS, WORKLOAD_ADDRESS, h_listed,
+                                     os.environ.get("DENDRA_PROOF_PROJECT_PAYERS"))
         if private_events:
             part = audit_partition(jobs, deferred, origin, moved)
             audit_health = _read_audit_health(jobs, h_listed, origin, part)
@@ -2095,7 +1947,7 @@ def _read_inputs():
             "prune_window_blocks": dc.prune_window_blocks(),
             # Each None when its read failed: the parts drawn from it are then null in the payload.
             "season_generator": _read_season_generator(),
-            "gateway_address": GATEWAY_ADDRESS or None,
+            "gateway_address": GATEWAY_ADDRESS or None, "publish_origin": PUBLIC_ORIGIN,
             "workload_address": WORKLOAD_ADDRESS or None, "jobs_height": h_listed if mainnet else None,
             "miners": _read_miners(), "commits": _read_commits(),
             "audit_timing": _read_audit_timing(jobs, height)}

@@ -2,6 +2,7 @@ package judgeseat
 
 import (
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"time"
 )
 
@@ -23,7 +24,8 @@ type WaitOutcome struct {
 // start before its model exists on the judge engine, since `judge-model-init` pulls it in the background
 // while the key is there within seconds. alive is the daemon (`kill -0 "$MPID"`): a wait it ends is neither
 // a model found nor a timeout, and the judge then does not start. The judge starts when the daemon lives,
-// found or not: without its model it holds a mute seat until the model is there, which the lines say.
+// found or not: until the model is there it abstains on its sealed seats, which the lines say. The shell keeps the
+// words of the Python worker, which leaves such a seat mute.
 //
 // The engine's model list must name the model (EngineLists, the reading the judge itself trusts), where the
 // shell probe searched the model's name in the raw text of /api/tags: a named difference of the bench.
@@ -54,9 +56,9 @@ func WaitModel(endpoint, model, id string, alive func() bool, sleep func(time.Du
 		log(fmt.Sprintf("[judge] key %s ready -> judge_worker (committee role; judge Ollama=%s)", id, endpoint))
 	case live:
 		log(fmt.Sprintf("[judge] WARNING: judge model %s not found on %s after 30 min.", missing, endpoint))
-		log(fmt.Sprintf("[judge] The worker starts anyway, but without its model it does not vote -> a mute seat, until the model is on %s (judge-model-init retries a failed pull).", endpoint))
-		log("[judge] Check: docker compose logs judge-model-init  (pull failed? disk full? tag missing?)")
-		log(fmt.Sprintf("[judge] judge_worker started without its model (committee role; judge Ollama=%s): a mute seat, it cannot vote until the model is there", endpoint))
+		log(fmt.Sprintf("[judge] The worker starts anyway, but it cannot judge without its model: it abstains on its sealed seats near their deadline until the model is on %s (judge-model-init retries a failed pull).", endpoint))
+		log("[judge] Check: " + hostcmd.Logs("judge-model-init") + "  (pull failed? disk full? tag missing?)")
+		log(fmt.Sprintf("[judge] judge_worker started without its model (committee role; judge Ollama=%s): it abstains on its sealed seats until the model is there", endpoint))
 	default:
 		log(fmt.Sprintf("[judge] the miner daemon stopped during the wait for the judge model (%ds): judge_worker is not started, and the container stops with the daemon", jw))
 	}

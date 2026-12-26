@@ -16,7 +16,8 @@
           "denom": "dndr",
           "exponent": 6
         }
-      ]
+      ],
+      "type_asset": "sdk.coin"
     }
   ]
 }

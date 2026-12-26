@@ -451,14 +451,16 @@ type commitRecord struct {
 	ResultCommit string
 	AnswerHash   string
 	ModelID      string
+	WeightsHash  string
 }
 
 func (n *node) commit(ctx context.Context, key string) (commitRecord, error) {
 	var doc struct {
 		Commit *struct {
-			Result string `json:"result_commit"`
-			Answer string `json:"answer_hash"`
-			Model  string `json:"model_id"`
+			Result  string `json:"result_commit"`
+			Answer  string `json:"answer_hash"`
+			Model   string `json:"model_id"`
+			Weights string `json:"weights_hash"`
 		} `json:"commit"`
 	}
 	if err := n.get(ctx, jobsPath+"commit/"+url.PathEscape(key), &doc); err != nil {
@@ -467,7 +469,7 @@ func (n *node) commit(ctx context.Context, key string) (commitRecord, error) {
 	if doc.Commit == nil {
 		return commitRecord{}, errNotFound
 	}
-	return commitRecord{doc.Commit.Result, doc.Commit.Answer, doc.Commit.Model}, nil
+	return commitRecord{doc.Commit.Result, doc.Commit.Answer, doc.Commit.Model, doc.Commit.Weights}, nil
 }
 
 // broadcastResult is what the node said of one transaction.

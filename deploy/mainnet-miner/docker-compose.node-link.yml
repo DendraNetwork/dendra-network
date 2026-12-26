@@ -32,6 +32,8 @@ services:
     pids_limit: 96
 
   miner:
+    environment:
+      DENDRA_MINER_NETWORK: "container:dendra-miner-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-card-net-1"
     network_mode: "service:card-net"
     depends_on:
       node-link:

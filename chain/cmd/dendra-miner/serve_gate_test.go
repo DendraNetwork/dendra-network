@@ -237,8 +237,8 @@ func TestVerdictCommitCarriesTheJudgeConfigHash(t *testing.T) {
 	}
 }
 
-// A judge whose model the gate refuses takes no new work (no audit is opened, no verdict sent), but the votes it
-// already sealed are still revealed: seal-verdict and reveal-verdict name no model.
+// A judge whose model the gate refuses judges nothing and sends no verdict, but the votes it already sealed are still
+// revealed: seal-verdict and reveal-verdict name no model.
 func TestJudgePassStopsOnARefusedJudge(t *testing.T) {
 	f := newSealedFake(t)
 	dir := t.TempDir()
@@ -257,8 +257,9 @@ func TestJudgePassStopsOnARefusedJudge(t *testing.T) {
 	if got := f.read("revealed-job1-audit-dm1juror"); got != "invalid" {
 		t.Fatalf("a refused judge left its sealed vote unrevealed: %q\n%s", got, f.read("tx.log"))
 	}
-	if len(w.audits) != 0 || strings.Contains(f.read("tx.log"), "create-commit") {
-		t.Fatalf("a refused judge took new work: audits %v\n%s", w.audits, f.read("tx.log"))
+	a := w.audits["job1"]
+	if a == nil || a.done || a.vote != judgeUnknown || a.abstainPending || strings.Contains(f.read("tx.log"), "create-commit") {
+		t.Fatalf("a refused judge judged, or lost sight of the vote its seat holds: audit %+v\n%s", a, f.read("tx.log"))
 	}
 	if !strings.Contains(w.serving.judge.said, "q8_0") || len(g.asked) != 1 || g.asked[0] != "judge:judge-1:judge-1" {
 		t.Fatalf("said %q, asked %v", w.serving.judge.said, g.asked)

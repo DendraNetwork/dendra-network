@@ -633,7 +633,7 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload && systemctl enable dendra-netinfo 2>/dev/null; systemctl restart dendra-netinfo; sleep 1; curl -sf -m5 http://localhost:8088/network-info.txt | grep -q CHAIN_ID' || die "network-info is not served on :8088 (systemd dendra-netinfo)"
+systemctl daemon-reload && systemctl enable dendra-netinfo 2>/dev/null; systemctl restart dendra-netinfo; sleep 1; curl -sf -m5 http://localhost:8088/network-info.txt | grep CHAIN_ID >/dev/null' || die "network-info is not served on :8088 (systemd dendra-netinfo)"
 echo "  network-info served on :8088 (systemd dendra-netinfo)"
 
 step "8b) guard - the published host must actually answer on the published ports"

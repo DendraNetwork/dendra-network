@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
@@ -51,7 +52,8 @@ type miner struct {
 	epochCache                              presence.EpochCache
 	prover                                  *presence.Prover
 	blockTime, blockReadAt, blockMeasuredAt time.Time
-	draining                                atomic.Bool // read by the daemon and the registration tasks
+	draining                                atomic.Bool  // read by the daemon and the registration tasks
+	liveOff                                 atomic.Int64 // until when the relay is not asked to take the words of an answer (live.go)
 	// journalNote hears every read and write of the commitment journal a pass makes: e is nil when it
 	// succeeded (run_verb.go writes the failures into the state document, as jobs.journal_error).
 	journalNote func(kind string, e *journalError)
@@ -61,6 +63,14 @@ type miner struct {
 	serving     serving
 	mainnetWork bool
 	cardNote    func(string)
+
+	// What the pause after a held pass goes by: when the last list was asked for, and whether the relay held it. The
+	// upkeep of the chain keeps its own pace, since a list told at once can bring several passes a second.
+	listedAt, upkeepAt time.Time
+	listHeld           bool
+
+	search *webSearch // the web search of this machine (search_loop.go)
+	turn   turn       // when the question at hand was asked, and who waits behind it
 }
 
 // journalError is a commitment journal a pass could not read or write (miner.py::_journal_for_pass,
@@ -161,6 +171,11 @@ func openMinerForRole(id, relay, dir, backend string, cpuJudge bool) (*miner, er
 	if m.kit == nil {
 		fmt.Fprintln(os.Stderr, "kit version unreadable; deposits carry no kit_version")
 	}
+	allowed, err := readSearchModels(searchModelsFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "web search off: %v. The miner answers without it until a corrected kit is installed.\n", err)
+	}
+	m.search = newWebSearch(allowed, searchAskSocket, m.kit)
 	// The mock backend serves no weights file: the gate checks the engine's, and names them in every commit.
 	if backend == "ollama" {
 		m.serving.gate = models.ProcessGate()
@@ -269,7 +284,7 @@ func (m *miner) fail(d object, key, kind, why string, counted bool, retryData ob
 		fmt.Fprintf(os.Stderr, "job %s: %s\n", key, why)
 	} else if e["abandoned"] == true {
 		fmt.Fprintf(os.Stderr, "job %s refused after %d counted failures: %s\n", key, count, why)
-		fmt.Fprintf(os.Stderr, "The retry limit is %d. Check the engine and node with dendra-miner selftest --quick and look for a successful next job in dendra-miner status --json.\n", limit)
+		fmt.Fprintf(os.Stderr, "The retry limit is %d. Check the engine and node with "+hostcmd.Miner("selftest --quick")+" and look for a successful next job in "+hostcmd.Miner("status --json")+".\n", limit)
 	} else if until, ok := uintValue(e["retry_until"]); kind == "deposit" && ok && next*1000 >= float64(until) {
 		fmt.Fprintf(os.Stderr, "job %s: %s (attempt %d, no time left to retry within the gateway wait)\n", key, why, n)
 	} else {
@@ -292,7 +307,9 @@ func (m *miner) drain() bool {
 	return m.draining.Load()
 }
 
-var jobMS = regexp.MustCompile(`^job([0-9]{13})$`)
+// gatewayJobMS reads the opening time of a job in its id: "job", the milliseconds, and eight random digits for the
+// questions of the site (cmd/dendra-gateway/job.go::networkJobs.submitJob).
+var gatewayJobMS = regexp.MustCompile(`^job([0-9]{13})(?:x[0-9a-f]{8})?$`)
 
 func newest(keys any, suffix string) []string {
 	list, _ := keys.([]any)
@@ -308,7 +325,7 @@ func newest(keys any, suffix string) []string {
 		out[i], out[j] = out[j], out[i]
 	}
 	age := func(k string) int64 {
-		p := jobMS.FindStringSubmatch(strings.TrimSuffix(k, suffix))
+		p := gatewayJobMS.FindStringSubmatch(strings.TrimSuffix(k, suffix))
 		if p == nil {
 			return -1
 		}
@@ -319,7 +336,7 @@ func newest(keys any, suffix string) []string {
 	return out
 }
 func (m *miner) stale(jid string) bool {
-	p := jobMS.FindStringSubmatch(jid)
+	p := gatewayJobMS.FindStringSubmatch(jid)
 	if p == nil {
 		return false
 	}
@@ -437,7 +454,7 @@ func (m *miner) expireDelivery(key string, e, journal, fails object, now time.Ti
 	stamp, _ := uintValue(e["ts"])
 	if stamp == 0 || stamp > uint64(now.Unix()) {
 		stamp = uint64(now.Unix())
-		if parts := jobMS.FindStringSubmatch(strings.TrimSuffix(key, "__"+m.id)); parts != nil {
+		if parts := gatewayJobMS.FindStringSubmatch(strings.TrimSuffix(key, "__"+m.id)); parts != nil {
 			ms, _ := strconv.ParseUint(parts[1], 10, 64)
 			stamp = min(stamp, ms/1000)
 		}
@@ -481,8 +498,6 @@ func depositRetryDeadline(key, suffix string, e object) time.Time {
 	}
 	return time.UnixMilli(stamp).Add(gatewayDefaultWait)
 }
-
-var gatewayJobMS = regexp.MustCompile(`^job([0-9]{13})(?:x[0-9a-f]{8})?$`)
 
 // deliver resumes a computed answer from the journal, including after the request leaves the relay.
 func (m *miner) deliver(key string, e, journal, fails object, responseListed bool) error {
@@ -592,10 +607,58 @@ func (m *miner) readyForRequest() string {
 	return ""
 }
 
-func (m *miner) pass() error {
-	m.epochTick()
-	m.presence()
-	lst, listingErr := m.relayClient().ReadListing()
+// The pace of the daemon. A relay that holds the list for pollWait makes the pause itself.
+const (
+	pollWait  = 3 // seconds, the wait asked of the relay
+	pollEvery = pollWait * time.Second
+	pollFloor = 250 * time.Millisecond // between two lists, whatever the relay answers
+)
+
+// poll runs one turn after the other until ctx ends.
+func (m *miner) poll(ctx context.Context, beat func(), turn func() error) error {
+	for ctx.Err() == nil {
+		beat()
+		err := turn()
+		beat()
+		select {
+		case <-ctx.Done():
+		case <-time.After(m.pause(err, time.Now())):
+		}
+	}
+	return nil
+}
+
+// pause is the time to wait after a turn. The wait of the relay counts in the pace, and so does the time of a job. After an
+// error the miners of a relay that stopped do not come back all at once.
+func (m *miner) pause(err error, now time.Time) time.Duration {
+	switch {
+	case err != nil:
+		return pollEvery + rand.N(2*time.Second) // #nosec G404 -- it only spreads the miners in time
+	case m.listedAt.IsZero():
+		return pollEvery
+	case m.listHeld:
+		return max(0, pollFloor-now.Sub(m.listedAt))
+	}
+	return max(0, pollEvery-now.Sub(m.listedAt))
+}
+
+// pass is one turn without a wait at the relay.
+func (m *miner) pass() error { return m.passHeld(context.Background(), 0) }
+
+// passHeld is one turn of the daemon: the queue of the miner, which the relay may hold for wait seconds while it does not
+// change, then the jobs in it.
+func (m *miner) passHeld(ctx context.Context, wait int) error {
+	if now := time.Now(); wait == 0 || m.upkeepAt.IsZero() || now.Sub(m.upkeepAt) >= pollEvery {
+		m.upkeepAt = now
+		m.epochTick()
+		m.presence()
+	}
+	m.listedAt = time.Now()
+	lst, held, listingErr := m.relayClient().HoldListing(ctx, wait)
+	m.listHeld = held
+	if ctx.Err() != nil {
+		return nil // the daemon stops
+	}
 	mine := newest(lst["req"], "__"+m.id)
 	if m.listingNote != nil {
 		m.listingNote(len(mine), listingErr)
@@ -635,7 +698,8 @@ func (m *miner) pass() error {
 		}
 	}
 	sort.Strings(pending)
-	for _, key := range append(pending, mine...) {
+	keys := append(pending, mine...)
+	for i, key := range keys {
 		if !safeKey.MatchString(key) || m.done[key] {
 			continue
 		}
@@ -685,6 +749,7 @@ func (m *miner) pass() error {
 			m.readWeights()
 		}
 		weights := m.commitWeights()
+		m.turn = m.turnOf(requestSeenAt, keys[i+1:], func(key string) bool { return responses[key] || len(obj(journal[key])) > 0 })
 		body, commit, pc, ah, err := m.handle(jid, req, weights)
 		if err != nil {
 			stage := jobStageError{"seal", "could not seal the response"}
@@ -700,6 +765,7 @@ func (m *miner) pass() error {
 		if err := m.savePending(key, journal, fails); err != nil {
 			return err
 		}
+		m.search.forget(jid)
 		if err := m.deliver(key, e, journal, fails, false); err != nil {
 			return err
 		}

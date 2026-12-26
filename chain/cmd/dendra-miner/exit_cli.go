@@ -16,6 +16,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
@@ -42,7 +43,7 @@ func beginMinerRun(dir string) (*minerRun, error) {
 	}
 	record, err := readExitRecord(dir)
 	if err == nil && record != nil {
-		err = errors.New("the identity has left or has an exit in progress; read dendra-miner exit --help")
+		err = errors.New("the identity has left or has an exit in progress; read " + hostcmd.Stopped("exit --help"))
 	}
 	if err == nil {
 		err = removeIfPresent(filepath.Join(dir, ".miner-stop-ack"))
@@ -169,7 +170,7 @@ func exitCLI(args []string) int {
 	}
 	if *drain {
 		if record != nil {
-			return refuse(errors.New("an exit is already recorded; read it with exit --yes"))
+			return refuse(errors.New("an exit is already recorded; read it with " + hostcmd.Stopped("exit --yes") + " while the miner is stopped"))
 		}
 		var nonce [32]byte
 		rand.Read(nonce[:])
@@ -177,11 +178,12 @@ func exitCLI(args []string) int {
 			return refuse(err)
 		}
 		fmt.Println("Drain requested. Keep the miner running while existing work finishes.")
+		fmt.Println("When that work is finished, " + leave() + ".")
 		return exitStopped
 	}
 	if *undrain {
 		if record != nil && !record.Confirmed {
-			return refuse(errors.New("an exit transaction may still land; run exit --yes to check it"))
+			return refuse(errors.New("an exit transaction may still land; run " + hostcmd.Stopped("exit --yes") + " to check it"))
 		}
 		// Remove the completed exit record last. A restart during this command still sees the block.
 		if err := removeIfPresent(d); err != nil {
@@ -195,12 +197,12 @@ func exitCLI(args []string) int {
 	}
 	stopRelease, err := lockMinerRun(*dir)
 	if err != nil {
-		return refuse(fmt.Errorf("stop the miner service before leaving (%w)", err))
+		return refuse(fmt.Errorf("the miner is still running (%w): %s", err, leave()))
 	}
 	defer stopRelease()
 	acknowledged := minerStopAcknowledged(*dir)
 	if !acknowledged && record == nil {
-		return refuse(errors.New("no stop acknowledgement for this drain; run exit --drain, then stop the updated miner service"))
+		return refuse(errors.New("no stop acknowledgement for this drain; start the miner, run " + hostcmd.Miner("exit --drain") + ", wait for its work to finish, then " + leave()))
 	}
 	settings, err := config.Load(*conf)
 	if err != nil {
@@ -260,6 +262,11 @@ func exitCLI(args []string) int {
 	return submitExit(*dir, *signed, network.MinGasPrice, c, reg)
 }
 
+// leave is the end of the exit, which runs once the drained miner is stopped.
+func leave() string {
+	return "stop the miner with " + hostcmd.Service("stop", "miner", "") + " and leave the network with " + hostcmd.Stopped("exit --yes")
+}
+
 const deleteMiner = "delete-miner"
 
 func submitExit(dir, signed, gasPrice string, c *chaincli.Chain, reg identity.Registration) int {
@@ -297,7 +304,7 @@ func submitExit(dir, signed, gasPrice string, c *chaincli.Chain, reg identity.Re
 			fmt.Println(prepared.Unsigned)
 			fmt.Fprintln(os.Stderr, "Save the JSON as delete-miner.json and sign it on the machine that holds the creator key.")
 			fmt.Fprintln(os.Stderr, identity.Shell(identity.OwnerSignArgv("delete-miner.json", reg.Creator, c.ChainID, prepared.AccountNumber, prepared.Sequence, "delete-miner.signed.json")))
-			fmt.Fprintln(os.Stderr, "Keep the miner stopped and pass the signed JSON to exit --yes --signed.")
+			fmt.Fprintln(os.Stderr, "Keep the miner stopped. In the folder of the signed JSON, run "+hostcmd.Signed("delete-miner.signed.json")+".")
 			return exitUnproven
 		}
 		raw, err = signExit(dir, c, k, prepared)
@@ -359,7 +366,7 @@ func broadcastExit(dir string, c *chaincli.Chain, record *exitRecord, creator st
 		return exitRejected(dir, "the node rejected delete-miner: "+wire.Text(doc["raw_log"]))
 	}
 	if first && (!ok || !strings.EqualFold(wire.Text(doc["txhash"]), record.TxHash)) {
-		fmt.Fprintln(os.Stderr, "the broadcast outcome is unreadable; keep the miner stopped and run exit --yes again:", record.TxHash, identity.FirstLine(stderr, fmt.Sprint(err)))
+		fmt.Fprintln(os.Stderr, "the broadcast outcome is unreadable; keep the miner stopped and run "+hostcmd.Stopped("exit --yes")+" again:", record.TxHash, identity.FirstLine(stderr, fmt.Sprint(err)))
 		return exitUnproven
 	}
 	response, _ := json.Marshal(map[string]string{"txhash": record.TxHash})
@@ -393,7 +400,7 @@ func verifyExit(dir string, c *chaincli.Chain, r *exitRecord, response string) i
 		}
 	}
 	if !accepted {
-		fmt.Fprintln(os.Stderr, "exit inclusion is unverified; keep the miner stopped and run exit --yes again:", r.TxHash)
+		fmt.Fprintln(os.Stderr, "exit inclusion is unverified; keep the miner stopped and run "+hostcmd.Stopped("exit --yes")+" again:", r.TxHash)
 		return exitUnproven
 	}
 	return confirmExit(dir, c, r, height)
@@ -407,7 +414,7 @@ func confirmExit(dir string, c *chaincli.Chain, r *exitRecord, included uint64) 
 	}
 	height, ok := wire.UintValue(syncInfo["latest_block_height"])
 	if err != nil || !ok || height < included || identity.RegistryAt(c, c.ID, height).State != identity.RegistryAbsent {
-		fmt.Fprintln(os.Stderr, "exit removal is unverified; keep the miner stopped and run exit --yes again:", r.TxHash)
+		fmt.Fprintln(os.Stderr, "exit removal is unverified; keep the miner stopped and run "+hostcmd.Stopped("exit --yes")+" again:", r.TxHash)
 		return exitUnproven
 	}
 	r.Confirmed, r.Signed = true, ""
@@ -423,12 +430,12 @@ func exitRejected(dir, why string) int {
 	if err := removeIfPresent(exitRecordPath(dir)); err != nil {
 		fmt.Fprintln(os.Stderr, "the local exit record could not be cleared:", err)
 	} else {
-		fmt.Fprintln(os.Stderr, "Start the miner again to finish any outstanding work. Use exit --undrain to take new work.")
+		fmt.Fprintln(os.Stderr, "Start the miner again with "+hostcmd.Service("start", "miner", "")+" to finish any outstanding work. Use "+hostcmd.Miner("exit --undrain")+" to take new work.")
 	}
 	return exitFailed
 }
 
 func announceExit(mid string) int {
-	fmt.Printf("%s is no longer registered. The miner stays stopped. To join again, run exit --undrain first.\n", mid)
+	fmt.Printf("%s is no longer registered. The miner stays stopped. To join again, run "+hostcmd.Stopped("exit --undrain")+" first.\n", mid)
 	return exitStopped
 }

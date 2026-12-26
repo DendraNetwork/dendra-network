@@ -44,6 +44,11 @@ type monitor struct {
 	workers    chan struct{}
 	ttl        time.Duration
 	generation uint64
+
+	searching        sync.Mutex
+	search           *searchPanel
+	searchExpires    time.Time
+	searchGeneration uint64
 }
 type sample struct {
 	done       chan struct{}
@@ -119,6 +124,7 @@ func (i *installation) rigView(ctx context.Context) page {
 	}
 	close(work)
 	var wg sync.WaitGroup
+	wg.Go(func() { p.Search = i.webSearch(ctx) })
 	for range min(4, len(slots)) {
 		wg.Go(func() {
 			for k := range work {

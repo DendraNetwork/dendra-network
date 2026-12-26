@@ -181,8 +181,8 @@ func TestPublicDeclarationUsesOwnKeyAndReserve(t *testing.T) {
 			g.pollDeclarations(t.Context())
 			got := declarationBroadcasts(t)
 			if len(got) != 1 || !strings.Contains(got[0], "--from "+signer+" ") || !strings.Contains(got[0], "--gas 800000 ") ||
-				!strings.HasSuffix(got[0], "-- job2") {
-				t.Fatalf("expected one fixed-gas declaration from the opening key after restart, got %q", got)
+				strings.Contains(got[0], "--unordered") || !strings.HasSuffix(got[0], "-- job2") {
+				t.Fatalf("expected one ordered, fixed-gas declaration from the opening key after restart, got %q", got)
 			}
 
 			if err := restarted.openJob("job3", 1000, signer, ""); err != nil {
@@ -226,6 +226,8 @@ func TestPublicUnknownDeclarationChargesFreeLedger(t *testing.T) {
 	ledger := newLedgerBench(t, c.cfg.gasReserve, 100)
 	g := &gateway{cfg: c.cfg, payer: c, logf: c.logf, quota: ledger.q}
 
+	g.quota.busyAll = c.cfg.freeMaxInflight // the visitors have every seat
+
 	// The CLI runs the broadcast command and loses its response.
 	g.declarePublic(t.Context(), dir, "job1", publicDeclaration{Client: c.cfg.subsidyClient, Fee: 1000}, 21)
 	if sent := declarationBroadcasts(t); len(sent) != 1 {
@@ -234,6 +236,9 @@ func TestPublicUnknownDeclarationChargesFreeLedger(t *testing.T) {
 	if g.quota.spent != c.cfg.gasReserve || len(g.quota.inflight) != 0 {
 		t.Fatalf("free ledger spent %d udndr with %d reservations left, want %d udndr and no reservations",
 			g.quota.spent, len(g.quota.inflight), c.cfg.gasReserve)
+	}
+	if g.quota.busyAll != c.cfg.freeMaxInflight {
+		t.Errorf("%d seats are taken after a declaration, want the %d of the visitors", g.quota.busyAll, c.cfg.freeMaxInflight)
 	}
 	reloaded := ledger.reopen()
 	if err := reloaded.load(); err != nil {

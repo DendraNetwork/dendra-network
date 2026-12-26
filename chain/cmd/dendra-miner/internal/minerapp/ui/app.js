@@ -287,3 +287,49 @@ copyButtons();
 show(document);
 setInterval(refresh,20000);
 })();
+
+// Project notices as browser notifications, asked for by a click. The server gives only the text of a verified notice.
+(function(){
+'use strict';
+const button=document.querySelector('#notice-alert');
+if(!button)return;
+const state=document.querySelector('#notice-state');
+const wanted=()=>{
+ try{return 'Notification' in window&&Notification.permission==='granted'&&localStorage.getItem('dendra-notices')==='on'}catch{return false}
+};
+const label=()=>{button.textContent=wanted()?'Stop project notice notifications':'Notify me of project notices'};
+async function check(asked=false){
+ label();
+ if(!wanted())return;
+ let notice;
+ try{
+  const reply=await fetch('/notice',{cache:'no-store',credentials:'same-origin',redirect:'error'});
+  if(!reply.ok)throw Error();
+  notice=await reply.json();
+ }catch{if(asked)state.textContent='The notice could not be read. This page tries again within 10 minutes.';return}
+ if(!/^[1-9][0-9]{0,18}$/.test(notice.serial)||!notice.text){
+  if(asked)state.textContent='No current notice. The next one appears while a page of this app stays open.';
+  return;
+ }
+ const seen=localStorage.getItem('dendra-notice-seen');
+ if(!wanted()||(/^[0-9]+$/.test(seen)&&BigInt(notice.serial)<=BigInt(seen)))return;
+ try{new Notification('Dendra project notice',{body:notice.severity+' · '+notice.text,tag:'dendra-notice-'+notice.serial})}
+ catch{state.textContent='This browser cannot show notifications from this page. Read the notice here.';return}
+ localStorage.setItem('dendra-notice-seen',notice.serial);
+}
+button.onclick=async()=>{
+ state.textContent='';
+ if(!('Notification' in window)){state.textContent='This browser cannot show notifications. Read the notice on this page.';return}
+ try{
+  if(wanted()){localStorage.removeItem('dendra-notices');label();state.textContent='Project notice notifications are off.';return}
+  if(await Notification.requestPermission()!=='granted'){
+   state.textContent='The browser blocks notifications for this address. Allow them in its site settings, then click again.';
+   return;
+  }
+  localStorage.setItem('dendra-notices','on');
+ }catch{state.textContent='This browser did not save the choice. Allow site data for this address, then click again.';return}
+ await check(true);
+};
+check();
+setInterval(check,600000);
+})();

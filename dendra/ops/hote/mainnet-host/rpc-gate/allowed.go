@@ -10,6 +10,9 @@ package main
 // CosmJS (wallet/web/index.html), the explorer and the site (sites/explorer/index.html, sites/main/index.html),
 // dendra-alert's network page (chain/cmd/dendra-alert/network.go), the signer of the judges' weight lists
 // (chain/cmd/dendra-judge-weights/node.go, installed beside the node by deploy/dendra-judge-weights/install.sh).
+//
+// Two of them carry a search of the transactions: tx_search, and abci_query under the application's own name for it.
+// bounded_search.go bounds the first and closes the second.
 var allowed = map[string]string{
 	"status":            "every client first: dendrad --node, CosmJS connect, chainrpc.go, join.sh, explorer, site, dendra-alert",
 	"abci_query":        "every chain query: dendrad query and account lookup, CosmJS, chainrpc.go, join.sh, kit_update.sh",

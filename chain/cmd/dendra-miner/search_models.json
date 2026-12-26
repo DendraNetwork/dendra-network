@@ -1,0 +1,9 @@
+{
+  "models": [
+    {"model": "text-8gb", "measure": "measured on 2026-12-25 with 50 questions"},
+    {"model": "text-12gb", "measure": "not measured yet"},
+    {"model": "text-24gb", "measure": "not measured yet"},
+    {"model": "text-32gb", "measure": "not measured yet"},
+    {"model": "text-48gb", "measure": "not measured yet"}
+  ]
+}

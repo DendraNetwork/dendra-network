@@ -77,7 +77,7 @@ while int.from_bytes(hashlib.sha256(f"{c['challenge']}:{n}".encode()).digest(), 
     n += 1
 token = call("/free/token", {"challenge": c["challenge"], "nonce": str(n)})["token"]
 
-client = OpenAI(base_url=API, api_key=token, timeout=600.0, max_retries=0)
+client = OpenAI(base_url=API, api_key=token, timeout=780.0, max_retries=0)
 model = next(m.id for m in client.models.list().data if getattr(m, "free", False) is True)
 
 r = client.chat.completions.create(
@@ -96,7 +96,7 @@ curl -s https://api.dendranetwork.com/v1/models
 curl -s --max-time 600 https://api.dendranetwork.com/v1/chat/completions -H "Authorization: Bearer $TRIAL_TOKEN" -H "Content-Type: application/json" -d '{"model":"'"$MODEL_ID"'","messages":[{"role":"user","content":"Capital of Australia? Answer in one word."}]}'
 ```
 
-**Keep a client timeout of about ten minutes.** One consumer GPU serves each answer, and the gateway replies only after it has waited for the answer (up to `DENDRA_TIMEOUT` seconds, 240 by default) and then for the miner's commit on chain before it settles (up to 180 seconds more, `job.go::settleWhenReadyMetered`). A stock 30 s timeout then fails the call as a *client* timeout the gateway never sees.
+**Keep a client timeout of about thirteen minutes.** One consumer GPU serves each answer, and the gateway replies only after it has waited for the answer (up to `DENDRA_TIMEOUT` seconds; without that setting, as long as the chain can still pay the answer, about 390 seconds and never more than 600) and then for the miner's commit on chain before it settles (up to 180 seconds more, `job.go::settleWhenReadyMetered`). A stock 30 s timeout then fails the call as a *client* timeout the gateway never sees.
 
 A job can be refused while the gateway is up, for instance when no present miner serves the model you named: read the miner list above before you suspect your client.
 
@@ -148,9 +148,9 @@ sits beside an `error` text. The request guards of the paragraphs above answer `
 The token route also answers `415` without a JSON content type, `400` `invalid_proof` or `challenge_expired`,
 and `429` `trial_tokens_exhausted`.
 
-A prompt the filter refuses spends no quota and opens no job. An answer the filter refuses comes after the
-settlement attempt: the response carries no answer, and its `dendra.payment` object has `settled` (true,
-false, or null when unknown), `payer` (`subsidy` for the free tier, `gateway_account` otherwise) and
+A prompt the filter refuses spends no quota and opens no job. An answer the filter refuses is paid for all
+the same: the response carries no answer, and its `dendra.payment` object has `settled` (true, false, or
+null while the payment is on its way or unknown), `payer` (`subsidy` for the free tier, `gateway_account` otherwise) and
 `refund_issued`: false. `dendra.quota` says whether your free allowance was charged. A job that fails after
 the gateway has sent something to the chain may keep its charge against the free allowance.
 
@@ -172,7 +172,7 @@ for an agent or oracle to **decide whether to trust** the response.
     "miner_id": "dm1...",             // the miner that answered; null when several are assigned
     "committee": ["dm1..."],          // the miners assigned to serve (VRF), not the audit jury
     "beacon": "…",                    // the random seed of that draw
-    "settled": true,                  // did the chain accept the settlement? true / false / null (not known)
+    "settled": true,                  // is the miner paid? true / false / null (on its way, or not known)
     "audit_state": "pending",         // always "pending" here: the audit comes after settlement
     "cost_udndr": 650,                // settled cost (1 DNDR = 1,000,000 udndr)
     "escrow_udndr": 650,              // the amount held for the job
@@ -190,8 +190,9 @@ for an agent or oracle to **decide whether to trust** the response.
 
 Key fields:
 - **`settled`** is a three-state report: `true` means the settlement was accepted, or the job was read as paid;
-  `false` that a job read at that moment carried no payment; `null` that it is unknown. It does not predict a
-  later payment or an audit outcome. Treat an unknown answer as unverified.
+  `null` that the payment is still on its way, since an answer can leave before it, or that nobody knows yet;
+  `false` that a job read at that moment carried no payment. It does not predict a later payment or an audit
+  outcome. Read the job on chain to see it paid.
 - **`audit_state`** is **always `"pending"`** in the response: the sampled audit comes *after* settlement. Read
   the outcome **afterwards** from the chain (section 3).
 - **`verify`**: `query` is the `dendrad` command that reads `job_id` on chain. `proof_endpoint` names the path
@@ -411,16 +412,3 @@ The checks before the last one record nothing: a deposit refused on one of them 
 unchanged once the cause is gone. A relay that does not read signatures answers `401` with `why` starting
 `off`. Every deposit key is write-once: a second, different request for the same `<job_id>__<mid>` is
 refused `409`.
-
-## 7. Reading external demand
-
-When the mainnet proof feed is enabled, `GET /proof` carries `external_demand`. It counts paid or
-settled jobs still in the mainnet listing at `read_at_height`. It excludes refunds, unwinds, clawbacks
-and adjudications. The chain uses the same adjudication marker for refunds and releases.
-`project_chat_jobs` and `project_workload_jobs` count the declared current and retired payers for each
-service. `external_jobs` and `external_clients` count jobs and distinct addresses outside those
-payer histories. `external_share_bps` divides those jobs by `settled_jobs_listed`. The share is null
-for an empty listing. Missing payer coverage gives null counts with an explanation in
-`unmeasured_reason`. If the job listing cannot be verified, `refresh.current` is false.
-
-See also: [`deploy/README.md`](../deploy/README.md) to run a miner.

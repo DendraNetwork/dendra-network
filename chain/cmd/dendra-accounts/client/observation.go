@@ -728,8 +728,38 @@ func (w *workload) newReceiptRequest(ctx context.Context, verb, id, generation s
 	return req, nil
 }
 
+// stageActions are the messages that date a stage. A type missing here is read by neither form of the scan.
+var stageActions = []string{"/dendra.jobs.v1.MsgCreateCommit", "/dendra.jobs.v1.MsgRevealVerdict", "/dendra.jobs.v1.MsgVerifySemantic"}
+
+// exactScanBlocks is the longest scan read block by block: a regular turn covers about 3 blocks, a missed one 6.
+const exactScanBlocks = 8
+
+// With a height range the node walks its whole action index, which grows with the chain. With an exact height it
+// reads that block only. The query names an action because a bare height also returns the vote extensions, which
+// the node cannot decode.
 func (w *workload) scanMessages(ctx context.Context, start, stop int64, visit func(string, string, receipt) error) error {
-	query := url.Values{"query": {fmt.Sprintf("tx.height >= %d AND tx.height <= %d AND message.action EXISTS", start, stop)}, "order_by": {"ORDER_BY_ASC"}, "limit": {"100"}}
+	if stop-start >= exactScanBlocks {
+		return w.scanPages(ctx, fmt.Sprintf("tx.height >= %d AND tx.height <= %d AND message.action EXISTS", start, stop), stageActions, visit)
+	}
+	for height := start; height <= stop; height++ {
+		for i, action := range stageActions {
+			// Visit only the queried action: a transaction with two actions comes back from both queries.
+			err := w.scanPages(ctx, fmt.Sprintf("message.action='%s' AND tx.height = %d", action, height), stageActions[i:i+1], func(id, name string, r receipt) error {
+				if r.Height.String() != strconv.FormatInt(height, 10) {
+					return fmt.Errorf("stage index returned block %s for block %d", r.Height, height)
+				}
+				return visit(id, name, r)
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (w *workload) scanPages(ctx context.Context, search string, actions []string, visit func(string, string, receipt) error) error {
+	query := url.Values{"query": {search}, "order_by": {"ORDER_BY_ASC"}, "limit": {"100"}}
 	count := 0
 	for page := 1; ; page++ {
 		query.Set("page", strconv.Itoa(page))
@@ -749,6 +779,9 @@ func (w *workload) scanMessages(ctx context.Context, start, stop int64, visit fu
 				continue
 			}
 			for _, m := range r.Tx.Body.Messages {
+				if !slices.Contains(actions, m.Type) {
+					continue
+				}
 				id, role, _ := strings.Cut(m.JobID, "__")
 				name := ""
 				switch m.Type {

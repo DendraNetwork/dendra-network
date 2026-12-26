@@ -1,0 +1,108 @@
+{"kind": "symbol", "lang": "", "text": "?"}
+{"kind": "symbol", "lang": "", "text": "!"}
+{"kind": "symbol", "lang": "", "text": "."}
+{"kind": "symbol", "lang": "", "text": "…"}
+{"kind": "symbol", "lang": "", "text": "-"}
+{"kind": "symbol", "lang": "", "text": "42"}
+{"kind": "symbol", "lang": "", "text": "0"}
+{"kind": "symbol", "lang": "", "text": "π"}
+{"kind": "symbol", "lang": "", "text": "∞"}
+{"kind": "symbol", "lang": "", "text": "✓"}
+{"kind": "symbol", "lang": "", "text": "A"}
+{"kind": "symbol", "lang": "", "text": "∅"}
+{"kind": "symbol", "lang": "", "text": "🇪🇸"}
+{"kind": "symbol", "lang": "", "text": "👍"}
+{"kind": "symbol", "lang": "", "text": "❤️"}
+{"kind": "symbol", "lang": "", "text": "😂😂😂"}
+{"kind": "symbol", "lang": "", "text": "½"}
+{"kind": "symbol", "lang": "", "text": "№"}
+{"kind": "symbol", "lang": "", "text": "="}
+{"kind": "symbol", "lang": "", "text": "{}"}
+{"kind": "symbol", "lang": "", "text": "()"}
+{"kind": "symbol", "lang": "", "text": "\""}
+{"kind": "symbol", "lang": "", "text": "。"}
+{"kind": "symbol", "lang": "", "text": "¿?"}
+{"kind": "number", "lang": "", "text": "3.14159"}
+{"kind": "number", "lang": "", "text": "-7"}
+{"kind": "number", "lang": "", "text": "1 000 000 €"}
+{"kind": "number", "lang": "", "text": "15:30"}
+{"kind": "number", "lang": "", "text": "2026-12-22"}
+{"kind": "number", "lang": "", "text": "56."}
+{"kind": "number", "lang": "", "text": "2, 2, 3, 7"}
+{"kind": "number", "lang": "", "text": "[9, 5, 2]"}
+{"kind": "number", "lang": "", "text": "3 1 4 1 5 9 2 6 5 3 5 8 9 7 9 3 2 3 8 4 6 2 6 4 3 3 8 3 2 7"}
+{"kind": "number", "lang": "", "text": "1 one, 2 two, 3 three, 4 four, 5 five, 6 six, 7 seven, 8 eight"}
+{"kind": "formula", "lang": "", "text": "E = mc²"}
+{"kind": "formula", "lang": "", "text": "x² + y² = r²"}
+{"kind": "formula", "lang": "", "text": "∫ f(x) dx"}
+{"kind": "formula", "lang": "", "text": "a/b"}
+{"kind": "formula", "lang": "", "text": "H₂O"}
+{"kind": "formula", "lang": "", "text": "y = 3x + 2, so x = (y - 2) / 3 for every real number y that you choose"}
+{"kind": "code", "lang": "", "text": "ls"}
+{"kind": "code", "lang": "", "text": "`font-style: italic;`"}
+{"kind": "code", "lang": "", "text": "\",\".join(parts)"}
+{"kind": "code", "lang": "", "text": "x++"}
+{"kind": "code", "lang": "", "text": "return None"}
+{"kind": "code", "lang": "", "text": "SELECT name FROM users WHERE age > 30 ORDER BY name"}
+{"kind": "code", "lang": "", "text": "#include <stdio.h>"}
+{"kind": "code", "lang": "", "text": "sudo apt install nginx && systemctl enable nginx"}
+{"kind": "code", "lang": "", "text": "for word in words:\n    print word\n    count += 1"}
+{"kind": "code", "lang": "", "text": "```python\ndef add(a, b):\n    return a + b\n```"}
+{"kind": "code", "lang": "", "text": "INSERT INTO books VALUES the title and the author and the year and the price of each book"}
+{"kind": "code", "lang": "", "text": "tar --extract --file archive.tar and then move the folder to the place where you keep your backups"}
+{"kind": "list", "lang": "", "text": "- Malleus\n- Incus\n- Stapes"}
+{"kind": "list", "lang": "", "text": "1. Mercury\n2. Venus"}
+{"kind": "list", "lang": "", "text": "red, green, blue"}
+{"kind": "list", "lang": "", "text": "apple, banana, cherry, mango, lemon, orange, grape, melon, kiwi, peach, plum, fig, date"}
+{"kind": "list", "lang": "", "text": "- one long item about the first of the two rivers\n- one long item about the second of the two rivers"}
+{"kind": "list", "lang": "", "text": "Mercury\nVenus\nEarth\nMars\nJupiter\nSaturn\nUranus\nNeptune\nand Pluto, once upon a time\nCeres\nEris\nHaumea"}
+{"kind": "table", "lang": "", "text": "| Name | Age |\n|---|---|\n| Ann | 31 |"}
+{"kind": "table", "lang": "", "text": "city\tcountry\tpopulation in the last census\nParis\tFrance\ttwo million and a little more\nLima\tPeru\tten million"}
+{"kind": "notation", "lang": "", "text": "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6"}
+{"kind": "notation", "lang": "", "text": "C G Am F C G F C Am F G C"}
+{"kind": "notation", "lang": "", "text": "A C G T A G C T A A G C T T"}
+{"kind": "sentence", "lang": "en", "text": "Yes."}
+{"kind": "sentence", "lang": "en", "text": "No"}
+{"kind": "sentence", "lang": "en", "text": "Paris."}
+{"kind": "sentence", "lang": "en", "text": "It depends."}
+{"kind": "sentence", "lang": "en", "text": "Clip the stack first."}
+{"kind": "sentence", "lang": "fr", "text": "Oui."}
+{"kind": "sentence", "lang": "fr", "text": "Un carnet bleu."}
+{"kind": "sentence", "lang": "fr", "text": "Range-les dans deux poches séparées."}
+{"kind": "sentence", "lang": "fr", "text": "Le pain n'a pas encore refroidi."}
+{"kind": "sentence", "lang": "es", "text": "Sí."}
+{"kind": "sentence", "lang": "es", "text": "¿Por qué no?"}
+{"kind": "sentence", "lang": "es", "text": "El cielo es azul."}
+{"kind": "sentence", "lang": "de", "text": "Jein."}
+{"kind": "sentence", "lang": "de", "text": "Der Zug fährt um acht Uhr ab."}
+{"kind": "sentence", "lang": "it", "text": "Boh."}
+{"kind": "sentence", "lang": "it", "text": "Il mare è calmo."}
+{"kind": "sentence", "lang": "pt", "text": "Não."}
+{"kind": "sentence", "lang": "pt", "text": "A ponte fica perto do rio."}
+{"kind": "sentence", "lang": "pl", "text": "Tak."}
+{"kind": "sentence", "lang": "pl", "text": "Kot śpi na dachu."}
+{"kind": "sentence", "lang": "ru", "text": "Да."}
+{"kind": "sentence", "lang": "ru", "text": "Кошка спит на крыше."}
+{"kind": "sentence", "lang": "el", "text": "Ναι."}
+{"kind": "sentence", "lang": "el", "text": "Η θάλασσα είναι ήρεμη."}
+{"kind": "sentence", "lang": "he", "text": "כן."}
+{"kind": "sentence", "lang": "he", "text": "הים שקט היום."}
+{"kind": "sentence", "lang": "ar", "text": "نعم."}
+{"kind": "sentence", "lang": "ar", "text": "البحر هادئ اليوم."}
+{"kind": "sentence", "lang": "hi", "text": "हाँ।"}
+{"kind": "sentence", "lang": "hi", "text": "आसमान नीला है।"}
+{"kind": "sentence", "lang": "zh", "text": "是。"}
+{"kind": "sentence", "lang": "zh", "text": "巴黎是法国的首都。"}
+{"kind": "sentence", "lang": "zh", "text": "我每天早上喝一杯热茶。"}
+{"kind": "sentence", "lang": "ja", "text": "はい。"}
+{"kind": "sentence", "lang": "ja", "text": "空は青いです。"}
+{"kind": "sentence", "lang": "ja", "text": "猫が屋根で寝ています。"}
+{"kind": "sentence", "lang": "ko", "text": "네."}
+{"kind": "sentence", "lang": "ko", "text": "하늘은 파랗습니다."}
+{"kind": "sentence", "lang": "th", "text": "ใช่"}
+{"kind": "sentence", "lang": "th", "text": "ท้องฟ้าเป็นสีฟ้า"}
+{"kind": "sentence", "lang": "km", "text": "មេឃពណ៌ខៀវ"}
+{"kind": "sentence", "lang": "tr", "text": "Evet."}
+{"kind": "sentence", "lang": "tr", "text": "Kedi çatıda uyuyor."}
+{"kind": "sentence", "lang": "vi", "text": "Trời xanh."}
+{"kind": "sentence", "lang": "id", "text": "Langit berwarna biru."}

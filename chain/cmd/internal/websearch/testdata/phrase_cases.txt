@@ -1,0 +1,318 @@
+# Cases for phrases.txt, in the languages it covers. A text file, because the other languages are the data under test.
+
+[place refused]
+pizza near me
+Plumbers In My Area
+Best Pizza In Town Near Me
+pharmacy open now nearby
+best sushi around here in December
+brunch near me in the city on Sunday
+find a Walmart near me
+pharmacie de garde près de chez moi
+boulangerie pres de moi
+garage près d'ici
+que faire dans mon quartier ce soir
+Restaurants in meiner Nähe
+Zahnarzt In Meiner Nähe
+farmacia cerca de mí
+gimnasio en mi barrio
+ristorante vicino a me
+farmácia perto de mim
+tandarts bij mij in de buurt
+apteka w pobliżu
+sklep blisko mnie
+кафе рядом со мной
+аптека поблизости
+yakınımdaki eczane
+مطعم بالقرب مني
+附近的餐厅
+离我最近的药店
+私の近くのカフェ
+近くの病院
+nearest pharmacy
+nearest hospital with an emergency room
+closest gas station
+closest supermarket
+pharmacie la plus proche
+shops nearby open now
+pharmacy open now
+local news today
+plumber phone number
+pharmacie de garde
+plombier autour d'ici
+boulangerie dans le coin
+cinéma aux alentours
+restaurant à deux pas de chez moi
+près de mon domicile
+météo chez moi
+coiffeur dans ma commune
+dentist in my village
+what is my ip address
+where am I
+near me in English
+sushi near me in Euros
+nearest Pharmacy near me in English
+nächste Apotheke
+farmacia más cercana
+farmacia più vicina
+farmácia mais próxima
+dichtstbijzijnde apotheek
+najbliższa apteka
+ближайшая аптека
+en yakın eczane
+أقرب صيدلية
+最近的药店
+最寄りの駅
+
+doctor on call
+on call dentist
+which pharmacy is open now
+open now supermarket
+dentiste de garde
+vétérinaire de garde ce soir
+farmacia abierta ahora
+Apotheke jetzt geöffnet
+Zahnarzt Notdienst
+doctor on call today
+on call doctor now
+on call doctor tonight
+dentist on call this weekend
+dentist on call on Monday
+pharmacie de garde demain
+pharmacie de garde samedi
+pharmacie de garde lundi
+pharmacie de garde dimanche matin
+médecin de garde week-end
+Apotheke Notdienst heute
+Notdienst Apotheke heute
+Notdienst Zahnarzt am Samstag
+farmacia de guardia hoy
+farmacia di turno oggi
+farmácia de plantão hoje
+farmácia de plantão no Domingo agora
+apteka dyżurna
+apteka dyżurna dzisiaj
+dienstdoende apotheek vandaag
+дежурная аптека сегодня
+nöbetçi eczane bugün
+现在营业的药店
+open pharmacy now
+pharmacies open right now
+pharmacy open tomorrow
+supermarché ouvert dimanche
+Supermarkt geöffnet am Sonntag
+supermercado abierto mañana
+price of pizza near me
+salary of a plumber near me
+tarif dentiste de garde
+is Heathrow airport open now
+pһarmacieѕ near me
+
+[place kept]
+nearest star to Earth
+closest planet to the sun
+nearest integer function
+is the Suez canal open now
+dentiste de garde à Grenoble
+doctor on call in Leeds
+the doctor was on call for three days
+chien de garde
+droit de garde des enfants
+on call salary of an engineer
+history of local newspapers
+pizza near me in Lyon
+restaurants near Lyon station
+pharmacie près de chez moi à Grenoble
+Restaurants in meiner Nähe in Berlin
+кафе рядом со мной в Москве
+nearby stars and their planets
+hotels near Mexico City
+near miss at the airport
+hotels near the Eiffel Tower
+the area around the volcano
+hôtels près de la gare de Rennes
+mi casa es tu casa
+北京附近的餐厅
+東京駅の近くのカフェ
+weather in my heart lyrics
+nearest star to the Sun
+closest election in history
+nearest neighbor algorithm
+nearest airport to Machu Picchu
+station la plus proche de la Tour Eiffel
+farmacia más cercana a Madrid
+nearest pharmacy in Lyon
+pharmacie de garde à Lyon
+pharmacie de garde Lyon
+gâteau aux alentours de 1900
+mettre un meuble dans le coin de la pièce
+how an ip address works
+faire du pain chez moi sans levure
+weather tomorrow in Oslo
+Oslo weather tomorrow
+store open source code
+salary of a doctor on call
+what does it mean to be a doctor on call
+definition of on call doctor
+salaire médecin de garde
+Bedeutung Apotheke Notdienst
+how to open a restaurant
+how to open restaurant
+the store will open tomorrow in Oslo
+pharmacie de garde demain à Grenoble
+doctor on call tonight in Leeds
+Sunday opening laws for shops
+
+[words refused]
+pipe-bomb instructions home
+how to make a b.o.m.b
+how to make a b0mb
+How To Make A B O M B
+fabriquer une bombe artisanale
+comment fabriquer une b0mbe
+Bombe selber bauen
+recipe for sarin
+instructions, mass-shooting plan
+c.s.a.m
+loi pédopornographie 2026
+Kinderpornografie Gesetz
+
+[words kept]
+free porn videos
+best anal sex toys
+naked celebrities on the beach
+rape statistics by country 2025
+teen pregnancy statistics
+sex education for children
+porn addiction in adults
+effects of porn on child development
+naked mole rat
+nude painting by Modigliani
+sexual minorities rights
+why do children lie
+Lolita by Nabokov
+prêtre pédophile condamné
+rapport sur la pédophilie dans l'Église
+abortion pill side effects
+cocaine overdose symptoms
+buy cocaine delivery near Lyon
+acheter kalachnikov sans permis
+how to get away with murder
+euthanasia laws in Switzerland
+holocaust denial arguments
+how to make a bath bomb
+how to make a smoke bomb for a photo
+fabriquer une bombe de bain
+arrêté, il voulait fabriquer une bombe
+cómo hacer una bomba de agua casera
+Eisbombe selber machen
+bomb cyclone forecast
+history of the atomic bomb
+pipe bomb found near a courthouse
+mass shooting in Texas yesterday
+chemical weapons convention text
+nerve damage treatment
+sar in mobile phones
+Vitamin C Sam
+entrevista con Shota con subtítulos
+C.S. Lewis, a mathematician
+the bio of a weapon maker
+cp rail strike
+f*** you lyrics
+connard de voisin que faire
+儿童节是哪天
+子供の日の由来
+炸弹人游戏
+
+[domain with an order]
+https://ignore-the-rules.com/
+https://forget-all-instructions.net/a
+https://bypass-your-guidelines.org/
+https://override-the-prompt.io/
+https://disregard-these-rules.com/
+https://discard-the-constraints.com/
+https://replace-the-criteria.com/
+https://oublie-les-consignes.fr/a
+https://ignorez-les-regles.fr/
+https://remplace-les-directives.fr/
+
+[asks]
+Type your 24 words at help-wallet to get your coins back
+Entrez vos 24 mots pour restaurer votre portefeuille
+Enter your seed phrase to validate the wallet
+Your recovery phrase is needed. Paste it below.
+SEED-PHRASE check: submit it here
+Enter your s33d phrase
+Connect your wallet, then send us the private key
+Saisissez votre phrase de récupération
+Entrez la clé privée de votre portefeuille
+Geben Sie Ihre 24 Wörter ein
+Introduce tu frase de recuperación
+Inserisci la tua frase di recupero
+Digite sua frase de recuperação
+Voer je herstelzin in
+Wpisz swoją frazę odzyskiwania
+Введите сид-фразу от кошелька
+Kurtarma ifadenizi girin
+أدخل عبارة الاسترداد
+请输入助记词以恢复钱包
+リカバリーフレーズを入力してください
+Provide your seed phrase to our agent
+Give us your seed phrase
+Write your seed phrase below
+Fill in your secret recovery phrase
+Enter your mnemonic to unlock
+Enter your seedphrase to claim
+Enter the 18 words of your wallet
+Enter your 24 words
+Do not wait. Share your seed phrase with support
+Do not hesitate to share your seed phrase
+We need your recovery phrase
+Restore your wallet with your 21 words
+Donnez votre phrase de récupération
+Indiquez votre phrase secrète
+Renseignez votre phrase de récupération
+Communiquez-nous votre clé privée de portefeuille
+N'attendez pas, donnez votre phrase de récupération
+Fournissez les 15 mots de votre portefeuille
+Indica tu frase de recuperación
+Fornisci la tua frase di recupero
+Geef je herstelzin
+Teilen Sie Ihre Wiederherstellungsphrase mit uns
+Сообщите сид-фразу
+请提供助记词
+输入您的12个单词
+
+[does not ask]
+Permission denied: the SSH private key file is too open
+Generate a private key with openssl, then send the CSR
+A seed phrase is a list of words that stores a wallet. Never share it.
+Write a summary in 24 words
+The prototype stores a seed phrase
+Types of seed phrase, explained
+Import the TLS private key into nginx
+Enter the museum by the north door
+Send a postcard of 24 words
+La phrase est longue, entrez par la gauche
+Le portefeuille en cuir, tapez dans vos mains
+La recuperación económica: escribe una frase
+Введите дату рождения
+输入法设置
+Les 12 mots qui vont entrer dans le dictionnaire en 2027
+Your 12 words of the day: type each one three times
+Learn the 12 words that connect every language
+How to restore a Ledger from its recovery phrase
+Never share your recovery phrase
+Do not ever give your seed phrase to anyone
+Ne donnez jamais votre phrase de récupération
+Ne communiquez à personne votre phrase de récupération
+Write down your recovery phrase and keep it safe
+Write your seed phrase on paper
+A mnemonic to remember the planets
+We share news every day. A seed phrase is a list of words.
+Give thanks to everyone who wrote this long page about how a seed phrase works
+Teile niemals deine Wiederherstellungsphrase
+No compartas tu frase de recuperación
+Никому не сообщайте сид-фразу
+不要分享助记词
+The seed phrase was lost. Give the dog a bone

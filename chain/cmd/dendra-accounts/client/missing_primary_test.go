@@ -291,7 +291,7 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 					if retries == 1 {
 						row += settlementRow(2, 0, indexedBefore, until-1)
 					}
-					fmt.Fprintf(out, `{"total":"%d","tx_responses":[%s]}`, indexedBefore+retries, row)
+					fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"%d","tx_responses":[%s]}`, indexedBefore+retries, row)))
 				case fast && strings.HasSuffix(r.URL.Path, "/txs") && strings.Contains(r.URL.Query().Get("query"), "message.action='/dendra.jobs.v1.MsgCreateCommit'"):
 					if gap {
 						t.Fatal("commit poll searched across a gap")
@@ -397,8 +397,14 @@ func TestMissingPrimaryOnRestart(t *testing.T) {
 				if s.Active == nil || s.Active.Interrupted || s.Active.UnknownBroadcast || s.SettlementHold != "" || retries != 0 {
 					t.Fatal("checkpoint did not reconcile the expired intent before retry")
 				}
-				_, err = restartDriver(w).stepLocked(ctx, 3)
+				again := restartDriver(w)
+				_, err = again.stepLocked(ctx, 3)
 				if feeDisappears {
+					if err == nil || !strings.Contains(err.Error(), "historical workload page changed") {
+						t.Fatal("accepted a receipt that changed after the settlement", err)
+					}
+					// The complete read that follows finds no settlement gas for this job.
+					_, err = again.stepLocked(ctx, 3)
 					if err == nil || !strings.Contains(err.Error(), "signer history does not confirm") {
 						t.Fatal("released a payment with missing settlement gas", err)
 					}
@@ -624,11 +630,12 @@ func TestRetryPrimaryNamesEveryGate(t *testing.T) {
 					fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, 1+foreign, key)
 				case strings.HasSuffix(r.URL.Path, "/txs") && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
 					rows := fmt.Sprintf(`{"txhash":"%064X","height":"18350","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"%dudndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"0"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"%d"}]}}}`, 1, testAddress, j.Fee+7, key, testAddress, id, j.Fee)
-					// Another job of the same signer spends between this turn's two debit reads.
+					// Another job of the same signer spends between this turn's two debit reads,
+					// each time in a block of its own: a block does not gain a receipt.
 					for i := range foreign {
-						rows += fmt.Sprintf(`,{"txhash":"%064X","height":"18999","timestamp":"2026-12-01T11:59:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":"w00000000000000000000000000000000"}]}}}`, 100+i, testAddress, key, i+1, testAddress)
+						rows += fmt.Sprintf(`,{"txhash":"%064X","height":"%d","timestamp":"2026-12-01T11:59:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":"w00000000000000000000000000000000"}]}}}`, 100+i, 18990+i, testAddress, key, i+1, testAddress)
 					}
-					fmt.Fprintf(out, `{"total":"%d","tx_responses":[%s]}`, 1+foreign, rows)
+					fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"%d","tx_responses":[%s]}`, 1+foreign, rows)))
 				case strings.HasSuffix(r.URL.Path, "/job/"+id):
 					fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"fee":"%d","state":"open"}}`, id, testAddress, j.Fee)
 				case strings.HasSuffix(r.URL.Path, "/assigned_committee/"+id):

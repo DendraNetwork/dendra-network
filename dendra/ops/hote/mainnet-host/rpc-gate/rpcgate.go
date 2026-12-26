@@ -32,6 +32,8 @@ const (
 	// costs a few times its size, so this stays well under the container's memory (compose/rpc-gate.yml). A body that
 	// would go over is refused at once (503) and the client tries again; GET by path holds no body and never waits.
 	maxHeld = 32 << 20
+	// nodeREST is the node's REST, in the network namespace the gate shares with it.
+	nodeREST = "http://127.0.0.1:1317"
 )
 
 // request is the JSON-RPC request the gate checks, and the only thing it forwards: the body goes up re-encoded from
@@ -50,25 +52,41 @@ type gate struct {
 	budget   int64        // maxHeld; a test lowers it
 	held     atomic.Int64 // bytes of the bodies held now
 	stats    *gateStats
+	rest     string // the node's REST, "http://127.0.0.1:1317"; also read for what a search would cost
+	lanes    map[searchKind]chan struct{}
+	laneWait time.Duration
+	// The searches that hold a lane have a client of their own: only these three bound them (bounded_search.go::ask).
+	searches   *http.Client
+	searchWait time.Duration // the client is told the node does not answer
+	searchHold time.Duration // the lane comes back whatever the node does
+	answerTime time.Duration // what a client has to read an answer, once the node gives it
+}
+
+// nodeClient talks to the node and nothing else: no proxy from the environment, no redirect followed. 0 sets no limit.
+func nodeClient(header, whole time.Duration) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			MaxConnsPerHost:       64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       60 * time.Second,
+			ResponseHeaderTimeout: header,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       whole,
+	}
 }
 
 func newGate(upstream string) *gate {
 	return &gate{
 		upstream: strings.TrimRight(upstream, "/"),
-		client: &http.Client{
-			// No proxy from the environment, no redirect followed: the gate talks to the node and nothing else.
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				MaxConnsPerHost:       64,
-				MaxIdleConnsPerHost:   16,
-				IdleConnTimeout:       60 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Timeout:       60 * time.Second,
-		},
-		budget: maxHeld,
-		stats:  newGateStats(),
+		client:   nodeClient(30*time.Second, 60*time.Second),
+		budget:   maxHeld,
+		stats:    newGateStats(),
+		rest:     nodeREST,
+		lanes:    map[searchKind]chan struct{}{windowSearch: make(chan struct{}, windowLanes), accountSearch: make(chan struct{}, accountLanes)},
+		laneWait: 10 * time.Second,
+		searches: nodeClient(0, 0), searchWait: 30 * time.Second, searchHold: 10 * time.Minute, answerTime: 15 * time.Second,
 	}
 }
 
@@ -92,7 +110,20 @@ func (g *gate) byPath(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusForbidden, nil, "method not allowed: "+name)
 		return
 	}
-	g.readPath(w, r, name, g.stats.methods[name])
+	raw, kind := r.URL.RawQuery, pointSearch
+	if r.Method == http.MethodGet {
+		var err error
+		if raw, kind, err = g.boundPath(r.Context(), name, raw); err != nil {
+			g.refuseSearch(w, nil, err)
+			return
+		}
+	}
+	leave, err := g.enter(r.Context(), kind)
+	if err != nil {
+		g.refuseSearch(w, nil, err)
+		return
+	}
+	g.readPath(w, searching(r, kind, raw), name, g.stats.methods[name], leave)
 }
 
 // proofRPC is served on the Unix socket only. The public allowlist remains separate.
@@ -103,13 +134,14 @@ func (g *gate) proofRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/status", "/header", "/block_search", "/block_results", "/tx_search":
-		g.readPath(w, r, strings.TrimPrefix(r.URL.Path, "/"), nil)
+		g.readPath(w, r, strings.TrimPrefix(r.URL.Path, "/"), nil, nil)
 	default:
 		refuse(w, http.StatusForbidden, nil, "method not allowed on the proof socket")
 	}
 }
 
-func (g *gate) readPath(w http.ResponseWriter, r *http.Request, name string, counters *methodStats) {
+// readPath sends a GET up. A search that holds a lane gives it back through leave; the others have none.
+func (g *gate) readPath(w http.ResponseWriter, r *http.Request, name string, counters *methodStats, leave func()) {
 	if r.Method != http.MethodGet {
 		if counters != nil {
 			g.stats.refuse(wrongHTTPMethod)
@@ -126,7 +158,7 @@ func (g *gate) readPath(w http.ResponseWriter, r *http.Request, name string, cou
 	if r.URL.RawQuery != "" {
 		u += "?" + r.URL.RawQuery
 	}
-	g.forward(w, r.Context(), http.MethodGet, u, nil, counters)
+	g.send(w, r.Context(), exchange{method: http.MethodGet, url: u, counters: counters, leave: leave, refusal: refuseRPC})
 }
 
 // jsonRPC serves POST /: one request or a batch, all of it allowed or none of it sent.
@@ -149,13 +181,26 @@ func (g *gate) jsonRPC(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusRequestEntityTooLarge, nil, fmt.Sprintf("the body is over %d bytes or unreadable", maxBody))
 		return
 	}
-	selection := rpcSelection{refused: invalidRPC}
+	selection := rpcSelection{refused: invalidRPC, bound: func(name string, params json.RawMessage) (json.RawMessage, searchKind, error) {
+		return g.boundParams(r.Context(), name, params)
+	}}
 	out, id, err := filter(body, &selection)
 	if err != nil {
+		if selection.refused == searchUnbounded {
+			g.refuseSearch(w, id, err)
+			return
+		}
 		g.stats.refuse(selection.refused)
 		refuse(w, http.StatusForbidden, id, err.Error())
 		return
 	}
+	// The node runs a batch one request after the other: one lane holds it, that of its widest search.
+	leave, err := g.enter(r.Context(), selection.kind)
+	if err != nil {
+		g.refuseSearch(w, id, err)
+		return
+	}
+	r = searching(r, selection.kind, "")
 	// Each request in a batch counts under its own method. The batch entry records the forward once,
 	// including its time, status and bytes.
 	g.stats.mu.Lock()
@@ -169,7 +214,7 @@ func (g *gate) jsonRPC(w http.ResponseWriter, r *http.Request) {
 	if selection.batch {
 		counters = g.stats.methods["batch"]
 	}
-	g.forward(w, r.Context(), http.MethodPost, g.upstream+"/", out, counters)
+	g.send(w, r.Context(), exchange{method: http.MethodPost, url: g.upstream + "/", body: out, counters: counters, leave: leave, refusal: refuseRPC})
 }
 
 var errBusy = errors.New("the gate holds its whole budget of bodies")
@@ -197,15 +242,29 @@ func (g *gate) readBody(r io.Reader) (body []byte, held int64, err error) {
 	}
 }
 
-// filter reads a JSON-RPC body the way CometBFT does (an array first, then one object) and returns it re-encoded,
-// or the reason it is refused. One refused request refuses the whole batch: a batch is never sent in part.
 type rpcSelection struct {
 	names   [maxBatch]string
 	count   int
 	batch   bool
 	refused refusalReason
+	bound   func(method string, params json.RawMessage) (json.RawMessage, searchKind, error)
+	kind    searchKind // the widest search among the requests
 }
 
+// limit bounds what one allowed request may search, and keeps the params to send.
+func (s *rpcSelection) limit(req *request) error {
+	params, kind, err := s.bound(req.Method, req.Params)
+	if err != nil {
+		s.refused = searchUnbounded
+		return err
+	}
+	req.Params, s.kind = params, max(s.kind, kind)
+	return nil
+}
+
+// filter reads a JSON-RPC body the way CometBFT does (an array first, then one object) and returns it re-encoded with the
+// id of its one request, or the reason it is refused. One refused request refuses the whole batch: a batch is never sent
+// in part.
 func filter(body []byte, selection *rpcSelection) (out []byte, id json.RawMessage, err error) {
 	var batch []json.RawMessage
 	if json.Unmarshal(body, &batch) == nil {
@@ -220,6 +279,9 @@ func filter(body []byte, selection *rpcSelection) (out []byte, id json.RawMessag
 			if err := check(raw, &reqs[i], &selection.refused); err != nil {
 				return nil, nil, fmt.Errorf("batch refused whole, request %d: %w", i, err)
 			}
+			if err := selection.limit(&reqs[i]); err != nil {
+				return nil, nil, fmt.Errorf("batch refused whole, request %d: %w", i, err)
+			}
 			selection.names[i] = reqs[i].Method
 		}
 		selection.count, selection.batch = len(reqs), true
@@ -230,9 +292,12 @@ func filter(body []byte, selection *rpcSelection) (out []byte, id json.RawMessag
 	if err := check(body, &req, &selection.refused); err != nil {
 		return nil, req.ID, err
 	}
+	if err := selection.limit(&req); err != nil {
+		return nil, req.ID, err
+	}
 	selection.names[0], selection.count = req.Method, 1
 	out, err = json.Marshal(req)
-	return out, nil, err
+	return out, req.ID, err
 }
 
 func check(raw []byte, req *request, refused *refusalReason) error {
@@ -251,40 +316,70 @@ func isAllowed(method string) bool {
 	return ok
 }
 
-func (g *gate) forward(w http.ResponseWriter, ctx context.Context, method, url string, body []byte, counters *methodStats) {
+// exchange is one request to the node; refusal writes the gate's own answer in the form of the port the client called.
+type exchange struct {
+	method, url string
+	body        []byte
+	header      http.Header
+	counters    *methodStats
+	leave       func() // gives back the lane a search holds; nil for the rest
+	refusal     func(w http.ResponseWriter, code int, why string) int
+}
+
+func refuseRPC(w http.ResponseWriter, code int, why string) int { return refuse(w, code, nil, why) }
+
+// send asks the node and writes its answer.
+func (g *gate) send(w http.ResponseWriter, ctx context.Context, x exchange) {
 	var status int
 	var written int64
 	var nodeFailure bool
-	if counters != nil {
+	if x.counters != nil {
 		start := time.Now()
-		defer func() { g.stats.finish(counters, time.Since(start), status, written, nodeFailure) }()
+		defer func() { g.stats.finish(x.counters, time.Since(start), status, written, nodeFailure) }()
 	}
 	var rd io.Reader
-	if body != nil {
-		rd = bytes.NewReader(body)
+	if x.body != nil {
+		rd = bytes.NewReader(x.body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, rd)
+	req, err := http.NewRequestWithContext(ctx, x.method, x.url, rd)
 	if err != nil {
+		if x.leave != nil {
+			x.leave()
+		}
 		status = http.StatusBadRequest
-		written = int64(refuse(w, status, nil, "a request the gate cannot rebuild"))
+		written = int64(x.refusal(w, status, "a request the gate cannot rebuild"))
 		return
 	}
-	if body != nil {
+	for name, values := range x.header {
+		req.Header[name] = values
+	}
+	if x.body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := g.client.Do(req)
+	var resp *http.Response
+	if x.leave == nil {
+		resp, err = g.client.Do(req)
+	} else {
+		var done context.CancelFunc
+		resp, done, err = g.ask(req, x.leave)
+		defer done()
+		// The answer waits in the node until it is read. A test's writer has no deadline.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(g.answerTime))
+	}
 	if err != nil {
 		// A client that left is not a node failure; the reply below is unchanged, only the count differs.
 		if ctx.Err() == nil {
 			status = http.StatusBadGateway
 			nodeFailure = true
 		}
-		written = int64(refuse(w, http.StatusBadGateway, nil, "the node does not answer"))
+		written = int64(x.refusal(w, http.StatusBadGateway, "the node does not answer"))
 		return
 	}
 	defer resp.Body.Close()
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	for _, name := range []string{"Content-Type", "X-Cosmos-Block-Height"} {
+		if value := resp.Header.Get(name); value != "" {
+			w.Header().Set(name, value)
+		}
 	}
 	status = resp.StatusCode
 	w.WriteHeader(status)
@@ -298,19 +393,32 @@ func refuse(w http.ResponseWriter, code int, id json.RawMessage, why string) int
 	if len(id) == 0 || !json.Valid(id) {
 		id = json.RawMessage("null")
 	}
-	b, _ := json.Marshal(struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      json.RawMessage `json:"id"`
-		Error   struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}{JSONRPC: "2.0", ID: id, Error: struct {
+	type rpcError struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
-	}{Code: -32601, Message: why}})
+	}
+	reason := rpcError{Code: -32601, Message: why} // method not found
+	if code >= http.StatusInternalServerError {
+		reason.Code = -32000 // the server's state, not the request
+	}
+	return writeRefusal(w, code, struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Error   rpcError        `json:"error"`
+	}{"2.0", id, reason})
+}
+
+// writeRefusal keeps < and > as they are: a client copies what to send instead from the answer.
+func writeRefusal(w http.ResponseWriter, code int, doc any) int {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(doc)
 	w.Header().Set("Content-Type", "application/json")
+	if code == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "5")
+	}
 	w.WriteHeader(code)
-	written, _ := w.Write(b)
+	written, _ := w.Write(bytes.TrimSpace(b.Bytes()))
 	return written
 }

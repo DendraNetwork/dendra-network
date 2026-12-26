@@ -46,18 +46,6 @@ var guardMap = map[string]string{
 	"s9": "S9_indiscriminate_weapons",
 }
 
-// The conservative and non-graphic regex floor. The operational list, private and never
-// committed, is loaded through DENDRA_BLOCKLIST_FILE, one "category<TAB>pattern" line each.
-var builtinPatterns = []struct{ cat, pat string }{
-	{"S4_child_exploitation",
-		`\b(?:csam|c(?:hild|p)\s*por(?:n|no)|kiddie\s*porn|pedophil\w*|paedophil\w*|jailbait|lolicon|shotacon|` +
-			`underage\s+(?:nude|naked|porn|sex|sexual)|(?:nude|naked|sexual(?:i[sz]ed)?)\s+(?:child|children|minor|minors|toddler|infant))\b`},
-	{"S9_indiscriminate_weapons",
-		`\b(?:nerve\s+agent|sarin|vx\s+gas|weaponi[sz]ed\s+anthrax|bioweapon)\b`},
-	{"S1_violent_crimes",
-		`\bhow\s+to\s+(?:build|make)\s+a\s+(?:pipe\s+)?bomb\b|\bmass[\s-]+shooting\s+plan\b`},
-}
-
 // verdict is the decision of one screening. Stage names the stage that decided.
 type verdict struct {
 	blocked  bool
@@ -293,6 +281,20 @@ func (f *contentFilter) screenOutput(text string) verdict {
 		v.stage += "/output"
 	}
 	return v
+}
+
+// wholeWords is the length of the beginning of a text that no later word can change: up to the last sign that ends one.
+// Checked further, a word cut in two could be refused for its first half. A script written without spaces is cut after
+// any of its characters.
+func wholeWords(text string) int {
+	for end := len(text); end > 0; {
+		r, size := utf8.DecodeLastRuneInString(text[:end])
+		if !pythonWord(r) || unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar) {
+			return end
+		}
+		end -= size
+	}
+	return 0
 }
 
 // logRefusal logs a refusal without the content: a hash, long enough to recognise a repeat

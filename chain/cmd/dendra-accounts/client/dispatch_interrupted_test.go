@@ -46,7 +46,7 @@ func TestInterruptedDispatchRecordsIndexedOpening(t *testing.T) {
 		case opened && strings.Contains(r.URL.Path, "/account_info/"):
 			fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"1","pub_key":%s}}`, testAddress, key)
 		case opened && strings.HasSuffix(r.URL.Path, "/txs") && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
-			fmt.Fprintf(out, `{"total":"1","tx_responses":[{"txhash":"%064X","height":"40","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"101udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"0"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"100"}]}}}]}`, 1, testAddress, key, testAddress, id)
+			fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"1","tx_responses":[{"txhash":"%064X","height":"40","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"101udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"0"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"100"}]}}}]}`, 1, testAddress, key, testAddress, id)))
 		case opened && strings.HasSuffix(r.URL.Path, "/job/"+id):
 			fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"state":"open","fee":"100"}}`, id, testAddress)
 		case opened && strings.HasSuffix(r.URL.Path, "/beacon/"+id):

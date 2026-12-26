@@ -131,11 +131,11 @@ func TestTaintSinkCallersRunCommand(t *testing.T) {
 		"chainread.go::chainClient.balanceUdndr":      1,
 		"chainread.go::keyAddress":                    1,
 		"tx.go::chainClient.assignedCommittee":        1,
-		"tx.go::chainClient.commitAnchored":           1,
+		"tx.go::chainClient.commitOf":                 1,
 		"tx.go::chainClient.getBeacon":                1,
-		"tx.go::chainClient.jobSettlementStatus":      1,
+		"tx.go::chainClient.readJob":                  1,
 		"tx.go::chainClient.txFrom":                   2, // the dry run and the broadcast, same argv
 		"tx.go::chainClient.txVerdict":                1,
-		"tx.go::networkFromStatus":                    1,
+		"tx.go::statusField":                          1,
 	})
 }

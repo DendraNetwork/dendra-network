@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
 type advice struct{ reading, next string }
@@ -120,40 +122,52 @@ func (p *page) firstRepair() {
 	}
 }
 
+// commands writes the commands of a page the way they run on this machine, for the slot on show.
+func (i *installation) commands(t target) hostcmd.Where {
+	return hostcmd.From(func(key string) string {
+		switch key {
+		case "DENDRA_MINER_CONTAINER":
+			if t.Container == "" {
+				return t.Project + "-miner-1" // the name compose gives it
+			}
+			return t.Container
+		case "DENDRA_HOST_SETTINGS":
+			return filepath.Join(i.root, "dendra-miner.conf")
+		}
+		return t.Env[key]
+	})
+}
+
 func (i *installation) repairs(t target, p page, b, h map[string]any) []repair {
 	var out []repair
 	add := func(title, read, need, step, cmd, check string) {
 		out = append(out, repair{title, shown(read), shown(need), step, cmd, check})
 	}
+	on := i.commands(t)
 	if t.CID == "" {
-		add("Cannot verify this slot", p.Problem, "one verified miner", "Check Docker and the slot settings before starting anything.", "docker ps -a --filter label=com.docker.compose.project="+t.Project, "Reopen this card and check its identity and container state.")
+		add("Cannot verify this slot", p.Problem, "one verified miner", "Check Docker and the slot settings before starting anything.", on.Docker("ps -a --filter label=com.docker.compose.project="+t.Project), "Reopen this card and check its identity and container state.")
 		return out
 	}
-	container := t.Container
-	if container == "" {
-		container = t.CID
-	}
 	if t.State != "running" {
-		command := "docker start " + container
+		command := on.Docker("start " + on.Container)
 		step := "Start only this miner when you are ready."
 		if t.State == "paused" {
-			command = "docker unpause " + container
+			command = on.Docker("unpause " + on.Container)
 			step = "Resume this miner when you are ready."
 		}
 		if t.State == "dead" || t.State == "restarting" {
-			command = "docker inspect --format '{{.State.Status}}' " + container
+			command = on.Docker("inspect --format '{{.State.Status}}' " + on.Container)
 			step = "Inspect the state and resolve the startup error in Logs before restarting."
 		}
 		add("Miner stopped", t.State, "running", step, command, "Refresh this card. The container should say running.")
 		return out
 	}
-	status := "docker exec " + container + " " + minerBin + " status"
-	hourly := status + " --hourly"
-	report := status + " --json"
+	hourly := on.Miner("status --hourly")
+	report := on.Miner("status --json")
 	if cardRE.MatchString(t.Env["DENDRA_GPU_UUID"]) && p.Tile.GPU.incomplete() {
 		add("GPU reading missing", "", "card "+t.Env["DENDRA_GPU_UUID"], "Check the driver and card connection.", "nvidia-smi -L", "Match the card ID, then refresh for watts and temperature.")
 	}
-	plan := "bash deploy/mainnet-miner/kit_update.sh --dir " + shellQuote(filepath.Dir(i.root)) + " --plan"
+	plan := on.Update("--plan")
 	below := item(b, "kit", "floor", "below_floor") == true && recent(value(b, "kit", "status", "kit_read_at"), time.Now(), 2*time.Hour)
 	if below || p.Tile.Advisory == "A newer kit is available." {
 		need := count(value(b, "kit", "floor", "floor_in_force"))
@@ -214,7 +228,7 @@ func (i *installation) repairs(t target, p page, b, h map[string]any) []repair {
 		add("Disk space", p.Tile.Issue, "free space above the reported floor", "Free unused space on the affected disk. Keep keys, active models and node data.", hourly, "Check the free and required figures in Hardware.")
 	}
 	if p.Tile.Issue == "Stake is below the requirement." {
-		add("Stake", amount(p.Tile.Stake), amount(p.Tile.Required), "Review the stake and signer on the Stake page.", "docker exec "+container+" "+minerBin+" stake read", "Read the stake again and compare it with the requirement.")
+		add("Stake", amount(p.Tile.Stake), amount(p.Tile.Required), "Review the stake and signer on the Stake page.", on.Miner("stake read"), "Read the stake again and compare it with the requirement.")
 	}
 	return out
 }

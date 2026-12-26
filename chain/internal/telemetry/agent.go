@@ -35,6 +35,9 @@ type Agent struct {
 	Log            func(string)
 	registryMillis atomic.Int64
 	registryAt     atomic.Int64
+	stagesRefused  bool          // read and written by the delivery loop only
+	updatesRefused bool          // as stagesRefused
+	turn           time.Duration // the delivery loop's turn once the queue is delivered; 0: deliveryTurn
 }
 
 func Destination(raw string) bool {
@@ -83,15 +86,22 @@ func (a *Agent) post(ctx context.Context, client *http.Client, path string, body
 	return resp.StatusCode, nil
 }
 
-func (a *Agent) Deliver(ctx context.Context) error {
-	if !Destination(a.Endpoint) {
-		return errors.New("invalid telemetry destination")
-	}
+func (a *Agent) client() *http.Client {
 	client := Client()
 	if a.Socket != "" {
 		client.Transport = &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", a.Socket)
 		}}
+	}
+	return client
+}
+
+func (a *Agent) Deliver(ctx context.Context) error {
+	if !Destination(a.Endpoint) {
+		return errors.New("invalid telemetry destination")
+	}
+	client := a.client()
+	if a.Socket != "" {
 		defer client.CloseIdleConnections()
 	}
 	return a.Queue.Deliver(ctx, func(ctx context.Context, r Report) (result error) {
@@ -101,32 +111,87 @@ func (a *Agent) Deliver(ctx context.Context) error {
 		if time.Since(time.Unix(r.Measured, 0)) > MaxReportAge {
 			return errExpiredReport
 		}
-		body, err := json.Marshal(r)
-		if err != nil {
-			return err
-		}
-		var ack string
-		start := time.Now()
-		code, err := a.post(ctx, client, ReportPath, body, nil, &ack)
-		if err != nil {
-			return err
-		}
-		if (code == http.StatusForbidden || code == http.StatusPreconditionRequired) && a.Authorize != nil {
-			if err := Enroll(ctx, a.Endpoint, a.Queue.Enrollment(a.Scope), a.Authorize); err != nil {
-				return err
-			}
-
-			start = time.Now()
-			code, err = a.post(ctx, client, ReportPath, body, nil, &ack)
-		}
-		digest := r.Fingerprint()
-		if err != nil || code != http.StatusOK || ack != hex.EncodeToString(digest[:]) {
-			return errors.New("telemetry report was not acknowledged")
-		}
-		a.registryMillis.Store(time.Since(start).Milliseconds())
-		a.registryAt.Store(time.Now().Unix())
-		return nil
+		return a.send(ctx, client, r)
 	})
+}
+
+var errReportRefused = errors.New("the collector refused the telemetry report")
+
+func (a *Agent) send(ctx context.Context, client *http.Client, r Report) error {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	var ack string
+	start := time.Now()
+	code, err := a.post(ctx, client, ReportPath, body, nil, &ack)
+	if err != nil {
+		return err
+	}
+	if (code == http.StatusForbidden || code == http.StatusPreconditionRequired) && a.Authorize != nil {
+		if err := Enroll(ctx, a.Endpoint, a.Queue.Enrollment(a.Scope), a.Authorize); err != nil {
+			return err
+		}
+
+		start = time.Now()
+		code, err = a.post(ctx, client, ReportPath, body, nil, &ack)
+	}
+	if err == nil && code == http.StatusBadRequest {
+		return errReportRefused
+	}
+	digest := r.Fingerprint()
+	if err != nil || code != http.StatusOK || ack != hex.EncodeToString(digest[:]) {
+		return errors.New("telemetry report was not acknowledged")
+	}
+	a.registryMillis.Store(time.Since(start).Milliseconds())
+	a.registryAt.Store(time.Now().Unix())
+	return nil
+}
+
+const (
+	deliveryTurn     = 15 * time.Second
+	judgeStagesEvery = time.Hour
+	judgeStagesRetry = 5 * time.Minute
+)
+
+// sendJudgeStages sends the judge's counts and returns the delay before the next time. A send that fails loses nothing,
+// since the counts add up and the next report repeats them.
+func (a *Agent) sendJudgeStages(ctx context.Context) time.Duration {
+	return a.sendApart(ctx, JudgeStages, &a.stagesRefused, "the judge's stage counts")
+}
+
+// sendKitUpdate sends the state of the kit's updates, at the same pace. The next report repeats it.
+func (a *Agent) sendKitUpdate(ctx context.Context) time.Duration {
+	return a.sendApart(ctx, KitUpdate, &a.updatesRefused, "the dates of the kit's update visits")
+}
+
+// sendApart sends a report of a kind that a collector may not know yet. The queue never holds it: it delivers in order,
+// so a collector that refuses this kind would hold back every report behind it.
+func (a *Agent) sendApart(ctx context.Context, kind Kind, refused *bool, what string) time.Duration {
+	p := a.Collect(ctx, kind)
+	if (p.Judging == nil && p.Updates == nil) || !Destination(a.Endpoint) {
+		return judgeStagesEvery
+	}
+	r, err := a.Queue.Stamp(a.Scope, kind, time.Now(), p)
+	if err != nil {
+		return judgeStagesRetry
+	}
+	client := a.client()
+	if a.Socket != "" {
+		defer client.CloseIdleConnections()
+	}
+	switch err := a.send(ctx, client, r); {
+	case errors.Is(err, errReportRefused):
+		if !*refused && a.Log != nil {
+			a.Log("the collector does not take " + what + " yet; they stay on this machine and are offered again every hour")
+		}
+		*refused = true
+		return judgeStagesEvery
+	case err != nil:
+		return judgeStagesRetry
+	}
+	*refused = false
+	return judgeStagesEvery
 }
 
 func Enroll(ctx context.Context, target string, e Enrollment, authorize OperatorProof) error {
@@ -158,8 +223,12 @@ func (a *Agent) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	var delivery sync.WaitGroup
 	delivery.Go(func() {
-		delay := time.Second
+		turn, delay := a.turn, time.Second
+		if turn == 0 {
+			turn = deliveryTurn
+		}
 		expiredLogged := false
+		var stagesAt, updatesAt time.Time
 		for ctx.Err() == nil {
 			err := a.Deliver(ctx)
 			switch {
@@ -168,14 +237,21 @@ func (a *Agent) Run(ctx context.Context) {
 					a.Log("expired telemetry reports are retained locally")
 				}
 				expiredLogged = true
-				delay = 15 * time.Second
+				delay = turn
 			case err != nil && ctx.Err() == nil:
 				if delay == time.Second && a.Log != nil {
 					a.Log("telemetry delivery pending")
 				}
 				delay = min(3*time.Minute, delay*2)
 			default:
-				delay = 15 * time.Second
+				delay = turn
+			}
+			delivered := ctx.Err() == nil && (err == nil || errors.Is(err, errExpiredReport))
+			if a.Queue.identity.Role == Judge && delivered && !time.Now().Before(stagesAt) {
+				stagesAt = time.Now().Add(jitter(a.sendJudgeStages(ctx)))
+			}
+			if a.Queue.identity.Role != Node && delivered && !time.Now().Before(updatesAt) {
+				updatesAt = time.Now().Add(jitter(a.sendKitUpdate(ctx)))
 			}
 			select {
 			case <-ctx.Done():

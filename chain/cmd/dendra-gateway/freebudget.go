@@ -250,6 +250,9 @@ func (g *gateway) handleFree(w http.ResponseWriter, r *http.Request, p string) b
 	case r.Method == "POST" && (p == "/v1/free/token" || p == "/v1/free/key"):
 		g.handleFreeCredential(w, r, p == "/v1/free/key")
 		return true
+	case r.Method == "POST" && p == resumePath:
+		g.handleResume(w, r)
+		return true
 	case r.Method == "GET" && p == "/v1/free/status":
 		g.writeJSON(w, 200, g.freeStatus())
 		return true
@@ -380,6 +383,16 @@ func (s *bodySlots) take(keys []string, caps []int, all int) bool {
 		s.held[k]++
 	}
 	return true
+}
+
+// bodyKeys are the slots of the address a request comes from: its bucket and its /48.
+func (g *gateway) bodyKeys(r *http.Request) (keys []string, caps []int) {
+	bucket, net48 := addressBucket(g.clientIP(r))
+	keys, caps = []string{"b:" + bucket}, []int{g.cfg.freeMaxInflightIP}
+	if net48 != "" {
+		keys, caps = append(keys, "n:"+net48), append(caps, 2*g.cfg.freeMaxInflightIP)
+	}
+	return keys, caps
 }
 
 func (s *bodySlots) give(keys []string) {

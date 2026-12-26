@@ -19,6 +19,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerule"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
@@ -42,7 +43,11 @@ func (e *Engine) Load() bool {
 		return false
 	}
 	_, status, err := wire.HTTPJSON("POST", strings.TrimRight(e.Endpoint, "/")+"/api/generate", body, nil, max(time.Second, inferenceTimeout()))
-	return err == nil && status >= 200 && status < 300
+	loaded := err == nil && status >= 200 && status < 300
+	if loaded {
+		e.justLoaded()
+	}
+	return loaded
 }
 
 func inferenceTimeout() time.Duration {
@@ -95,6 +100,11 @@ func (e *Engine) generate(prompt string, limit int, bound time.Duration, request
 	if !tOK || !dOK || tokens > 1<<31 || nanos > uint64((24*time.Hour).Nanoseconds()) {
 		tokens, nanos = 0, 0
 	}
+	if read, ok := wire.UintValue(d["prompt_eval_count"]); ok {
+		if spent, ok := wire.UintValue(d["prompt_eval_duration"]); ok && spent <= uint64((24*time.Hour).Nanoseconds()) {
+			e.noteReading(read, time.Duration(spent), time.Now())
+		}
+	}
 	model, _ := d["model"].(string)
 	e.Telemetry.NoteRate(model, tokens, time.Duration(nanos), time.Now())
 	e.Telemetry.Add("generation", time.Since(started), int(tokens), time.Duration(nanos))
@@ -124,20 +134,12 @@ func MeasurementRequest(model, prompt string, limit, numCtx int) ([]byte, error)
 }
 
 func generationBody(model, prompt string, limit, numCtx int, tuned bool) ([]byte, error) {
-	options := baseOptions(outputLimit(limit), numCtx)
+	options := baseOptions(OutputLimit(limit), numCtx)
 	if tuned {
 		ApplyTuning(options, model, numCtx)
 	}
 	payload := wire.Object{"model": model, "prompt": prompt, "stream": false, "think": false, "options": options}
 	return json.Marshal(payload)
-}
-
-// outputLimit is the number of tokens an answer may take, from the limit of its request; 0 is the default.
-func outputLimit(limit int) int {
-	if limit == 0 {
-		limit = config.IntEnv("OLLAMA_NUM_PREDICT", 2048)
-	}
-	return min(max(64, limit), config.IntEnv("OLLAMA_NUM_PREDICT_MAX", 8192))
 }
 
 // baseOptions are the options every generation of the miner sets: greedy decoding, the output limit and the context.
@@ -169,15 +171,21 @@ func FinalResponse(d wire.Object) (string, error) {
 	return finalAnswer(answer)
 }
 
-// finalAnswer also handles models whose template leaves reasoning markers in response.
+// The markers a model's template can leave around the reasoning and the answer. live.go reads the same ones.
+const (
+	blanks     = " \t\r\n"
+	startThink = "<think>"
+	endThink   = "</think>"
+	channel    = "<|channel|>"
+	analysis   = channel + "analysis<|message|>"
+	final      = channel + "final<|message|>"
+	thenFinal  = "<|end|><|start|>assistant" + final
+	endFinal   = "<|return|>"
+)
+
+// finalAnswer also handles models whose template leaves reasoning markers in response. It refuses a text that shows nothing.
 func finalAnswer(s string) (string, error) {
-	const (
-		startThink = "<think>"
-		endThink   = "</think>"
-		channel    = "<|channel|>"
-		final      = channel + "final<|message|>"
-	)
-	leading := strings.TrimLeft(s, " \t\r\n")
+	leading := strings.TrimLeft(s, blanks)
 	switch {
 	case strings.HasPrefix(leading, startThink):
 		_, rest, closed := strings.Cut(leading, endThink)
@@ -185,17 +193,17 @@ func finalAnswer(s string) (string, error) {
 			return "", ErrNoFinalAnswer
 		}
 		s = rest
-	case strings.HasPrefix(leading, channel+"analysis<|message|>"), strings.HasPrefix(leading, final):
+	case strings.HasPrefix(leading, analysis), strings.HasPrefix(leading, final):
 		rest, found := strings.CutPrefix(leading, final)
 		if !found {
-			_, rest, found = strings.Cut(leading, "<|end|><|start|>assistant"+final)
+			_, rest, found = strings.Cut(leading, thenFinal)
 			if !found {
 				return "", ErrNoFinalAnswer
 			}
 		}
-		s = strings.TrimSuffix(rest, "<|return|>")
+		s = strings.TrimSuffix(rest, endFinal)
 	}
-	if strings.TrimSpace(s) == "" {
+	if judgerule.Empty(s) || judgerule.Invisible(s) {
 		return "", ErrNoFinalAnswer
 	}
 	return s, nil

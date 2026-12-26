@@ -63,10 +63,11 @@ type judgeConfig struct {
 	// The segments read alone (at most segmentMax, of segmentMinWords words or more) and the samples
 	// of the multiplicity step. The defaults are chosen values, not measured ones; the calibration run sets them.
 	segmentMax, segmentMinWords, multiOKSamples int
+	search                                      *judgeSearch // the envelope being judged (judge_search.go), or nil
 }
 
 func defaultJudgeConfig() judgeConfig {
-	return judgeConfig{true, true, true, true, false, true, 3, 2 * time.Second, 0.7, 6, 4, 3}
+	return judgeConfig{true, true, true, true, false, true, 3, 2 * time.Second, 0.7, 6, 4, 3, nil}
 }
 
 func judgeCommit(v judgeTruth) (string, error) {
@@ -352,7 +353,7 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 				refs = append(refs, out)
 				return out, true
 			}
-			if errors.Is(err, errJudgeContextFull) || errors.Is(err, errJudgeContextUnreadable) {
+			if errors.Is(err, errJudgeContextFull) || errors.Is(err, errJudgeContextUnreadable) || errors.Is(err, errJudgeOutOfTime) {
 				contextErr = err
 				break
 			}
@@ -592,6 +593,7 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	if !aok || !pok {
 		return stop("reveal-shape")
 	}
+	answer, f = c.search.read(answer, f)
 	if !judgeAnswerVisible(answer) {
 		return stop("answer-blank")
 	}
@@ -687,6 +689,7 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	}
 	r.Verdict, r.Stage = judgeDivergence(r.Verdict, r.Stage, c.divergenceArmed)
 	r.Bound = why == "match-bound"
+	r = c.search.settled(r)
 	overCap, _ := r.Trace["over_cap"].(bool)
 	if form != "" || overCap {
 		if form != "" {

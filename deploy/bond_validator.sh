@@ -491,7 +491,7 @@ say "  balance of $ADDR : ${BAL:-UNREAD} udndr (needs >= $NEED)"
 
 VALOPER="$(nx dendrad keys show "$VAL_KEY" --bech val -a $KB | tr -d '\r\n ')"
 ALREADY=0
-[ -n "$VALOPER" ] && nx dendrad query staking validator "$VALOPER" -o json --node $NODE_LOCAL | grep -q '"operator_address"' && ALREADY=1
+[ -n "$VALOPER" ] && nx dendrad query staking validator "$VALOPER" -o json --node $NODE_LOCAL | grep '"operator_address"' >/dev/null && ALREADY=1
 
 say "== [bond] 4) funding =="
 # This check has to come before the transfer. Placed after it, a re-run on an already-bonded validator

@@ -121,7 +121,7 @@ func TestGateStatsRefused(t *testing.T) {
 	}
 	stats := readStats(t, g)
 	want := map[string]uint64{"method_not_allowed": 3, "websocket": 1, "wrong_http_method": 2,
-		"body_too_large": 1, "busy": 1, "invalid_rpc": 2}
+		"body_too_large": 1, "busy": 1, "invalid_rpc": 2, "search_unbounded": 0, "search_busy": 0}
 	if !reflect.DeepEqual(stats.Refused, want) || stats.Held != 0 || stats.Methods["status"] != (methodReading{}) {
 		t.Fatalf("refused = %v, held = %d, status = %+v", stats.Refused, stats.Held, stats.Methods["status"])
 	}
@@ -195,7 +195,7 @@ func TestGateStatsJSON(t *testing.T) {
 	if err != nil || !strings.HasSuffix(stats.Since, "Z") || since.Before(before) || since.After(time.Now()) {
 		t.Errorf("since = %q", stats.Since)
 	}
-	if stats.Held != 17 || len(stats.Methods) != len(allowed)+1 || len(stats.Refused) != 6 {
+	if stats.Held != 17 || len(stats.Methods) != len(allowed)+3 || len(stats.Refused) != 8 {
 		t.Fatalf("stats shape: %+v", stats)
 	}
 	wantKeys := []string{"requests", "forwards", "2xx", "4xx", "5xx", "node_failures", "client_gone", "total_ms", "max_ms", "bytes"}

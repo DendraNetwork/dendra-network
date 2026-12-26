@@ -243,15 +243,18 @@ func (w *Worker) CommitteePubs(miners []Miner, jury []string) ([]string, map[str
 // RevealJob seals the question, the answer and the prompt salt to each target and counts the deposits the
 // relay holds, a 409 included (reveal_helpers.py::reveal_job). The key ends with the author.
 func (w *Worker) RevealJob(job, prompt, answer string, order []string, pubs map[string]string, salt string) (int, error) {
-	held, err := w.sealTo(job, prompt, answer, order, pubs, salt)
+	held, err := w.sealTo(job, prompt, answer, order, pubs, salt, "")
 	return len(held), err
 }
 
-// sealTo is RevealJob, naming the targets whose deposit the relay holds.
-func (w *Worker) sealTo(job, prompt, answer string, order []string, pubs map[string]string, salt string) ([]string, error) {
+// sealTo is RevealJob, naming the targets whose deposit the relay holds. session is what envelopeKey returned.
+func (w *Worker) sealTo(job, prompt, answer string, order []string, pubs map[string]string, salt, session string) ([]string, error) {
 	pairs := [][2]string{{"prompt", prompt}, {"answer", answer}}
 	if salt != "" {
 		pairs = append(pairs, [2]string{"psalt", salt})
+	}
+	if session != "" {
+		pairs = append(pairs, [2]string{SessionField, session})
 	}
 	plain := pythonJSON(pairs)
 	defer clear(plain)
@@ -322,7 +325,8 @@ func (w *Worker) revealDisputed(job string, plan *Plan, rec *jobRecord) Outcome 
 	if err != nil {
 		return Outcome{Action: JobError, Detail: clip(err.Error(), 200), Plan: plan}
 	}
-	answer, err := requestEnvelope(req).Open(w.Relay.GetKind("res", key), w.SK, eph, job)
+	res := w.Relay.GetKind("res", key)
+	answer, err := requestEnvelope(req).Open(res, w.SK, eph, job)
 	if err == errNoEnvelope {
 		return Outcome{Action: ResUnreadable, Detail: "res/" + key + " unreadable at the relay (absent, or no 'ct')", Plan: plan}
 	}
@@ -349,7 +353,7 @@ func (w *Worker) revealDisputed(job string, plan *Plan, rec *jobRecord) Outcome 
 			todo = append(todo, m)
 		}
 	}
-	held, err := w.sealTo(job, prompt, answer, todo, pubs, PromptSalt(w.SK, job))
+	held, err := w.sealTo(job, prompt, answer, todo, pubs, PromptSalt(w.SK, job), envelopeKey(req, res, w.SK, eph, job))
 	rec.deliver(held...)
 	if err != nil {
 		return Outcome{Action: JobError, Delivered: len(held), Detail: clip(err.Error(), 200), Plan: plan}

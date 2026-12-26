@@ -1,0 +1,22 @@
+{
+ "hits": [
+  {
+   "_tags": [
+    "story",
+    "author_x",
+    "story_1"
+   ],
+   "author": "x",
+   "created_at": "2024-05-06T07:08:09Z",
+   "num_comments": 45,
+   "objectID": "40000001",
+   "points": 120,
+   "title": "A Markdown parser in 500 lines",
+   "story_text": "I wrote it &#x27;for fun&#x27;.<p>It passes the tests of CommonMark.",
+   "url": "https://parser.example/"
+  }
+ ],
+ "nbHits": 1,
+ "page": 0,
+ "hitsPerPage": 5
+}

@@ -37,8 +37,9 @@ RUN go run ./cmd/dendra-updater image-plans app/upgrades.go > /out/upgrade-plans
 # state document (internal/status/status.go::DefaultPath), the hardware detail (internal/hwsend/hwsend.go::DetailDirDefault)
 # and the settings file (internal/config/config.go::DefaultPath). The keys directory is the owner's alone. The two
 # models directories are where the engine-volumes service of the mainnet kit mounts the engines' model volumes first,
-# so that they start owned by 65532, the user the engines run as (volumes_cli.go::volumesCLI, G76).
-RUN install -d -m 1777 /out/observations && mkdir -p /out/data/keys /out/data/state /out/data/mesh /out/data/hw /out/data/observer /out/data/observer-link /out/data/telemetry-link /out/data/config /out/data/models/engine /out/data/models/judge && chmod 0700 /out/data/keys && chown -R 65532:65532 /out/data
+# so that they start owned by 65532, the user the engines run as (volumes_cli.go::volumesCLI, G76). The search directories
+# hold one socket each, and state the counts of the web search (searcher_cli.go).
+RUN install -d -m 1777 /out/observations && mkdir -p /out/data/keys /out/data/state /out/data/mesh /out/data/hw /out/data/observer /out/data/observer-link /out/data/telemetry-link /out/data/config /out/data/models/engine /out/data/models/judge /out/data/search/ask /out/data/search/open /out/data/search/lease /out/data/search/engines /out/data/search/state && chmod 0700 /out/data/keys && chown -R 65532:65532 /out/data
 
 # Stage the application files with separate permissions for files and directories.
 COPY deploy/networks/ /networks-src/

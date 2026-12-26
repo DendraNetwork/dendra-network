@@ -9,7 +9,8 @@ import (
 // The answer hash (F15). A primary commit binds the exact bytes of the answer its miner commits to, so that a juror
 // can tell an answer revealed to it later from the one committed. The embedding in `result_commit` cannot: a reveal
 // edited by one digit stays above the juror's identity cosine. The commit and the reveal both come from the miner:
-// the hash proves that the reveal is the answer committed, not that it is the answer the client received.
+// the hash proves that the reveal is the answer committed, not that it is the answer the client received. The client
+// checks its own answer against it, with the salt that the miner may seal beside that answer.
 //
 // The hash is SHA-256, written in lowercase hex, over six parts in this order, each preceded by its length as 8
 // big-endian bytes: AnswerHashDomain, jobID, minerID, weightsHash, salt, answer.
@@ -17,8 +18,9 @@ import (
 //   - jobID is the bare job id, minerID the miner of the commit key `<jobID>__<minerID>`;
 //   - weightsHash is exactly the string the same commit sends in `weights_hash`, empty when it sends none;
 //   - salt is the salt of the prompt commitment the miner derives from its reveal key and the job
-//     (`cmd/dendra-miner/internal/reveal/seal.go::PromptSalt`), revealed to the jurors only, in the sealed reveal
-//     (`psalt`): without it an observer cannot confirm a guessed answer from this hash. The embedding the same
+//     (`cmd/dendra-miner/internal/reveal/seal.go::PromptSalt`), revealed to the jurors, in the sealed reveal
+//     (`psalt`), and to the client, sealed beside its answer (`cmd/internal/seal/proof.go::SealProof`), and to
+//     nobody else: without it an observer cannot confirm a guessed answer from this hash. The embedding the same
 //     commit carries in `result_commit` still can, by its cosine with the embedding of a guess, as long as the
 //     chain stores it;
 //   - answer is the bytes of the answer, unchanged.

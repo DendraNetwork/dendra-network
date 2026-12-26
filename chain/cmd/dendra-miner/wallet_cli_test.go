@@ -246,7 +246,7 @@ func TestWalletRecoverCoversTheThreeCases(t *testing.T) {
 		if rc := walletRecoverCLI([]string{"--case", c, "--config", s.conf}, os.Getenv, &out); rc != 0 {
 			t.Fatalf("%s: %d", c, rc)
 		}
-		for _, want := range []string{"--network net9 --owner " + s.owner, "docker compose -p dendra-miner-net9 exec miner dendra-miner wallet sign", "stake"} {
+		for _, want := range []string{"--network net9 --owner " + s.owner, "docker exec -it dendra-miner-net9-miner-1 dendra-miner wallet sign", "stake"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%s does not say %q:\n%s", c, want, out.String())
 			}

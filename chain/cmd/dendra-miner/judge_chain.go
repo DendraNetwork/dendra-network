@@ -204,17 +204,40 @@ func (c *chain) judgeSeatJobs() ([]judgeJob, error) {
 // With the seats, a job this identity holds no seat on is not looked at: the ledger counts no "not-seated" for it,
 // and the reveal worker walks the listing on its own.
 func (w *judgeWorker) listJobs() ([]judgeJob, error) {
-	now := time.Now()
-	if now.Before(w.seatsOff) {
-		return w.chain.judgeJobsFrom(w.walks)
+	return w.takeList(w.askList(time.Now().Before(w.seatsOff)))
+}
+
+// jobList is what the chain answered to one listJobs. seatsAsked: JudgeSeats was asked, and seatsErr is why it gave
+// nothing.
+type jobList struct {
+	jobs       []judgeJob
+	err        error
+	seatsAsked bool
+	seatsErr   error
+}
+
+// askList reads the list and changes nothing in the worker: relist runs it beside the sealed duties.
+func (w *judgeWorker) askList(walk bool) jobList {
+	l := jobList{seatsAsked: !walk}
+	if l.seatsAsked {
+		if l.jobs, l.seatsErr = w.chain.judgeSeatJobs(); l.seatsErr == nil {
+			return l
+		}
 	}
-	jobs, err := w.chain.judgeSeatJobs()
+	l.jobs, l.err = w.chain.judgeJobsFrom(w.walks)
+	return l
+}
+
+// takeList notes what a list says about JudgeSeats and when it was read, and gives its jobs.
+func (w *judgeWorker) takeList(l jobList) ([]judgeJob, error) {
+	w.listed = time.Now()
+	err := l.seatsErr
 	switch {
+	case !l.seatsAsked:
 	case err == nil:
 		w.seatsCause = ""
-		return jobs, nil
 	case errors.Is(err, errJudgeSeatsUnknown):
-		w.seatsOff = now.Add(judgeSeatsRecheck)
+		w.seatsOff = w.listed.Add(judgeSeatsRecheck)
 		if w.seatsCause != err.Error() {
 			w.seatsCause = err.Error()
 			fmt.Printf("[judge] %s: the chain or dendrad does not answer JudgeSeats yet, the job list is walked (asked again in %s)\n", w.chain.ID, judgeSeatsRecheck)
@@ -225,7 +248,7 @@ func (w *judgeWorker) listJobs() ([]judgeJob, error) {
 			fmt.Printf("[judge] %s: JudgeSeats did not read (%v), the job list is walked for this pass\n", w.chain.ID, err)
 		}
 	}
-	return w.chain.judgeJobsFrom(w.walks)
+	return l.jobs, l.err
 }
 
 func (c *chain) judgeRead(sub, key string, flags ...string) (object, bool, error) {
@@ -457,7 +480,7 @@ func (c *chain) anchorCommit(pos, flags []string) (string, string) {
 	}
 	d, code, ok := transaction(out)
 	if !ok {
-		return "unconfirmed", "broadcast unreadable"
+		return "unconfirmed", "broadcast unreadable: " + sealedClip(strings.TrimSpace(out), 300)
 	}
 	phase := "broadcast"
 	if code == 0 {

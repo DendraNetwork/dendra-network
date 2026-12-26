@@ -108,7 +108,11 @@ func get(t *testing.T, url string) (int, string) {
 }
 
 func obj(method string) string {
-	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 7, "method": method, "params": map[string]any{}})
+	params := map[string]any{}
+	if method == "tx_search" {
+		params["query"] = "tx.height = 5" // a search says what it covers
+	}
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 7, "method": method, "params": params})
 	return string(b)
 }
 
@@ -178,7 +182,11 @@ func TestAllowedPass(t *testing.T) {
 		if code, resp := post(t, g.URL+"/", obj(m)); code != http.StatusOK || !strings.Contains(resp, "answer") {
 			t.Errorf("POST %s: %d %s", m, code, resp)
 		}
-		if code, _ := get(t, g.URL+"/"+m+"?height=5"); code != http.StatusOK {
+		args := "?height=5"
+		if m == "tx_search" {
+			args = "?query=%22tx.height=5%22"
+		}
+		if code, _ := get(t, g.URL+"/"+m+args); code != http.StatusOK {
 			t.Errorf("GET /%s: %d", m, code)
 		}
 	}

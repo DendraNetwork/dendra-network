@@ -1,0 +1,10 @@
+places.gz holds data from GeoNames (https://www.geonames.org/), licensed under a Creative Commons Attribution 4.0 License,
+see https://creativecommons.org/licenses/by/4.0/. The data is provided "as is", without warranty of accuracy, timeliness or completeness.
+
+Changed from the original: 34304 towns of more than 15,000 people, their name, region, country and coordinates with four decimals; their names in
+other languages for those of more than 100,000 people, in small letters without accents; everything else left out.
+
+Downloaded on 22 December 2026 from https://download.geonames.org/export/dump/
+cities15000.txt, out of cities15000.zip  sha256 3da66a4ca4b349c5cf5c9921001e3d8b14273916f95fcb64f02ccc048e41e5d2
+admin1CodesASCII.txt                     sha256 f8f097f17c62ce2d751a235be3cae5ca5d099c5794d8eab3afb0385f08f05813
+countryInfo.txt                          sha256 79f8f59ea01cbb40438bf1856dd6c2ff201f03f8fc72d0530b2646aaf603ef04

@@ -11,6 +11,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/account"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 )
 
@@ -151,7 +152,7 @@ func (r *Registrar) Attempt() (string, string) {
 	}
 	stake, why := ArrivalStake(rs.Required, limit)
 	if why != "" {
-		logf(r.Log, "[daemon] %s: the chain requires a stake of %s of a %s, above stake_max %s: no registration was attempted. Raise stake_max (install.sh --stake-max) to register.", r.ID, dndr(rs.Required), r.role(), dndr(limit))
+		logf(r.Log, "[daemon] %s: the chain requires a stake of %s of a %s, above stake_max %s: no registration was attempted. Raise stake_max to register. "+hostcmd.Option("--stake-max", strconv.FormatUint(rs.Required, 10))+" shows the plan, and --yes at its end applies it.", r.ID, dndr(rs.Required), r.role(), dndr(limit))
 		return Refused, why
 	}
 	if stake > 0 {
@@ -310,7 +311,7 @@ func (r *Registrar) sayHeld(hold uint64, mode string) {
 			logf(r.Log, "[daemon] %s: automatic staking uses the earnings of this machine's key %s up to the chosen target of %s, then pays the wallet %s. The sweep keeps the stake still missing.", r.ID, r.Addr, dndr(hold), r.Payout)
 			return
 		}
-		logf(r.Log, "[daemon] %s: the chain pays this machine's key %s until the miner's stake reaches %s, the minimum of a %s or stake_max when lower: the kit stakes the stake the chain requires each day out of that pay (auto-stake), then writes the wallet %s as the payout. Until then, dendra-miner sweep moves to the wallet what the key holds beyond the stake still missing. install.sh --no-auto-stake pays the wallet from the start and stakes nothing.", r.ID, r.Addr, dndr(hold), r.role(), r.Payout)
+		logf(r.Log, "[daemon] %s: the chain pays this machine's key %s until the miner's stake reaches %s, the minimum of a %s or stake_max when lower: the kit stakes the stake the chain requires each day out of that pay (auto-stake), then writes the wallet %s as the payout. Until then, "+hostcmd.Miner("sweep")+" moves to the wallet what the key holds beyond the stake still missing. The installer's option --no-auto-stake pays the wallet from the start and stakes nothing: "+hostcmd.Option("--no-auto-stake", "")+" shows the plan, and --yes at its end applies it.", r.ID, r.Addr, dndr(hold), r.role(), r.Payout)
 	}
 }
 

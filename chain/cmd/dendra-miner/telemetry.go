@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"io"
 	"os"
 	"path/filepath"
@@ -214,6 +215,7 @@ type processProbe struct {
 	chainRPC                string
 	healthFile              string
 	judge                   bool
+	stages                  func() telemetry.JudgeOutcomes
 }
 
 type residentModel struct {
@@ -344,6 +346,23 @@ func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetr
 			metrics = append(metrics, healthCounts(q.healthFile, time.Now())...)
 		}
 		return telemetry.Payload{Metrics: metrics}
+	case telemetry.JudgeStages:
+		if q.stages == nil {
+			return telemetry.Payload{}
+		}
+		counts := q.stages()
+		return telemetry.Payload{Judging: &counts}
+	case telemetry.KitUpdate:
+		// The kit writes this file for the app's folder. A miner started another way has none, and reports nothing.
+		raw, err := os.ReadFile(filepath.Join(appPublicDir, kitUpdateFile))
+		if err != nil {
+			return telemetry.Payload{}
+		}
+		visits, ok := telemetry.ReadUpdateVisits(raw, time.Now())
+		if !ok {
+			return telemetry.Payload{}
+		}
+		return telemetry.Payload{Updates: &visits}
 	default:
 		return telemetry.Payload{}
 	}
@@ -374,6 +393,34 @@ func healthCounts(path string, now time.Time) []telemetry.Metric {
 }
 
 const machineLink = "/data/telemetry-link"
+
+// kitUpdateFile is written by deploy/mainnet-miner/update-schedule.sh::publish_visits.
+const kitUpdateFile = "kit-update.json"
+
+// kitUpdateLine is what `dendra-miner status` says of the kit's own updates.
+func kitUpdateLine(dir string, now time.Time) string {
+	raw, err := os.ReadFile(filepath.Join(dir, kitUpdateFile))
+	if err != nil {
+		return "no record. The next installation or update writes one."
+	}
+	v, ok := telemetry.ReadUpdateVisits(raw, now)
+	if !ok {
+		return "the record could not be read. Run " + hostcmd.Update("--verify-schedule")
+	}
+	last := "no visit yet"
+	if v.Visit > 0 {
+		last = "last visit " + time.Unix(v.Visit, 0).UTC().Format("2006-01-02 15:04 UTC") + ", result " + v.Result
+	}
+	switch {
+	case v.Overdue(now):
+		return last + ". No visit has come for two days. To see why: " + hostcmd.Update("--verify-schedule")
+	case v.Failed():
+		return last + ". The last update did not install, and the kit tries it again later. The end of kit-update.log says why."
+	case v.Stuck():
+		return last + " (" + v.Reason + "). The visits come, but none ends well. The end of kit-update.log says why."
+	}
+	return last + "."
+}
 
 func telemetryMachineDir(scope telemetry.Scope, keys string) string {
 	if linked := os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR"); linked != "" {
@@ -448,7 +495,7 @@ func startJudgeTelemetry(parent context.Context, n *config.Network, w *judgeWork
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	probe := processProbe{judge: true, endpoint: w.engine.endpoint, model: w.model, source: w.source,
-		version: w.kit, samples: w.engine.telemetry, chainRPC: w.chain.Node}
+		version: w.kit, samples: w.engine.telemetry, chainRPC: w.chain.Node, stages: w.ledger.tally.snapshot}
 	go func() {
 		defer close(done)
 		tag := sha256.Sum256([]byte(w.chain.ID))

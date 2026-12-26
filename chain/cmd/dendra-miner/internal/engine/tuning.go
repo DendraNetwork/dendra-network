@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"os"
 	"sync/atomic"
 )
@@ -108,6 +109,6 @@ func (e *Engine) checkTuningEngine() {
 		return
 	}
 	if tuning.CompareAndSwap(t, nil) {
-		fmt.Fprintf(os.Stderr, "tuning dropped: the engine is no longer ollama-%s (measure again with dendra-miner tune --measure)\n", t.EngineVersion)
+		fmt.Fprintf(os.Stderr, "tuning dropped: the engine is no longer ollama-%s (measure again with "+hostcmd.Miner("tune --measure")+")\n", t.EngineVersion)
 	}
 }

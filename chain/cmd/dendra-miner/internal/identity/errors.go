@@ -2,6 +2,7 @@ package identity
 
 import (
 	"errors"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"strings"
 )
 
@@ -36,21 +37,20 @@ var hints = map[string]string{
 		"file) or make them equal",
 	CausePassphraseRejected: "the passphrase given is not the one this keyring was encrypted with: restore the right " +
 		"keyring-passphrase file from your backup; without it, the 24-word recovery phrase rebuilds the " +
-		"key (dendrad keys add <name> --recover)",
+		"key (" + hostcmd.StoppedDendrad("keys add {name} --recover --keyring-backend file --keyring-dir {keyring}") + ")",
 	CauseUnreadable: "nothing was created: a key this process cannot read is never replaced by a new one",
-	CauseRecoveryPending: "nothing was created. Show the kept words with `dendra-miner keys recovery /data/keys/" + RecoveryName +
-		"`, write them down, then remove the file with `dendra-miner keys forget-recovery /data/keys/" + RecoveryName +
-		" --address <its address> --yes` (the Dendra application does both while the miner runs), and start the miner again",
+	CauseRecoveryPending: "nothing was created. Show the kept words with " + hostcmd.Stopped("keys recovery /data/keys/"+RecoveryName) +
+		", write them down, then remove the file with " + hostcmd.Stopped("keys forget-recovery /data/keys/"+RecoveryName+" --address {address} --yes") + " (the Dendra application does both while the miner runs), and start the miner again",
 	CauseAnotherKey: "nothing was created. The keyring already holds another key, and no resolved-identity names the one this " +
 		"miner runs as: a new key would be a new identity, while the stake stays with the key that is there. Write that " +
 		"key's dm1 identifier into resolved-identity in the keys directory, or, to run a second identity on purpose, " +
-		"create its key with `dendra-miner keys add-second --keydir {keydir} --name {name} --yes`",
+		"create its key with " + hostcmd.Stopped("keys add-second --keydir {keydir} --name {name} --yes"),
 	CauseKeyLost: "nothing was created. This miner already has an identity, and the keyring {keyring} does not hold its key: " +
 		"the keyring was lost or emptied, or DENDRA_KEYRING_DIR names another one. A new key would be a new identity, " +
 		"while the stake stays with the one registered. Restore that keyring from your backup, or rebuild the key from " +
-		"its recovery phrase with `dendrad keys add {name} --recover --keyring-backend {backend} --keyring-dir {keyring}`, " +
+		"its recovery phrase with " + hostcmd.StoppedDendrad("keys add {name} --recover --keyring-backend {backend} --keyring-dir {keyring}") + ", " +
 		"then start again. To give that identity up and start a new one on purpose: " +
-		"`dendra-miner keys add-second --keydir {keydir} --name {name} --yes`",
+		hostcmd.Stopped("keys add-second --keydir {keydir} --name {name} --yes"),
 	CauseKeyDirUnwritable: "nothing was created. A new key prints its recovery phrase once, and {keydir} cannot hold it: " +
 		"make it a directory this miner can write (the kit mounts the miner-keys volume there), then start again",
 	CausePhraseNotKept: "the key {name} ({address}) was created in {keyring}, and its recovery phrase is kept nowhere: dendrad " +

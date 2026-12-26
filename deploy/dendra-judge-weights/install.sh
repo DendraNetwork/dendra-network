@@ -197,7 +197,7 @@ verify_input(){
   for self in "$(hostname 2>/dev/null)" "$(hostname -f 2>/dev/null)"; do
     [ -n "$self" ] && [ "$host" = "${self,,}" ] && refuse "--verify-rpc '$v' is this machine's own name: the verify reads another node"
   done
-  if command -v getent >/dev/null 2>&1 && getent ahosts "$host" 2>/dev/null | awk '{ print $1 }' | grep -qE '^(127\.|0\.|::1$|::ffff:127\.)'; then
+  if command -v getent >/dev/null 2>&1 && getent ahosts "$host" 2>/dev/null | awk '{ print $1 }' | grep -E '^(127\.|0\.|::1$|::ffff:127\.)' >/dev/null; then
     refuse "--verify-rpc '$v': $host resolves here to the loopback, this machine"
   fi
   VERIFY_RPC="$v"

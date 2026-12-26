@@ -22,6 +22,7 @@ type judgeLedger struct {
 	said                            map[[2]string]bool
 	refused, oomSeen                int
 	lastRefusal, lastLoad           object
+	tally                           *judgeTally // the counts by stage that outlive this process (judge_tally.go)
 }
 
 func newJudgeLedger(model, source string, plain bool) judgeLedger {

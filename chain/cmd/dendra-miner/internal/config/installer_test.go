@@ -72,7 +72,7 @@ func newInstallerTree(t *testing.T, declaration string) *installerTree {
 	}
 	// docker-compose.node.yml as well: a declaration with a genesis and bootstrap peers turns the node on, and the installer
 	// then requires the node's compose file beside its own.
-	for _, f := range []string{"install.sh", "hardware-policy.sh", "card-slots.sh", "docker-compose.cpu.yml", "docker-compose.card.yml", "docker-compose.yml", "docker-compose.gpu.yml", "docker-compose.node.yml"} {
+	for _, f := range []string{"install.sh", "hardware-policy.sh", "card-slots.sh", "keep-running.sh", "update-schedule.sh", "docker-compose.cpu.yml", "docker-compose.card.yml", "docker-compose.yml", "docker-compose.gpu.yml", "docker-compose.node.yml"} {
 		data, err := os.ReadFile(filepath.Join(repo, "deploy", "mainnet-miner", f))
 		if err != nil {
 			t.Fatal(err)

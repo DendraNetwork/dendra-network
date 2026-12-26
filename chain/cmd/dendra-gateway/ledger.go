@@ -120,12 +120,18 @@ type freeLimits struct {
 // the key's balance; it
 // runs under admitMu and outside q.mu. Nothing of the question is reserved when it is refused.
 func (q *quotaState) admit(a questionAsk, lim freeLimits, balance func() (int64, error)) (*failureMark, string) {
-	return q.admitExpense(a, lim, balance, false)
+	return q.reserveFunds(a, &lim, balance)
 }
 
-// A declaration pays gas from the same ledger as free questions.
-func (q *quotaState) admitExpense(a questionAsk, lim freeLimits, balance func() (int64, error), declaration bool) (*failureMark, string) {
-	if a.udndr <= 0 || (!declaration && (a.tokens <= 0 || len(a.buckets) == 0)) || q.budgetDay <= 0 {
+// admitExpense reserves the gas of a settlement or of a declaration, which comes from the same ledger as the free questions.
+// It takes no seat and needs none: a miner is paid while the visitors have them all. book ends it, never release.
+func (q *quotaState) admitExpense(a questionAsk, balance func() (int64, error)) (*failureMark, string) {
+	return q.reserveFunds(a, nil, balance)
+}
+
+// reserveFunds is admit, and admitExpense when lim is nil.
+func (q *quotaState) reserveFunds(a questionAsk, lim *freeLimits, balance func() (int64, error)) (*failureMark, string) {
+	if a.udndr <= 0 || (lim != nil && (a.tokens <= 0 || len(a.buckets) == 0)) || q.budgetDay <= 0 {
 		return &failureMark{http: 503, code: "free_budget_empty"}, "[Free tier] the free tier is not available now."
 	}
 	q.admitMu.Lock()
@@ -158,22 +164,24 @@ func (q *quotaState) admitExpense(a questionAsk, lim freeLimits, balance func() 
 		return &failureMark{http: 503, code: "quota_unavailable"},
 			"[Free tier] the gateway could not record the question, so it serves no free request now (please retry later)."
 	}
-	for _, b := range a.buckets {
-		q.busy[b]++
+	if lim != nil {
+		for _, b := range a.buckets {
+			q.busy[b]++
+		}
+		q.busyAll++
 	}
-	q.busyAll++
 	return nil, ""
 }
 
-func (q *quotaState) check(a questionAsk, lim freeLimits, bal *int64) (*failureMark, string) {
+func (q *quotaState) check(a questionAsk, lim *freeLimits, bal *int64) (*failureMark, string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.checkLocked(a, lim, bal)
 }
 
 // checkLocked runs the limits in the order of the design: the bucket's paid tokens, the
-// questions in flight, the day's budget, then (when bal is given) the balance.
-func (q *quotaState) checkLocked(a questionAsk, lim freeLimits, bal *int64) (*failureMark, string) {
+// questions in flight (not for an expense, whose lim is nil), the day's budget, then (when bal is given) the balance.
+func (q *quotaState) checkLocked(a questionAsk, lim *freeLimits, bal *int64) (*failureMark, string) {
 	q.roll()
 	if until := q.budgetHoldUntil(); !until.IsZero() {
 		return &failureMark{http: 429, code: "quota_exhausted"},
@@ -195,12 +203,14 @@ func (q *quotaState) checkLocked(a questionAsk, lim freeLimits, bal *int64) (*fa
 				"[Free tier] the free-tier token quota of this address is reached for today; it reopens at 00:00 UTC."
 		}
 	}
-	if q.busyAll >= lim.maxInflight {
-		return &failureMark{http: 503, code: "free_busy"}, "[Free tier] too many free questions are running now (please retry in a moment)."
-	}
-	for _, b := range a.buckets {
-		if q.busy[b] >= lim.maxInflightIP {
-			return &failureMark{http: 503, code: "free_busy"}, "[Free tier] this address already has questions running (please retry in a moment)."
+	if lim != nil {
+		if q.busyAll >= lim.maxInflight {
+			return &failureMark{http: 503, code: "free_busy"}, "[Free tier] too many free questions are running now (please retry in a moment)."
+		}
+		for _, b := range a.buckets {
+			if q.busy[b] >= lim.maxInflightIP {
+				return &failureMark{http: 503, code: "free_busy"}, "[Free tier] this address already has questions running (please retry in a moment)."
+			}
 		}
 	}
 	today := new(big.Int).SetInt64(q.spent)
@@ -239,10 +249,30 @@ func (q *quotaState) refundFreeTokens(bucket string, tokens int64) {
 	}
 }
 
-// release replaces a reservation with what the attempt cost. The cost counts in the day the
+// release ends an attempt: its slot is free and its cost replaces its reservation.
+func (q *quotaState) release(a questionAsk, spent int64, refund bool) {
+	q.freeSlot(a)
+	q.book(a, spent, refund)
+}
+
+// freeSlot lets the next question of these buckets in. The money of this one stays held until book.
+func (q *quotaState) freeSlot(a questionAsk) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, b := range a.buckets {
+		if q.busy[b]--; q.busy[b] <= 0 {
+			delete(q.busy, b)
+		}
+	}
+	if q.busyAll > 0 {
+		q.busyAll--
+	}
+}
+
+// book replaces a reservation with what the attempt cost. The cost counts in the day the
 // reservation was made, and only while that day is the ledger's. refund returns the tokens
 // reserved by this attempt when its broadcasts paid nothing.
-func (q *quotaState) release(a questionAsk, spent int64, refund bool) {
+func (q *quotaState) book(a questionAsk, spent int64, refund bool) {
 	q.admitMu.Lock()
 	defer q.admitMu.Unlock()
 	q.mu.Lock()
@@ -261,14 +291,6 @@ func (q *quotaState) release(a questionAsk, spent int64, refund bool) {
 		for _, b := range a.tokenBuckets() {
 			q.refundFreeTokens(b, a.tokens)
 		}
-	}
-	for _, b := range a.buckets {
-		if q.busy[b]--; q.busy[b] <= 0 {
-			delete(q.busy, b)
-		}
-	}
-	if q.busyAll > 0 {
-		q.busyAll--
 	}
 	if !q.save() {
 		q.logf("ledger: the settlement of question %s could not be saved; the file still holds its reservation, "+
@@ -320,6 +342,51 @@ func (q *quotaState) issue(keys []string, caps []int64) bool {
 		return false
 	}
 	return true
+}
+
+// takeSearch takes one place in the day of a visitor, whose keys count together. The day it returns gives the place back; it
+// comes without the place when the count cannot be saved, and is "" when the day is full.
+func (q *quotaState) takeSearch(keys []string, limit int64) (day string, taken bool) {
+	caps := make([]int64, len(keys))
+	for i := range caps {
+		caps[i] = limit
+	}
+	taken = q.issue(keys, caps)
+	q.mu.Lock()
+	day = q.day
+	q.mu.Unlock()
+	if !taken && !q.canIssue(keys, caps) {
+		return "", false
+	}
+	return day, taken
+}
+
+// giveSearchBack returns a place of today. One of an earlier day went with it.
+func (q *quotaState) giveSearchBack(keys []string, day string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.roll(); q.day != day {
+		return
+	}
+	for _, k := range keys {
+		if q.issued[k]--; q.issued[k] <= 0 {
+			delete(q.issued, k)
+		}
+	}
+	q.save()
+}
+
+// giveTokensBack returns a part of the tokens that a question used on that day. Those of an earlier day went with it.
+func (q *quotaState) giveTokensBack(buckets []string, tokens int64, day string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.roll(); q.day != day {
+		return
+	}
+	for _, b := range buckets {
+		q.refundFreeTokens(b, tokens)
+	}
+	q.save()
 }
 
 func (q *quotaState) budgetHoldUntil() time.Time {

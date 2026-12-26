@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -171,9 +172,13 @@ func readAuditRefundBlock(ctx context.Context, rpc ReadJSON, h *History, height 
 				amounts++
 			}
 		}
-		opening, ok := h.allOpenings[id]
+		at := slices.IndexFunc(h.allOpenings, func(o jobOpening) bool { return o.Job == id })
+		if at < 0 {
+			continue
+		}
+		opening := h.allOpenings[at]
 		n, err := strconv.ParseInt(amount, 10, 64)
-		if !ok || ids != 1 || amounts != 1 || opening.Height > height || err != nil ||
+		if ids != 1 || amounts != 1 || opening.Height > height || err != nil ||
 			n < 1 || n > min(opening.Fee, LifetimeLimit) || strconv.FormatInt(n, 10) != amount {
 			continue
 		}

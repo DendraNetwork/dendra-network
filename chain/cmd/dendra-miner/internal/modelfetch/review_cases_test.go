@@ -287,7 +287,7 @@ func TestSourceExhaustionExplainsHowToRetry(t *testing.T) {
 		return reply(r, 404, ""), nil
 	})
 	err := f.install(d)
-	for _, want := range []string{d.timeout.String(), "pinned model files", "docker compose up -d", "DENDRA_MODEL_SOURCE_TIMEOUT"} {
+	for _, want := range []string{d.timeout.String(), "pinned model files", "run `bash deploy/mainnet-miner/install.sh --network mainnet --yes`", "DENDRA_MODEL_SOURCE_TIMEOUT"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("the exhaustion report misses %q: %v", want, err)
 		}

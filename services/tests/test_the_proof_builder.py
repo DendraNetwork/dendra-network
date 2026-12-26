@@ -279,12 +279,56 @@ class _Server:
         self.srv.server_close()
 
 
+def test_the_public_page_does_not_say_who_asked_for_the_jobs(proof, monkeypatch):
+    """With every address and both payer lists in hand, the page names no client and gives no count of them."""
+    from modea.cosmos_addr import bech32_encode
+
+    gateway, workload, outside = (bech32_encode("dendra", [i] * 32) for i in range(3))
+    monkeypatch.setattr(proof, "GATEWAY_ADDRESS", gateway)
+    monkeypatch.setattr(proof, "WORKLOAD_ADDRESS", workload)
+    monkeypatch.delenv("DENDRA_CHAIN_READ", raising=False)
+    monkeypatch.setenv("DENDRA_CHAIN_ID", "dendra")
+    monkeypatch.setenv("DENDRA_PROOF_PROJECT_PAYERS", json.dumps({
+        "chat": [gateway], "workload": [workload], "through_height": 9,
+    }))
+    monkeypatch.setattr(proof.dc, "rpc_json", lambda *a: _demand_status("dendra", 9))
+    monkeypatch.setattr(proof.dc, "rest_json", lambda *a: _demand_block("dendra", 9))
+    rows = [{"id": str(i), "client": client, "state": "open+paid", "fee": 1}
+            for i, client in enumerate([gateway, workload, outside, outside])]
+    monkeypatch.setattr(proof.dc, "list_jobs_full", lambda **kw: rows)
+    server = _Server(proof.Handler)
+    try:
+        proof._refresh()
+        page = server.get("/proof")
+        assert page["refresh"]["current"] is True and page["jobs"]["total"] == 4
+        assert "origin" not in page and "external_demand" not in page
+        assert not [address for address in (gateway, workload, outside) if address in json.dumps(page)]
+
+        monkeypatch.setattr(proof, "PUBLIC_ORIGIN", True)  # the same reading, for an operator who asks for it
+        proof._refresh()
+        page = server.get("/proof")
+        assert page["origin"]["chat_gateway"] == 1 and page["external_demand"]["external_jobs"] == 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("value, public", [(None, False), ("", False), ("0", False), ("true", False), ("1", True)])
+def test_only_an_exact_one_makes_the_origin_public(value, public):
+    env = {k: v for k, v in os.environ.items() if k != "DENDRA_PROOF_PUBLIC_ORIGIN"}
+    if value is not None:
+        env["DENDRA_PROOF_PUBLIC_ORIGIN"] = value
+    run = subprocess.run([sys.executable, "-c", "import the_proof; print(the_proof.PUBLIC_ORIGIN)"],
+                         cwd=HERE, env=env, capture_output=True, text=True, timeout=60)
+    assert run.stdout.strip() == str(public), run.stderr[-400:]
+
+
 def test_mainnet_demand_uses_settled_jobs_and_separates_project_clients(proof, monkeypatch):
     from modea.cosmos_addr import bech32_encode
 
     gateway, workload, outside, other = (bech32_encode("dendra", [i] * 32) for i in range(4))
     monkeypatch.setattr(proof, "GATEWAY_ADDRESS", gateway)
     monkeypatch.setattr(proof, "WORKLOAD_ADDRESS", workload)
+    monkeypatch.setattr(proof, "PUBLIC_ORIGIN", True)
     monkeypatch.delenv("DENDRA_CHAIN_READ", raising=False)
     monkeypatch.setenv("DENDRA_CHAIN_ID", "dendra")
     monkeypatch.setenv("DENDRA_PROOF_PROJECT_PAYERS", json.dumps({
@@ -365,6 +409,7 @@ def test_mainnet_demand_checks_listing_and_payer_history(proof, monkeypatch, job
     monkeypatch.setenv("DENDRA_CHAIN_ID", mainnet)
     monkeypatch.setattr(proof, "GATEWAY_ADDRESS", retired if case == "stale_active" else chat)
     monkeypatch.setattr(proof, "WORKLOAD_ADDRESS", workload)
+    monkeypatch.setattr(proof, "PUBLIC_ORIGIN", True)
     roster = {"chat": [chat], "workload": [workload], "through_height": 9}
     if case in {"rotation", "stale_active"}:
         roster["chat"].append(retired)
@@ -390,9 +435,11 @@ def test_mainnet_demand_checks_listing_and_payer_history(proof, monkeypatch, job
     monkeypatch.setattr(proof.dc, "head", lambda: (after_height, None))
     monkeypatch.setattr(proof.dc, "list_jobs_full", job_readers[0])
     monkeypatch.setattr(proof.dc, "list_all", job_readers[1])
-    pages = []
+    pages, applied = [], [height - 1, height]
 
     def rest(path, t, **kw):
+        if path == "/cosmos/base/node/v1beta1/status":
+            return {"height": str(applied.pop(0) if len(applied) > 1 else applied[0])}
         if path.startswith("/dendra/jobs/v1/job?"):
             pages.append(kw.get("height"))
             return listing

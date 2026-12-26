@@ -173,7 +173,7 @@ func TestSharedDiskAtGovernedReplayCapacity(t *testing.T) {
 	if !errors.Is(err, errModelSpace) {
 		t.Fatalf("shared disk with 22 GiB free and a 5 GiB blob: %v", err)
 	}
-	for _, want := range []string{"need 26843545600", "have 23622320128", "Docker volume dendra-mainnet-ollama-models", "docker compose up -d"} {
+	for _, want := range []string{"need 26843545600", "have 23622320128", "Docker volume dendra-mainnet-ollama-models", "install.sh --network mainnet --yes` to download again"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("shared disk refusal lacks %q: %v", want, err)
 		}
@@ -225,7 +225,7 @@ func TestModelDownloadFitsInstallerDiskBudget(t *testing.T) {
 		!strings.Contains(err.Error(), "need 30064771072") ||
 		!strings.Contains(err.Error(), "21474836480") ||
 		!strings.Contains(err.Error(), "Free space") ||
-		!strings.Contains(err.Error(), "rerun the model initializer") {
+		!strings.Contains(err.Error(), "install.sh --network mainnet --yes` to download again") {
 		t.Errorf("shared disk refusal: %v", err)
 	}
 

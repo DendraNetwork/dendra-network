@@ -59,11 +59,14 @@
     <button id="now" type="button">Refresh now</button>
     <span id="rig-stamp"></span>
     <span id="rig-notice" role="status"></span>
+    <button id="notice-alert" type="button">Notify me of project notices</button>
+    <span id="notice-state" role="status"></span>
   </div>
   {{end}}
   <div id="readings" tabindex="-1">
   {{with .Notice}}<p><strong>Project notice</strong> {{.}}</p>{{end}}
   {{if .Problem}}<p role="alert">{{.Problem}}</p>{{end}}
+  {{with .AlertIssue}}<p role="alert">{{.}}</p>{{end}}
   {{with .Rig}}
   <dl class="totals" data-watts="{{.Watts}}">
     <div><dt>Working / installed</dt><dd>{{if eq .Unread (len .Tiles)}}Not read · {{len .Tiles}} installed{{else}}{{.Working}} of {{len .Tiles}}{{if .Unread}} · {{.Unread}} not read{{end}}{{end}}</dd></div>
@@ -88,6 +91,19 @@
     {{if $.JudgeResult}}<p>{{$.JudgeResult}}</p>{{end}}
     {{if $.AlertsOn}}<p>Webhook configured.</p>{{end}}
   </details>
+  {{end}}
+  {{with .Search}}
+  <section id="web-search" class="card{{with .Level}} {{.}}{{end}}">
+    <h2>Web search</h2>
+    <p class="word">{{.Word}}</p>
+    {{with .Text}}<p>{{.}}</p>{{end}}
+    {{if .Leaves}}<p>The searches leave from this machine's internet connection. They contain a few words of the conversation. Nothing is added about who asks.</p>{{end}}
+    {{if .Readings}}<dl>{{range .Readings}}<div><dt>{{.Label}}</dt><dd>{{.Value}}</dd></div>{{end}}</dl>{{end}}
+    <p>To change it, type one of these on the machine. The miner keeps working.</p>
+    {{range .Commands}}<p>{{.Label}}</p>
+    <div class="command"><code>{{.Value}}</code><button type="button" class="copy" hidden>Copy</button></div>
+    {{end}}
+  </section>
   {{end}}
   {{if eq .View "status"}}
   <section class="card {{.Tile.Level}}" data-watts="{{watts .Tile.GPU.Watts}}">
@@ -211,7 +227,7 @@
   {{if and (eq .View "stake") .Stake}}
   <section id="stake-controls">
     <h2>Change the stake</h2>
-    {{if .Stake.StakeReadError}}<p>{{.Stake.StakeReadError}}</p>{{else if .Stake.StakeAddPending}}<p>An add-stake is waiting for confirmation or its local record could not be read. Automatic staking is paused. Run "dendra-miner stake clear-pause" in the miner's container to check the pause and see how to resume.</p>{{end}}
+    {{if .Stake.StakeReadError}}<p>{{.Stake.StakeReadError}}</p>{{else if .Stake.StakeAddPending}}<p>An add-stake is waiting for confirmation or its local record could not be read. Automatic staking is paused. Run <code>{{.Stake.ClearPause}}</code> to check the pause and see how to resume.</p>{{end}}
     {{if .Stake.CanSign}}
     {{template "unlock"}}
     <p>
@@ -248,7 +264,7 @@
     </form>
     <p>A chosen target can go above the chain minimum, up to <span class="quantity">{{.Stake.AutoCap}}</span> and the installed stake limit. The machine's key can receive earnings until the target is met, then payments go to the configured wallet.</p>
     <p>Off stops all automatic staking, including keeping up with the chain minimum. Below the required stake, the miner receives no jobs.</p>
-    {{if and .Stake.AutoPaused (not .Stake.StakeAddPending)}}<p>Automatic staking is paused because a local withdrawal is pending or its release time could not be verified. If a withdrawal was sent and never confirmed, run "dendra-miner stake clear-pause" in the miner's container: it reads the chain and shows what it found before it lifts anything.</p>{{end}}
+    {{if and .Stake.AutoPaused (not .Stake.StakeAddPending)}}<p>Automatic staking is paused because a local withdrawal is pending or its release time could not be verified. If a withdrawal was sent and never confirmed, run <code>{{.Stake.ClearPause}}</code>. It reads the chain and shows what it found before it lifts anything.</p>{{end}}
     {{if .Stake.AutoUnreadable}}<p>Automatic staking is paused because the saved settings could not be read. Nothing is staked until you save a choice below.</p>{{end}}
     <p id="auto-stake-message" role="status" aria-live="polite"></p>
   </section>
@@ -282,14 +298,14 @@
   </section>
   <section>
     <h2>Health alerts</h2>
-    <p id="alert-state">{{if .AlertsOn}}Webhook configured.{{else}}Alerts are off.{{end}}</p>
+    <p id="alert-state">{{if .AlertsInKit}}Webhook configured in the kit’s .env.{{else if .AlertsOn}}Webhook configured.{{else}}Alerts are off.{{end}}</p>
     {{if .AlertFailed}}<p>The app could not confirm a delivery. Check the webhook.</p>{{end}}
     <form id="alert-settings">
       <label>HTTPS webhook address
         <input id="alert-url" type="password" maxlength="700" autocomplete="off" disabled>
       </label>
       <button type="submit" id="save-alert" disabled>Save alerts</button>
-      <p>Leave the address blank and save to turn alerts off.</p>
+      <p>Leave the address blank and save to turn alerts off. What you save here replaces DENDRA_MINER_ALERT_URL in the kit’s .env.</p>
     </form>
     <p id="alert-message" role="status" aria-live="polite"></p>
   </section>

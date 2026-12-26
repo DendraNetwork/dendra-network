@@ -84,7 +84,7 @@ func Test_seal_padding_is_off_unless_asked(t *testing.T) {
 	}
 }
 
-// The job path seals through sealPromptPadded with the configured option, and nothing in the
+// The job path seals through sealPromptOffering or sealPromptPadded with the configured option, and nothing in the
 // service calls the unpadded sealPrompt: a call added later would skip the padding silently.
 func Test_every_seal_in_the_service_honours_the_padding_option(t *testing.T) {
 	entries, err := os.ReadDir(".")
@@ -115,13 +115,13 @@ func Test_every_seal_in_the_service_honours_the_padding_option(t *testing.T) {
 				if n != "seal.go" {
 					t.Errorf("%s calls the unpadded sealPrompt", n)
 				}
-			case "sealPromptPadded":
+			case "sealPromptPadded", "sealPromptOffering":
 				if n == "seal.go" {
 					return true
 				}
 				calls++
-				last := call.Args[len(call.Args)-1]
-				if sel, ok := last.(*ast.SelectorExpr); !ok || sel.Sel.Name != "sealPad" {
+				const pad = 3 // its place in the arguments of both
+				if sel, ok := call.Args[pad].(*ast.SelectorExpr); !ok || sel.Sel.Name != "sealPad" {
 					t.Errorf("%s seals without the cfg.sealPad option", n)
 				}
 			}
@@ -129,6 +129,6 @@ func Test_every_seal_in_the_service_honours_the_padding_option(t *testing.T) {
 		})
 	}
 	if calls == 0 {
-		t.Error("no call of sealPromptPadded outside seal.go: the job path no longer pads")
+		t.Error("no call of either outside seal.go: the job path no longer pads")
 	}
 }

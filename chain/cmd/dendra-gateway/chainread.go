@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -51,6 +52,8 @@ type chainClient struct {
 	paramsAt          time.Time
 	noteAt            time.Time
 
+	settleLife time.Duration // how long a settlement may wait for its block; 0 is settleLifetime, and only the tests set it
+
 	// readUnit is the length of one "second" of a read timeout; zero means a second. Only the
 	// tests shorten it, to bound a silent node in milliseconds.
 	readUnit time.Duration
@@ -65,11 +68,14 @@ type chainClient struct {
 }
 
 func newChainClient(cfg *config, logf func(string, ...any)) *chainClient {
-	return &chainClient{
+	c := &chainClient{
 		cfg:  cfg,
 		logf: logf,
 		http: &http.Client{Transport: directTransport()},
 	}
+	// Only the private workload reads this history: nothing is written before its first job.
+	c.historyReader.Keep(filepath.Join(cfg.homeDir, "workload-receipts", "history.jsonl"), logf)
+	return c
 }
 
 // chainID is the process-wide cached resolution. A network does not change name while the
@@ -168,70 +174,106 @@ func (c *chainClient) readBound(timeoutS int) time.Duration {
 	return time.Duration(timeoutS) * unit
 }
 
-// httpBody GETs base+target and returns the body of a 200 answer, or false when it could not be
+// reading is what became of the read of one object. An object the node says it does not hold is not
+// an object that could not be read: only the first is a fact to act on.
+type reading int
+
+const (
+	readFailed reading = iota
+	readAbsent
+	readThere
+)
+
+// httpBody GETs base+target and returns the body of a 200 answer, or readFailed when it could not be
 // read: no base, refused connection, timeout, a status other than 200, a body over the cap. The
 // whole read, connection and body, is bounded in time at timeoutS, as the CLI path bounds the
 // same read; the callers poll in a loop, and a longer bound would stretch every wait that holds a
 // question's reservation.
-func (c *chainClient) httpBody(base, target string, timeoutS int) ([]byte, bool) {
+//
+// readAbsent is the node's own "not found": status 404 with the gRPC code 5 in its body, which no
+// proxy and no wrong address answers.
+func (c *chainClient) httpBody(base, target string, timeoutS int) ([]byte, reading) {
 	if base == "" || !strings.HasPrefix(target, "/") {
 		c.note(fmt.Sprintf("no node address for %.60s", target))
-		return nil, false
+		return nil, readFailed
 	}
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		c.note(fmt.Sprintf("unusable node address %.60s", base))
-		return nil, false
+		return nil, readFailed
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.readBound(timeoutS))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", base+target, nil)
 	if err != nil {
 		c.note(fmt.Sprintf("%.80s%s: %v", base, clip(target, 80), err))
-		return nil, false
+		return nil, readFailed
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		c.note(fmt.Sprintf("%s%s: %v", u.Host, clip(target, 80), err))
-		return nil, false
+		return nil, readFailed
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		c.note(fmt.Sprintf("%s%.80s: HTTP %d", u.Host, clip(target, 80), resp.StatusCode))
-		return nil, false
+		var refusal struct {
+			Code int `json:"code"`
+		}
+		if resp.StatusCode == http.StatusNotFound && json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&refusal) == nil && refusal.Code == 5 {
+			return nil, readAbsent
+		}
+		return nil, readFailed
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBody+1))
 	if err != nil {
 		c.note(fmt.Sprintf("%s%s: %v", u.Host, clip(target, 80), err))
-		return nil, false
+		return nil, readFailed
 	}
 	if int64(len(body)) > maxAnswerBody {
 		c.note(fmt.Sprintf("%s%s: answer larger than the cap", u.Host, clip(target, 80)))
-		return nil, false
+		return nil, readFailed
 	}
-	return body, true
+	return body, readThere
 }
 
 // httpJSON GETs base+target and returns the JSON object it answers with, or nil when it could
 // not be read (see httpBody), or when the body is not JSON or not an object. An empty object is
 // a reading.
 func (c *chainClient) httpJSON(base, target string, timeoutS int) map[string]any {
-	body, ok := c.httpBody(base, target, timeoutS)
-	if !ok {
-		return nil
+	doc, _ := c.readJSON(base, target, timeoutS)
+	return doc
+}
+
+func (c *chainClient) readJSON(base, target string, timeoutS int) (map[string]any, reading) {
+	body, got := c.httpBody(base, target, timeoutS)
+	if got != readThere {
+		return nil, got
 	}
 	u, _ := url.Parse(base)
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		c.note(fmt.Sprintf("%s%.80s: the answer is not JSON", u.Host, clip(target, 80)))
-		return nil
+		return nil, readFailed
 	}
 	if doc == nil {
 		c.note(fmt.Sprintf("%s%.80s: the answer is JSON but not an object", u.Host, clip(target, 80)))
-		return nil
+		return nil, readFailed
 	}
-	return doc
+	return doc, readThere
+}
+
+// queryJSON is readJSON for what one `dendrad query` printed: its "not found" is a gRPC error.
+func queryJSON(text string, err error) (map[string]any, reading) {
+	if err != nil && strings.Contains(text, "rpc error: code = NotFound") {
+		return nil, readAbsent
+	}
+	var doc map[string]any
+	if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+		return nil, readFailed
+	}
+	return doc, readThere
 }
 
 // restSegment makes one job id, commit key or hash fit a REST path: escaped, and refused when it
@@ -248,7 +290,8 @@ func (c *chainClient) restJSON(target string, timeoutS int) map[string]any {
 }
 
 func (c *chainClient) restBody(target string, timeoutS int) ([]byte, bool) {
-	return c.httpBody(c.restBase(), target, timeoutS)
+	body, got := c.httpBody(c.restBase(), target, timeoutS)
+	return body, got == readThere
 }
 
 func (c *chainClient) rpcJSON(target string, timeoutS int) map[string]any {

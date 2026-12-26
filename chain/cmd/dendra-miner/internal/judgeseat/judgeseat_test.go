@@ -310,9 +310,15 @@ func TestWaitModel(t *testing.T) {
 	if o.Found || o.Live || o.Waited != 20 {
 		t.Fatalf("a daemon that stops ends the wait: %+v", o)
 	}
-	o = WaitModel(s.URL, "absent:q4", "dm1x", func() bool { return true }, func(time.Duration) {}, func(string) {})
+	lines = nil
+	o = WaitModel(s.URL, "absent:q4", "dm1x", func() bool { return true }, func(time.Duration) {}, func(l string) { lines = append(lines, l) })
 	if o.Found || !o.Live || o.Waited != WaitBound {
 		t.Fatalf("the wait is bounded: %+v", o)
+	}
+	// A judge without its model still answers its sealed seats, so no line calls them mute.
+	said := strings.Join(lines, "\n")
+	if strings.Contains(said, "mute") || strings.Count(said, "sealed seats") != 2 {
+		t.Fatalf("the lines on a missing model: %s", said)
 	}
 }
 

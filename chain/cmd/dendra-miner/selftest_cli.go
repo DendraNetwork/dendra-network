@@ -16,6 +16,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/confine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
@@ -78,7 +79,7 @@ func selftestCLI(args []string) int {
 	}
 	refuse := func(why string) int {
 		fmt.Fprintln(os.Stderr, "selftest:", why)
-		fmt.Fprintln(os.Stderr, "Check for missing or conflicting options with dendra-miner selftest --help, then retry with one check mode.")
+		fmt.Fprintln(os.Stderr, "Check for missing or conflicting options with "+hostcmd.Miner("selftest --help")+", then retry with one check mode.")
 		return exitRefused
 	}
 	// A --deadline-s that is given is at least one second, 0 included (miner_selftest.py::parse_args); only an
@@ -123,7 +124,7 @@ func selftestCLI(args []string) int {
 	if *guard {
 		code := selftest.GuardFromEnv(env).Decide(os.Stdout, nil)
 		if code != selftest.GuardOK {
-			fmt.Fprintln(os.Stderr, "Work needs a model on the card. Check nvidia-smi and Docker GPU access, then run dendra-miner selftest --serve-guard again and check for a positive GPU share.")
+			fmt.Fprintln(os.Stderr, "Work needs a model on the card. Check nvidia-smi and Docker GPU access, then run "+hostcmd.Miner("selftest --serve-guard")+" again and check for a positive GPU share.")
 		}
 		return code
 	}
@@ -168,7 +169,7 @@ func selftestCLI(args []string) int {
 		if *host {
 			msg = "DENDRA_SELFTEST_BUSY " + msg
 		} else {
-			msg += ". Only one check can run at a time. Wait for the scheduled check to finish and run dendra-miner selftest --quick to check again."
+			msg += ". Only one check can run at a time. Wait for the scheduled check to finish and run " + hostcmd.Miner("selftest --quick") + " to check again."
 		}
 		fmt.Println(msg)
 		return exitRefused
@@ -199,7 +200,7 @@ func selftestCLI(args []string) int {
 			fmt.Println(line)
 		}
 		if report.RC != selftest.ExitOK {
-			fmt.Fprintln(os.Stderr, "A service may still be starting. Check docker ps -a on the host. After the fixes above, run dendra-miner selftest again and check that each required test passes.")
+			fmt.Fprintln(os.Stderr, "A service may still be starting. Check "+hostcmd.Docker("ps -a")+" on the host. After the fixes above, run "+hostcmd.Miner("selftest")+" again and check that each required test passes.")
 		}
 	}
 	return report.RC

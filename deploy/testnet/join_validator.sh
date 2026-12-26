@@ -401,7 +401,7 @@ echo "  VRF key generated (pub ${VPK:0:16}...)"
 step "3) start the local node (syncing from the remote peer) with the VRF key"
 DENDRA_VRF_KEY_FILE="$H/config/vrf_key" nohup "$D" start --home "$H" --minimum-gas-prices 0udndr > "$LOG" 2>&1 &
 echo "  started (log: $LOG). Waiting for sync (catching_up:false)..."
-ok=0; for i in $(seq 1 80); do sleep 3; curl -s "$NLOCAL_HTTP/status" 2>/dev/null | grep -q '"catching_up":false' && { ok=1; break; }; [ $((i%5)) -eq 0 ] && echo "  ... syncing ($i/80)"; done
+ok=0; for i in $(seq 1 80); do sleep 3; curl -s "$NLOCAL_HTTP/status" 2>/dev/null | grep '"catching_up":false' >/dev/null && { ok=1; break; }; [ $((i%5)) -eq 0 ] && echo "  ... syncing ($i/80)"; done
 [ "$ok" = 1 ] || die "no sync (P2P blocked? is port 26656 open on the remote node?)"
 echo "  Synced."
 

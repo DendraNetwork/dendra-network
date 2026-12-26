@@ -209,13 +209,19 @@ CHAIN_GOSEC_VERSION := v2.23.0
 # the load of the machine says nothing about the tree. A fresh private corpus
 # cache keeps the baseline from growing with every earlier run.
 CHAIN_FUZZ_EXECS ?= 500
+# The scanners judge nothing when they stop by themselves: gosec v2.23.0 sometimes dies of a race of its own ("concurrent
+# map read and map write", exit 2, one run in six on 2026-12-23). Such a run is played once more, and only once.
 
 chain-checks:
 	@rm -rf "$(CHAIN_CHECKS_DIR)/fuzzcache"; mkdir -p "$(CHAIN_CHECKS_DIR)/bin"; \
 	 export GOTOOLCHAIN=go1.26.12; status=0; \
 	 step() { name="$$1"; limit="$$2"; shift 2; timeout "$$limit" "$$@" > "$(CHAIN_CHECKS_DIR)/$$name.log" 2>&1; rc=$$?; printf 'chain-checks: %s exit=%s log=%s/%s.log\n' "$$name" "$$rc" "$(CHAIN_CHECKS_DIR)" "$$name"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \
 	 teststep() { name="$$1"; limit="$$2"; shift 2; timeout "$$limit" python3 scripts/go_test_checked.py --output "$(CHAIN_CHECKS_DIR)/$$name.jsonl" -- "$$@" > "$(CHAIN_CHECKS_DIR)/$$name.log" 2>&1; rc=$$?; printf 'chain-checks: %s exit=%s log=%s/%s.log\n' "$$name" "$$rc" "$(CHAIN_CHECKS_DIR)" "$$name"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \
-	 scanner() { tool="$$1"; shift; timeout 300 "$(CHAIN_CHECKS_DIR)/bin/$$tool" "$$@" > "$(CHAIN_CHECKS_DIR)/$$tool.raw" 2> "$(CHAIN_CHECKS_DIR)/$$tool.stderr"; rawrc=$$?; timeout 30 python3 scripts/static_findings_filter.py --tool "$$tool" --root "$(CURDIR)" --accepted ".$$tool-accepted" --input "$(CHAIN_CHECKS_DIR)/$$tool.raw" --scanner-exit "$$rawrc" > "$(CHAIN_CHECKS_DIR)/$$tool.log" 2>&1; rc=$$?; printf 'chain-checks: %s exit=%s scanner_exit=%s log=%s/%s.log\n' "$$tool" "$$rc" "$$rawrc" "$(CHAIN_CHECKS_DIR)" "$$tool"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \
+	 scanner() { tool="$$1"; shift; for turn in 1 2; do \
+	   timeout 300 "$(CHAIN_CHECKS_DIR)/bin/$$tool" "$$@" > "$(CHAIN_CHECKS_DIR)/$$tool.raw" 2> "$(CHAIN_CHECKS_DIR)/$$tool.stderr"; rawrc=$$?; \
+	   timeout 30 python3 scripts/static_findings_filter.py --tool "$$tool" --root "$(CURDIR)" --accepted ".$$tool-accepted" --input "$(CHAIN_CHECKS_DIR)/$$tool.raw" --scanner-exit "$$rawrc" > "$(CHAIN_CHECKS_DIR)/$$tool.log" 2>&1; rc=$$?; \
+	   case "$$turn.$$rawrc" in 1.2|1.124) printf 'chain-checks: %s stopped by itself (scanner_exit=%s), it is played once more\n' "$$tool" "$$rawrc" ;; *) break ;; esac; \
+	   done; printf 'chain-checks: %s exit=%s scanner_exit=%s log=%s/%s.log\n' "$$tool" "$$rc" "$$rawrc" "$(CHAIN_CHECKS_DIR)" "$$tool"; if [ "$$rc" -ne 0 ]; then status=1; fi; }; \
 	 export GOBIN="$(CHAIN_CHECKS_DIR)/bin"; \
 	 step install-staticcheck 180 go install honnef.co/go/tools/cmd/staticcheck@$(CHAIN_STATICCHECK_VERSION); \
 	 step install-gosec 180 go install github.com/securego/gosec/v2/cmd/gosec@$(CHAIN_GOSEC_VERSION); \

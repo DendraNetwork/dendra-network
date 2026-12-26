@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"io"
 	"os"
 	"path/filepath"
@@ -207,7 +208,7 @@ var integer = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 // ReadInventory is capacity_sender.py::read_inventory: an inventory without a whole gpu_count or a node_id is
 // refused, never read as zero cards.
 func ReadInventory(path string) (*Inventory, string) {
-	hint := "re-run bash deploy/mainnet-miner/install.sh --network mainnet with your installation options and --yes to regenerate it"
+	hint := "re-run " + hostcmd.Reinstall("--yes") + " to regenerate it"
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil, fmt.Sprintf("no hardware inventory at %s; %s", path, hint)

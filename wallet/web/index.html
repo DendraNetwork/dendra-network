@@ -17,7 +17,7 @@
 <meta property="og:site_name" content="Dendra">
 <meta property="og:title" content="Dendra: Wallet">
 <meta property="og:description" content="A wallet for Dendra: create a key in this browser tab and send DNDR from it.">
-<meta property="og:url" content="https://app.dendranetwork.com/wallet/">
+<meta property="og:url" content="https://wallet.dendranetwork.com/">
 <meta property="og:image" content="https://app.dendranetwork.com/og-app.png?v=1">
 <meta property="og:image:width" content="2400">
 <meta property="og:image:height" content="1260">
@@ -26,11 +26,13 @@
 <meta name="twitter:title" content="Dendra: Wallet">
 <meta name="twitter:description" content="Create a key in this browser tab and send DNDR from it.">
 <meta name="twitter:image" content="https://app.dendranetwork.com/og-app.png?v=1">
-<!-- This page runs under its own, stricter policy (sites/app/_headers, /wallet/): styles and fonts from this
-     site only, and one inline script, named by its digest. Nothing here loads from another host. -->
-<link rel="preload" href="../fonts/schibsted-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="../fonts/instrumentsans-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="../assets/dendra.css">
+<!-- This page is served at https://wallet.dendranetwork.com/ and, as before, at https://app.dendranetwork.com/wallet/.
+     At both it runs under its own, stricter policy (sites/wallet/_headers, and the /wallet/ rules of
+     sites/app/_headers): styles and fonts from this site only, and one inline script, named by its digest. Nothing
+     here loads from another host. -->
+<link rel="preload" href="/fonts/schibsted-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/instrumentsans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/dendra.css">
 <style>
   /* Wallet page only. Shared components live in assets/dendra.css. */
 
@@ -45,7 +47,7 @@
   .chain-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 20px; color: var(--c-muted); font-size: var(--fs-small); }
   .chain-line .live { overflow-wrap: anywhere; }
   /* 16 px: below that, a phone browser zooms the page when the list is opened. */
-  .chain-line select { min-height: 36px; padding: 4px 10px; border: 1px solid var(--c-line-strong); border-radius: var(--radius-sm); background: var(--night-sunken); color: var(--c-head); font: inherit; font-size: 16px; }
+  .chain-line select { min-height: 44px; padding: 4px 10px; border: 1px solid var(--c-line-strong); border-radius: var(--radius-sm); background: var(--night-sunken); color: var(--c-head); font: inherit; font-size: 16px; }
   .chain-note { margin-top: 8px; color: var(--c-muted); font-size: var(--fs-small); }
   /* Library failure: the one message that says the wallet cannot work at all. A file path is one
      unbreakable token, so it may break anywhere rather than widen a phone page. */
@@ -116,12 +118,12 @@
     background: var(--night-sunken);
     color: var(--c-head);
     font: inherit;
-    font-size: 15px;
+    font-size: 16px;
   }
   .wcard input::placeholder, .wcard textarea::placeholder { color: var(--night-muted); opacity: 0.75; }
   .wcard input:focus-visible, .wcard textarea:focus-visible { border-color: var(--c-accent); outline-offset: 1px; }
-  .wcard textarea { min-height: 96px; resize: vertical; font-family: var(--font-mono); font-size: 14px; }
-  .wcard input.mono { font-family: var(--font-mono); font-size: 14px; }
+  .wcard textarea { min-height: 96px; resize: vertical; font-family: var(--font-mono); font-size: 16px; }
+  .wcard input.mono { font-family: var(--font-mono); font-size: 16px; }
 
   .addr {
     padding: 10px 12px;
@@ -235,16 +237,21 @@
     .wcard { padding: 18px 16px; }
     .wcard__title { font-size: 19px; }
     .row > .btn { flex: 1 1 100%; }
-    .wcard input, .wcard textarea, .wcard input.mono { font-size: 16px; }
     .bal { font-size: 30px; }
     .adv > summary { font-size: 19px; }
   }
   #wallet [hidden] { display: none !important; }
   #review { padding:18px; border:1px solid var(--c-line); border-radius:14px; }
   #review, #activityList, #accountMode { margin: 16px 0; }
-  #summary { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; }
+  /* A review: a name on the left, its value on the right, or under the name when both do not fit. */
+  .fact { position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 8px 0; border-bottom: 1px solid var(--c-line); font-size: 14px; }
+  .fact > * { min-width: 0; }
+  .fact > .muted { font-family: var(--font-text); }
+  .fact > :last-child { margin-left: auto; text-align: right; overflow-wrap: anywhere; }
+  .fact > .coins { overflow-wrap: normal; white-space: nowrap; }
+  .fact > .sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: pre; }
   .bookV2 { margin:16px 0;padding:16px;border:1px solid #6c907355;border-radius:16px }
-  .bookV2 summary { cursor:pointer;font-weight:650 }
+  .bookV2 summary { cursor:pointer;font-weight:650;padding:10px 0;min-height:44px }
   #contactBook { margin:14px 0;max-height:230px;overflow:auto;overflow-wrap:anywhere }
   #contactBook>div { padding:10px 0;border-bottom:1px solid #6c907355 }
   #contactBook .mono { font-size:13px }
@@ -254,7 +261,31 @@
   #activityList li { border-top: 1px solid var(--c-line); padding: 16px 0; overflow-wrap: anywhere; }
   #activityList time, #activityList .mono { display: block; font-size: var(--fs-small); color: var(--c-muted); margin: 6px 0; }
   #accountMode, #activityList strong { color: var(--c-accent); }
-  #activityFilter { color: var(--c-head); background: var(--night-bg, #12252a); padding: 8px; border-radius: 8px; }
+  #minersList, #minersList ul { list-style: none; margin: 0; padding: 0; }
+  #minersList > li { border-top: 1px solid var(--c-line); margin-top: 16px; padding-top: 16px; }
+  #minersList h3 { margin: 0 0 8px; font-size: 16px; overflow-wrap: anywhere; }
+  #minersList h4, #stakeForm h4 { margin: 16px 0 4px; font-size: 15px; }
+  #minersList li li { padding: 6px 0; }
+  #minersList .kv, #minersList p, #stakeForm { overflow-wrap: anywhere; }
+  #minersList .kv { margin: 0; border-top: 0; }
+  #minersList code { font: 14px/1.6 "JetBrains Mono", monospace; }
+  #stakeForm, #forForm, #grantsForm { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--c-line); }
+  #stakeReview, #forReview, #grantReview, #revokeReview { margin-top: 16px; padding: 18px; border: 1px solid var(--c-line); border-radius: 14px; }
+  #stakeNotes p, #forNotes p, #grantNotes p, #revokeNotes p { margin: 12px 0 0; }
+  #stakeNotes .jobs, #forNotes .jobs, #grantNotes .jobs { color: var(--c-head); font-weight: 600; }
+  #stakeSummary, #forSummary, #grantSummary, #revokeSummary { scroll-margin-top: 100px; }
+  /* Authorizations: those this account gave, and the stakes of others. */
+  #grantsCard, #othersCard { overflow-wrap: anywhere; }
+  #grantsList, #othersList, #othersList ul { list-style: none; margin: 0; padding: 0; }
+  #grantsList > li, #othersList > li { border-top: 1px solid var(--c-line); margin-top: 16px; padding-top: 16px; }
+  #othersList li li { margin-top: 16px; }
+  #grantsCard h3, #othersCard h3, #grantsCard h4, #othersCard h4 { margin: 16px 0 4px; font-size: 16px; }
+  #grantsList > li > h4, #othersList > li > h3 { margin-top: 0; }
+  #grantsList .kv, #othersList .kv { margin: 0; border-top: 0; }
+  #grantsList .elsewhere { margin: 0 0 8px; color: #ffd198; font-weight: 600; }
+  #grantsForm .saveOption { min-height: 44px; color: var(--c-head); font-size: 16px; }
+  #grantsCard code { font: 14px/1.6 "JetBrains Mono", monospace; }
+  #activityFilter { color: var(--c-head); background: var(--night-bg, #12252a); min-height: 44px; padding: 8px; border-radius: 8px; font: inherit; font-size: 16px; }
   #wallet:has(#sendCard.hidden) #activityCard { grid-column: 1 / -1; }
   #accountMode, #summary { scroll-margin-top: 100px; }
   /* Wallet home and account selection. */
@@ -279,13 +310,18 @@
   #wallet .btn { border-radius:12px; min-height:44px; padding:10px 18px; font-size:15px; font-weight:600; }
   #wallet .btn--primary { background:var(--c-accent); border-color:var(--c-accent); color:#10200c; }
   #wallet .btn--secondary { background:#1b2b22; color:var(--c-head); }
-  #wallet .textAction { background:none; border:0; color:var(--c-accent); font-size:15px; font-weight:550; min-height:42px; padding:6px; }
+  #wallet .textAction { background:none; border:0; color:var(--c-accent); font-size:15px; font-weight:550; min-height:44px; padding:6px; }
   #wallet button:hover:not(:disabled) { filter:brightness(1.13); }
   #connectCard { padding:0; }
   #landing { max-width:790px; margin:2vh auto 0; text-align:center; }
   .walletMark { display:grid; place-items:center; margin:0 auto 21px; width:72px; height:72px; background:linear-gradient(145deg,#305033,#182820); border:1px solid #456341; color:var(--c-accent); border-radius:23px; }
   #subtitle, .safety { color:var(--c-muted); margin:12px auto; font-size:17px; }
   .safety { font-size:14px; max-width:560px; line-height:1.65; }
+  #install { margin-top:26px; }
+  #install h2 { font-size:16px; }
+  #install p { margin:8px 0 0; }
+  #newer { margin-bottom:22px; }
+  #newer p { margin:0; }
   .choices { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:34px 0 24px; }
   .choices button,.accountRow { display:flex; text-align:left; align-items:center; gap:15px; color:var(--c-head);
     border:1px solid #34463d; border-radius:17px; padding:22px 18px; background:#131f1b; font-size:18px; font-weight:600; }
@@ -297,9 +333,20 @@
   [data-kind=watch] svg { background:#2c2941; color:#c0aeff; }
   .choices small,.accountRow small { display:block; font-size:14px; color:var(--c-muted); line-height:1.45; font-weight:400; margin-top:5px; }
   .choices button:hover,.accountRow:hover,.accountRow[aria-current=true] { border-color:#81af60; background:#1a2a20; }
-  #accessStatus:not(:empty),#nameError:not(:empty),#balanceState:not(:empty) { color:#ffd198; margin:14px 0; overflow-wrap:anywhere; }
+  #accessStatus:not(:empty),#accountInfo:not(:empty),#nameError:not(:empty),#balanceState:not(:empty) { color:#ffd198; margin:14px 0; overflow-wrap:anywhere; }
   #accessStatus { text-align:center; }
   #setupPanel { max-width:610px; margin:auto; }
+  /* The wallet kept on this device. */
+  #savedCard { max-width:610px; margin:26px auto 0; text-align:left; }
+  #wallet .keep select { min-height:44px; }
+  #wallet .keep ul { margin:12px 0 0; padding-left:20px; font-size:15px; }
+  #wallet .keep li + li { margin-top:8px; }
+  /* Words to copy by hand: a word cut at the end of a line would be copied as two. */
+  #wallet .keep .proposal { margin-top:12px; word-break:normal; overflow-wrap:normal; }
+  #wallet .keep summary { cursor:pointer; min-height:44px; display:flex; align-items:center; color:var(--c-accent); font-weight:550; }
+  #wallet .keep [role=status]:not(:empty) { color:#ffd198; margin:14px 0 0; overflow-wrap:anywhere; }
+  #wallet .keep [tabindex="-1"] { scroll-margin-top:100px; }
+  #wallet .saveOption input[type=checkbox] { width:20px; min-height:20px; height:20px; flex:none; accent-color:var(--c-accent); }
   #wallet #setupTitle { margin:12px 0; }
   .line { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 14px; }
   #accountMode { font-size:14px; color:var(--c-muted); margin:6px 0 0; }
@@ -321,18 +368,20 @@
   #wallet #remember { width:20px; min-height:20px; height:20px; flex:none; accent-color:var(--c-accent); }
   #wallet #endAll { margin-left:12px; }
   #wallet #editPanel { margin:16px 0; }
-  #wallet #sendInfo,#wallet #openInfo,#review { overflow-wrap:anywhere; }
+  #wallet #sendInfo,#wallet #stakeInfo,#wallet #openInfo,#review { overflow-wrap:anywhere; }
   #wallet #activityCard label { margin:0; }
   #activityList li { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px; align-items:center; }
   #activityList time { font-size:13px; }
   #activityList details { grid-column:1/-1; }
-  #activityList summary { cursor:pointer; font-size:14px; color:var(--c-muted); overflow-wrap:anywhere; padding:5px 0; }
+  #activityList summary { cursor:pointer; font-size:14px; color:var(--c-muted); overflow-wrap:anywhere; min-height:44px; padding:12px 0; }
   #activityList strong.sent { color:var(--c-head); }
   #activityList strong { color:#7de5b7; }
   #activityList .mono { font-size:13px; }
   #wallet #advanced,#help { background:transparent; border:none; padding:0; }
   #wallet #advanced summary,#help > summary { cursor:pointer; color:var(--c-muted); font:500 15px/1.4 "Instrument Sans",sans-serif; padding:12px 0; }
   #help { margin-bottom:30px; }
+  /* A finger needs 44 px, in the header and in the footer too. */
+  #help #suggestChain, .site-header .btn, .site-footer .site-footer__contact button { min-height:44px; }
   #help .container { width:100%; }
   #help h2 { margin:24px 0 12px; }
   .walletFacts { margin:0; padding:0; list-style:none; display:grid; gap:12px; }
@@ -371,7 +420,7 @@
     #wallet .heroBalance .line:first-child .textAction { padding-inline:3px; }
   }
 </style>
-<link rel="stylesheet" href="../assets/atlas.css">
+<link rel="stylesheet" href="/assets/atlas.css">
 </head>
 <body data-page="app/wallet">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -419,9 +468,19 @@
 <section class="band band--night" id="wallet" aria-label="Dendra wallet">
   <div class="container section" id="start">
         <p class="lib-fail" id="libFail" role="alert" hidden></p>
+        <div class="lib-fail" id="newer" role="alert" hidden><p id="newerText"></p><div class="row mt12"><button type="button" class="btn btn--secondary" id="newerWords" hidden>Show my 24 words</button><button type="button" class="btn btn--secondary" id="newerReload">Reload this page</button></div></div>
         <noscript><p class="lib-fail">This wallet runs in your browser and needs JavaScript. Without it, no wallet can be created, opened or used, and the chain-id is not read.</p></noscript>
 
     <div class="wallet-grid">
+      <!-- Shown at the old address only (the script below). It opens a new tab, so a wallet open here stays open. -->
+      <div class="wcard" id="moved" hidden><p class="caution"><b>The wallet now has its own address:
+        <a href="https://wallet.dendranetwork.com/" target="_blank" rel="noopener">wallet.dendranetwork.com</a>.</b>
+        The same extension or the same 24 words open the same account there. This address never asks for your
+        24 words: to restore a wallet, open the new one. A wallet you keep on this device opens there, not here.
+        The stake of your miners is shown and moved there, not here.
+        Authorizations over that stake are given, used and taken back there too.
+        The rest of this page still works. Names and contacts
+        you saved here stay in this browser at this address only, so copy the ones you need.</p></div>
       <div id="connectCard" class="wcard">
         <div id="landing">
   <div class="welcome">
@@ -430,6 +489,33 @@
     </div>
     <h1 id="wallet-h" tabindex="-1">Your Dendra wallet</h1>
     <p id="subtitle">Choose how to open your wallet. You can add more accounts later.</p>
+  </div>
+  <div class="card wcard keep" id="savedCard" hidden>
+    <h2 id="savedTitle" tabindex="-1">Your saved wallet</h2>
+    <p class="hint" id="savedText"></p>
+    <p class="addr mt12" id="savedAddress"></p>
+    <div id="savedAsk">
+      <!-- A password manager stores a user name with a password. This field gives it the address, which is public. -->
+      <input id="savedUser" autocomplete="username" readonly hidden>
+      <label for="savedPassword">Password of this wallet</label>
+      <input id="savedPassword" type="password" autocomplete="current-password" spellcheck="false">
+      <p class="hint">If this browser offers to save this password, refuse. Anyone at this computer could then open the wallet.</p>
+      <div class="row mt12">
+        <button type="button" class="btn btn--primary" id="btnUnlock">Unlock</button>
+        <button type="button" class="textAction" id="savedRemove">Remove from this device</button>
+      </div>
+      <p class="hint">Forgotten password? Nobody can reset it.
+        <button type="button" class="textAction" id="savedForgot">Restore with the 24 words</button></p>
+    </div>
+    <div id="savedLost" hidden>
+      <p class="hint">Reload the page first: a newer version may be able to read it. If nothing changes, your 24 words open the wallet.
+        To keep it on this device again, remove this copy first.</p>
+      <div class="row mt12">
+        <button type="button" class="btn btn--primary" id="savedRestore">Import with the 24 words</button>
+        <button type="button" class="textAction" id="savedRemoveLost">Remove from this device</button>
+      </div>
+    </div>
+    <p role="status" id="savedInfo"></p>
   </div>
   <div class="choices">
     <button id="chooseCreate" type="button" data-kind="native">
@@ -442,7 +528,7 @@
     </button>
     <button id="btnImportToggle" type="button" data-kind="restore">
       <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
-      <span>Import a wallet<small>Restore a local Dendra wallet in this tab.</small></span>
+      <span>Import a wallet<small id="importNote">Restore a local Dendra wallet in this tab.</small></span>
     </button>
     <button id="chooseWatch" type="button" data-kind="watch">
       <svg viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -452,7 +538,14 @@
 
           <button type="button" id="resume" class="btn btn--secondary" hidden>Switch wallet</button>
           <button type="button" class="textAction" id="lockFromHome" hidden>Lock all</button>
-          <p class="safety">Use Keplr without entering recovery words here. A local wallet stays unlocked in this tab until you lock all wallets or leave.</p>
+          <p class="safety" id="savedGone" hidden>You kept a wallet in this browser and do not see it? A browser can erase what it stores, and a private window keeps nothing once it is closed. Import the wallet with your 24 words.</p>
+          <p class="safety">Use Keplr without entering recovery words here. A local wallet stays open in this tab until you leave the page or press Lock all, here or in another tab. You can also keep one on this device, encrypted with a password.</p>
+          <!-- Shown at the wallet's own address only, and not once it is installed (the script below). -->
+          <div class="safety" id="install" hidden>
+            <h2>To install this wallet on a phone</h2>
+            <p>Android: open the menu of Chrome, then Add to Home screen or Install app.</p>
+            <p>iPhone: in Safari, Share, then Add to Home Screen. The installed page may not see a wallet saved in Safari: open it, then save the wallet again there with your 24 words.</p>
+          </div>
         </div>
         <div class="card wcard" id="setupPanel" hidden>
           <button type="button" class="textAction" id="cancelSetup">&larr; Back to wallets</button>
@@ -464,10 +557,15 @@
             <button type="button" class="btn btn--secondary mt12" id="viewAddress">View address</button>
           </div>
           <div id="localBox" hidden>
-          <p class="caution"><b>Create a fresh wallet here.</b> Never restore 24 words you use anywhere else,
+          <p class="caution" id="ownWords" hidden>Type the 24 words of the wallet you kept on this device. Check first that the
+            address bar says wallet.dendranetwork.com, and that nobody sees your screen. Once the wallet is open, you can keep
+            it again with a new password.</p>
+          <p class="caution" id="freshWords"><b>Create a fresh wallet here.</b> Never restore 24 words you use anywhere else,
             even for a wallet that is empty today. They control every wallet made from them, on any chain,
             now and later. A web page is no place to type them.</p>
             <button type="button" class="btn btn--primary mt16" id="btnCreate">Create new wallet</button>
+          <p id="wordsElsewhere" class="caution mt12" hidden>This page does not ask for your 24 words at this address. To restore
+            a wallet, open <a href="https://wallet.dendranetwork.com/" target="_blank" rel="noopener">wallet.dendranetwork.com</a>.</p>
           <div id="importBox" class="hidden">
             <label for="mnemonicIn">Your 24-word recovery phrase (mnemonic)</label>
             <!-- A spell checker uploads what is typed here to a remote service, and an autofill store
@@ -482,9 +580,11 @@
                  who follows a link has to know that beforehand. Switching to another window does not
                  clear the phrase, since that is how people write it down. -->
             <p class="caution caution--strong">Write these words on paper now. Leaving this page (any link, or Back)
-              clears them, but this page does not clear them when you switch to another window or tab.
+              clears them, and so does Lock all, here or in another tab. This page does not clear them when you
+              switch to another window or tab.
               If they are cleared, nothing is lost: no wallet exists yet, so a new phrase is one click away.</p>
-            <div class="mnem" id="mnemonicOut"></div>
+            <!-- An automatic translation sends the text of the page to its service and shows other words in its place. -->
+            <div class="mnem notranslate" translate="no" id="mnemonicOut"></div>
             <div class="row mt12">
               <button class="btn btn--secondary" type="button" id="btnCopyMnem">Copy</button>
               <button class="btn btn--primary" type="button" id="btnConfirmCreate">I saved it, open the wallet</button>
@@ -510,10 +610,11 @@
             <button type="button" class="textAction" id="btnLock">Lock all</button>
           </div>
         </div>
+        <p role="status" id="accountInfo"></p>
       </div>
       <div class="wcard card" id="walletMenu" hidden>
         <div class="line"><h2 tabindex="-1" id="listTitle">Your wallets</h2><button class="textAction" id="closeMenu">Close</button></div>
-        <p class="hint">Saved addresses reopen in read-only mode. To sign again, connect Keplr or restore your local wallet. Lock all ends every session in this tab.</p>
+        <p class="hint">Saved addresses reopen in read-only mode. To sign again, connect Keplr, unlock the wallet kept on this device, or restore your local wallet. Lock all ends every session, in the other tabs too.</p>
         <div id="walletList"></div>
         <div id="editPanel" hidden>
           <label for="walletAlias">Wallet name (up to 24 characters)</label>
@@ -561,7 +662,8 @@
       </div>
 
       <div class="card wcard hidden" id="sendCard" hidden>
-        <div class="line"><h2>Send DNDR</h2><button id="closeSend" class="textAction">Close</button></div>
+        <div class="line"><h2 id="sendTitle">Send DNDR</h2><button id="closeSend" class="textAction">Close</button></div>
+        <div id="sendForm">
         <details class="bookV2"><summary>Address book</summary>
           <div id="contactBook"></div>
           <label for="contactAlias">Name for the recipient entered below</label>
@@ -588,11 +690,212 @@
           <p class="mono" tabindex="-1" id="summary"></p>
           <button type="button" class="btn btn--primary mt12" id="confirmSend">Confirm and send</button>
         </div>
-        <div id="sendInfo" aria-live="polite"></div>
+        </div>
+        <div id="sendInfo" aria-live="polite" tabindex="-1"></div>
         <div class="row mt12">
           <button type="button" class="btn btn--quiet btn--small" id="copyTx" hidden>Copy transaction ID</button>
           <button type="button" class="btn btn--secondary btn--small" id="checkTx" hidden>Check inclusion</button>
+          <button type="button" class="btn btn--quiet btn--small" id="dropTx" hidden>Forget this payment</button>
         </div>
+      </div>
+
+      <!-- The miners of this account, their stake, and the form that moves it. Not at the old address. -->
+      <div class="card wcard hidden" id="minersCard">
+        <div class="line"><h2>My miners</h2><button type="button" class="textAction" id="reloadMiners">Refresh</button></div>
+        <p class="hint" id="minersStatus" role="status"></p>
+        <div id="stakeWaiting" hidden><p id="stakeWaitingText"></p><button type="button" class="btn btn--secondary btn--small" id="showWaiting">Show it</button></div>
+        <ul id="minersList"></ul>
+        <div id="stakeForm" role="group" aria-labelledby="stakeTitle stakeMiner" hidden>
+          <div class="line"><h3 id="stakeTitle">Add stake</h3><button type="button" class="textAction" id="closeStake">Close</button></div>
+          <p class="mono" id="stakeMiner"></p>
+          <label for="stakeAmount">Amount (DNDR)</label>
+          <input id="stakeAmount" autocomplete="off" inputmode="decimal" placeholder="0.0" aria-describedby="stakeHint">
+          <p class="hint" id="stakeHint"></p>
+          <div class="row mt12"><button type="button" class="btn btn--primary" id="btnStake">Review</button></div>
+          <div id="stakeReview" hidden>
+            <h4>Check before you sign</h4>
+            <p class="mono" tabindex="-1" id="stakeSummary" aria-describedby="stakeNotes"></p>
+            <div id="stakeNotes"></div>
+            <button type="button" class="btn btn--primary mt12" id="confirmStake" aria-describedby="stakeNotes">Confirm</button>
+          </div>
+          <div id="stakeInfo" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <!-- What this account lets other accounts do. Not at the old address. -->
+      <div class="card wcard hidden" id="grantsCard">
+        <div class="line"><h2>Let someone manage your stake</h2><button type="button" class="textAction" id="reloadGrants">Refresh</button></div>
+        <p class="hint" id="grantsStatus" role="status"></p>
+        <h3>Authorizations you have given</h3>
+        <p class="hint" id="grantsNote"></p>
+        <ul id="grantsList"></ul>
+        <div class="row mt12"><button type="button" class="btn btn--secondary" id="btnRevoke" hidden>Take back all authorizations</button></div>
+        <div id="revokeReview" hidden>
+          <h4>Check before you sign</h4>
+          <p class="mono" tabindex="-1" id="revokeSummary" aria-describedby="revokeNotes"></p>
+          <div id="revokeNotes"></div>
+          <button type="button" class="btn btn--primary mt12" id="confirmRevoke" aria-describedby="revokeNotes">Confirm and take back</button>
+        </div>
+        <div id="revokeInfo" aria-live="polite"></div>
+        <div id="grantsForm" hidden>
+          <h3>Authorize an account</h3>
+          <p class="hint">The account you name, or anyone it lets act for it, can move the stake of all your miners until the day you choose, with no limit of amount.</p>
+          <label for="grantee">Address of the account you name (starts with dendra1)</label>
+          <input id="grantee" class="mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="dendra1...">
+          <div role="group" aria-labelledby="grantWhat">
+            <p class="lbl" id="grantWhat">What the account you name may do</p>
+            <label class="saveOption"><input type="checkbox" id="grantWithdraw" aria-describedby="grantWithdrawHint"> Withdraw from the stake of your miners</label>
+            <p class="caution" id="grantWithdrawHint"></p>
+            <label class="saveOption"><input type="checkbox" id="grantAdd" aria-describedby="grantAddHint grantAddLimit"> Add to the stake of your miners, from your balance</label>
+            <p class="caution" id="grantAddHint">The account you name can lock your whole balance in the stake. If the miner is then punished, you can lose most of it.</p>
+            <p class="hint" id="grantAddLimit">To limit that, keep only the money of the stake on the account you are using now, and have the income of your miner paid to another one.</p>
+            <p class="caution" id="grantBoth" role="status"></p>
+          </div>
+          <p class="chain-line"><label for="grantDays">How long</label>
+            <select id="grantDays">
+              <option value="30" selected>30 days</option>
+              <option value="7">7 days</option>
+              <option value="90">90 days</option>
+            </select></p>
+          <div class="row mt12"><button type="button" class="btn btn--primary" id="btnGrant">Review the authorization</button></div>
+          <div id="grantReview" hidden>
+            <h4>Check before you sign</h4>
+            <p class="mono" tabindex="-1" id="grantSummary" aria-describedby="grantNotes"></p>
+            <div id="grantNotes"></div>
+            <div id="grantAsk" hidden>
+              <input id="grantUser" autocomplete="username" readonly hidden>
+              <label for="grantPassword">Password of this wallet, asked for each authorization</label>
+              <input id="grantPassword" type="password" autocomplete="current-password" spellcheck="false">
+            </div>
+            <button type="button" class="btn btn--primary mt12" id="confirmGrant" aria-describedby="grantNotes">Confirm and authorize</button>
+          </div>
+          <div id="grantInfo" aria-live="polite"></div>
+        </div>
+        <h3>Good to know</h3>
+        <p class="hint">Taking an authorization back takes effect once the transaction is in a block.</p>
+        <p class="hint">Taking an authorization back does not undo what was already done: coins added to the stake stay in it, and a withdrawal already asked for goes on.</p>
+        <p class="hint">Taking an authorization back costs the network fee. If your whole balance is locked, send a little DNDR to your own address first. An account that may add to the stake can lock that too, until its authorization ends. Another account can then pay the fee for you, with the program of the chain: <a href="https://github.com/DendraNetwork/dendra-network/blob/main/wallet/README.md" target="_blank" rel="noopener">the commands</a>.</p>
+        <p class="hint">Taking an authorization back does not change the key of your machine. To move your miner to another machine, <code>dendra-miner wallet recover --case machine</code> prints the steps. If your miner runs in Docker, run it inside the container of the miner.</p>
+        <p class="hint">A withdrawal that another account asks for does not appear under My miners, which lists only those you asked for yourself. The stake shown there is lower by that amount.</p>
+        <p class="hint">Authorizations are public: anyone can read them on the chain.</p>
+        <p class="hint">Removing the saved wallet from this page takes nothing back.</p>
+      </div>
+
+      <!-- What other accounts let this one do. Nothing that they wrote is shown, except an address and the identifier of a miner. -->
+      <div class="card wcard hidden" id="othersCard">
+        <div class="line"><h2>Stakes you manage for others</h2><button type="button" class="textAction" id="reloadOthers">Refresh</button></div>
+        <p class="hint" id="othersStatus" role="status"></p>
+        <p class="hint" id="othersAbout" hidden>Other accounts let you move the stake of their miners. Anyone can do that without asking you. You can ignore it: nothing moves unless you sign, and what moves is their money, except the network fee, which you pay.</p>
+        <ul id="othersList"></ul>
+        <div id="forForm" role="group" aria-labelledby="forTitle forMiner" hidden>
+          <div class="line"><h3 id="forTitle">Add stake</h3><button type="button" class="textAction" id="closeFor">Close</button></div>
+          <p class="mono" id="forMiner"></p>
+          <label for="forAmount">Amount (DNDR)</label>
+          <input id="forAmount" autocomplete="off" inputmode="decimal" placeholder="0.0" aria-describedby="forHint">
+          <p class="hint" id="forHint"></p>
+          <div class="row mt12"><button type="button" class="btn btn--primary" id="btnFor">Review</button></div>
+          <div id="forReview" hidden>
+            <h4>Check before you sign</h4>
+            <p class="mono" tabindex="-1" id="forSummary" aria-describedby="forNotes"></p>
+            <div id="forNotes"></div>
+            <button type="button" class="btn btn--primary mt12" id="confirmFor" aria-describedby="forNotes">Confirm</button>
+          </div>
+          <div id="forInfo" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <div class="card wcard keep" id="keepCard" hidden>
+        <h2 id="keepTitle" tabindex="-1">On this device</h2>
+        <p class="hint" id="keepText"></p>
+        <div class="row mt12"><button type="button" class="btn btn--secondary" id="keepStart">Keep this wallet on this device</button></div>
+        <div id="keepOpen" hidden>
+          <p class="chain-line"><label for="lockAfter">Lock without use after</label>
+            <select id="lockAfter">
+              <option value="1">1 minute</option>
+              <option value="5" selected>5 minutes</option>
+              <option value="15">15 minutes</option>
+            </select></p>
+        </div>
+        <div class="row mt12"><button type="button" class="btn btn--secondary" id="keepShowStart">Show my 24 words</button></div>
+        <button type="button" class="textAction" id="keepRemove">Remove from this device</button>
+        <div id="keepSave" hidden>
+          <h3 class="mt16" id="keepSaveTitle" tabindex="-1">Keep this wallet on this device</h3>
+          <ul>
+            <li>What is kept: the recovery words of this wallet, encrypted with your password. Its address can be read without the password.</li>
+            <li>Where: in this browser, on this device. Nothing is sent, and there is no other copy.</li>
+            <li>Your 24 words on paper stay the only recovery. A browser may erase what it stores, and a device can break or be lost.</li>
+            <li>Nobody can reset the password. If you forget it, restore with the 24 words.</li>
+            <li>Someone who copies this browser's data can try passwords for as long as they like. Do not keep a wallet on a shared device.</li>
+          </ul>
+          <div id="keepWords">
+            <p class="hint">First, three of the words you wrote down.</p>
+            <label for="keepWord0" id="keepWordLabel0" class="notranslate" translate="no"></label>
+            <input id="keepWord0" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <label for="keepWord1" id="keepWordLabel1" class="notranslate" translate="no"></label>
+            <input id="keepWord1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <label for="keepWord2" id="keepWordLabel2" class="notranslate" translate="no"></label>
+            <input id="keepWord2" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <div class="row mt12">
+              <button type="button" class="btn btn--primary" id="keepCheck">Continue</button>
+              <button type="button" class="textAction" id="keepCancel">Cancel</button>
+            </div>
+          </div>
+          <div id="keepSecret" hidden>
+            <p class="hint">Then a password of at least 12 characters. <b>Do not reuse this password.</b>
+              If this browser offers to save it, refuse: anyone at this computer could then open the wallet.</p>
+            <div class="row mt12"><button type="button" class="btn btn--secondary" id="keepPropose">Propose six random words</button></div>
+            <p class="addr proposal notranslate" translate="no" id="keepProposal" hidden></p>
+            <input id="keepUser" autocomplete="username" readonly hidden>
+            <label for="keepPassword">Password</label>
+            <input id="keepPassword" type="password" autocomplete="new-password" spellcheck="false">
+            <label for="keepAgain">Password again</label>
+            <input id="keepAgain" type="password" autocomplete="new-password" spellcheck="false">
+            <div class="row mt12">
+              <button type="button" class="btn btn--primary" id="keepSaveNow">Save on this device</button>
+              <button type="button" class="textAction" id="keepCancelSecret">Cancel</button>
+            </div>
+          </div>
+        </div>
+        <div id="keepShow" hidden>
+          <p class="caution mt12">Whoever reads these words controls the account. Check that nobody sees your screen.</p>
+          <div id="showAsk">
+            <input id="showUser" autocomplete="username" readonly hidden>
+            <label for="showPassword">Password, to show the 24 words</label>
+            <input id="showPassword" type="password" autocomplete="current-password" spellcheck="false">
+          </div>
+          <div class="row mt12">
+            <button type="button" class="btn btn--primary" id="showGo">Show the words</button>
+            <button type="button" class="textAction" id="showCancel">Cancel</button>
+          </div>
+          <div id="wordsBox" hidden>
+            <div class="mnem notranslate" translate="no" id="wordsOut"></div>
+            <div class="row mt12"><button type="button" class="btn btn--secondary" id="wordsHide">Hide the words</button></div>
+          </div>
+        </div>
+        <p role="status" id="keepInfo"></p>
+      </div>
+
+      <div class="card wcard keep" id="removeCard" hidden>
+        <h2 id="removeTitle" tabindex="-1">Remove the saved wallet</h2>
+        <p class="hint" id="removeText"></p>
+        <div id="removeAsk">
+          <input id="removeUser" autocomplete="username" readonly hidden>
+          <label for="removePassword">Password of the saved wallet</label>
+          <input id="removePassword" type="password" autocomplete="current-password" spellcheck="false">
+        </div>
+        <div class="row mt12">
+          <button type="button" class="btn btn--primary" id="removeGo">Remove it</button>
+          <button type="button" class="textAction" id="removeCancel">Cancel</button>
+        </div>
+        <details class="mt12" id="removeForgot"><summary id="removeWithout">I forgot the password</summary>
+          <div id="removeEnd">
+            <label for="removeTail">The last six characters of the address</label>
+            <input id="removeTail" class="mono" maxlength="12" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+          </div>
+          <label class="saveOption"><input type="checkbox" id="removeHave"> I have my 24 words</label>
+          <div class="row mt12"><button type="button" class="btn btn--secondary" id="removeAnyway">Remove without the password</button></div>
+        </details>
+        <p role="status" id="removeInfo"></p>
       </div>
 
       <div class="card wcard hidden" id="activityCard">
@@ -652,8 +955,9 @@
   <summary>Wallet help and privacy</summary>
   <div class="container">
     <ul class="walletFacts">
-      <li class="card"><h3>What it holds</h3><p>DNDR, the coin that pays for AI answers on Dendra. This wallet receives and sends it, and nothing else.</p></li>
-      <li class="card"><h3>Local wallets</h3><p>There is no password and no recovery service. The 24 words, your recovery phrase, are the wallet: once this tab is closed or reloaded, they are the only way back into it.</p></li>
+      <li class="card"><h3>What it holds</h3><p>DNDR, the coin that pays for AI answers on Dendra. This wallet receives it, sends it, and moves the stake of a miner that this account created. It can also let another account move that stake until a day you choose.</p></li>
+      <li class="card"><h3>Local wallets</h3><p>The 24 words, your recovery phrase, are the wallet. There is no recovery service. A local wallet is open in this tab only: once the tab is closed or reloaded, the words are the way back into it.</p></li>
+      <li class="card"><h3>A wallet kept on this device</h3><p>At wallet.dendranetwork.com you can keep one local wallet in this browser, encrypted with a password. It is never kept unless you ask. Nobody can reset the password, and a browser may erase what it stores, so the 24 words stay the only recovery.</p></li>
     </ul>
     <section class="card mt12" aria-labelledby="another-wallet">
       <h3 id="another-wallet">Add the network</h3>
@@ -882,7 +1186,8 @@
 // CosmJS is served from this site, never from a third-party CDN: a recovery phrase is typed here, and
 // a dynamic `import()` accepts no `integrity` attribute, so a CDN could run unchecked code next to the
 // seed. The bundle in `vendor/` is self-contained (no remote import inside it) and is produced by
-// `wallet/build-vendor.sh` from a committed lockfile, so a third party can reproduce its SHA-256.
+// `wallet/build-vendor.sh` from a committed lockfile, so a third party can reproduce its SHA-256. Its name
+// carries the first 12 characters of that SHA-256, so a browser never pairs this page with an older bundle.
 // The import stays dynamic so a load failure shows an explicit banner rather than a silently broken
 // page; top-level await holds the handlers below until the library is ready.
 // The phone menu works without this code: it is a details element. With it, the menu closes when
@@ -897,16 +1202,27 @@
   m.addEventListener('keydown',function(e){ if(e.key==='Escape'&&m.open){ m.open=false; if(t) t.focus(); } });
 })();
 
-let DirectSecp256k1HdWallet, SigningStargateClient, StargateClient, GasPrice;
+// What a browser stores belongs to an address. The wallet left the address it shared with the chat; that one goes on
+// working and says where the new one is.
+// Under a folder, whatever the name of the site, the page shares its storage with the pages beside it: it asks for no words
+// there and keeps nothing.
+const loopback = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(window.location?.origin || "");
+const oldAddress = !loopback && /^\/wallet(\/|$)/.test(window.location?.pathname || "");
+if (oldAddress) {
+  document.getElementById("moved").hidden = false;
+  document.getElementById("importNote").textContent = "Your 24 words open it at wallet.dendranetwork.com.";
+}
+
+let DirectSecp256k1HdWallet, SigningStargateClient, StargateClient, GasPrice, registry, aminoTypes, messagesOf, grantable;
 try {
-  ({ DirectSecp256k1HdWallet, SigningStargateClient, StargateClient, GasPrice } =
-    await import("./vendor/cosmjs-0.39.0.js"));
+  ({ DirectSecp256k1HdWallet, SigningStargateClient, StargateClient, GasPrice, registry, aminoTypes, messagesOf, grantable } =
+    await import("./vendor/cosmjs-0.39.0-b4d0b4fc5de9.js"));
 } catch (e) {
   const detail = (e && e.message) || e;
   // The banner has its own element in the first band, where the reader starts. Written as text: the
   // error message comes from the browser, and nothing on this page is inserted as markup.
   const banner = document.getElementById("libFail");
-  banner.textContent = "Failed to load the wallet crypto library (vendor/cosmjs-0.39.0.js). Serve this page over HTTP rather than opening the file directly, and check that vendor/ was deployed alongside it. Details: " + detail;
+  banner.textContent = "Failed to load the wallet crypto library (vendor/cosmjs-0.39.0-b4d0b4fc5de9.js). Serve this page over HTTP rather than opening the file directly, and check that vendor/ was deployed alongside it. Details: " + detail;
   banner.hidden = false;
   const st = document.getElementById("netStatus"); if (st) st.textContent = "library not loaded";
   throw e;
@@ -985,7 +1301,7 @@ const UNKNOWN = "?";
 // parses cleanly and every field reads as absent, that is, as zero.
 async function getJSON(url, signal){
   const r = await fetch(url, {cache:"no-store", credentials:"omit", referrerPolicy:"no-referrer", signal});
-  if(!r.ok) throw new Error("HTTP "+r.status);
+  if(!r.ok) throw Object.assign(new Error("HTTP "+r.status),{status:r.status});
   return r.json();
 }
 
@@ -1040,15 +1356,15 @@ async function refreshChainId(){
 }
 // A new endpoint may be another chain: what was shown for the old one stops being shown at once.
 $("rpc").addEventListener("input", ()=>{ showChainId(null); hideAccount(); clearBalance(); invalidate(); });
-$("rest").addEventListener("input",()=>{ resetActivity(); invalidate(); });
+$("rest").addEventListener("input",()=>{ resetActivity(); resetMiners(); invalidate(); });
 // Choosing a network fills both endpoints with its own and forgets what was read on the other one.
 $("netSelect").addEventListener("change", ()=>{
   const net = currentNetwork();
   $("rpc").value = net.rpc; $("rest").value = net.rest;
   showChainId(null); hideAccount(); clearBalance();
-  invalidate(); resetActivity(); renderPending(); $("netStatus").textContent = "not tested yet";
+  invalidate(); resetActivity(); resetMiners(); renderPending(); $("netStatus").textContent = "not tested yet";
   refreshChainId().catch(()=>{});
-  if(address){ refreshBalance(); refreshAccountState(); refreshActivity(); }
+  if(address){ refreshBalance(); refreshAccountState(); refreshActivity(); refreshMiners(); }
 });
 
 // The toast is visual only and leaves after a few seconds. Its text also goes to a live region that
@@ -1223,7 +1539,7 @@ $("btnConfirmCreate").onclick = ()=>{
   if(!m) return toast("No phrase on this page any more. Click “Create new wallet” for a new one.","err");
   openWallet(m);
 };
-$("btnImport").onclick = ()=>{ const m=$("mnemonicIn").value.trim(); if(m.split(/\s+/).length<12) return toast("Invalid mnemonic","err"); openWallet(m); };
+$("btnImport").onclick = ()=>{ if(oldAddress) return; const m=$("mnemonicIn").value.trim(); if(m.split(/\s+/).length<12) return toast("Invalid mnemonic","err"); openWallet(m); };
 
 // The seed lives in three places this function can reach: the box that shows a freshly generated
 // phrase, the textarea where an existing one is typed, and the global that carries it from "Create"
@@ -1238,6 +1554,7 @@ function wipeSeedUI(){
   $("createBox").classList.add("hidden");
   $("importBox").classList.add("hidden");
   window.__pendingMnemonic = null;
+  wipeVaultUI();
 }
 
 // Leaving the page is part of the threat model, and `Lock` cannot cover it. The links at the top of
@@ -1268,7 +1585,120 @@ addEventListener("pageshow", (e)=>{
   if(hadSeed && e && e.persisted === true) $("seedGone").classList.remove("hidden");
 });
 
+// An old copy of this page can stay open for weeks, above all once it is installed. It must not sign: it compares the digest
+// of its own script with version.json, which its address serves beside it, when it comes back on screen, before it opens a
+// wallet and before each signature. No answer, or another answer than a digest, is not a yes. The next line is written by
+// wallet/build-vendor.sh, so a change of the markup alone is another version too.
+// The page around this script: sha256-DyK8/D4Be7CdfIsaZqvgseT77jOjj5cHeYv8zcnH/6o=
+const versionURL=new URL("version.json",document.baseURI).href, reloadedKey="dendra.wallet.reloaded.v1";
+const ownVersion=(async()=>{
+  const script=[...document.scripts].find(s=>s.type==="module" && !s.src);
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(script.textContent));
+  return "sha256-"+btoa(String.fromCharCode(...new Uint8Array(digest)));
+})().catch(()=>null);
+async function servedVersion(){
+  const stop=new AbortController(), timer=setTimeout(()=>stop.abort(),5000);
+  let text;
+  try{
+    const answer=await fetch(versionURL,{cache:"no-store",credentials:"omit",redirect:"error",referrerPolicy:"no-referrer",signal:stop.signal});
+    if(!answer.ok) return {unread:"HTTP "+answer.status};
+    text=await answer.text();
+  }catch{ return {unread:stop.signal.aborted ? "no answer within 5 seconds" : "no answer from its server",advice:"Check your connection and try again."}; }
+  finally{ clearTimeout(timer); }
+  try{
+    const {script}=JSON.parse(text);
+    if(typeof script==="string" && /^sha256-[A-Za-z0-9+/]{43}=$/.test(script)) return {script};
+  }catch{ /* Not even JSON. */ }
+  return {unread:"the answer is not the expected one"};
+}
+// The versions this tab was already reloaded for: one reload each, so two servers that disagree cannot make it turn in circles.
+function reloadedFor(){
+  try{ const list=JSON.parse(window.sessionStorage.getItem(reloadedKey) || "[]"); return Array.isArray(list) ? list : []; }
+  catch{ return []; }
+}
+function markReload(script){
+  return storeReloads([...reloadedFor(),script].slice(-20));
+}
+function storeReloads(list){
+  const text=JSON.stringify(list);
+  try{ window.sessionStorage.setItem(reloadedKey,text); return window.sessionStorage.getItem(reloadedKey)===text; }
+  catch{ return false; }
+}
+// The wallets that are open here and nowhere else.
+const unsaved=()=>[...unlocked.keys()].filter(addr=>addr!==vaultOpen?.address);
+// What a reload would destroy: words that are nowhere else, or a payment or a stake message being written. One that was sent is remembered.
+function onlyHere(){
+  if(seedOnScreen() || $("wordsOut").textContent || unsaved().length) return "words";
+  return busy || review || fields.some(id=>$(id).value) ? pending.has(address) ? "sent" : "payment" : "";
+}
+// newest: the answer to the last check that was started. An earlier one can come later.
+let checks=0, newest={check:0,script:null}, leaving=false;
+function leaveForAnother(){
+  leaving=true;
+  setTimeout(()=>{ leaving=false; },5000);     // a reload can be stopped
+  lockHere("Another version of this wallet is out. This page is reloading.");
+  window.location.reload();
+}
+$("newerReload").onclick=event=>{
+  if(event?.detail>1) return;     // a double click is not an answer to the question
+  if(onlyHere()==="words" && $("newerReload").textContent===reloadText){ $("newerReload").textContent="I have my 24 words: reload"; return; }
+  markReload(newest.script);
+  leaveForAnother();
+};
+$("newerWords").onclick=()=>{
+  const [first]=unsaved();
+  if(!first || seedOnScreen()) return checkVersion();
+  if(!unsaved().includes(address)) selectProfile(first);
+  $("keepShowStart").onclick();
+};
+const reloadText=$("newerReload").textContent;
+// signs: this page is the one its address serves. opens: it may open a wallet, if only to show its words. why: what to tell.
+async function checkVersion(){
+  const check=++checks, own=await ownVersion;
+  const served=own ? await servedVersion() : {unread:"this browser cannot compute its digest",advice:"Update this browser or use another one."};
+  const why="Another version of this wallet is out, so this page signs nothing. See the note at the top of the page.";
+  if(leaving) return {signs:false,opens:false,why};
+  if(served.unread) return {signs:false,opens:true,
+    why:"This page could not check that it is the latest version ("+served.unread+"), so it signs nothing. "+(served.advice ||
+      "To try again, "+(onlyHere()==="words" ? "write down your 24 words and " : "")+"reload this page.")};
+  if(check>newest.check) newest={check,script:served.script};
+  const {script}=newest, list=reloadedFor();
+  if(script===own){
+    if(list.includes(own)) storeReloads(list.filter(one=>one!==own));     // the reload worked: it may be needed again
+    $("newer").hidden=true;
+    return {signs:true,opens:true,why:""};
+  }
+  const tried=list.includes(script), kept=onlyHere();
+  $("newerText").textContent="Another version of this wallet is out. This page signs nothing any more. "+
+    (kept==="words" ? "Write down your 24 words first: a reload clears those that are only on this page. " :
+     kept==="payment" ? "A reload clears the "+named[review?.kind || writing()]+" you are writing: note it first. " :
+     kept==="sent" ? "A "+named[pending.get(address).kind]+" has left this page. Do not send it again: after a reload, open the account to see what became of it. " : "")+
+    (tried ? "A reload did not bring that version: close this page and open it again. A wallet saved on this device can still be unlocked to show its words." :
+     kept ? "Then reload." : "Reload this page.");
+  $("newerReload").textContent=reloadText;
+  $("newerWords").hidden=!unsaved().length || seedOnScreen();
+  $("newer").hidden=false;
+  if(!tried && !kept && markReload(script)){
+    leaveForAnother();
+    return {signs:false,opens:false,why};
+  }
+  return {signs:false,opens:tried || !kept,why};
+}
+// Tell once why the page was reloaded, at the first check that succeeds after it.
+let reloaded=reloadedFor().at(-1);
+async function versionOnScreen(){
+  if(document.visibilityState!=="visible") return;
+  const page=await checkVersion();
+  if(!page.signs || !reloaded) return;
+  reloaded="";
+  markReload("");
+  if(!address && !connecting && !$("savedInfo").textContent && !$("accessStatus").textContent) tell("This page was reloaded: another version of this wallet was out. If you use your own node, type it again in Network settings.");
+}
+
 let session=0, mode=null, connecting=false, balance=null, masked=false, balanceRead=0;
+// The saved wallet while it is open here: what is stored, its address, the time of the last use and the latest time that
+// the clock gave. Null when locked.
+let vaultOpen=null, vaultTurn=0, vaultBusy=false, vaultTimer=null;
 const mainChain="dendra";
 // Public bookmarks never confer signing rights. Local signers live in this tab only.
 const bookmarksKey="dendra.wallet.bookmarks.v1";
@@ -1442,11 +1872,11 @@ function landing(){
   $("setupPanel").hidden=true;
   $("landing").hidden=false;
   $("seedGone").classList.add("hidden");
-  $("accessStatus").textContent="";
+  $("accessStatus").textContent=$("accountInfo").textContent="";
   $("lookup").value="";
   closeMenu();
 }
-function startPanel(kind){
+function startPanel(kind,kept){     // kept: the words asked are the ones of the wallet kept on this device
   session++;
   connecting=false;
   $("connectKeplr").disabled=false;
@@ -1458,10 +1888,14 @@ function startPanel(kind){
   $("btnCreate").hidden=kind!=="create";
   $("setupTitle").textContent=kind==="watch" ? "Watch an address" :
     kind==="create" ? "Create a wallet" : "Import a wallet";
-  if(kind==="restore") $("importBox").classList.remove("hidden");
+  $("wordsElsewhere").hidden=kind!=="restore" || !oldAddress;
+  $("ownWords").hidden=!kept;
+  $("freshWords").hidden=!!kept;
+  if(kind==="restore" && !oldAddress) $("importBox").classList.remove("hidden");
   $(kind==="watch" ? "lookup" : "setupTitle").focus();
 }
 function endSession(){
+  closeVault();
   connectedKeplr=null;
   unlocked.clear();
   profiles.clear();
@@ -1476,15 +1910,23 @@ function panel(which){
   $("sendCard").hidden=!send;
   $("receive").setAttribute("aria-expanded",String(receive));
   $("send").setAttribute("aria-expanded",String(send));
-  if(!send && review){
+  if(!send && review?.kind==="send"){
     invalidate();
-    setSendInfo("");
+    forms.send.say("");
   }
+}
+// After the review of a stake message, the Send panel says what becomes of it: without the form of a payment.
+function follow(kind){
+  $("sendTitle").textContent=kind==="send" ? "Send DNDR" : "Your "+named[kind];
+  if(kind==="send" && $("sendForm").hidden){ setSendInfo(""); $("copyTx").hidden=true; }
+  $("sendForm").hidden=kind!=="send";
 }
 $("receive").onclick=()=>panel($("receivePanel").hidden ? "receive" : "");
 $("send").onclick=()=>{
   if(!signer || busy) return;
-  panel($("sendCard").hidden ? "send" : "");
+  const other=$("sendForm").hidden && !pending.has(address);     // the panel still shows the result of a stake message
+  if(other) follow("send");
+  panel(other || $("sendCard").hidden ? "send" : "");
   if(!$("sendCard").hidden) $("to").focus();
 };
 $("closeSend").onclick=()=>{ panel(""); $("send").focus(); };
@@ -1542,13 +1984,15 @@ async function refreshBalance(){
     toast("Balance unavailable. Check your Dendra connection.","err");
   }finally{ client?.disconnect(); }
 }
-$("btnRefresh").onclick=()=>{ refreshChainId().catch(()=>{}); refreshBalance(); refreshAccountState(); refreshActivity(); };
+$("btnRefresh").onclick=()=>{ refreshChainId().catch(()=>{}); refreshBalance(); refreshAccountState(); refreshActivity(); refreshMiners(); };
 
 function showWallet(addr,source,kind){
   if(!validAddress(addr)) throw new Error("Expected a Dendra account.");
   session++;
+  vaultTurn++;
   connecting=false;
   landing();
+  if(source) readPending(deviceStore);
   rememberWallet(addr,source,kind);
   signer=source;
   address=addr;
@@ -1561,16 +2005,20 @@ function showWallet(addr,source,kind){
   panel(signer && pending.has(addr) ? "send" : "");
   for(const id of ["accountCard","activityCard"]) $(id).classList.remove("hidden");
   $("sendCard").classList.toggle("hidden",!signer);
+  $("minersCard").classList.toggle("hidden",oldAddress);     // the two cards after it show once they are read (drawGrants, drawOthers)
   $("accountMode").focus();
   try{ drawAddress(addr); $("receiveQR").hidden=false; }
   catch{ $("receiveQR").hidden=true; }
   refreshBalance();
   refreshActivity();
+  refreshMiners();
   refreshChainId().catch(()=>{});
   renderPending();
+  drawVault();
 }
 function disconnect(){
   session++;
+  vaultTurn++;
   connecting=false;
   signer=null;
   keplrProvider=null;
@@ -1584,16 +2032,20 @@ function disconnect(){
   clearBalance();
   resetDraft();
   resetActivity();
+  resetMiners();
+  follow("send");
   $("activityFilter").value="all";
   $("address").textContent="—";
   $("accountMode").textContent="";
   $("receiveQR").width=222;
   $("connectCard").classList.remove("hidden");
-  for(const id of ["accountCard","sendCard","activityCard"]) $(id).classList.add("hidden");
+  for(const id of ["accountCard","sendCard","minersCard","activityCard"]) $(id).classList.add("hidden");
   $("connectKeplr").disabled=false;
+  drawVault();
 }
 $("btnLock").onclick=$("endAll").onclick=$("lockFromHome").onclick=()=>{
-  endSession();
+  lockHere("All wallets are locked.");
+  tabs?.postMessage("lock all");
   $("wallet-h").focus();
   toast("All wallets locked. Manage extension permissions in Keplr.");
 };
@@ -1631,6 +2083,9 @@ $("connectKeplr").onclick=async()=>{
   $("connectKeplr").disabled=true;
   status.textContent="Check Keplr for the network and account requests.";
   try{
+    const page=await checkVersion();
+    if(turn!==session) return;
+    if(!page.opens){ status.textContent=page.why; return; }
     if(provider.getChainInfosWithoutEndpoints){
       const chains=await provider.getChainInfosWithoutEndpoints();
       if(turn!==session) return;
@@ -1642,14 +2097,19 @@ $("connectKeplr").onclick=async()=>{
     const source=provider.getOfflineSigner(mainChain,{preferNoSetFee:true,preferNoSetMemo:true});
     const [account]=await source.getAccounts();
     if(turn!==session) return;
-    if(typeof source.signDirect!=="function" || window.keplr!==provider ||
-       !validAddress(account?.address)) throw new Error();
+    // The extension says when the key of this account cannot sign directly. Such a key signs the amino form only.
+    const key=typeof provider.getKey==="function" ? await provider.getKey(mainChain) : null;
+    if(turn!==session) return;
+    const amino=key?.isNanoLedger===true || typeof source.signDirect!=="function";
+    if((key && key.bech32Address!==account?.address) || (amino && typeof source.signAmino!=="function") ||
+       window.keplr!==provider || !validAddress(account?.address)) throw new Error();
+    const signs=amino ? {getAccounts:()=>source.getAccounts(),signAmino:(...asked)=>source.signAmino(...asked)} : source;
     keplrProvider=provider;
-    connectedKeplr={provider,source,addr:account.address};
-    showWallet(account.address,source,"Keplr");
+    connectedKeplr={provider,source:signs,addr:account.address};
+    showWallet(account.address,signs,"Keplr");
     refreshAccountState();
   }catch{
-    if(turn===session) status.textContent="Keplr did not connect. Unlock it, add Dendra if needed and approve access with a direct signing account.";
+    if(turn===session) status.textContent="Keplr did not connect. Unlock it, add Dendra if needed and approve access.";
   }finally{
     if(turn===session) connecting=false;
     if(!connecting) $("connectKeplr").disabled=false;
@@ -1659,6 +2119,9 @@ $("connectKeplr").onclick=async()=>{
 async function openWallet(mnemonic){
   const turn=++session;
   connecting=false;
+  const page=await checkVersion();
+  if(turn!==session) return;
+  if(!page.opens) return toast(page.why,"err");     // the words stay where they are
   try{
     const source=await DirectSecp256k1HdWallet.fromMnemonic(mnemonic,{prefix:CFG.prefix});
     const [acct]=await source.getAccounts();
@@ -1673,6 +2136,527 @@ async function openWallet(mnemonic){
   }
 }
 
+  // >>> password-rules (the saved wallet applies the same function, rounds, length and list: one weak password
+  // must not open both)
+  var PASSWORD_MIN = 12, PASSWORD_ROUNDS = 2000000, PASSWORD_ROUNDS_FLOOR = 600000, PASSWORD_ROUNDS_CEILING = 10000000;
+  // Common passwords that are long enough to pass, whole and the longest first, then the words that make the others.
+  var PASSWORD_WHOLE = [
+    'thequickbrownfoxjumpsoverthelazydog', 'supercalifragilisticexpialidocious', 'correcthorsebatterystaple',
+    'liberteegalitefraternite', 'notyourkeysnotyourcoins', 'liverpoolfootballclub', 'unitedstatesofamerica',
+    'maytheforcebewithyou', 'olympiquedemarseille', 'spongebobsquarepants', 'arsenalfootballclub', 'chelseafootballclub',
+    'correcthorsebattery', 'jetaimepourtoujours', 'onetwothreefourfive', 'youllneverwalkalone', 'bestfriendsforever',
+    'redhotchilipeppers', 'parissaintgermain', 'passwortvergessen', 'breakingbenjamin', 'dendranetworkcom', 'georgewashington',
+    'iloveyoumyfriend', 'internetexplorer', 'manchesterunited', 'motdepasseoublie', 'thequickbrownfox', 'thisismypassword',
+    'bonjourmonamour', 'californication', 'contrasenanueva', 'hotelcalifornia', 'iloveyouforever', 'jetaimemonamour',
+    'lifeisbeautiful', 'loremipsumdolor', 'onetwothreefour', 'satoshinakamoto', 'togetherforever', 'whateverforever',
+    'worldofwarcraft', 'abrahamlincoln', 'backstreetboys', 'cryptocurrency', 'donttellanyone', 'foreverandever',
+    'friendsforever', 'fuckyouasshole', 'ihatepasswords', 'ilovechocolate', 'iloveyoualways', 'iloveyousomuch',
+    'lordoftherings', 'manchestercity', 'merrychristmas', 'metallicarules', 'michaeljackson', 'chocolatecake', 'chocolatechip',
+    'counterstrike', 'dendranetwork', 'donttouchthis', 'happybirthday', 'ilovefootball', 'ilovemyfamily', 'iloveyouhoney',
+    'iloveyoumommy', 'jesusismylord', 'jesuslovesyou', 'letmeinplease', 'michaeljordan', 'skateboarding', 'thankyoujesus',
+    'tobeornottobe', 'unitedkingdom', 'winniethepooh', 'foreveralone', 'foreveryoung', 'fuckthisshit', 'fuckyoubitch',
+    'ichliebedich', 'iloveyoubabe', 'iloveyoubaby', 'iloveyoumore', 'ingodwetrust', 'jesuslovesme', 'motherfucker',
+    'mypasswordis', 'passwordpass', 'snowboarding', 'strawberries', 'thisismypass', 'unitedstates'];
+  var PASSWORD_COMMON = ['administrator', 'iloveyou', 'password', 'passwort', 'motdepasse', 'contrasena',
+    'trustno1', 'letmein', 'changeme', 'welcome', 'football', 'baseball', 'sunshine', 'princess', 'superman', 'dendra', 'wallet', 'dragon',
+    'monkey', 'master', 'shadow', 'admin', 'login', 'secret'];
+  // The figures and signs usually written for a letter. A star is written for any of them.
+  var PASSWORD_LOOKALIKES = {a:'4@', e:'3', i:'1!', l:'1!', o:'0', s:'5$', t:'7'};
+  // The alphabet, the rows of the usual keyboards and their columns (down, up, or one down and the next up), three keys of each
+  // row in turn, then the same backwards.
+  var PASSWORD_ROWS = 'abcdefghijklmnopqrstuvwxyz qwertyuiop asdfghjkl zxcvbnm qwertzuiop azertyuiop qsdfghjklm qazwsxedcrfvtgbyhnujm ' +
+    'zaqxswcdevfrbgtnhymju zaqwsxcderfvbgtyhnmju qazxswedcvfrtgbnhyujm qweasdzxc azeqsdwxc';
+  PASSWORD_ROWS += ' ' + PASSWORD_ROWS.split('').reverse().join('');
+  // '' when the password is accepted, else the sentence to show. It is a floor, not a measure: a password that passes can
+  // still be a poor one. Figures and signs count for nothing here, since a guesser adds them to every word.
+  function passwordProblem(password){
+    var p = password.normalize('NFKC'), n = Array.from(p).length;
+    if(n < PASSWORD_MIN) return 'Use at least ' + PASSWORD_MIN + ' characters. This password has ' + n + '.';
+    function uncommon(t, list){
+      list.forEach(function(w){
+        t = t.replace(new RegExp(w.replace(/./g, function(c){ return '[' + c + '*' + (PASSWORD_LOOKALIKES[c] || '') + ']'; }), 'g'), '');
+      });
+      return t;
+    }
+    // A part written again counts once, with or without signs between.
+    var low = p.toLowerCase(), once = low.replace(/([\p{L}\p{N}]{3,64}?)(?:[^\p{L}\p{N}]*\1)+/gu, '$1');
+    // A figure or a sign written for a letter does not cut its word in two. Which letter it was does not matter here.
+    var spelled = once.replace(/(\p{L})([013457@$!*])\2*(?=\p{L})/gu, '$1x');
+    var words = spelled.match(/\p{L}+/gu) || [], oneWord = words.length < 2 && (words[0] || '').length < PASSWORD_MIN;
+    // The letters that no common word gives, however it is spaced, and that are not among four in a line of a row. The
+    // words are looked for as written, then without the signs that stand for no letter, then without any sign.
+    function count(lists){
+      var letters = once;
+      lists.forEach(function(list){
+        letters = uncommon(letters, list);
+        [/[^\p{L}\p{N}@$!*]/gu, /[^\p{L}\p{N}]/gu].forEach(function(signs){ letters = uncommon(letters.replace(signs, ''), list); });
+      });
+      letters = letters.replace(/[^\p{L}]/gu, '');
+      return letters.split('').filter(function(c, i){
+        return ![0, 1, 2, 3].some(function(k){
+          var four = letters.slice(Math.max(0, i - k), i - k + 4);
+          return four.length === 4 && PASSWORD_ROWS.includes(four);
+        });
+      }).length;
+    }
+    // Both ways, since a whole password taken out first can cut a common word in two.
+    var own = Math.min(count([PASSWORD_COMMON]), count([PASSWORD_WHOLE, PASSWORD_COMMON]));
+    return oneWord || own < 4 || new Set(low).size < 5 ? 'This password is too easy to guess. Use several unrelated words.' : '';
+  }
+  function passwordKey(password, salt, rounds, uses){
+    var bytes = new TextEncoder().encode(password.normalize('NFKC'));
+    return crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveKey']).then(function(k){
+      return crypto.subtle.deriveKey({name:'PBKDF2', hash:'SHA-256', salt:salt, iterations:rounds}, k, {name:'AES-GCM', length:256}, false, uses);
+    });
+  }
+  // <<< password-rules
+
+// One wallet can be kept on this device, encrypted with a password. The reader asks for it: nothing is kept otherwise.
+// It is one entry of this browser's storage, and everything in it but the ciphertext is authenticated by the encryption,
+// so a changed address, number of rounds or salt does not open. The password and the words are never sent. What this
+// page can promise is that the wallet is locked: no page controls what the browser leaves in the memory of the machine.
+const canSave=window.location?.origin==="https://wallet.dendranetwork.com" || loopback;
+const vaultKey="dendra.wallet.vault.v1", vaultKind="dendra-wallet-vault", lockKey="dendra.wallet.lock.v1";
+const vaultKdf="PBKDF2-SHA-256", vaultCipher="AES-256-GCM", vaultPath="m/44'/118'/0'/0/0", VAULT_TEXT=512;
+const vaultUnreadable="This saved wallet cannot be read by this version. Nothing was erased.";
+class VaultError extends Error {}
+
+const toBase64=bytes=>btoa(String.fromCharCode(...bytes));
+function fromBase64(text,length){
+  const bytes=Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+  if(bytes.length!==length || toBase64(bytes)!==text) throw new Error("Unexpected length.");
+  return bytes;
+}
+// Every field but the ciphertext, in the order of the format. This text is what the encryption authenticates.
+const vaultHeader=v=>({v:v.v,kind:v.kind,id:v.id,address:v.address,
+  kdf:{name:v.kdf.name,iterations:v.kdf.iterations,salt:v.kdf.salt},cipher:{name:v.cipher.name,iv:v.cipher.iv}});
+const sealedWith=v=>({name:"AES-GCM",iv:fromBase64(v.cipher.iv,12),
+  additionalData:new TextEncoder().encode(JSON.stringify(vaultHeader(v)))});
+// null: this version cannot read it. A field that is missing, added or moved is refused too: it would not be authenticated.
+function parseVault(raw){
+  try{
+    const v=JSON.parse(raw), rounds=v.kdf.iterations;
+    if(v.v!==1 || v.kind!==vaultKind || !validAddress(v.address) || v.kdf.name!==vaultKdf || v.cipher.name!==vaultCipher ||
+       !Number.isInteger(rounds) || rounds<PASSWORD_ROUNDS_FLOOR || rounds>PASSWORD_ROUNDS_CEILING) return null;
+    fromBase64(v.id,16);
+    fromBase64(v.kdf.salt,16);
+    fromBase64(v.cipher.iv,12);
+    fromBase64(v.ct,VAULT_TEXT+16);
+    return JSON.stringify({...vaultHeader(v),ct:v.ct})===raw ? v : null;
+  }catch{ return null; }
+}
+// null: nothing is kept. undefined: this browser does not let the page read its storage.
+function storedVault(){
+  try{ return window.localStorage.getItem(vaultKey); }
+  catch{ return undefined; }
+}
+const randomBytes=n=>crypto.getRandomValues(new Uint8Array(n));
+const keptText=async (v,key)=>JSON.parse(new TextDecoder().decode(
+  await crypto.subtle.decrypt(sealedWith(v),key,fromBase64(v.ct,VAULT_TEXT+16))));
+async function sealVault(words,addr,password){
+  const clear=new TextEncoder().encode(JSON.stringify({words,accounts:[{path:vaultPath,address:addr}]}));
+  if(clear.length>VAULT_TEXT) throw new VaultError("These words are too long to be kept here.");
+  // Always the same length, so the ciphertext does not tell how long the words are.
+  const text=new Uint8Array(VAULT_TEXT).fill(32);
+  text.set(clear);
+  const v={v:1,kind:vaultKind,id:toBase64(randomBytes(16)),address:addr,
+    kdf:{name:vaultKdf,iterations:PASSWORD_ROUNDS,salt:toBase64(randomBytes(16))},
+    cipher:{name:vaultCipher,iv:toBase64(randomBytes(12))}};
+  const key=await passwordKey(password,fromBase64(v.kdf.salt,16),v.kdf.iterations,["encrypt","decrypt"]);
+  v.ct=toBase64(new Uint8Array(await crypto.subtle.encrypt(sealedWith(v),key,text)));
+  // Opened once before it can replace anything.
+  const raw=JSON.stringify(v), again=parseVault(raw);
+  if(!again || (await keptText(again,key)).words!==words) throw new Error("The sealed wallet does not open.");
+  return raw;
+}
+async function openVault(raw,password){
+  const v=parseVault(raw);
+  if(!v) throw new VaultError(vaultUnreadable);
+  const key=await passwordKey(password,fromBase64(v.kdf.salt,16),v.kdf.iterations,["decrypt"]);
+  let kept, source, account;
+  try{ kept=await keptText(v,key); }
+  catch{
+    throw new VaultError("This password does not open the saved wallet, or what this browser stores was changed. Nothing was erased.");
+  }
+  try{
+    source=await DirectSecp256k1HdWallet.fromMnemonic(kept.words,{prefix:CFG.prefix});
+    [account]=await source.getAccounts();
+  }catch{ /* The comparison below refuses it. */ }
+  if(account?.address!==v.address || kept.accounts?.[0]?.address!==v.address)
+    throw new VaultError("The words in this saved wallet do not give its address, so it was not opened. Nothing was erased. Restore with the 24 words.");
+  return {source,words:kept.words,address:v.address};
+}
+// The page says "saved" only after it has read back what it wrote. Whatever goes wrong, the copy kept before stays.
+function writeVault(raw,before){
+  if(storedVault()!==before) throw new VaultError("The saved wallet was changed in another tab. Nothing was written. Try again.");
+  try{ window.localStorage.setItem(vaultKey,raw); }catch{ /* What the storage holds now decides. */ }
+  if(storedVault()===raw) return;
+  if(storedVault()!==before){
+    try{
+      if(before===null) window.localStorage.removeItem(vaultKey);
+      else window.localStorage.setItem(vaultKey,before);
+    }catch{ /* Read again below. */ }
+  }
+  const why="The wallet was not saved: this browser has no room left or refuses to store it.";
+  throw new VaultError(before===null ? why+" It stays open in this tab only." : storedVault()===before ?
+    why+" The copy kept before is intact." : why+" The copy kept before could not be put back: only your 24 words open this wallet now.");
+}
+
+// The clock decides, not the timer alone: a sleeping computer or a tab in the background runs no timer. A clock set back
+// would give more time than was chosen, so it locks too. A saved wallet that was changed or removed in another tab locks here.
+const lockMinutes=()=>["1","5","15"].includes($("lockAfter").value) ? Number($("lockAfter").value) : 5;
+const minutes=n=>n+(n===1 ? " minute" : " minutes");
+const CLOCK_SLIP=5000;     // a clock that the network corrects moves by less
+function vaultDue(){
+  if(!vaultOpen) return false;
+  const now=Date.now(), away=now-vaultOpen.used>=lockMinutes()*60000, back=now<vaultOpen.seen-CLOCK_SLIP;
+  vaultOpen.seen=Math.max(vaultOpen.seen,now);
+  if(!away && !back && storedVault()===vaultOpen.raw) return false;
+  lockKept(away ? "Locked after "+minutes(lockMinutes())+" without use." : back ? "Locked: the clock of this device was set back." :
+    "Locked: the saved wallet was changed or removed in another tab.");
+  return true;
+}
+// Closes the kept wallet, and nothing else. True when it was the one on screen.
+function closeKept(){
+  const addr=vaultOpen.address, shown=address===addr;
+  closeVault();
+  unlocked.delete(addr);
+  if(!profiles.get(addr)?.saved) profiles.delete(addr);
+  if(shown){
+    disconnect();
+    masked=false;
+    showBalance();
+  }else{
+    wipeVaultUI();
+    drawVault();
+    if($("walletMenu").hidden) closeMenu();
+    else drawMenu();
+  }
+  return shown;
+}
+// What a person who paid has to know when the page locks: whether something left. addr: that account alone.
+function paymentNote(addr){
+  const mine=who=>!addr || who===addr;
+  const left=[...pending.values()].find(e=>mine(e.from));
+  return (left ? " A "+named[left.kind]+" was already on its way. Open the account again to see what became of it." : "")+
+    (busy && mine(address) && !pending.has(address) ? " The "+named[preparing]+" being prepared was not sent." : "");
+}
+function tell(text){
+  $(address ? "accountInfo" : $("landing").hidden || $("savedCard").hidden ? "accessStatus" : "savedInfo").textContent=text;
+}
+const focusHome=()=>$($("savedCard").hidden ? "wallet-h" : "savedTitle").focus();
+// The clock of this tab. It says nothing to the other tabs, where someone can be at work, and it leaves alone what was
+// never kept: another wallet open here, and a new phrase that is being written down.
+function lockKept(why){
+  const note=paymentNote(vaultOpen.address), typed=!address && !!$("mnemonicIn").value;
+  const shown=closeKept();
+  if(typed) $("mnemonicIn").value="";
+  tell((shown || !(address || window.__pendingMnemonic) ? why : "The wallet kept on this device: "+why[0].toLowerCase()+why.slice(1))+note+
+    (typed ? " The words typed here were cleared." : ""));
+  if(shown) focusHome();
+}
+// Lock all, pressed here or in another tab: every wallet, every word and every password on the page, and whatever is waiting
+// for an answer.
+function lockHere(why){
+  why+=paymentNote();
+  if(seedOnScreen()) why+=" The recovery words on the screen were cleared.";
+  endSession();
+  tell(why);
+  focusHome();
+}
+function holdVault(raw,addr){
+  vaultOpen={raw,address:addr,used:Date.now(),seen:Date.now()};
+  clearInterval(vaultTimer);
+  vaultTimer=setInterval(vaultDue,5000);
+}
+function closeVault(){
+  vaultTurn++;
+  vaultOpen=null;
+  clearInterval(vaultTimer);
+}
+// Only Lock all is told to the other tabs. A wallet removed or saved again is seen by each of them in the storage.
+let tabs=null;
+try{ if(window.BroadcastChannel) tabs=new window.BroadcastChannel("dendra.wallet.lock"); }catch{ /* This browser keeps its tabs apart. */ }
+if(tabs) tabs.onmessage=event=>{ if(event.data==="lock all") lockHere("Locked from another tab."); };
+
+// One operation at a time. A lock, a change of wallet or leaving the page meanwhile makes the result void.
+async function vaultJob(info,doing,job){
+  if(vaultBusy) return;
+  const turn=vaultTurn;
+  let said;
+  vaultBusy=true;
+  $(info).textContent=doing;
+  try{
+    said=await job(()=>{ if(turn!==vaultTurn) throw new VaultError("Stopped: the page was locked or changed. Try again."); });
+  }catch(e){
+    said=e instanceof VaultError ? e.message : "This browser refused to encrypt or to read the saved wallet. Nothing was changed.";
+  }finally{ vaultBusy=false; }
+  if(turn===vaultTurn || $(info).textContent===doing) $(info).textContent=said || "";
+}
+function takeValue(id){
+  const value=$(id).value;
+  $(id).value="";
+  return value;
+}
+
+const vaultFields=["savedPassword","keepWord0","keepWord1","keepWord2","keepPassword","keepAgain","showPassword","removePassword","removeTail","grantPassword"];
+let askedWords=[], wordsKnown=null, removing=null;
+const diskNote=" A browser can leave the old copy on its disk for some time. If someone knows its password, move your DNDR to a new wallet.";
+function wipeVaultUI(){
+  for(const id of vaultFields) $(id).value="";
+  for(const id of ["savedInfo","keepInfo","removeInfo","keepProposal","wordsOut"]) $(id).textContent="";
+  for(const id of ["keepSave","keepShow","removeCard","keepProposal","wordsBox"]) $(id).hidden=true;
+  $("removeHave").checked=false;
+  $("removeForgot").open=false;
+  askedWords=[];
+  wordsKnown=removing=null;
+}
+// The address written in a copy that this version cannot read. Nothing proves it.
+function namedAddress(raw){
+  try{ const named=JSON.parse(raw).address; return validAddress(named) ? named : ""; }
+  catch{ return ""; }
+}
+function drawVault(){
+  if(vaultOpen && !unlocked.has(vaultOpen.address)) closeVault();     // the same account was opened in Keplr instead
+  const raw=canSave ? storedVault() : null, kept=raw ? parseVault(raw) : null, named=raw ? namedAddress(raw) : "";
+  $("savedCard").hidden=!raw || !!vaultOpen;
+  $("savedAsk").hidden=!kept;
+  $("savedLost").hidden=!raw || !!kept;
+  $("savedGone").hidden=!canSave || !!raw;
+  $("savedAddress").hidden=!named;
+  $("savedAddress").textContent=$("savedUser").value=$("removeUser").value=named;
+  $("keepUser").value=$("showUser").value=$("grantUser").value=address || "";
+  $("savedText").textContent=kept ? "Locked. It is kept in this browser, encrypted with your password." :
+    vaultUnreadable+(named ? " The address written in it:" : "");
+  const words=signer && mode==="Local" && unlocked.get(address)?.mnemonic;
+  const open=vaultOpen?.address===address, same=kept?.address===address;
+  $("keepCard").hidden=!words;
+  $("keepStart").hidden=!canSave || raw===undefined || open || (!!raw && !same);
+  $("keepOpen").hidden=$("showAsk").hidden=!open;
+  $("keepRemove").hidden=!open && (!raw || same);
+  $("keepText").textContent=!canSave ? "This wallet is open in this tab only. A wallet can be kept on a device at https://wallet.dendranetwork.com, not at this address." :
+    raw===undefined ? "This wallet is open in this tab only. This browser does not let the page use its storage, so it cannot be kept here." :
+    open ? "Kept in this browser, encrypted with your password. Your 24 words stay the only recovery." :
+    raw && !kept ? "This browser holds a saved wallet that this version cannot read. It was left as it is, so this wallet cannot be kept here until you remove that one." :
+    raw && !same ? "This wallet is open in this tab only. This browser already keeps another one, "+kept.address+". Remove that one before you keep this one." :
+    raw ? "A copy of this wallet is already kept here, with its own password. If you keep it again, only the new password opens it here."+diskNote :
+    "This wallet is open in this tab only. You can keep it on this device, encrypted with a password.";
+}
+
+function askThreeWords(){
+  const words=unlocked.get(address)?.mnemonic?.split(" ");
+  if(!words) return;
+  wipeVaultUI();
+  const order=crypto.getRandomValues(new Uint32Array(words.length));
+  askedWords=[...order.keys()].sort((a,b)=>order[a]-order[b]).slice(0,3).sort((a,b)=>a-b);
+  askedWords.forEach((at,i)=>{ $("keepWordLabel"+i).textContent="Word "+(at+1)+" of "+words.length; });
+  $("keepSave").hidden=false;
+  $("keepWords").hidden=false;
+  $("keepSecret").hidden=true;
+  $("keepSaveTitle").focus();
+}
+function checkThreeWords(){
+  const words=unlocked.get(address)?.mnemonic?.split(" ");
+  if(!words || askedWords.length!==3) return false;
+  const wrong=askedWords.find((at,i)=>$("keepWord"+i).value.trim().toLowerCase()!==words[at]);
+  $("keepInfo").textContent=wrong===undefined ? "" : "Word "+(wrong+1)+" is not the one of this wallet. Check the words you wrote down. If your paper is wrong, choose Show my 24 words "+
+    "and write them down again before you close this tab, reload it or press Lock all: it may be your only way into this wallet.";
+  return wrong===undefined;
+}
+$("keepStart").onclick=askThreeWords;
+$("keepCheck").onclick=()=>{
+  if(!checkThreeWords()) return;
+  wordsKnown=address;
+  // New fields: a password manager takes the last field that was typed for the user name of the password, and would store
+  // a recovery word.
+  for(const i of [0,1,2]){
+    const typed=$("keepWord"+i), empty=typed.cloneNode(false);
+    empty.value="";
+    typed.replaceWith(empty);
+  }
+  $("keepWords").hidden=true;
+  $("keepSecret").hidden=false;
+  $("keepPassword").focus();
+};
+// Six words of the list the recovery words come from, drawn the same way. They have nothing to do with a wallet.
+$("keepPropose").onclick=async()=>{
+  try{
+    const drawn=(await DirectSecp256k1HdWallet.generate(24,{prefix:CFG.prefix})).mnemonic.split(" ").slice(0,6).join(" ");
+    if($("keepSecret").hidden || $("keepSave").hidden) return;
+    if(passwordProblem(drawn)) return $("keepPropose").onclick();
+    $("keepProposal").textContent=drawn;
+    $("keepProposal").hidden=false;
+    $("keepInfo").textContent="Write these six words down, then type them twice as the password.";
+  }catch{ $("keepInfo").textContent="This browser could not draw words. Choose the password yourself."; }
+};
+// The words and the address are what the password protects, and anyone can read the address beside it.
+function passwordFromWallet(password,words,addr){
+  const text=password.normalize("NFKC").toLowerCase(), list=words.split(" ");
+  const plain=text.replace(/[^\p{L}\p{N}]/gu,""), letters=text.replace(/[^\p{L}]/gu,"");
+  return list.some((_,i)=>i+3<=list.length && letters.includes(list.slice(i,i+3).join(""))) ||
+    [...addr].some((_,i)=>i+12<=addr.length && plain.includes(addr.slice(i,i+12))) ?
+    "Do not use the recovery words or the address of this wallet as its password." : "";
+}
+$("keepSaveNow").onclick=async()=>{
+  if(vaultBusy || !wordsKnown || wordsKnown!==address) return;
+  const words=unlocked.get(address).mnemonic, addr=address, before=storedVault();
+  const password=takeValue("keepPassword"), again=takeValue("keepAgain");
+  const problem=passwordProblem(password) || (password!==again ? "The two passwords are not the same." : "") ||
+    passwordFromWallet(password,words,addr);
+  if(problem){ $("keepInfo").textContent=problem; $("keepPassword").focus(); return; }
+  let lasting=null;
+  await vaultJob("keepInfo","Encrypting…",async still=>{
+    if(!canSave) throw new VaultError("A wallet cannot be kept at this address.");
+    if(before && parseVault(before)?.address!==addr) throw new VaultError("This browser already keeps another wallet. Nothing was changed.");
+    const raw=await sealVault(words,addr,password);
+    still();
+    writeVault(raw,before);
+    holdVault(raw,addr);
+    if(pending.has(addr)) storePending(pending.get(addr),true);
+    if(forgotten.has(addr)) storeForgotten(forgotten.get(addr),true);
+    // The browser is asked not to erase it when it needs room. A private window and many browsers refuse.
+    lasting=Promise.resolve(navigator.storage?.persist?.()).catch(()=>false);
+    wipeVaultUI();
+    drawVault();
+    $("keepTitle").focus();
+    return "Saved on this device. It locks after "+minutes(lockMinutes())+" without use.";
+  });
+  const told=$("keepInfo").textContent;
+  if(!lasting || await lasting===true || $("keepInfo").textContent!==told) return;
+  $("keepInfo").textContent=told+" This browser did not promise to keep it: it may erase it, and a private window erases it when you close it. Keep your 24 words at hand.";
+};
+$("btnUnlock").onclick=()=>{
+  if(vaultBusy) return;
+  const raw=storedVault(), password=takeValue("savedPassword");
+  if(!password){ $("savedInfo").textContent="Enter the password of this wallet."; $("savedPassword").focus(); return; }
+  return vaultJob("savedInfo","Unlocking…",async still=>{
+    const page=await checkVersion();
+    still();
+    if(!page.opens) throw new VaultError(page.why);
+    const opened=await openVault(raw,password);
+    still();
+    if(storedVault()!==raw) throw new VaultError("The saved wallet was changed in another tab. Try again.");
+    holdVault(raw,opened.address);
+    showWallet(opened.address,opened.source,"Local");
+    refreshAccountState();
+  });
+};
+$("savedForgot").onclick=$("savedRestore").onclick=()=>startPanel("restore",true);
+$("keepShowStart").onclick=()=>{
+  wipeVaultUI();
+  $("keepShow").hidden=false;
+  $($("showAsk").hidden ? "showGo" : "showPassword").focus();
+};
+$("showGo").onclick=()=>{
+  const words=unlocked.get(address)?.mnemonic;
+  if(vaultBusy || !words) return;
+  if(vaultOpen?.address!==address){     // not kept: there is no password, and the page has the words
+    $("wordsOut").textContent=words;
+    $("wordsBox").hidden=false;
+    return;
+  }
+  const password=takeValue("showPassword");
+  return vaultJob("keepInfo","Checking the password…",async still=>{
+    const opened=await openVault(vaultOpen.raw,password);
+    still();
+    if(vaultDue()) return;
+    $("wordsOut").textContent=opened.words;
+    $("wordsBox").hidden=false;
+  });
+};
+function askRemoval(){
+  const raw=storedVault();
+  if(!raw) return;
+  const kept=parseVault(raw), named=namedAddress(raw);
+  wipeVaultUI();
+  removing={raw,address:named};
+  $("removeText").textContent=(kept ? "This removes the encrypted copy of "+kept.address+" from this browser. The DNDR stay on the chain, and only the 24 words open the account again." :
+    "This removes the saved wallet that this version cannot read"+(named ? ", whose address is written as "+named : "")+". A newer version may still read it. Remove it only if you have its 24 words.")+diskNote;
+  // No password can be checked on a copy that cannot be read.
+  $("removeAsk").hidden=$("removeGo").hidden=!kept;
+  $("removeEnd").hidden=!named;
+  $("removeWithout").textContent=kept ? "I forgot the password" : "Remove it without a password";
+  $("removeForgot").open=!kept;
+  $("removeCard").hidden=false;
+  $("removeTitle").focus();
+}
+function removeVault(raw){
+  if(storedVault()!==raw) throw new VaultError("The saved wallet was changed in another tab. Nothing was removed.");
+  try{ window.localStorage.removeItem(vaultKey); }catch{ /* What the storage holds now decides. */ }
+  if(storedVault()!==null) throw new VaultError("This browser refused to remove the saved wallet. It is still there.");
+  try{ for(const key of [pendingKey,forgottenKey]) window.localStorage.removeItem(key); }catch{ /* A public identifier. */ }
+  const done="The saved wallet was removed from this device. Your 24 words open it again.";
+  if(vaultOpen) closeKept();
+  else { wipeVaultUI(); drawVault(); }
+  tell(done+diskNote);
+  $(address ? "keepTitle" : "wallet-h").focus();
+  toast(done,"ok");
+}
+$("savedRemove").onclick=$("savedRemoveLost").onclick=$("keepRemove").onclick=askRemoval;
+$("removeGo").onclick=()=>{
+  if(vaultBusy || !removing) return;
+  const raw=removing.raw, password=takeValue("removePassword");
+  return vaultJob("removeInfo","Checking the password…",async still=>{
+    await openVault(raw,password);
+    still();
+    removeVault(raw);
+  });
+};
+$("removeAnyway").onclick=()=>{
+  if(vaultBusy || !removing) return;
+  const tail=$("removeTail").value.trim().toLowerCase();
+  if(removing.address && tail!==removing.address.slice(-6)) $("removeInfo").textContent="These are not the last six characters of the address. Nothing was removed.";
+  else if(!$("removeHave").checked) $("removeInfo").textContent="Tick “I have my 24 words” first. Without them nobody can open this account again.";
+  else try{ removeVault(removing.raw); }catch(e){ $("removeInfo").textContent=e.message; }
+};
+for(const id of ["keepCancel","keepCancelSecret","wordsHide","showCancel","removeCancel"]) $(id).onclick=()=>{
+  vaultTurn++;     // what is running stops: nothing is saved, shown or removed after Cancel
+  wipeVaultUI();
+  drawVault();
+  $(address ? "keepTitle" : $("savedCard").hidden ? "wallet-h" : "savedTitle").focus();
+};
+const enterPresses={savedPassword:"btnUnlock",keepWord0:"keepCheck",keepWord1:"keepCheck",keepWord2:"keepCheck",keepPassword:"keepSaveNow",
+  keepAgain:"keepSaveNow",showPassword:"showGo",removePassword:"removeGo",removeTail:"removeAnyway",stakeAmount:"btnStake",
+  grantee:"btnGrant",grantPassword:"confirmGrant",forAmount:"btnFor"};
+addEventListener("keydown",event=>{ const button=event.key==="Enter" && enterPresses[event.target?.id]; if(button) $(button).onclick(); });
+
+function readLockAfter(){
+  let kept=null;
+  try{ kept=window.localStorage.getItem(lockKey); }catch{ /* The default applies. */ }
+  $("lockAfter").value=["1","5","15"].includes(kept) ? kept : "5";
+}
+$("lockAfter").onchange=()=>{
+  const chosen=$("lockAfter").value;
+  try{ window.localStorage.setItem(lockKey,chosen); }catch{ /* Read again below. */ }
+  let kept=null;
+  try{ kept=window.localStorage.getItem(lockKey); }catch{ /* Said below. */ }
+  $("keepInfo").textContent="Locks after "+minutes(lockMinutes())+" without use."+(kept===chosen ? "" : " This browser did not store the choice: it applies to this page only.");
+};
+if(canSave){
+  readLockAfter();
+  // A click or a key after that time locks and does nothing else, unless it was meant for something that stays open.
+  for(const type of ["click","keydown"]) addEventListener(type,event=>{
+    if(!vaultOpen) return;
+    const other=(address && address!==vaultOpen.address) || window.__pendingMnemonic;
+    if(!vaultDue()){ vaultOpen.used=Date.now(); return; }
+    if(other) return;
+    event.preventDefault();
+    event.stopPropagation();
+  },true);
+  for(const type of ["wheel","touchmove"]) addEventListener(type,()=>{ if(vaultOpen && !vaultDue()) vaultOpen.used=Date.now(); },{passive:true});
+  for(const type of ["visibilitychange","focus","resume"]) addEventListener(type,vaultDue,true);
+  // The browser can bring this page back as it was left. It comes back locked.
+  addEventListener("pageshow",event=>{ if(event.persisted) endSession(); });
+  addEventListener("storage",event=>{
+    if(event.key===lockKey) readLockAfter();
+    if(event.key===pendingKey){ readPending(deviceStore); renderPending(); }
+    if((event.key!==null && event.key!==vaultKey) || vaultDue()) return;
+    if(!vaultOpen) wipeVaultUI();
+    drawVault();
+  });
+}
+drawVault();
+
 async function copyPublic(value,label){
   try{ await navigator.clipboard.writeText(value); toast(label+" copied","ok"); }
   catch{ toast("Copy refused by the browser. Select the text to copy it.","err"); }
@@ -1680,69 +2664,89 @@ async function copyPublic(value,label){
 $("btnCopyAddr").onclick=()=>copyPublic(address,"Address");
 
 const hashPattern=/^[A-Fa-f0-9]{64}$/;
-function transferRows(tx,owner){
+// The events of one type in a transaction that succeeded, each with its fields and the place of the transaction.
+function eventsOf(tx,type){
   if(!Number.isSafeInteger(tx.code) || tx.code<0) throw new Error("Missing transaction outcome");
   if(tx.code!==0) return [];
   const time=new Date(tx.timestamp);
   if(!hashPattern.test(tx.txhash) || !/^[1-9]\d*$/.test(tx.height) || !tx.timestamp ||
      !Number.isFinite(time.getTime()) || !Array.isArray(tx.events)) throw new Error("Missing transfer data");
-  const rows=[];
+  const hash=tx.txhash.toUpperCase(), rows=[];
   tx.events.forEach((event,index)=>{
-    if(event.type!=="transfer") return;
+    if(event.type!==type) return;
     const fields=new Map(event.attributes.map(a=>[a.key,a.value]));
-    if(fields.size!==event.attributes.length) throw new Error("Ambiguous transfer");
+    if(fields.size!==event.attributes.length) throw new Error("Ambiguous event");
+    rows.push({fields,id:hash+"-"+index,hash,height:BigInt(tx.height),time});
+  });
+  return rows;
+}
+function transferRows(tx,owner){
+  const rows=[], stakes=eventsOf(tx,"stake_added");
+  for(const {fields,...place} of eventsOf(tx,"transfer")){
     const from=fields.get("sender"), to=fields.get("recipient");
     if(!from || !to) throw new Error("Missing counterparty");
-    if(from!==owner && to!==owner) return;
+    if(from!==owner && to!==owner) continue;
     const coins=fields.get("amount").split(",");
     const coin=coins.find(c=>c.endsWith(CFG.denom) && /^[0-9]+$/.test(c.slice(0,-CFG.denom.length)));
     if(!coin){
       if(coins.some(c=>!c || c.endsWith(CFG.denom))) throw new Error("Invalid transfer");
-      return;
+      continue;
     }
     const amount=micro(coin.slice(0,-CFG.denom.length));
     if(!amount) throw new Error("Empty transfer");
-    const direction=from===to ? "Self" : from===owner ? "Sent" : "Received";
-    const hash=tx.txhash.toUpperCase();
-    rows.push({id:hash+"-"+index,hash,height:BigInt(tx.height),time,direction,amount,
-               peer:from===owner ? to : from});
-  });
+    const message=fields.get("msg_index"), stake=message && from===owner &&
+      stakes.find(e=>e.fields.get("msg_index")===message && e.fields.get("amount_udndr")===String(amount))?.fields.get("miner_id");
+    rows.push({...place,direction:from===to ? "Self" : from===owner ? "Sent" : "Received",amount,peer:from===owner ? to : from,...stake && {stake}});
+  }
   return rows;
+}
+// The withdrawals of its own stake that a transaction asked for: due is the time the chain set for each, in seconds. One asked for
+// with an authorization is left out: the stake is the one of an owner, and so is the money. The chain marks its events.
+function withdrawalRows(tx){
+  return eventsOf(tx,"stake_unbonding").filter(({fields})=>!fields.has("authz_msg_index")).map(({fields,...place})=>{
+    const miner=fields.get("miner_id"), amount=micro(fields.get("amount_udndr"));
+    if(!miner || !amount) throw new Error("Missing withdrawal data");
+    return {...place,direction:"Sent",miner,amount,due:seconds(fields.get("completion_time"))};
+  });
 }
 
 // Read each side independently. Keep the unconsumed tail when a page ends mid-block.
-function activityReader(owner,filter,query){
+// rowsOf: what is looked for in each transaction. since: a time in seconds; a page that ends before it is the last one needed.
+// pages: how many may be read for one answer.
+function activityReader(owner,filter,query,{rowsOf=transferRows,since=null,pages=60}={}){
   const sides=["sender","recipient"].filter(side=>filter==="all" || side===filter)
     .map(side=>({side,page:1,queue:[],done:false}));
-  let partial=false, successful=false;
+  let partial=false, successful=false, refused=false;
   const seen=new Set();
   async function fill(s){
     if(s.queue.length || s.done) return;
     const params=new URLSearchParams({query:"transfer."+s.side+"='"+owner+"'",order_by:"ORDER_BY_DESC",
                                       page:String(s.page),limit:"20"});
     try{
-      const data=await query(params);
+      // A search that finds the endpoint busy waits there for its turn: asking once more is enough.
+      const data=await query(params).catch(e=>{ if(e.status!==503) throw e; return query(params); });
       const txs=data.tx_responses;
       if(!Array.isArray(txs) || txs.length>20 || Number(data.total)<txs.length || !/^\d+$/.test(data.total) ||
           (!txs.length && BigInt(data.total)>BigInt((s.page-1)*20))) throw new Error();
       for(const tx of txs){
         try{
-          for(const row of transferRows(tx,owner)){
+          for(const row of rowsOf(tx,owner)){
             if(row.direction==="Self" || row.direction===(s.side==="sender" ? "Sent" : "Received")) s.queue.push(row);
           }
         }catch{ partial=true; }
       }
       successful=true;
       if(txs.length<20 && (s.page-1)*20+txs.length<Number(data.total)) partial=true;
-      s.done=s.page*20>=Number(data.total);
+      s.done=s.page*20>=Number(data.total) || (since!==null && Date.parse(txs.at(-1).timestamp)<since*1000);
       s.page++;
-    }catch{ partial=true; s.done=true; }
+    }catch(e){ partial=true; s.done=true; refused=refused || e.status===403; }
   }
   return async()=>{
     const rows=[];
     // Bound work even if many indexed transactions failed or moved another coin.
-    for(let round=0;rows.length<20 && round<60;round++){
-      await Promise.all(sides.map(fill));
+    for(let round=0;rows.length<20 && round<pages;round++){
+      // One side after the other: the endpoint runs one account search at a time, for everyone.
+      for(const s of sides) await fill(s);
       if(sides.some(s=>!s.done && !s.queue.length)) continue;
       const next=sides.filter(s=>s.queue.length).sort((a,b)=>
         a.queue[0].height===b.queue[0].height ? 0 : a.queue[0].height>b.queue[0].height ? -1 : 1)[0];
@@ -1752,7 +2756,7 @@ function activityReader(owner,filter,query){
       seen.add(row.id);
       rows.push(row);
     }
-    return {rows,partial,successful,more:sides.some(s=>!s.done || s.queue.length>0)};
+    return {rows,partial,successful,refused,more:sides.some(s=>!s.done || s.queue.length>0)};
   };
 }
 let historyReader=null, historyAbort=null;
@@ -1767,13 +2771,13 @@ function resetActivity(){
 function appendTransfer(row){
   const item=document.createElement("li");
   const heading=document.createElement("strong");
-  heading.textContent=row.direction+" · "+toDisplay(row.amount)+" DNDR";
+  heading.textContent=(row.stake ? "Added to stake" : row.direction)+" · "+toDisplay(row.amount)+" DNDR";
   const date=document.createElement("time");
   date.dateTime=row.time.toISOString();
   date.textContent=row.time.toLocaleString(undefined,{year:"numeric",month:"short",day:"numeric",
     hour:"2-digit",minute:"2-digit",second:"2-digit",timeZoneName:"short"});
   const peer=document.createElement("div");
-  peer.textContent=(row.direction==="Received" ? "From " : "To ")+row.peer;
+  peer.textContent=row.stake ? "To the stake of "+row.stake : (row.direction==="Received" ? "From " : "To ")+row.peer;
   const hash=document.createElement("div");
   hash.textContent=row.hash;
   hash.className=peer.className="mono";
@@ -1785,7 +2789,7 @@ function appendTransfer(row){
   if(row.direction==="Sent") heading.className="sent";
   const details=document.createElement("details");
   const label=document.createElement("summary");
-  label.textContent=(row.direction==="Received" ? "From " : "To ")+row.peer.slice(0,13)+"..."+row.peer.slice(-6);
+  label.textContent=row.stake ? peer.textContent : (row.direction==="Received" ? "From " : "To ")+row.peer.slice(0,13)+"..."+row.peer.slice(-6);
   const receipt=document.createElement("button"),owner=address;
   receipt.type="button";receipt.className="btn btn--quiet btn--small";receipt.textContent="Save transfer record";
   receipt.onclick=()=>downloadReceipt(row,owner);
@@ -1802,25 +2806,34 @@ async function loadActivity(){
   const result=await reader();
   if(historyReader!==reader) return;
   result.rows.forEach(appendTransfer);
-  $("activityStatus").textContent=!result.successful ? "Activity unavailable. Check the query endpoint or try again." :
+  $("activityStatus").textContent=!result.successful && result.refused ?
+    "This address has more transactions than this query endpoint lists. Its balance and transfers are not affected." :
+    !result.successful ? "Activity unavailable. Check the query endpoint or try again." :
     result.partial ? "Partial history. Some transfers could not be read." :
     !result.more && !$("activityList").childElementCount ? "No confirmed DNDR transfers found in this index." :
     "Confirmed transfers from the node’s index. Older records may be unavailable.";
   $("loadMore").hidden=!result.more;
   $("loadMore").disabled=false;
 }
-async function refreshActivity(){
+// Reads the query endpoint in the field, which must be on the Dendra chain. An abort stops everything it was asked.
+async function queryEndpoint(signal){
+  const rest=$("rest").value.trim().replace(/\/+$/,"");
+  const read=path=>getJSON(rest+path,AbortSignal.any([signal,AbortSignal.timeout(15000)]));
+  const info=await read("/cosmos/base/tendermint/v1beta1/node_info");
+  if(info.default_node_info?.network!==mainChain) throw new Error("another network");
+  return read;
+}
+let activityRead=Promise.resolve();     // the endpoint runs one account search at a time: the miners wait for this one
+const refreshActivity=()=>activityRead=readActivity();
+async function readActivity(){
   resetActivity();
   if(!address) return;
   historyAbort=new AbortController();
   const controller=historyAbort;
-  const rest=$("rest").value.trim().replace(/\/+$/,"");
-  const read=path=>getJSON(rest+path,AbortSignal.any([controller.signal,AbortSignal.timeout(15000)]));
   $("activityStatus").textContent="Checking network…";
   try{
-    const info=await read("/cosmos/base/tendermint/v1beta1/node_info");
+    const read=await queryEndpoint(controller.signal);
     if(controller.signal.aborted) return;
-    if(info.default_node_info?.network!==mainChain) throw new Error();
     historyReader=activityReader(address,$("activityFilter").value,params=>read("/cosmos/tx/v1beta1/txs?"+params));
     $("loadMore").disabled=false;
     await loadActivity();
@@ -1831,6 +2844,722 @@ async function refreshActivity(){
 $("loadMore").onclick=loadActivity;
 $("activityFilter").onchange=refreshActivity;
 $("reloadActivity").onclick=refreshActivity;
+
+// ---- My miners: what the chain holds about the miners of this account, and the form that moves their stake.
+// Anything that could not be read is null here and "could not be read" on the page. Nothing is worked out from it.
+const NOT_READ="could not be read";
+const minersPerPage=200, minersPages=50;
+const minerID=/^[A-Za-z0-9._:-]{1,90}$/;
+function seconds(text){
+  const n=typeof text==="string" && /^[1-9][0-9]{0,11}$/.test(text) ? Number(text) : 0;
+  if(!n) throw new Error("Invalid time");
+  return n;
+}
+function minerFacts(m){
+  if(!minerID.test(m?.miner_id) || !Array.isArray(m.served)) throw new Error("Invalid miner");
+  return {id:m.miner_id,creator:m.creator,operator:m.operator,stake:micro(m.stake),models:m.served.length};
+}
+// The registry has no search by account, so every page is read. The list ends where the chain says that it ends: a page that
+// is missing makes the whole list unread.
+async function eachMiner(read,see){
+  const keys=new Set();
+  for(let key="",page=0;page<minersPages;page++){
+    const query=new URLSearchParams({"pagination.limit":String(minersPerPage)});
+    if(key) query.set("pagination.key",key);
+    const data=await read("/dendra/jobs/v1/miner?"+query);
+    if(!Array.isArray(data.miner)) throw new Error("Invalid list");
+    data.miner.forEach(see);
+    key=data.pagination.next_key;
+    if(key===null || key==="") return;
+    if(typeof key!=="string" || keys.has(key)) throw new Error("Invalid list");
+    keys.add(key);
+  }
+  throw new Error("The list does not end");
+}
+async function readMiners(read,owner){
+  const mine=[], paid=[];
+  await eachMiner(read,m=>{
+    if(m.creator===owner) mine.push(minerFacts(m));
+    else if((m.payout_address || m.operator)===owner) paid.push(minerFacts(m));     // no payout address: the operator is paid
+  });
+  return {mine,paid};
+}
+// The chain stores no role. A miner that serves no model and declared a judge is held to the stake of a judge.
+async function readAsked(read,miner){
+  const {declared}=await read("/dendra/jobs/v1/miner_judge/"+encodeURIComponent(miner.id));
+  if(typeof declared!=="boolean") throw new Error("Invalid judge");
+  const asks=await read("/dendra/jobs/v1/required_stake?role="+(!declared ? 1 : miner.models ? 3 : 2));
+  if(typeof asks.open_phase_active!=="boolean") throw new Error("Invalid phase");
+  return {judges:declared,asked:micro(asks.required_stake_udndr),now:seconds(asks.at_time),open:asks.open_phase_active};
+}
+async function readStakeRules(read){
+  const {params}=await read("/dendra/jobs/v1/params"), most=Number(params.stake.max_unbonding_entries);
+  const cap=params.registration_cap===null ? false : params.registration_cap.enabled;     // null: the chain has no such limit
+  if(!Number.isSafeInteger(most) || most<1 || typeof cap!=="boolean") throw new Error("Invalid parameters");
+  return {wait:seconds(params.stake.unbonding_seconds),most,least:micro(params.min_stake),cap};
+}
+// No query lists the withdrawals under way: each is an event of the transaction that asked for it. The chain can hold one after
+// its date and writes its return in no transaction, so each stays here for a week more. One that is shown was asked for within
+// the wait and that week: the reading stops at the first page older than that. The time is the chain's.
+const keptAfter=7*86400;
+async function readWithdrawals(read,owner,now,wait){
+  const reader=activityReader(owner,"sender",params=>read("/cosmos/tx/v1beta1/txs?"+params),{rowsOf:withdrawalRows,since:now-wait-keptAfter,pages:22});
+  const {rows,partial,successful,refused,more}=await reader();
+  return {rows:rows.filter(row=>row.due>now-keptAfter).sort((a,b)=>a.due-b.due),now,whole:!partial && !more,successful,refused};
+}
+// 1209600 is "14 days".
+function lasting(n){
+  const [size,word]=[[86400,"day"],[3600,"hour"],[60,"minute"],[1,"second"]].find(([size])=>n%size===0);
+  return n/size+" "+word+(n===size ? "" : "s");
+}
+const dateOf=n=>new Date(n*1000).toLocaleString(undefined,{year:"numeric",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",timeZoneName:"short"});
+const inCoins=n=>toDisplay(n)+" DNDR";
+// A review, one row for each fact: [name, value], and "coins" for an amount, which is never cut from its unit. Read as a whole it
+// says "name · value", line after line.
+function drawFacts(id,rows){
+  $(id).replaceChildren(...rows.flatMap(([name,value,unit])=>{
+    const row=part("span","","fact");
+    row.append(part("span",name,"muted"),part("span"," · ","sep"),part("span",value,unit));
+    return [row,"\n"];
+  }));
+}
+const coins=(name,amount)=>[name,inCoins(amount),"coins"];
+const balanceAfter=(name,amount)=>masked ? [name,"••••"] : coins(name,amount);
+
+let minersAbort=null, chosen=null;     // chosen: {kind, id}, the message being written and its miner
+const stakeButtons=new Map(), opens=({kind,id})=>kind+" "+id;
+function resetMiners(){
+  minersAbort?.abort();
+  minersAbort=null;
+  stakeButtons.clear();
+  $("minersList").replaceChildren();
+  $("minersStatus").textContent="";
+  closeStake();
+  resetGrants();
+}
+async function refreshMiners(){
+  minersAbort?.abort();
+  if(!address || oldAddress) return;
+  const {signal}=minersAbort=new AbortController(), owner=address;
+  $("minersStatus").textContent="Reading the miners of the chain…";
+  own=undefined;
+  refreshGrants();
+  let read, list, rules=null;
+  try{
+    read=await queryEndpoint(signal);
+    list=await readMiners(read,owner);
+  }catch{
+    if(signal.aborted) return;
+    own=null;
+    drawGrants();
+    $("minersList").replaceChildren();
+    $("minersStatus").textContent="Your miners could not be read. That does not mean you have none. Choose Refresh, or check the query endpoint in Network settings.";
+    return closeStake();
+  }
+  try{ rules=await readStakeRules(read); }catch{ /* Shown as not read. */ }
+  if(signal.aborted) return;
+  own={...list,rules};
+  drawGrants();
+  for(const miner of list.mine) try{ Object.assign(miner,await readAsked(read,miner)); }catch{ /* Shown as not read. */ }
+  if(signal.aborted) return;
+  drawMiners(list,rules,"Reading the withdrawals under way…");
+  let now=Math.max(0,...list.mine.map(m=>m.now ?? 0)), withdrawals=null;
+  // A miner that left the chain can still have withdrawals under way: they are read for an account without a miner too.
+  if(!now) try{ now=seconds((await read("/dendra/jobs/v1/required_stake?role=1")).at_time); }catch{ /* Shown as not read. */ }
+  if(rules && now){
+    await activityRead;
+    if(signal.aborted) return;
+    withdrawals=await readWithdrawals(read,owner,now,rules.wait);
+  }
+  if(!signal.aborted) drawMiners(list,rules,withdrawals);
+}
+function part(tag,text,className=""){
+  const el=document.createElement(tag);
+  el.textContent=text;
+  if(className) el.className=className;
+  return el;
+}
+function factLine(name,value){
+  const row=part("div","","kv");
+  row.append(part("span",name,"muted"),part("span",value));
+  return row;
+}
+const NO_JOBS="This miner gets no jobs until it is added.";
+function stakeLines(miner){
+  const known=miner.asked!==undefined, missing=known && miner.asked>miner.stake ? miner.asked-miner.stake : 0n;
+  return [factLine("Stake",inCoins(miner.stake)),factLine("The chain asks today",known ? inCoins(miner.asked) : NOT_READ),
+    factLine("Missing",!known ? NOT_READ : missing ? inCoins(missing)+". "+NO_JOBS : "Nothing")];
+}
+function stakeButton(label,name,press){
+  const button=part("button",label,"btn btn--secondary btn--small");
+  button.type="button";
+  button.setAttribute("aria-label",name);
+  button.onclick=press;
+  return button;
+}
+function drawMiners({mine,paid},rules,withdrawals){
+  stakeButtons.clear();
+  $("minersList").replaceChildren();
+  $("minersStatus").textContent=!mine.length && !paid.length ? "No miner on the chain was created by this account, and none pays it." :
+    mine.length && !signer ? "Open this account with its 24 words or its extension to move the stake." : "";
+  for(const miner of mine){
+    const item=document.createElement("li"), known=miner.asked!==undefined;
+    item.append(part("h3",miner.id,"mono"),
+      factLine("State",known ? "Registered. "+(miner.models ? "Serves "+miner.models+" model"+(miner.models===1 ? "" : "s")+(miner.judges ? " and judges." : ".") :
+        miner.judges ? "Judges." : "Serves no model.") : NOT_READ),
+      ...stakeLines(miner));
+    // During the open phase the chain can ask for less than its minimum, and does not say here which miner was penalized.
+    if(known && rules && lowInOpenPhase(miner.open,miner.stake,miner.asked,rules.least)) item.append(part("p",LOW_STAKE,"hint"));
+    drawWithdrawals(item,miner.id,rules,withdrawals);
+    if(signer){
+      const row=part("div","","row mt12");
+      for(const [kind,label,name] of [["add","Add stake","Add stake to "],["withdraw","Withdraw stake","Withdraw stake from "]]){
+        const button=stakeButton(label,name+miner.id,()=>openStake(kind,miner.id));
+        stakeButtons.set(opens({kind,id:miner.id}),button);
+        row.append(button);
+      }
+      item.append(row);
+    }
+    $("minersList").append(item);
+  }
+  for(const miner of paid){
+    const item=document.createElement("li"), machine=miner.creator===miner.operator;
+    const text=part("p",machine ? "This miner pays this account, but its stake is held by the machine's own key. It moves from the machine: " :
+      "This miner pays this account. Its stake belongs to the account that created it: "+miner.creator+". Only that account can move it.","hint");
+    if(machine) text.append(part("code","dendra-miner stake add"),", ",part("code","dendra-miner stake withdraw"),".");
+    item.append(part("h3",miner.id,"mono"),text);
+    $("minersList").append(item);
+  }
+  const left=new Set((withdrawals?.rows ?? []).map(row=>row.miner).filter(id=>!mine.some(m=>m.id===id)));
+  for(const id of left){
+    const item=document.createElement("li");
+    item.append(part("h3",id,"mono"),part("p","This miner is no longer on the chain.","hint"));
+    drawWithdrawals(item,id,rules,withdrawals);
+    $("minersList").append(item);
+  }
+  if(left.size || !mine.length){
+    const item=document.createElement("li");
+    if(!left.size) drawWithdrawals(item,"",rules,withdrawals);
+    item.append(part("p","If a miner of yours left the chain, the stake it still had comes back to your balance after "+
+      (rules ? lasting(rules.wait) : "the wait set by the chain")+", like a withdrawal. This page cannot list that part.","hint"));
+    $("minersList").append(item);
+  }
+  if(chosen && !mine.some(m=>m.id===chosen.id)) closeStake();
+  controls();
+}
+const LOW_STAKE="The open phase asks for no more than this. A miner that was penalized can still get no jobs with this stake.";
+const lowInOpenPhase=(open,stake,asked,least)=>open && stake<least && stake>=asked;
+// What another account asked for is in none of the transactions of this one, and a public endpoint can refuse a search by miner.
+const NOT_LISTED=" One that another account asked for is not listed here.";
+// found: the text of a reading under way, what readWithdrawals gave, or null.
+function drawWithdrawals(item,id,rules,found){
+  item.append(part("h4","Withdrawals under way"));
+  if(typeof found==="string") return item.append(part("p",found,"hint"));
+  if(!found?.successful) return item.append(part("p","The withdrawals under way could not be read. That does not mean there are none."+
+    (found?.refused ? " This account has more transactions than this query endpoint lists." : ""),"hint"));
+  const rows=found.rows.filter(row=>row.miner===id), list=document.createElement("ul"), waiting=rows.filter(row=>row.due>found.now).length;
+  for(const row of rows) list.append(part("li","Asked for "+inCoins(row.amount)+" · "+(row.due>found.now ? "comes back "+dateOf(row.due) :
+    "was due "+dateOf(row.due)+": paid to your balance, or still held while a job of this miner is open")));
+  item.append(list);
+  if(rows.length) item.append(part("p",(waiting ? "Until it comes back, a penalty can still reduce it. " : "")+"Activity does not list stake that comes back."+NOT_LISTED,"hint"));
+  if(waiting>=rules.most) item.append(part("p",waiting+" withdrawals are under way, the most this miner can have at once. The next one has to wait until one comes back.","hint"));
+  if(!found.whole) item.append(part("p","This list is incomplete: some transactions of this account could not be read.","hint"));
+  else if(!rows.length) item.append(part("p","The index of the node shows none that you asked for from your own stake."+NOT_LISTED,"hint"));
+}
+function openStake(kind,id){
+  if(!signer || busy || pending.has(address)) return;
+  closeStake();
+  chosen={kind,id};
+  $("stakeTitle").textContent=kind==="add" ? "Add stake" : "Withdraw stake";
+  $("stakeMiner").textContent=id;
+  $("stakeHint").textContent=kind==="add" ? "The amount leaves your balance and goes to the stake of this miner." :
+    "If automatic staking is on at the machine, it can take what is missing from this balance again.";
+  $("btnStake").textContent=kind==="add" ? "Review the deposit" : "Review the withdrawal";
+  $("stakeForm").hidden=false;
+  $("stakeAmount").focus();
+}
+function closeStake(){
+  chosen=null;
+  $("stakeForm").hidden=true;
+  $("stakeAmount").value="";
+  $("stakeInfo").textContent="";
+  if(ofStake(review?.kind)) invalidate();
+}
+$("closeStake").onclick=()=>{
+  if(busy) return;
+  const opener=chosen && stakeButtons.get(opens(chosen));
+  closeStake();
+  opener?.focus();
+};
+$("reloadMiners").onclick=refreshMiners;
+$("btnStake").onclick=()=>chosen && send("review",chosen.kind);
+$("confirmStake").onclick=()=>chosen && send("confirm",chosen.kind);
+
+// What the review of a stake message says besides the message. It is read again before the signature, and what is returned is
+// compared then: a stake that moved asks for a new review. What the chain asks can rise a little with each block, so what is
+// compared is whether the stake is enough. Only the account that created the miner gets this far, or one that it authorized.
+async function stakeFacts(client,next){
+  const owner=next.more.owner ?? next.from, adds=next.kind==="add" || next.kind==="addFor";
+  let miner,asks,rules;
+  try{
+    const read=await queryEndpoint(AbortSignal.timeout(30000));
+    miner=minerFacts((await read("/dendra/jobs/v1/miner/"+encodeURIComponent(next.to))).miner);
+    if(miner.id!==next.to) throw new Error("another miner");
+    [asks,rules]=[await readAsked(read,miner),await readStakeRules(read)];
+  }catch{ throw new Error("The stake of this miner, or what the chain asks for it, could not be read. Try again."); }
+  if(miner.creator!==owner) throw new Error(notCreator(next.more.owner));
+  const {stake}=miner, after=adds ? stake+next.amount : stake-next.amount;
+  if(after<0n) throw new Error(tooMuch(stake));
+  Object.assign(next,{stakeNow:stake,stakeAfter:after,asked:asks.asked,open:asks.open,back:asks.now+rules.wait,wait:rules.wait,most:rules.most,least:rules.least,
+    // Under the registration minimum during the open phase, a stake that was above it can need a place (msg_server_stake.go).
+    place:!adds && asks.open && rules.cap && stake>=rules.least && after<rules.least});
+  return {stake,enough:after>=asks.asked,wait:rules.wait,most:rules.most,least:rules.least,open:asks.open,place:next.place};
+}
+const stakeRows=shown=>[coins("Stake now",shown.stakeNow),coins("Stake after",shown.stakeAfter),coins("The chain asks today",shown.asked)];
+const notEnough=shown=>"This is not enough yet: "+inCoins(shown.asked-shown.stakeAfter)+" are still missing, and this miner gets no jobs until they are added.";
+const takesPlace=least=>"This leaves less than "+inCoins(least)+". During the open phase that can take a registration place, and the chain refuses when none is free. A refusal leaves the stake where it is. The network fee can still be taken.";
+// Whether the stake left is too small. stops: what to say of a withdrawal that leaves less than the chain asks.
+const stakeLeft=(shown,stops)=>shown.stakeAfter<shown.asked ? stops || notEnough(shown) : lowInOpenPhase(shown.open,shown.stakeAfter,shown.asked,shown.least) ? LOW_STAKE : "";
+const STILL_HELD="Until then a penalty can still reduce it, and the chain can hold it longer while a job of this miner is open.";
+const atMost=shown=>"A miner can have at most "+shown.most+" withdrawals under way at once.";
+// The first ones matter most: strong is how many.
+const drawNotes=(id,notes,strong=1)=>notes.forEach((note,i)=>{ if(note) $(id).append(part("p",note,i<strong ? "jobs" : "")); });
+function drawStakeReview(){
+  const shown=ofStake(review?.kind) ? review : null, add=shown?.kind==="add";
+  $("stakeReview").hidden=!shown;
+  $("stakeNotes").replaceChildren();
+  drawFacts("stakeSummary",shown ? [
+    ["Network",shown.chain+" / "+mode],
+    ["From",shown.from],
+    ["Miner",shown.to],
+    coins(add ? "Stake to add" : "Withdrawal asked for",shown.amount),
+    coins("Network fee",shown.cost),
+    balanceAfter(add ? "Balance after" : "Balance after the fee",shown.after),
+    ...stakeRows(shown)
+  ] : []);
+  $("confirmStake").textContent=mode==="Keplr" ? "Confirm in Keplr" : add ? "Confirm and add" : "Confirm the withdrawal";
+  if(!shown) return;
+  const notes=add ? [
+    stakeLeft(shown),
+    "This money leaves your balance. To get it back you ask for a withdrawal, then wait "+lasting(shown.wait)+"."] : [
+    stakeLeft(shown,"Your miner gets no more jobs until you add the missing stake again."),
+    shown.place ? takesPlace(shown.least) : "",
+    "The amount you withdraw goes to your balance on "+dateOf(shown.back)+", not back to the stake. "+STILL_HELD,
+    atMost(shown)];
+  drawNotes("stakeNotes",notes);
+}
+// The refusals of the chain about a stake or an authorization, in the words of the page (chain/x/jobs/keeper/msg_server_stake.go,
+// x/authz). Any other text is shown as the chain wrote it. forOwner: the stake is the one of an account that authorized this one.
+const notCreator=forOwner=>"Only the account that created this miner can move its stake, and "+
+  (forOwner ? "the account that authorized you" : "this account")+" did not create it.";
+const tooMuch=stake=>"This miner holds "+inCoins(stake)+" of stake. Ask for that much or less.";
+const refusals=[
+  [/authorization not found/,(_,forOwner)=>forOwner ? "This authorization has ended, or the owner took it back. Refresh Stakes you manage for others." :
+    "One of these authorizations is no longer on the chain: it ended, or it was already taken back. Press Take back all authorizations again."],
+  [/only the miner's creator moves its stake/,(_,forOwner)=>notCreator(forOwner)],
+  [/miner not found/,(_,forOwner)=>"The chain has no miner with this ID any more. Refresh "+(forOwner ? "Stakes you manage for others." : "My miners.")],
+  [/at most the stake \((\d+)\)/,([,n])=>tooMuch(n)],
+  [/already holds (\d+) unbonding entries/,([,n])=>"This miner already has "+n+" withdrawals under way, the most the chain allows at once. Ask again once one has come back."],
+  [/under min_stake (\d+) during the open phase.*registration cap reached.*next window opens at (\d+)/s,([,n,time])=>"This would leave the miner with less than "+inCoins(n)+
+    ". During the open phase that takes a registration place, and none is free now. Places open again "+dateOf(Number(time))+". You can also leave "+inCoins(n)+" or more."],
+  [/add stake: .*(insufficient|smaller than)/s,(_,forOwner)=>"The balance of "+(forOwner ? "the owner" : "this account")+" is too low for this amount."],
+  [/params unreadable/,()=>"The chain could not work this out now. Try again later."]
+];
+function plain(text,kind){
+  for(const [pattern,words] of refusals){
+    const found=pattern.exec(text);
+    if(found) return words(found,kind==="addFor" || kind==="withdrawFor");
+  }
+  return "";
+}
+
+// ---- Authorizations (x/authz): what this account lets others do, and what others let this one do.
+// The chain gives each list in pages and never tells how many there are. The page calls a list that stops before its end incomplete,
+// and one whose first page does not come unread. It never shows either of them as "none".
+const grantsPerPage=100, grantsPages=20, mostOwners=50, mostMinersOfOne=20;
+const NOT_WHOLE="This list is not complete: part of it could not be read.";
+const GENERIC="/cosmos.authz.v1beta1.GenericAuthorization";
+const anyAddress=/^dendra1[02-9ac-hj-np-z]{38,58}$/, typeName=/^\/[A-Za-z0-9._]{1,200}$/;
+// What a message type means to a person. Any other one is shown by its name. They are taken back in this order: first what can lock,
+// move or redirect coins, or give all of that again. MsgExec comes before them all: with it the other account signs any message of
+// this one, since an account needs no authorization from itself.
+const meanings={
+  "/cosmos.authz.v1beta1.MsgExec":"Do anything in your name, with all your coins",
+  "/dendra.jobs.v1.MsgAddStake":"Add to the stake of your miners, from your balance",
+  "/dendra.jobs.v1.MsgUnbondStake":"Withdraw from the stake of your miners, back to your balance",
+  "/cosmos.bank.v1beta1.MsgSend":"Send your coins to anyone",
+  "/cosmos.bank.v1beta1.MsgMultiSend":"Send your coins to anyone",
+  "/ibc.applications.transfer.v1.MsgTransfer":"Send your coins to another chain",
+  "/dendra.jobs.v1.MsgUpdateMiner":"Change who is paid by your miner, and its key",
+  "/cosmos.authz.v1beta1.MsgGrant":"Give authorizations in your name",
+  "/dendra.jobs.v1.MsgDeleteMiner":"Remove your miner from the chain",
+  "/cosmos.staking.v1beta1.MsgDelegate":"Stake your coins with a validator",
+  "/cosmos.staking.v1beta1.MsgUndelegate":"Withdraw coins that you staked with a validator",
+  "/cosmos.staking.v1beta1.MsgBeginRedelegate":"Move coins that you staked from one validator to another",
+  "/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation":"Cancel a withdrawal of coins that you staked with a validator",
+  "/cosmos.gov.v1.MsgVote":"Vote in your name",
+  "/cosmos.gov.v1.MsgVoteWeighted":"Vote in your name",
+  "/cosmos.gov.v1beta1.MsgVote":"Vote in your name",
+  "/cosmos.gov.v1beta1.MsgVoteWeighted":"Vote in your name"
+};
+// Those that leave the balance as it is. Any other one, known here or not, can empty it, and nothing is left for a network fee.
+const leavesBalance=["/dendra.jobs.v1.MsgUnbondStake","/dendra.jobs.v1.MsgUpdateMiner","/dendra.jobs.v1.MsgDeleteMiner",
+  "/cosmos.staking.v1beta1.MsgUndelegate","/cosmos.staking.v1beta1.MsgBeginRedelegate","/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation",
+  "/cosmos.gov.v1.MsgVote","/cosmos.gov.v1.MsgVoteWeighted","/cosmos.gov.v1beta1.MsgVote","/cosmos.gov.v1beta1.MsgVoteWeighted"];
+// The kinds that are not a plain message type, and the type each one covers: MsgRevoke names a type.
+const covered={
+  "/cosmos.bank.v1beta1.SendAuthorization":()=>"/cosmos.bank.v1beta1.MsgSend",
+  "/ibc.applications.transfer.v1.TransferAuthorization":()=>"/ibc.applications.transfer.v1.MsgTransfer",
+  "/cosmos.staking.v1beta1.StakeAuthorization":a=>({AUTHORIZATION_TYPE_DELEGATE:"/cosmos.staking.v1beta1.MsgDelegate",
+    AUTHORIZATION_TYPE_UNDELEGATE:"/cosmos.staking.v1beta1.MsgUndelegate",AUTHORIZATION_TYPE_REDELEGATE:"/cosmos.staking.v1beta1.MsgBeginRedelegate",
+    AUTHORIZATION_TYPE_CANCEL_UNBONDING_DELEGATION:"/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation"})[a.authorization_type]
+};
+// type: "" when the kind is not known here. end: in seconds, null without one.
+function grantFacts({granter,grantee,authorization,expiration},side,account){
+  const kind=authorization["@type"], type=kind===GENERIC ? authorization.msg : Object.hasOwn(covered,kind) && covered[kind](authorization) || "";
+  const end=expiration===null ? null : Math.floor(Date.parse(expiration)/1000);
+  if(!anyAddress.test(granter) || !anyAddress.test(grantee) || (side==="granter" ? granter : grantee)!==account || !typeName.test(kind) ||
+     ((type || kind===GENERIC) && !typeName.test(type)) || (end!==null && !Number.isSafeInteger(end))) throw new Error("Invalid authorization");
+  const limit=Array.isArray(authorization.spend_limit) && authorization.spend_limit.find(coin=>coin.denom===CFG.denom);
+  const named=Array.isArray(authorization.allow_list) ? authorization.allow_list.length : 0;
+  const may=!type ? "Something this page does not know" : !Object.hasOwn(meanings,type) ? "Sign the message "+type.split(".").at(-1)+" in your name" :
+    (named ? "Send your coins to "+named+" account"+(named===1 ? "" : "s")+" named in it" : meanings[type])+(limit ? ", "+inCoins(limit.amount)+" at most" : "");
+  return {granter,grantee,kind,type,end,may,raw:type && Object.hasOwn(meanings,type) ? "" : type || kind};
+}
+// side: "granter" for what the account gave, "grantee" for what it received.
+async function readGrants(read,side,account){
+  const rows=[], keys=new Set();
+  let whole=true;
+  for(let key="",page=0;page<grantsPages;page++){
+    const query=new URLSearchParams({"pagination.limit":String(grantsPerPage)});
+    if(key) query.set("pagination.key",key);
+    let data;
+    try{
+      data=await read("/cosmos/authz/v1beta1/grants/"+side+"/"+account+"?"+query);
+      if(!Array.isArray(data.grants)) throw new Error("Invalid list");
+    }catch(e){
+      if(!page) throw e;
+      break;
+    }
+    for(const one of data.grants) try{ rows.push(grantFacts(one,side,account)); }catch{ whole=false; }
+    key=data.pagination?.next_key;
+    if(key===null || key==="") return {rows,whole};
+    if(typeof key!=="string" || keys.has(key)) break;
+    keys.add(key);
+  }
+  return {rows,whole:false};
+}
+// The day of an end is the one in UTC, wherever the reader is.
+const dayOf=n=>new Date(n*1000).toLocaleDateString("en-GB",{timeZone:"UTC",day:"numeric",month:"long",year:"numeric"})+", UTC";
+const endOf=(end,now)=>end===null ? "no end date" : (now && end<=now ? "ended on " : "until ")+dayOf(end);
+
+// own: the miners of this account and the rules of the stake, from refreshMiners(). given: the authorizations this account gave.
+// Each is undefined while it is read, and null when it could not be.
+let grantsAbort=null, own, given;
+// taking: what one press on "Take back all authorizations" takes back. again: more is left, so the next review opens by itself.
+let taking=null, takes=0, again=false;
+function resetGrants(){
+  grantsAbort?.abort();
+  own=given=undefined;
+  taking=null;
+  takes++;
+  again=false;
+  for(const id of ["grantsCard","othersCard"]) $(id).classList.add("hidden");
+  for(const id of ["grantsList","othersList"]) $(id).replaceChildren();
+  for(const id of ["grantsStatus","grantsNote","grantInfo","revokeInfo","othersStatus"]) $(id).textContent="";
+  $("btnRevoke").hidden=$("grantsForm").hidden=$("othersAbout").hidden=true;
+  forButtons.clear();
+  closeFor();
+}
+async function refreshGrants(){
+  grantsAbort?.abort();
+  const {signal}=grantsAbort=new AbortController(), account=address;
+  given=undefined;
+  $("grantsStatus").textContent=$("othersStatus").textContent="Reading the authorizations on the chain…";
+  let read=null, now=0;
+  try{
+    read=await queryEndpoint(signal);
+    now=seconds((await read("/dendra/jobs/v1/required_stake?role=1")).at_time);
+  }catch{ /* Shown as not read. */ }
+  const list=side=>read ? readGrants(read,side,account).catch(()=>null) : null;
+  const gave=await list("granter");
+  if(signal.aborted) return;
+  given=gave && {...gave,now};
+  drawGrants();
+  const received=await list("grantee"), others=received && now ? await readOwners(read,received,now) : null;
+  if(!signal.aborted) drawOthers(others);
+}
+$("reloadGrants").onclick=$("reloadOthers").onclick=refreshMiners;
+
+// This page gives only the types of `grantable`, always with an end, and never for longer than its longest choice.
+const madeHere=(g,now)=>g.kind===GENERIC && grantable.includes(g.type) && g.end!==null && (!now || g.end<=now+mostDays*86400);
+const noMiner="This account created no miner on the chain, so it has no stake to let another account manage.";
+const NO_DATE="The date of the chain could not be read, so this page cannot tell which of these it made, or which have ended.";
+const BOTH="With both, the account you name can lock the coins again each time they come back, until the authorization ends or you take it back.";
+const warnings={
+  "/dendra.jobs.v1.MsgAddStake":()=>$("grantAddHint").textContent,
+  "/dendra.jobs.v1.MsgUnbondStake":rules=>"The account you name can take your whole stake out of work. The coins come back to your balance, never to it, after "+
+    (rules ? lasting(rules.wait) : "the wait set by the chain")+", less any penalty until then, or later while a job of your miner is open. "+
+    "They do not go back into the stake: when the chain asks for one, your miner gets no jobs until you add it again. "+
+    "The account you name can also use up the "+(rules ? rules.most+" " : "")+"withdrawals a miner can have at once: even with the authorization taken back, "+
+    "you could not ask for your own until one of them comes back"+(rules ? ", up to "+lasting(rules.wait)+" later." : ".")
+};
+function drawGrants(){
+  if(own===undefined || given===undefined) return;
+  const gives=!!signer && !!own?.mine.length, rows=given?.rows ?? [], now=given?.now;
+  $("grantsCard").classList.toggle("hidden",!!own && !own.mine.length && !!given?.whole && !rows.length);
+  $("grantsStatus").textContent=[
+    given ? "" : "The authorizations you have given could not be read. That does not mean you have given none. Choose Refresh, or check the query endpoint in Network settings.",
+    own ? own.mine.length ? "" : noMiner+" An authorization you have already given still works until it ends or you take it back." : "Your miners could not be read, so no authorization can be given from here for now.",
+    signer ? "" : "Open this account with its 24 words or its extension to give or take back an authorization."
+  ].filter(Boolean).join(" ");
+  $("grantsNote").textContent=!given ? "" : [given.whole ? "" : NOT_WHOLE,rows.length ? now ? "" : NO_DATE : given.whole ? "You have given none." : ""].filter(Boolean).join(" ");
+  $("grantsList").replaceChildren();
+  for(const g of [...rows.filter(g=>!madeHere(g,now)),...rows.filter(g=>madeHere(g,now))]){
+    const item=document.createElement("li");
+    if(!madeHere(g,now)) item.append(part("p","This authorization was not made here.","elsewhere"));
+    item.append(part("h4",g.grantee,"mono"),factLine("What it may do",g.may));
+    if(g.raw) item.append(factLine("Its type on the chain",g.raw));
+    item.append(factLine("How long",endOf(g.end,now)));
+    $("grantsList").append(item);
+  }
+  $("btnRevoke").hidden=!signer || !rows.some(g=>g.type);
+  $("grantWithdrawHint").textContent=warnings["/dendra.jobs.v1.MsgUnbondStake"](own?.rules);
+  $("grantsForm").hidden=!gives;
+  if(!gives && review?.kind==="grant") invalidate();
+  controls();
+  if(again){ again=false; takeBack(); }
+}
+// Read again before the review and before the signature: whose miners these are, which keys run them, and what the account that is
+// named can do already. What it was given elsewhere stays, whatever is signed here.
+async function readBeforeGrant(client,next){
+  let read,list,rules,had={rows:[],whole:false};
+  try{
+    read=await queryEndpoint(AbortSignal.timeout(60000));
+    [list,rules]=[await readMiners(read,next.from),await readStakeRules(read)];
+  }catch{ throw new Error("Your miners could not be read, so the account you name could not be checked. Try again."); }
+  try{ had=await readGrants(read,"granter",next.from); }catch{ /* Said in the review. */ }
+  if(!list.mine.length) throw new Error(noMiner);
+  if([...list.mine,...list.paid].some(m=>m.operator===next.to))
+    throw new Error("This is the key of one of your machines. That key is meant to hold about nothing, and whoever holds the machine holds the key. Name another account.");
+  const stay=had.rows.filter(g=>g.grantee===next.to && !(g.kind===GENERIC && next.more.types.includes(g.type)) && (g.end===null || g.end>next.now));
+  next.rules=rules;
+  next.stay=stay.map(g=>g.may+", "+endOf(g.end));
+  next.whole=had.whole;
+  const has=type=>next.more.types.includes(type) || stay.some(g=>g.type===type);
+  next.empties=!had.whole || [...next.more.types,...stay.map(g=>g.type)].some(type=>!leavesBalance.includes(type));
+  next.both=has("/dendra.jobs.v1.MsgAddStake") && has("/dendra.jobs.v1.MsgUnbondStake");
+  next.harmless=had.whole && stay.every(g=>g.kind===GENERIC && grantable.includes(g.type));
+  return {wait:rules.wait,most:rules.most,whole:next.whole,stay:next.stay};
+}
+// The password of the wallet kept here, when it is the one that is open, whether it was opened with that password or with its words.
+const keptHere=()=>{ const raw=vaultOpen ? vaultOpen.raw : mode==="Keplr" ? null : storedVault(); return parseVault(raw)?.address===address ? raw : null; };
+function drawGrantReview(shown){
+  $("grantReview").hidden=!shown;
+  $("grantNotes").replaceChildren();
+  $("grantAsk").hidden=!keptHere();
+  if(!shown) $("grantPassword").value="";
+  drawFacts("grantSummary",shown ? [
+    ["Network",shown.chain+" / "+mode],
+    ["Your account",shown.from],
+    ["Account you name",shown.to],
+    ...shown.more.types.map(type=>["What it may do",meanings[type]]),
+    ["Ends",dayOf(shown.more.end)],
+    coins("Network fee",shown.cost),
+    balanceAfter("Balance after",shown.after)
+  ] : []);
+  $("confirmGrant").textContent=mode==="Keplr" ? "Confirm in Keplr" : "Confirm and authorize";
+  if(!shown) return;
+  const {types,end}=shown.more, adds=types.includes("/dendra.jobs.v1.MsgAddStake"), risks=[
+    shown.whole ? "" : "The authorizations you have given could not all be read: the account you name may already have others.",
+    shown.stay.length ? "The account you name already has other authorizations from you, and they stay: "+shown.stay.join("; ")+"." : "",
+    ...types.map(type=>warnings[type](shown.rules)),
+    shown.both ? BOTH : "",
+    shown.empties ? "Taking it back costs the network fee. If it locks or spends your whole balance first, and each coin you receive after that, you cannot pay that fee from your own account, and it can keep this authorization until "+(adds ? dayOf(end) : "it ends")+". See Good to know." : ""];
+  drawNotes("grantNotes",[...risks,
+    shown.harmless ? "This authorization does not let it send your coins, change who is paid, or change your miner's key." : "",
+    "If it already has the same authorization from you, this one takes its place."+(shown.empties ? "" : " You can take it back before it ends.")],risks.length);
+}
+$("btnGrant").onclick=()=>send("review","grant");
+$("confirmGrant").onclick=()=>send("confirm","grant");
+
+// The list is read again first: what is on the screen can be old, and one authorization that ended makes the chain refuse them all.
+async function takeBack(){
+  if(!signer || busy || pending.has(address)) return;
+  const turn=session, take=++takes, account=address, say=text=>{ $("revokeInfo").textContent=text; };
+  if(review?.kind==="revoke") invalidate();
+  taking=null;
+  say("Reading the authorizations you have given again…");
+  let list=null;
+  try{ list=await readGrants(await queryEndpoint(AbortSignal.timeout(60000)),"granter",account); }catch{ /* Said below. */ }
+  if(session!==turn || takes!==take) return;
+  if(!list) return say("Nothing broadcast. The authorizations you have given could not be read. Try again.");
+  const order=Object.keys(meanings), rank=g=>order.includes(g.type) ? order.indexOf(g.type) : order.length;
+  const known=list.rows.filter(g=>g.type).sort((a,b)=>rank(a)-rank(b)), after=[...new Set(known.slice(mostRevokes).map(g=>g.may))];
+  if(!known.length) return say("Nothing broadcast. "+(list.whole && !list.rows.length ? "There is nothing to take back any more." : "This page found nothing that it can take back."));
+  taking={rows:known.slice(0,mostRevokes),left:Math.max(0,known.length-mostRevokes),kinds:after.slice(0,5).join("; ")+(after.length>5 ? "; and others" : ""),unknown:list.rows.length-known.length,whole:list.whole};
+  await send("review","revoke");
+}
+function drawRevokeReview(shown){
+  $("revokeReview").hidden=!shown;
+  $("revokeNotes").replaceChildren();
+  drawFacts("revokeSummary",shown ? [
+    ["Network",shown.chain+" / "+mode],
+    ["Your account",shown.from],
+    ["Authorizations to take back",String(taking.rows.length)],
+    ...taking.rows.map(g=>[g.may,g.grantee]),
+    coins("Network fee",shown.cost),
+    balanceAfter("Balance after",shown.after)
+  ] : []);
+  $("confirmRevoke").textContent=mode==="Keplr" ? "Confirm in Keplr" : "Confirm and take back";
+  const {left,kinds,unknown,whole}=taking ?? {};
+  if(shown) drawNotes("revokeNotes",[
+    left ? "One transaction takes back "+mostRevokes+" at most: "+left+" are left ("+kinds+"). The next review opens by itself after this one." : "",
+    whole ? "" : NOT_WHOLE,
+    unknown ? counted(unknown,"authorization is","authorizations are")+" of a kind this page does not know. "+(unknown===1 ? "It" : "They")+" cannot be taken back here." : "",
+    "They stop once the transaction is in a block. This page then reads the chain again and shows what is left.",
+    "This does not undo what was already done: coins added to the stake stay in it, and a withdrawal already asked for goes on."]);
+}
+$("btnRevoke").onclick=takeBack;
+$("confirmRevoke").onclick=()=>send("confirm","revoke");
+
+// ---- The stakes of others. Anyone can authorize anyone, so nothing here acts by itself, and the accounts with the largest stakes
+// come first. An account that stakes more can still hide one, and so can a crowd that fills the list up to its limit (grantsPages).
+const manages={"/dendra.jobs.v1.MsgAddStake":"add","/dendra.jobs.v1.MsgUnbondStake":"withdraw"};
+const byStake=(a,b)=>a.stake===b.stake ? 0 : a.stake<b.stake ? 1 : -1;
+async function readOwners(read,{rows,whole},now){
+  const owners=new Map(), used=rows.filter(g=>g.kind===GENERIC && Object.hasOwn(manages,g.type));
+  for(const {granter,type,end} of used){
+    if(!owners.has(granter)) owners.set(granter,{id:granter,ends:{},miners:[],stake:0n});
+    owners.get(granter).ends[manages[type]]=end;
+  }
+  const found={whole,now,other:rows.length-used.length,shown:[],more:0,idle:0,unread:false};
+  if(!owners.size) return found;
+  try{
+    await eachMiner(read,m=>{
+      const owner=owners.get(m.creator);
+      if(!owner) return;
+      owner.miners.push(minerFacts(m));
+      owner.stake+=owner.miners.at(-1).stake;
+    });
+  }catch{ return {...found,unread:true}; }
+  const active=[...owners.values()].filter(o=>o.miners.length).sort(byStake), asks=new Map();
+  Object.assign(found,{shown:active.slice(0,mostOwners),more:Math.max(0,active.length-mostOwners),idle:owners.size-active.length});
+  const once=path=>{     // what the chain asks depends on the role alone
+    if(!path.startsWith("/dendra/jobs/v1/required_stake")) return read(path);
+    if(!asks.has(path)) asks.set(path,read(path));
+    return asks.get(path);
+  };
+  for(const owner of found.shown){
+    owner.all=owner.miners.length;
+    owner.miners=owner.miners.sort(byStake).slice(0,mostMinersOfOne);
+    for(const miner of owner.miners) try{ Object.assign(miner,await readAsked(once,miner)); }catch{ /* Shown as not read. */ }
+  }
+  return found;
+}
+let chosenFor=null;     // {kind, owner, id}: the message being written, whose stake it moves, and its miner
+const forButtons=new Map(), opensFor=({kind,owner,id})=>kind+" "+owner+" "+id;
+const counted=(n,one,many)=>n+" "+(n===1 ? one : many);
+function drawOthers(found){
+  forButtons.clear();
+  $("othersList").replaceChildren();
+  $("othersCard").classList.toggle("hidden",!!found?.whole && !found.shown.length && !found.unread && !found.idle && !found.other);
+  $("othersStatus").textContent=!found ? "The authorizations you received could not be read. That does not mean there are none." : [
+    found.whole ? "" : NOT_WHOLE,
+    found.unread ? "The miners of these accounts could not be read. Choose Refresh." : "",
+    found.more ? counted(found.more,"more account is","more accounts are")+" not shown: these are the "+mostOwners+" with the largest stakes." : "",
+    found.idle ? counted(found.idle,"account","accounts")+" that authorized you created no miner." : "",
+    found.other ? counted(found.other,"other authorization was","other authorizations were")+" given to this account. This page does not use "+(found.other===1 ? "it." : "them.") : "",
+    found.shown.length && !signer ? "Open this account with its 24 words or its extension to move a stake." : ""
+  ].filter(Boolean).join(" ");
+  $("othersAbout").hidden=!found?.shown.length;
+  for(const owner of found?.shown ?? []){
+    const item=document.createElement("li"), title=part("h3","Stake of "), list=document.createElement("ul");
+    title.append(part("span",owner.id,"mono"));
+    item.append(title);
+    for(const [kind,name] of [["add","Adding stake"],["withdraw","Withdrawing stake"]])
+      if(owner.ends[kind]!==undefined) item.append(factLine(name,(owner.ends[kind]===null || owner.ends[kind]>found.now ? "allowed, " : "")+endOf(owner.ends[kind],found.now)));
+    for(const miner of owner.miners){
+      const one=document.createElement("li"), row=part("div","","row mt12");
+      one.append(part("h4",miner.id,"mono"),...stakeLines(miner));
+      for(const [kind,ends,label,name] of [["addFor",owner.ends.add,"Add stake","Add stake to "],["withdrawFor",owner.ends.withdraw,"Withdraw stake","Withdraw stake from "]]){
+        if(!signer || ends===undefined || (ends!==null && ends<=found.now)) continue;
+        const which={kind,owner:owner.id,id:miner.id}, button=stakeButton(label,name+miner.id+" for "+owner.id,()=>openFor(which));
+        forButtons.set(opensFor(which),button);
+        row.append(button);
+      }
+      if(row.childElementCount) one.append(row);
+      list.append(one);
+    }
+    item.append(list);
+    if(owner.all>owner.miners.length) item.append(part("p",counted(owner.all-owner.miners.length,"more miner is","more miners are")+" not shown: these are the "+mostMinersOfOne+" with the largest stakes.","hint"));
+    $("othersList").append(item);
+  }
+  if(chosenFor && !forButtons.has(opensFor(chosenFor))) closeFor();
+  controls();
+}
+function openFor(which){
+  if(!signer || busy || pending.has(address)) return;
+  closeFor();
+  chosenFor=which;
+  const add=which.kind==="addFor";
+  $("forTitle").textContent=add ? "Add stake" : "Withdraw stake";
+  $("forMiner").textContent=which.id;
+  $("forHint").textContent=add ? "The amount leaves the balance of the owner and goes to the stake of this miner." :
+    "The amount goes back to the balance of the owner, never to yours.";
+  $("btnFor").textContent=add ? "Review the deposit" : "Review the withdrawal";
+  $("forForm").hidden=false;
+  $("forAmount").focus();
+}
+function closeFor(){
+  chosenFor=null;
+  $("forForm").hidden=true;
+  $("forAmount").value="";
+  $("forInfo").textContent="";
+  if(forOther(review?.kind)) invalidate();
+}
+$("closeFor").onclick=()=>{
+  if(busy) return;
+  const opener=chosenFor && forButtons.get(opensFor(chosenFor));
+  closeFor();
+  opener?.focus();
+};
+$("btnFor").onclick=()=>chosenFor && send("review",chosenFor.kind);
+$("confirmFor").onclick=()=>chosenFor && send("confirm",chosenFor.kind);
+// The balance of the owner can change with each block: what counts is that it covers the amount.
+async function ownerFacts(client,next){
+  const facts=await stakeFacts(client,next);
+  try{ next.theirs=await readBalance(client,next.more.owner); }
+  catch{ throw new Error("The balance of the owner could not be read. Try again."); }
+  if(next.kind==="addFor" && next.amount>next.theirs) throw new Error("The balance of the owner is "+inCoins(next.theirs)+". Ask for that much or less.");
+  return facts;
+}
+function drawForReview(){
+  const shown=forOther(review?.kind) ? review : null, add=shown?.kind==="addFor";
+  $("forReview").hidden=!shown;
+  $("forNotes").replaceChildren();
+  drawFacts("forSummary",shown ? [
+    ["Network",shown.chain+" / "+mode],
+    ["Your account",shown.from],
+    ["Owner of the stake",shown.more.owner],
+    ["Miner",shown.to],
+    coins(add ? "Stake to add" : "Withdrawal asked for",shown.amount),
+    ...add ? [coins("The owner's balance now",shown.theirs),coins("The owner's balance after",shown.theirs-shown.amount)] : [],
+    ...stakeRows(shown),
+    coins("Network fee",shown.cost),
+    balanceAfter("Your balance after the fee",shown.after)
+  ] : []);
+  $("confirmFor").textContent=mode==="Keplr" ? "Confirm in Keplr" : add ? "Confirm and add" : "Confirm the withdrawal";
+  if(!shown) return;
+  drawNotes("forNotes",[
+    add ? "This comes from the balance of "+shown.more.owner+"." :
+      "This goes back to "+shown.more.owner+", not to you, on "+dayOf(shown.back)+". "+STILL_HELD,
+    add && shown.theirs-shown.amount<shown.cost ? "This leaves the owner less than a network fee, which it needs to take this authorization back or to ask for its stake." : "",
+    stakeLeft(shown,add ? "" : "This miner gets no more jobs until the missing stake is added again."),
+    shown.place ? takesPlace(shown.least) : "",
+    add ? "Only a withdrawal takes it back out, and the owner then waits "+lasting(shown.wait)+"." : atMost(shown),
+    "You pay the network fee from your own balance."]);
+}
 
 // "custom" when the endpoint field no longer holds the preset of the chosen network: no opening is offered there.
 const pageNet = ()=>{ const n = $("netSelect").value; return NETWORKS[n] && rpcURL() === NETWORKS[n].rpc ? n : "custom"; };
@@ -1920,6 +3649,19 @@ async function assertChainId(client, rpc){
   return got;
 }
 let review=null, busy=false, revision=0;
+// What this page signs. add and withdraw move the stake of this account; addFor and withdrawFor move the stake of the account that
+// authorized this one; grant and revoke give and take back such an authorization. preparing: the one under way while busy.
+const named={send:"payment",add:"stake deposit",withdraw:"withdrawal",grant:"request to authorize",revoke:"request to take back",
+  addFor:"stake deposit",withdrawFor:"withdrawal"};
+// Where a person sees whether a transaction went through, and what did not happen when it failed.
+const traces={add:"stake of your miner",withdraw:"stake of your miner",grant:"list of your authorizations",revoke:"list of your authorizations",
+  addFor:"stake of that miner",withdrawFor:"stake of that miner"};
+const failed={grant:"No authorization was given.",revoke:"No authorization was taken back."};
+const done={grant:"Authorization given, in block ",revoke:"Authorizations taken back, in block "};
+// What an owner does when there is nothing left to pay the fee of a take-back.
+const findFee=from=>" If your whole balance is locked in a stake, send a little DNDR to your own address, "+from+", then press Take back all authorizations again. If that is locked too, another account can pay the fee: see Good to know.";
+const ofStake=kind=>kind==="add" || kind==="withdraw", forOther=kind=>kind==="addFor" || kind==="withdrawFor";
+let preparing="send";
 const pending=new Map();
 // Public contacts are saved only after an explicit action. Signers never enter this store.
 const contactsKey="dendra.wallet.contacts.v2";
@@ -1983,198 +3725,463 @@ $("saveQR").onclick=()=>{
   const a=document.createElement("a");a.href=$("receiveQR").toDataURL("image/png");
   a.download="Dendra-"+address+".png";a.click();
 };
-// This tab remembers only unresolved public transaction identifiers and their source accounts.
-const pendingKey="dendra.wallet.inclusion.v2";
-function persistPending(){
+// Public identifiers of payments whose outcome nobody has seen yet, with the account that sent each. This tab remembers
+// them. The one of the wallet kept on this device is beside that wallet too, since its password opens it in any tab.
+const pendingKey="dendra.wallet.inclusion.v2", forgottenKey="dendra.wallet.forgotten.v1";
+const tabStore=()=>window.sessionStorage, deviceStore=()=>canSave ? window.localStorage : null;
+function pendingRows(store,key=pendingKey){
   try{
-    const rows=[...pending.values()].filter(e=>e.chain===mainChain).map(({from,chain,hash})=>({from,chain,hash}));
-    if(rows.length)window.sessionStorage.setItem(pendingKey,JSON.stringify(rows));
-    else window.sessionStorage.removeItem(pendingKey);
-  }catch{}
+    const list=JSON.parse(store()?.getItem(key)||"[]");
+    return Array.isArray(list) ? list.slice(0,100).filter(e=>e?.chain===mainChain && validAddress(e.from) &&
+      typeof e.hash==="string" && hashPattern.test(e.hash)).map(e=>({from:e.from,chain:mainChain,hash:e.hash.toUpperCase(),
+      kind:Object.hasOwn(named,e.kind) ? e.kind : "send",sequence:Number.isSafeInteger(e.sequence) && e.sequence>=0 ? e.sequence : undefined})) : [];
+  }catch{ return []; }
 }
-try{
-  const list=JSON.parse(window.sessionStorage?.getItem(pendingKey)||"[]");
-  if(Array.isArray(list))for(const entry of list.slice(0,100)){
-    if(entry?.chain!==mainChain||!validAddress(entry.from)||typeof entry.hash!=="string"||!hashPattern.test(entry.hash))continue;
-    pending.set(entry.from,{from:entry.from,chain:mainChain,hash:entry.hash.toUpperCase(),checking:false});
-  }
-}catch{}
+function writeRows(store,rows,key=pendingKey){
+  try{
+    if(rows.length) store().setItem(key,JSON.stringify(rows.map(({from,chain,hash,kind,sequence})=>({from,chain,hash,kind,sequence}))));
+    else store().removeItem(key);
+  }catch{ /* The page still holds them. */ }
+}
+function storePending(entry,waiting){
+  writeRows(tabStore,[...pending.values()].filter(e=>e.chain===mainChain && !e.end?.refused && (waiting || e!==entry)));
+  if(!canSave || parseVault(storedVault())?.address!==entry.from) return;
+  const others=pendingRows(deviceStore).filter(e=>e.hash!==entry.hash);
+  writeRows(deviceStore,waiting ? [...others,entry] : others);
+}
+// Two transactions signed with the same number of the account cannot both be taken; with two numbers, they can. A node can hide
+// one and then give another number. So the number of a transaction that was forgotten, or that a node refused, stays the only one
+// this account signs with until the chain shows a transaction that used it. A row written by an older page has no number.
+const forgotten=new Map();
+function storeForgotten(entry,keep){
+  if(keep && entry.sequence===undefined) return;
+  if(keep) forgotten.set(entry.from,entry);
+  else forgotten.delete(entry.from);
+  writeRows(tabStore,[...forgotten.values()],forgottenKey);
+  if(canSave && parseVault(storedVault())?.address===entry.from) writeRows(deviceStore,keep ? [entry] : [],forgottenKey);
+}
+function readPending(store){
+  for(const row of pendingRows(store)) if(!pending.has(row.from)) pending.set(row.from,{...row,checking:false});
+  for(const row of pendingRows(store,forgottenKey)) if(row.sequence!==undefined) forgotten.set(row.from,row);
+}
+readPending(tabStore);
 
-const fields=["to","amount","memo"];
+// Every field in which something to sign is written: one that changes takes the review away, and all are closed while busy.
+const fields=["to","amount","memo","stakeAmount","grantee","forAmount"];
+const kindsOf=id=>({stakeAmount:["add","withdraw"],grantee:["grant"],forAmount:["addFor","withdrawFor"]})[id] || ["send"];
+const grantChoices=["grantAdd","grantWithdraw","grantDays"];
+// Which message is being written, when none is under review.
+const writing=()=>$("stakeAmount").value && chosen ? chosen.kind : $("grantee").value ? "grant" : $("forAmount").value && chosenFor ? chosenFor.kind : "send";
+// What send() asks of the form of each message:
+//   draft: what is typed, as three texts {to, amount, memo}; `to` is the miner of a stake message, or the account that a grant names.
+//   Beside them: {types, days} for grant, {grants: [{grantee, type}]} for revoke, {owner} for addFor and withdrawFor;
+//   draw: shows a review, or takes it away (null); focus: goes to it; say: writes the progress and the refusals;
+//   facts, when the review states more than the message (the stake after it): reads that from the chain, as an object of plain
+//   values. One that moved between the review and the confirmation asks for a new review;
+//   reset, when there is more to empty than `fields`: called once the message has left and was taken;
+//   password, for grant: gives what is typed in its password field and empties the field. It is not part of the draft;
+//   ask, for grant: goes to that field, when what was typed there is not the password.
+const forms={send:{
+  draft:()=>({to:$("to").value,amount:$("amount").value,memo:$("memo").value}),
+  say:setSendInfo,
+  draw(review){
+    $("review").hidden=!review;
+    drawFacts("summary",review ? [
+      ["Network",review.chain+" / "+mode],
+      ["From",review.from],
+      ["To",review.to],
+      coins("Amount",review.amount),
+      ["Memo",review.memo || "None"],
+      coins("Network fee",review.cost),
+      balanceAfter("Balance after",review.after)
+    ] : []);
+    $("confirmSend").textContent=mode==="Keplr" ? "Confirm in Keplr" : "Confirm and send";
+  },
+  focus:()=>$("summary").focus()
+}};
+// At the old address there is no such form, and send() signs only for a form of the page.
+if(!oldAddress) forms.add=forms.withdraw={
+  draft:()=>({to:chosen?.id || "",amount:$("stakeAmount").value,memo:""}),
+  say:text=>setInfo("stakeInfo",text),
+  draw:drawStakeReview,
+  focus:()=>$("stakeSummary").focus(),
+  facts:stakeFacts
+};
+if(!oldAddress) Object.assign(forms,{
+  grant:{
+    draft:()=>({to:$("grantee").value,amount:"",memo:"",days:Number($("grantDays").value),
+      types:[["grantAdd","/dendra.jobs.v1.MsgAddStake"],["grantWithdraw","/dendra.jobs.v1.MsgUnbondStake"]].filter(([id])=>$(id).checked).map(([,type])=>type)}),
+    say:text=>setInfo("grantInfo",text),
+    draw:drawGrantReview,
+    focus:()=>$("grantSummary").focus(),
+    facts:readBeforeGrant,
+    password:()=>takeValue("grantPassword"),
+    ask:()=>$("grantPassword").focus(),
+    reset(){
+      $("grantAdd").checked=$("grantWithdraw").checked=false;
+      $("grantDays").value=String(grantDays[0]);
+      drawBoth();
+    }
+  },
+  revoke:{
+    draft:()=>({to:"",amount:"",memo:"",grants:(taking?.rows ?? []).map(({grantee,type})=>({grantee,type}))}),
+    say:text=>setInfo("revokeInfo",text),
+    draw:drawRevokeReview,
+    focus:()=>$("revokeSummary").focus(),
+    reset(){ again=!!taking?.left; taking=null; }
+  }
+});
+if(!oldAddress) forms.addFor=forms.withdrawFor={
+  draft:()=>({to:chosenFor?.id || "",amount:$("forAmount").value,memo:"",owner:chosenFor?.owner || ""}),
+  say:text=>setInfo("forInfo",text),
+  draw:drawForReview,
+  focus:()=>$("forSummary").focus(),
+  facts:ownerFacts,
+  reset:closeFor
+};
 function controls(){
   const locked=busy || pending.has(address);
-  for(const id of [...fields,"btnMax","btnSend","confirmSend"]) $(id).disabled=locked;
+  for(const id of [...fields,...grantChoices,"btnMax","btnSend","confirmSend","btnStake","confirmStake","btnGrant","grantPassword","confirmGrant",
+    "btnRevoke","confirmRevoke","btnFor","confirmFor"]) $(id).disabled=locked;
+  for(const button of stakeButtons.values()) button.disabled=locked;
+  for(const button of forButtons.values()) button.disabled=locked;
   $("closeSend").disabled=$("receive").disabled=busy;
   $("send").disabled=busy || !signer;
+  const entry=signer && pending.get(address);
+  $("stakeWaiting").hidden=!entry;
+  $("stakeWaitingText").textContent=entry ? "Your "+named[entry.kind]+" is still waiting for an answer." : "";
 }
+$("showWaiting").onclick=()=>{ renderPending(); $("checkTx").focus(); };
 function renderReview(){
-  $("review").hidden=!review;
-  $("summary").textContent=review ? [
-    "Network · "+review.chain+" / "+mode,
-    "From · "+review.from,
-    "To · "+review.to,
-    "Amount · "+toDisplay(review.amount)+" DNDR",
-    "Memo · "+(review.memo || "None"),
-    "Network fee · "+toDisplay(review.cost)+" DNDR",
-    "Balance after · "+(masked ? "••••" : toDisplay(review.after)+" DNDR")
-  ].join("\n") : "";
-  $("confirmSend").textContent=mode==="Keplr" ? "Confirm in Keplr" : "Confirm and send";
+  for(const [kind,form] of Object.entries(forms)) form.draw(review?.kind===kind ? review : null);
 }
 function invalidate(){
   revision++;
   review=null;
   renderReview();
 }
-function resetDraft(){
+// kind: the message that was confirmed. The draft of the other form stays.
+function resetDraft(kind){
   invalidate();
   busy=false;
-  for(const id of fields) $(id).value="";
-  setSendInfo("");
-  $("copyTx").hidden=$("checkTx").hidden=true;
+  for(const id of fields) if(!kind || kindsOf(id).includes(kind)) $(id).value="";
+  if(!kind || ofStake(kind)) closeStake();
+  for(const [one,form] of Object.entries(forms)) if(!kind || one===kind) form.reset?.();
+  for(const form of Object.values(forms)) form.say("");
+  $("copyTx").hidden=$("checkTx").hidden=$("dropTx").hidden=true;
   $("copyTx").onclick=null;
   controls();
 }
 for(const id of fields) $(id).addEventListener("input",()=>{
   invalidate();
-  if(!pending.has(address)) setSendInfo("");
+  if(!pending.has(address)) (forms[kindsOf(id)[0]] || forms.send).say("");
 });
+const drawBoth=()=>{ $("grantBoth").textContent=$("grantAdd").checked && $("grantWithdraw").checked ? BOTH : ""; };
+for(const id of grantChoices) $(id).addEventListener("change",()=>{ invalidate(); forms.grant?.say(""); drawBoth(); });
 function renderPending(){
   controls();
   const entry=pending.get(address);
   if(!entry || !signer) return;
+  if(entry.end) return reportSend(entry,entry.end.tx,entry.end.refused);
+  follow(entry.kind);
   panel("send");
-  setSendInfo(entry.checking ? "Checking inclusion…" :
+  const what=named[entry.kind];
+  setSendInfo(entry.checking ? "Checking inclusion…" : entry.now>entry.sequence ?
+    "Nothing was signed. For this node, this account has sent something since your earlier "+what+", and the node does not show that "+what+
+      ". If you sent it from another device, you can forget this "+what+" and go on. If not, send nothing through this node: both could go through." :
+    entry.now<entry.sequence ? "Nothing was signed. This node is behind: your earlier "+what+" can still go through after a new one. "+
+      "Try again in a minute, or choose another node in Network settings." : entry.absent ?
+    "Outcome unknown. The chain does not show this "+named[entry.kind]+" for now. Check again in a minute. "+(entry.kind==="send" ?
+      "If your balance and Activity do not show it either, you can forget it and pay again." :
+      "If the "+traces[entry.kind]+" did not change either, you can forget it and start again.") :
     "Outcome unknown. Check inclusion before sending again. Keep this ID before leaving the page.",entry.hash);
+  $("dropTx").hidden=entry.checking || !entry.absent;
+  $("dropTx").textContent="Forget this "+named[entry.kind];
   $("checkTx").hidden=false;
   $("checkTx").disabled=entry.checking;
   $("copyTx").hidden=false;
   $("copyTx").onclick=()=>copyPublic(entry.hash,"Transaction ID");
 }
-function reportSend(entry,tx){
+// refused: the code of a node that did not take the payment. The record of a payment goes once its owner has read the result,
+// not before: the page can be locked, or on another account, when the block comes.
+function reportSend(entry,tx,refused){
   if(pending.get(entry.from)!==entry) return;
   const included=tx && typeof tx.hash==="string" && tx.hash.toUpperCase()===entry.hash && Number.isSafeInteger(tx.height) &&
     tx.height>0 && Number.isSafeInteger(tx.code) && tx.code>=0;
   entry.checking=false;
-  if(included){ pending.delete(entry.from);persistPending(); }
-  if(address!==entry.from || !signer) return;
-  if(!included) return renderPending();
-  if(tx.code===0) resetDraft();
-  $("checkTx").hidden=true;
+  if(included || refused) storeForgotten(entry,!!refused);
+  if(address!==entry.from || !signer){
+    if(included || refused) entry.end={tx,refused};
+    if(refused) storePending(entry,false);     // it will never be in a block: nothing to look for after a reload
+    return;
+  }
+  if(!included && !refused) return renderPending();
+  pending.delete(entry.from);
+  storePending(entry,false);
+  if(included && tx.code===0) resetDraft(entry.kind);
+  follow(entry.kind);
+  // The chain takes the fee before it runs the messages, and a fee that it cannot take fails the transaction there: none is paid.
+  const unpaid=included && /^spendable balance \S+ is smaller than /.test(tx.rawLog);
+  const stake=entry.kind!=="send", why=stake && included && tx.code!==0 ? plain(tx.rawLog,entry.kind) : "";
+  $("checkTx").hidden=$("dropTx").hidden=true;
   $("copyTx").hidden=false;
   $("copyTx").onclick=()=>copyPublic(entry.hash,"Transaction ID");
-  setSendInfo(tx.code===0 ? "Confirmed in block "+tx.height+". Transaction:" :
-    "Failed on chain, code "+tx.code+". Check your balance and review again. Transaction:",entry.hash);
+  setSendInfo(refused ? "Rejected by the node, code "+refused+". Review again." :
+    tx.code===0 ? (done[entry.kind] || "Confirmed in block ")+tx.height+". Transaction:" :
+    "Failed on chain, code "+tx.code+". "+(stake ? (why ? why+" " : "")+(failed[entry.kind] || "The stake did not move.")+(!unpaid ? " The network fee was paid." :
+      " No network fee was taken: the balance of this account was locked in a stake, or spent, before this went through."+(entry.kind==="revoke" ? findFee(entry.from) : "")) : "Check your balance and review again.")+" Transaction:",entry.hash);
   controls();
+  if(refused) return;
   refreshBalance();
   refreshActivity();
+  if(stake) refreshMiners();
 }
+// Offered once the chain has answered that it does not know the payment. Its number is kept (storeForgotten), so a late one and
+// its copy do not pay twice. When the node gives a later number and the person says why, that one is kept instead.
+$("dropTx").onclick=()=>{
+  const entry=pending.get(address);
+  if(!entry?.absent || entry.checking || !signer) return;
+  pending.delete(address);
+  storePending(entry,false);
+  storeForgotten({...entry,sequence:entry.now>entry.sequence ? entry.now : entry.sequence},true);
+  $("checkTx").hidden=$("dropTx").hidden=true;
+  setSendInfo("Forgotten. Compare "+(entry.kind==="send" ? "your balance with what you expect before you pay again." :
+    "the "+traces[entry.kind]+" with what you expect before you start again.")+" Transaction:",entry.hash);
+  controls();
+};
 $("checkTx").onclick=async()=>{
   const entry=pending.get(address);
   if(!entry || entry.checking || !signer) return;
   entry.checking=true;
+  entry.absent=false;
   renderPending();
   let client, tx;
   try{
     client=await StargateClient.connect(rpcURL());
-    if(await client.getChainId()===entry.chain) tx=await client.getTx(entry.hash);
+    if(await client.getChainId()===entry.chain){
+      tx=await client.getTx(entry.hash);
+      entry.absent=!tx;
+    }
   }catch{ /* A failed lookup leaves the outcome open. */ }
   finally{ client?.disconnect(); reportSend(entry,tx); }
 };
-function message(from,to,amount){
-  return {typeUrl:"/cosmos.bank.v1beta1.MsgSend",value:{fromAddress:from,toAddress:to,
+// The bundle knows these six types and no other (wallet/vendor-build/dendra-messages.js), and the list of what can be authorized.
+const GRANT="/cosmos.authz.v1beta1.MsgGrant", REVOKE="/cosmos.authz.v1beta1.MsgRevoke", EXEC="/cosmos.authz.v1beta1.MsgExec";
+function message(kind,from,to,amount,{type,end,owner}={}){
+  if(kind==="send") return {typeUrl:"/cosmos.bank.v1beta1.MsgSend",value:{fromAddress:from,toAddress:to,
     amount:[{denom:CFG.denom,amount:String(amount)}]}};
+  if(kind==="grant") return {typeUrl:GRANT,value:{granter:from,grantee:to,type,end}};
+  if(kind==="revoke") return {typeUrl:REVOKE,value:{granter:from,grantee:to,type}};
+  const forOwner={addFor:"add",withdrawFor:"withdraw"}[kind];
+  if(forOwner) return {typeUrl:EXEC,value:{grantee:from,msgs:[message(forOwner,owner,to,amount)]}};
+  const typeUrl={add:"/dendra.jobs.v1.MsgAddStake",withdraw:"/dendra.jobs.v1.MsgUnbondStake"}[kind];
+  if(!typeUrl) throw new Error("This page does not sign that.");
+  return {typeUrl,value:{creator:from,minerId:to,amount:String(amount)}};
 }
-async function quote(client,from,to,memo,amount,max){
+// The messages of one transaction: one for each thing given or taken back, and one alone for the rest.
+function messages(kind,from,to,amount,more){
+  if(kind==="grant") return more.types.map(type=>message(kind,from,to,null,{type,end:more.end}));
+  if(kind==="revoke") return more.grants.map(({grantee,type})=>message(kind,from,grantee,null,{type}));
+  return [message(kind,from,to,amount,more)];
+}
+// What one transaction of this page may hold. Read before the review, and again on the document itself before a key is asked,
+// whichever key it is. now: the time of the last block, in seconds; without it nothing is authorized.
+const grantDays=[30,7,90], mostDays=Math.max(...grantDays), mostRevokes=50;
+function checkMessages(msgs,from,now){
+  const [first]=msgs, most={[GRANT]:grantable.length,[REVOKE]:mostRevokes}[first?.typeUrl] || 1;
+  if(!first || msgs.length>most || msgs.some(m=>m.typeUrl!==first.typeUrl)) throw new Error("This page does not sign these messages together.");
+  const types=new Set();
+  for(const {typeUrl,value} of msgs){
+    // Who signs: the account that pays, the creator of the miner, the one that gives or takes back, or the one that was authorized.
+    if((value.fromAddress ?? value.creator ?? value.granter ?? value.grantee)!==from) throw new Error("This page signs only for the account that is open.");
+    if((typeUrl===GRANT || typeUrl===REVOKE) && value.grantee===from) throw new Error("Name another account than this one.");
+    if(typeUrl===GRANT){
+      const {grantee,type,end}=value;
+      if(!grantable.includes(type) || types.has(type)) throw new Error("This page does not give that authorization.");
+      types.add(type);
+      if(!validAddress(grantee)) throw new Error("Check the full Dendra address of the account you name.");
+      if(grantee!==first.value.grantee || end!==first.value.end) throw new Error("One transaction authorizes one account and one end.");
+      if(!(end>now && end<=now+mostDays*86400)) throw new Error("An authorization needs an end, at most "+mostDays+" days after the last block.");
+    }
+    if(typeUrl===EXEC){
+      const [inner]=value.msgs;
+      if(value.msgs.length!==1 || !grantable.includes(inner.typeUrl)) throw new Error("This page does not sign that for another account.");
+      if(inner.value.creator===from) throw new Error("Name another account than this one.");
+      if(!validAddress(inner.value.creator)) throw new Error("Check the full Dendra address of the owner.");
+    }
+  }
+}
+// The time of the last block, in seconds. The end of an authorization is worked out from it and not from the clock of this device,
+// which is only a limit: a node that gives a date to come would make the authorization last longer than it says.
+async function chainTime(client){
+  let time;
+  try{ time=Date.parse(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.exec((await client.getBlock()).header.time)[0]+"Z")/1000; }catch{ /* said below */ }
+  if(!Number.isSafeInteger(time)) throw new Error("The date of the last block could not be read. Try again.");
+  if(time>Date.now()/1000+86400) throw new Error("This node gives a later date than this device. Check the date of this device, or choose another node in Network settings.");
+  return time;
+}
+// The simulation leaves out the check of the signature, about 16,000 gas. The margin of the library (1.4) covers it for a payment
+// and for a stake message, and not for an authorization taken back, which is smaller.
+const authzMargin=1.8;
+async function quote(client,kind,from,to,memo,amount,max,more={},now){
+  if(max && kind!=="send") throw new Error("Enter an amount.");
   const funds=await readBalance(client,from);
-  if(!funds || (!max && amount>funds)) throw new Error("Insufficient DNDR.");
+  const pays=kind==="send" || kind==="add", leaves=value=>pays ? value : 0n;     // the rest costs this account its fee and no more
+  const noFee="Insufficient DNDR for the network fee."+(kind==="revoke" ? findFee(from) : "");
+  if(!funds || (!max && leaves(amount)>funds)) throw new Error(pays ? "Insufficient DNDR." : noFee);
   // A different amount can change the encoded size. Simulate Max again until the fee fits.
   let value=max ? 1n : amount;
   for(let i=0;i<5;i++){
-    const msg=message(from,to,value);
-    const fee=await client.calculateFeeForTransaction(from,[msg],memo,"auto");
+    const msgs=messages(kind,from,to,value,more);
+    checkMessages(msgs,from,now);
+    const fee=await client.calculateFeeForTransaction(from,msgs,memo,kind==="send" || ofStake(kind) ? "auto" : authzMargin);
     if(fee?.amount?.length!==1 || fee.amount[0].denom!==CFG.denom || !micro(fee.gas))
       throw new Error("Network fee unavailable.");
     const cost=micro(fee.amount[0].amount);
-    if(!cost || cost>=funds) throw new Error("Insufficient DNDR for the network fee.");
+    if(!cost || cost>=funds) throw new Error(noFee);
     if(max && (i===0 || value+cost>funds)){ value=funds-cost; continue; }
-    if(value+cost>funds) throw new Error("Leave enough DNDR for the network fee.");
-    return {from,to,memo,amount:value,cost,fee,msg,after:funds-value-cost};
+    if(leaves(value)+cost>funds) throw new Error("Leave enough DNDR for the network fee.");
+    return {kind,from,to,memo,more,now,amount:value,cost,fee,msgs,after:funds-leaves(value)-cost};
   }
   throw new Error("Fee changed. Review again.");
 }
 
-// Compare the signed document with a copy made before the extension prompt.
-function checkedSigner(source,check){
+// The same value: no field changed, none missing, none more.
+function sameDocument(a,b){
+  if(a===b) return true;
+  if(!a || !b || typeof a!=="object" || typeof b!=="object" || Array.isArray(a)!==Array.isArray(b)) return false;
+  const names=Object.keys(a);
+  return names.length===Object.keys(b).length && names.every(name=>sameDocument(a[name],b[name]));
+}
+// Compare the signed document with a copy made before the extension prompt. CosmJS signs directly as soon as it finds
+// signDirect, so it is given one way to sign: the one this account has. clock gives the time of the last block, for the end of
+// an authorization.
+function checkedSigner(source,check,clock){
+  const direct=typeof source.signDirect==="function", sign=direct ? "signDirect" : "signAmino";
   return {
     getAccounts:()=>source.getAccounts(),
-    async signDirect(addr,doc){
+    async [sign](addr,doc){
       check();
-      const body=Uint8Array.from(doc.bodyBytes), auth=Uint8Array.from(doc.authInfoBytes);
-      const chain=doc.chainId, account=doc.accountNumber;
-      if(addr!==address || chain!==mainChain) throw new Error("Check the signing account and network.");
-      const result=await source.signDirect(addr,doc);
+      const page=await checkVersion();
+      check();
+      if(!page.signs) throw new Error(page.why);
+      const copy=direct ? {chainId:doc.chainId,accountNumber:String(doc.accountNumber),
+        bodyBytes:Uint8Array.from(doc.bodyBytes),authInfoBytes:Uint8Array.from(doc.authInfoBytes)} : JSON.parse(JSON.stringify(doc));
+      if(addr!==address || (direct ? copy.chainId : copy.chain_id)!==mainChain) throw new Error("Check the signing account and network.");
+      checkMessages(messagesOf(copy),addr,clock());     // read from the document, whatever built it
+      const result=await source[sign](addr,doc);
       check();
       if(mode==="Keplr"){
         const [current]=await source.getAccounts();
         if(current?.address!==addr) throw new Error("Account changed. Reconnect before sending.");
+        const still=await checkVersion();     // its prompt can stay open for hours
+        if(!still.signs) throw new Error(still.why);
       }
       check();
       const signed=result.signed;
       const equal=(a,b)=>a.length===b.length && a.every((v,i)=>v===b[i]);
-      if(signed.chainId!==chain || String(signed.accountNumber)!==String(account) ||
-         !equal(body,signed.bodyBytes) || !equal(auth,signed.authInfoBytes))
+      if(direct ? signed.chainId!==copy.chainId || String(signed.accountNumber)!==copy.accountNumber ||
+           !equal(copy.bodyBytes,signed.bodyBytes) || !equal(copy.authInfoBytes,signed.authInfoBytes) : !sameDocument(copy,signed))
         throw new Error("The signed details changed. Review the fee and memo again.");
-      return result;
+      return {signed:copy,signature:result.signature};     // what was compared is what leaves
     }
   };
 }
-async function send(action){
-  if(!signer || !address || busy || pending.has(address)) return;
-  if(action==="confirm" && !review) return;
+// kind: one of `named`. action: "review", "confirm" or, for a payment, "max".
+async function send(action,kind="send"){
+  if(!signer || !address || busy || !forms[kind]) return;
+  readPending(deviceStore);     // sent from another tab
+  if(pending.has(address)) return renderPending();
+  if(action==="confirm" && review?.kind!==kind) return;
   const approved=review, turn=session, from=address, rpc=rpcURL(), chain=shownChainId, source=signer;
-  const [recipient,input,memo]=fields.map(id=>$(id).value);
-  const to=recipient.trim();
+  const form=forms[kind], draft=form.draft(), {memo}=draft, to=draft.to.trim(), authorizes=kind==="grant" || kind==="revoke";
+  const password=kind==="grant" && action==="confirm" ? form.password?.() : "";
   invalidate();
   const version=revision;
   function check(){
+    vaultDue();     // a saved wallet whose time is over locks here, which changes the session
     if(mode==="Keplr" && window.keplr!==keplrProvider) throw new Error("Reconnect Keplr before sending.");
-    if(session!==turn || revision!==version || rpcURL()!==rpc || shownChainId!==chain ||
-       fields.some((id,i)=>$(id).value!==[recipient,input,memo][i]))
+    const now=form.draft();
+    if(session!==turn || revision!==version || rpcURL()!==rpc || shownChainId!==chain || !sameDocument(now,draft))
       throw new Error("Details changed. Review again.");
   }
-  let client,entry;
+  let client,entry,sequence,time;
   busy=true;
+  preparing=kind;
   controls();
   $("copyTx").hidden=true;
-  setSendInfo("Checking account, balance and network fee…");
+  form.say("Checking account, balance and network fee…");
   try{
-    if(!validAddress(to)) throw new Error("Check the full Dendra recipient address.");
+    if(kind==="send" ? !validAddress(to) : authorizes ? false : !to) throw new Error(kind==="send" ? "Check the full Dendra recipient address." : "Choose a miner.");
     if(/[\u202a-\u202e\u2066-\u2069]/u.test(memo)) throw new Error("Remove directional controls from the memo.");
-    if(from===to) throw new Error("Use a different recipient address.");
+    if(kind==="send" && from===to) throw new Error("Use a different recipient address.");
+    if(kind==="grant" && !draft.types?.length) throw new Error("Choose what this account may do.");
+    if(kind==="grant" && !grantDays.includes(draft.days)) throw new Error("Choose 7, 30 or 90 days.");
+    if(kind==="revoke" && !draft.grants?.length) throw new Error("Nothing to take back.");
     if(chain!==mainChain) throw new Error("Check the Dendra network in Advanced before sending.");
-    const amount=action==="max" ? null : toMicro(input.trim());
+    const amount=action==="max" || authorizes ? null : toMicro(draft.amount.trim());
     const [active]=await source.getAccounts();
     check();
     if(active?.address!==from) throw new Error("Account changed. Reconnect before sending.");
-    client=await SigningStargateClient.connectWithSigner(rpc,checkedSigner(source,check),
-      {gasPrice:GasPrice.fromString(currentNetwork().gasPrice)});
+    client=await SigningStargateClient.connectWithSigner(rpc,checkedSigner(source,check,()=>time),
+      {gasPrice:GasPrice.fromString(currentNetwork().gasPrice),registry,aminoTypes});
+    const numberOf=client.getSequence.bind(client);
+    client.getSequence=async addr=>{     // the library asks for it before a simulation and before a signature
+      const answer=await numberOf(addr), earlier=forgotten.get(from);
+      if(earlier && answer.sequence!==earlier.sequence){
+        const back={...earlier,checking:false,now:answer.sequence,absent:answer.sequence>earlier.sequence};
+        pending.set(from,back);
+        storePending(back,true);
+        throw new Error("The node gives another number for this account.");
+      }
+      sequence=answer.sequence;
+      return answer;
+    };
     await assertChainId(client,rpc);
     check();
-    const next=await quote(client,from,to,memo,amount,action==="max");
+    const {to:_,amount:__,memo:___,...more}=draft;
+    if(kind==="grant"){
+      // The end that was read is the one that is signed: it is worked out once, for the review. Two nodes can be a block apart,
+      // so the time does not go back.
+      const read=action==="confirm" && approved.more.days===more.days ? approved : null;
+      time=Math.max(await chainTime(client),read?.now ?? 0);
+      check();
+      more.end=read ? read.more.end : time+more.days*86400;
+    }
+    const next=await quote(client,kind,from,to,memo,amount,action==="max",more,time);
+    check();
+    next.facts=await form.facts?.(client,next) ?? {};
     check();
     next.chain=chain;
     next.rpc=rpc;
     if(action==="max") $("amount").value=toDisplay(next.amount);
     if(action!=="confirm" || !approved ||
        ["from","to","memo","amount","cost","chain","rpc"].some(k=>approved[k]!==next[k]) ||
+       next.after<approved.after || !sameDocument(approved.facts,next.facts) || !sameDocument(approved.more,next.more) ||
        approved.fee.gas!==next.fee.gas){
       review=next;
       renderReview();
-      setSendInfo(action==="confirm" ? "Details changed. Check the new review." : "Check the details before confirming.");
-      $("summary").focus();
+      form.say(action==="confirm" ? "Details changed. Check the new review." : "Check the details before confirming.");
+      form.focus();
       return;
     }
-    setSendInfo(mode==="Keplr" ? "Check and approve in Keplr…" : "Signing…");
+    if(kind==="grant" && keptHere()){     // a saved wallet, even when it is open
+      try{
+        if(!password) throw new Error("Enter the password of this wallet.");
+        form.say("Checking the password…");
+        await openVault(keptHere(),password);     // checkedSigner() reads again, after it, whether this wallet is still open
+      }catch(e){     // what was read stays on the screen, and only the password is asked again
+        check();
+        review=next;
+        renderReview();
+        form.say("Nothing broadcast. "+e.message);
+        busy=false;
+        controls();
+        form.ask?.();
+        return;
+      }
+    }
+    form.say(mode==="Keplr" ? "Check and approve in Keplr…" : "Signing…");
     // CosmJS calls broadcastTx with the final bytes after signing. Compute the receipt
     // first so even a lost HTTP response can be reconciled with the same ID.
     const broadcast=client.broadcastTx.bind(client);
@@ -2182,27 +4189,30 @@ async function send(action){
       const digest=await crypto.subtle.digest("SHA-256",bytes);
       check();
       const hash=Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,"0")).join("").toUpperCase();
-      entry={hash,from,chain,checking:true};
-      pending.set(from,entry);persistPending();
+      entry={hash,from,chain,kind,sequence,checking:true};
+      pending.set(from,entry);
+      storePending(entry,true);
       renderPending();
+      if(form!==forms.send){     // from here on, the Send panel follows the transaction: it is above the form
+        form.say("");
+        $("sendCard").scrollIntoView?.();
+        $("sendInfo").focus({preventScroll:true});     // the button that was pressed is closed now
+      }
       return broadcast(bytes,...args);
     };
-    const result=await client.signAndBroadcast(from,[next.msg],next.fee,memo);
+    const result=await client.signAndBroadcast(from,next.msgs,next.fee,memo);
     if(entry) reportSend(entry,{...result,hash:result?.transactionHash});
   }catch(e){
     if(entry){
-      if(Number.isSafeInteger(e.code) && e.code>0 && typeof e.codespace==="string" && typeof e.log==="string"){
-        pending.delete(from);persistPending();
-        if(address===from && signer){
-          $("checkTx").hidden=true;
-          setSendInfo("Rejected by the node, code "+e.code+". Review again.",entry.hash);
-          controls();
-        }
-      }else reportSend(entry,null);
+      reportSend(entry,null,Number.isSafeInteger(e.code) && e.code>0 && typeof e.codespace==="string" && typeof e.log==="string" ? e.code : 0);
+    }else if(turn===session && pending.has(from)){     // an earlier transaction is in the way: the Send panel says how
+      form.say("");
+      renderPending();
     }else if(turn===session){
-      setSendInfo("Nothing broadcast. "+(/reject|denied/i.test(e.message) ? "Signature declined. Your draft is here." :
+      if(review) invalidate();     // a review that could not be drawn whole is not one to confirm
+      form.say("Nothing broadcast. "+(/reject|denied/i.test(e.message) ? "Signature declined. Your draft is here." :
         /does not exist on chain/i.test(e.message) ? "Receive DNDR first to open this account." :
-        inDNDR(e.message || "Check your network and review again.")));
+        (kind!=="send" && plain(e.message,kind)) || inDNDR(e.message || "Check your network and review again.")));
     }
   }finally{
     client?.disconnect();
@@ -2223,7 +4233,7 @@ $("btnPing").onclick = async ()=>{
     // here before anyone opens a wallet against this endpoint; if it cannot be read, sending stays refused.
     let id = null, why = "";
     try{ id = await refreshChainId(); }catch(e){ why = (e && e.message) || String(e); }
-    if(id && address){ refreshBalance(); refreshAccountState(); refreshActivity(); }
+    if(id && address){ refreshBalance(); refreshAccountState(); refreshActivity(); refreshMiners(); }
     $("netStatus").textContent = id
       ? "OK · chain-id "+id+" · height "+h+". Signing requires the Dendra chain-id."
       : "reachable · height "+h+" · chain-id "+UNKNOWN+" ("+why+"). Sending is refused until it can be read.";
@@ -2237,6 +4247,11 @@ $("btnPing").onclick = async ()=>{
 // Shown as soon as the page can read it, so the header names the chain before any wallet is opened.
 // A failure here is silent on purpose: the "?" is the message, and nothing can be signed meanwhile.
 refreshChainId().catch(()=>{});
+
+$("install").hidden=!canSave || !!window.matchMedia?.("(display-mode: standalone)").matches || !!navigator.standalone;
+addEventListener("visibilitychange",versionOnScreen,true);
+addEventListener("pageshow",event=>{ if(event.persisted) versionOnScreen(); });
+versionOnScreen();
 </script>
 </body>
 </html>

@@ -62,7 +62,7 @@ func TestRevealAnswerDomain(t *testing.T) {
 		if _, err := seal.OpenAnswer(job, key, p.Nonce, answer); err == nil {
 			t.Error("the client opened an answer with a 16-byte nonce")
 		}
-		if _, err := seal.OpenAnswerBytes(wide, job, p.Nonce, answer); err == nil {
+		if _, _, err := seal.OpenAnswerBytes(wide, job, p.Nonce, answer); err == nil {
 			t.Error("the answer reader accepted the nonce size of a nonstandard cipher")
 		}
 		result := wire.Object{"nonce": hex.EncodeToString(n), "ct": hex.EncodeToString(answer.CT)}

@@ -136,6 +136,20 @@ func (c *chainClient) workModelInfo() ([]modelInfo, error) {
 	return append([]modelInfo{}, infos...), nil
 }
 
+// knownWeights are the weights that the registry accepts for a model, as its last read for an opening gave them: nothing is
+// read again. A job opened without a registry names no model, and can name the weights of any.
+func (c *chainClient) knownWeights(model string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var weights []string
+	for _, row := range c.workRows {
+		if model == modelID || row.id == model {
+			weights = append(weights, row.weights...)
+		}
+	}
+	return weights
+}
+
 func (c *chainClient) currentRegistry() map[string]any {
 	var doc map[string]any
 	if c.useREST() {

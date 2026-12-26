@@ -23,6 +23,11 @@ x-ollama-image: &ollama-image "ollama/ollama:0.34.4@sha256:8262851b2846b87c649ed
 # The installer writes the verified image digest into the project environment.
 x-miner-image: &miner-image "${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}"
 
+# The search tool, SearXNG, from the image of its authors. Its digest is written here and nowhere else. An installer that got it
+# from the second registry, docker.io, gives that name, made again from this line at each kit: Docker finds an image only under
+# the name it came with.
+x-search-tool-image: &search-tool-image "${DENDRA_SEARCH_TOOL_IMAGE:-ghcr.io/searxng/searxng:2026.12.11-810901eb5@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e}"
+
 # The two server settings of each engine that the registry's compute configuration fixes (parallel_slots,
 # kv_cache_type) and that Ollama does not report. One value reaches both the engine and the miner, which builds the
 # config_hash of its commits from it and serves no model whose record asks another value
@@ -155,6 +160,11 @@ services:
       DENDRA_NETWORK: "${DENDRA_NETWORK:?the network (DENDRA_NETWORK of the .env) is not named}"
       DENDRA_MODEL_FETCH: "/model-tools/dendra-miner"
       DENDRA_MODEL_VOLUME: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-models
+      # The engine this service fills, as a command typed on the machine names it.
+      DENDRA_ENGINE_CONTAINER: "dendra-miner-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-1"
+      DENDRA_KIT_DIR: "${DENDRA_KIT_DIR:-}"
+      DENDRA_WSL_DISTRO: "${DENDRA_WSL_DISTRO:-}"
+      DENDRA_HOST_SETTINGS: "${DENDRA_MINER_CONF:-}"
       DENDRA_MODEL_MIRRORS: "${DENDRA_MODEL_MIRRORS:-}"
       DENDRA_MODEL_IMPORT: ""
       DENDRA_MODEL_SOURCE_TIMEOUT: "${DENDRA_MODEL_SOURCE_TIMEOUT:-}"
@@ -208,6 +218,16 @@ services:
       - |
         say() { echo "model-init: $$*"; }
         stop() { echo "model-init: $$* The miner stays stopped."; exit 1; }
+        # The commands the messages advise, written as internal/hostcmd writes them:
+        # advised_commands_test.go::TestComposeAdviceRuns holds the two writers to one answer.
+        host="$${DENDRA_WSL_DISTRO:+wsl.exe -d $$DENDRA_WSL_DISTRO --exec }"
+        root="$${DENDRA_HOST_SETTINGS%/*}"; root="$${root%/gpu/[0-9]*}"
+        update="$${host}bash $${DENDRA_KIT_DIR:-deploy/mainnet-miner}/kit_update.sh$${root:+ --dir $${root%/*}}"
+        install="$${host}bash deploy/mainnet-miner/install.sh --network mainnet --yes"
+        if [ -n "$$DENDRA_KIT_DIR" ] && [ -n "$$root" ]; then
+          install="$${host}bash -c 'bash $$DENDRA_KIT_DIR/install.sh \$$(sed -n s/^DENDRA_INSTALL_ARGS=//p $$root/.env) --yes'"
+        fi
+        remove="$${host}docker exec $$DENDRA_ENGINE_CONTAINER ollama rm"
         # Retry before exiting so Compose can still start the miner if the pull recovers.
         fetch_pinned() {
           "$$DENDRA_MODEL_FETCH" model-fetch "$$@" && return 0
@@ -266,7 +286,7 @@ services:
           [ -n "$$s_file" ] || stop "the engine's store holds no manifest of $$s_name ($$s_store/models/manifests)."
           s_got=$$(echo $$(grep -o 'sha256:[0-9a-f]*' "$$s_file" | sort -u))
           s_want=$$(echo $$(for s_d in "$$@"; do echo "sha256:$$s_d"; done | sort -u))
-          [ "$$s_got" = "$$s_want" ] || stop "the engine's manifest of $$s_name lists $$s_got, not the decided $$s_want: an adapter, a template, params or a projector that was not decided; update the kit (install.sh), whose pins are the decided ones."
+          [ "$$s_got" = "$$s_want" ] || stop "the engine's manifest of $$s_name lists $$s_got, not the decided $$s_want: an adapter, a template, params or a projector that was not decided; update the kit with \`$$update\`, whose pins are the decided ones."
         }
         same_copy() {
           c_source="$$(manifest "$$1" "$$3")" && c_dest="$$(manifest "$$2" "$$3")" &&
@@ -331,24 +351,24 @@ services:
         if [ "$${DENDRA_CPU_JUDGE:-0}" = 1 ]; then
           say "the judge engine installs its pinned model through judge-model-init"
         elif [ "$$DENDRA_NETWORK" = mainnet ] && { [ "$$id" = insufficient ] || [ "$$id" = unread ]; }; then
-          say "The kit has no work model to pull for this card, so check the NVIDIA driver and run bash deploy/mainnet-miner/kit_update.sh."
+          say "The kit has no work model to pull for this card, so check the NVIDIA driver and run \`$$update\`."
         elif [ -z "$$tag" ]; then
-          [ "$$DENDRA_NETWORK" != mainnet ] || stop "$$id is not a work model of the mainnet: the kit pins $$ids, so run bash deploy/mainnet-miner/kit_update.sh to restore the selected model."
+          [ "$$DENDRA_NETWORK" != mainnet ] || stop "$$id is not a work model of the mainnet: the kit pins $$ids, so run \`$$update\` to restore the selected model."
           say "pulling $$id: network $$DENDRA_NETWORK pins no weights for it, the miner checks them against its registry"
-          ollama pull "$$id" || stop "the pull of $$id failed: run docker compose up -d again once the network is back."
+          ollama pull "$$id" || stop "the pull of $$id failed: run \`$$install\` once the network is back."
         else
           say "pulling the decided weights of $$id: the engine tag $$tag, model layer sha256 $$sha"
           prev_tag="$$(manifest "$$tag" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$tag could not be located."
           prev_id="$$(manifest "$$id" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$id could not be located."
           fetch_pinned "$$DENDRA_ENGINE_STORE" "$$tag" "$$sha" "$$index" $$mans || stop "the pull of $$tag failed. See the model source messages above."
           got="$$(layer "$$tag")"
-          [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the decided $$sha: these are not the weights of $$id; update the kit (install.sh), whose pins are the decided ones."
+          [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the decided $$sha: these are not the weights of $$id; update the kit with \`$$update\`, whose pins are the decided ones."
           blob="$$DENDRA_ENGINE_STORE/models/blobs/sha256-$$sha"
           [ -f "$$blob" ] || stop "the model layer of $$tag is not in the engine's store ($$blob)."
           say "reading the model layer once to check its sha256"
           sum="$$(sha256sum < "$$blob")" || stop "the model layer $$blob could not be read."
           sum="$${sum%% *}"
-          [ "$$sum" = "$$sha" ] || stop "the model layer of $$tag in the engine's store has sha256 $$sum, not the decided $$sha: the file is damaged; remove it (docker compose exec ollama ollama rm $$tag, and $$id if it is listed) and run docker compose up -d again."
+          [ "$$sum" = "$$sha" ] || stop "the model layer of $$tag in the engine's store has sha256 $$sum, not the decided $$sha: the file is damaged; remove it with \`$$remove $$tag\` (and $$id the same way if it is listed), then run \`$$install\`."
           same "$$tag" "$$DENDRA_ENGINE_STORE" $$mans
           ollama cp "$$tag" "$$id" || stop "the copy of $$tag under $$id failed (ollama cp)."
           got="$$(layer "$$id")"
@@ -364,12 +384,12 @@ services:
         if [ "$$embed" = "$$e_tag" ]; then
           fetch_pinned "$$DENDRA_ENGINE_STORE" "$$embed" "$$e_sha" "$$DENDRA_EMBED_INDEX_PIN" $$DENDRA_EMBED_MANIFEST || stop "the pull of the embedder $$embed failed."
           got="$$(layer "$$embed")"
-          [ "$$got" = "$$e_sha" ] || stop "the embedder $$embed names the model layer $${got:-?}, not the pinned $$e_sha: update the kit (install.sh), whose pin is the embedder's."
+          [ "$$got" = "$$e_sha" ] || stop "the embedder $$embed names the model layer $${got:-?}, not the pinned $$e_sha: update the kit with \`$$update\`, whose pin is the embedder's."
           blob="$$DENDRA_ENGINE_STORE/models/blobs/sha256-$$e_sha"
           [ -f "$$blob" ] || stop "the model layer of the embedder $$embed is not in the engine's store ($$blob)."
           sum="$$(sha256sum < "$$blob")" || stop "the model layer $$blob could not be read."
           sum="$${sum%% *}"
-          [ "$$sum" = "$$e_sha" ] || stop "the model layer of the embedder $$embed in the engine's store has sha256 $$sum, not the pinned $$e_sha: the file is damaged; remove it (docker compose exec ollama ollama rm $$embed) and run docker compose up -d again."
+          [ "$$sum" = "$$e_sha" ] || stop "the model layer of the embedder $$embed in the engine's store has sha256 $$sum, not the pinned $$e_sha: the file is damaged; remove it with \`$$remove $$embed\`, then run \`$$install\`."
           same "$$embed" "$$DENDRA_ENGINE_STORE" $$DENDRA_EMBED_MANIFEST
           say "the embedder $$embed is pulled with its pinned weights (model layer sha256 $$e_sha)"
         else
@@ -412,6 +432,11 @@ services:
       DENDRA_NETWORK: "${DENDRA_NETWORK:?the network (DENDRA_NETWORK of the .env) is not named}"
       DENDRA_MODEL_FETCH: "/model-tools/dendra-miner"
       DENDRA_MODEL_VOLUME: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-judge-models
+      # The engine this service fills, as a command typed on the machine names it.
+      DENDRA_ENGINE_CONTAINER: "dendra-miner-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-ollama-cpu-1"
+      DENDRA_KIT_DIR: "${DENDRA_KIT_DIR:-}"
+      DENDRA_WSL_DISTRO: "${DENDRA_WSL_DISTRO:-}"
+      DENDRA_HOST_SETTINGS: "${DENDRA_MINER_CONF:-}"
       DENDRA_MODEL_MIRRORS: "${DENDRA_MODEL_MIRRORS:-}"
       DENDRA_MODEL_IMPORT: ""
       DENDRA_MODEL_SOURCE_TIMEOUT: "${DENDRA_MODEL_SOURCE_TIMEOUT:-}"
@@ -441,6 +466,15 @@ services:
       - |
         say() { echo "judge-model-init: $$*"; }
         stop() { echo "judge-model-init: $$* The judge has no model until this is fixed."; exit 1; }
+        # The commands the messages advise: as model-init's.
+        host="$${DENDRA_WSL_DISTRO:+wsl.exe -d $$DENDRA_WSL_DISTRO --exec }"
+        root="$${DENDRA_HOST_SETTINGS%/*}"; root="$${root%/gpu/[0-9]*}"
+        update="$${host}bash $${DENDRA_KIT_DIR:-deploy/mainnet-miner}/kit_update.sh$${root:+ --dir $${root%/*}}"
+        install="$${host}bash deploy/mainnet-miner/install.sh --network mainnet --yes"
+        if [ -n "$$DENDRA_KIT_DIR" ] && [ -n "$$root" ]; then
+          install="$${host}bash -c 'bash $$DENDRA_KIT_DIR/install.sh \$$(sed -n s/^DENDRA_INSTALL_ARGS=//p $$root/.env) --yes'"
+        fi
+        remove="$${host}docker exec $$DENDRA_ENGINE_CONTAINER ollama rm"
         hex64() { case "$$1" in ''|*[!0-9a-f]*) return 1 ;; esac; [ "$${#1}" -eq 64 ]; }
         layer() {
           ollama show --modelfile "$$1" 2>/dev/null | tr -d '"' | while read -r kw path rest; do
@@ -465,7 +499,7 @@ services:
           [ -n "$$s_file" ] || stop "the CPU engine's store holds no manifest of $$s_name ($$s_store/models/manifests)."
           s_got=$$(echo $$(grep -o 'sha256:[0-9a-f]*' "$$s_file" | sort -u))
           s_want=$$(echo $$(for s_d in "$$@"; do echo "sha256:$$s_d"; done | sort -u))
-          [ "$$s_got" = "$$s_want" ] || stop "the CPU engine's manifest of $$s_name lists $$s_got, not the pinned $$s_want: an adapter, a template or params that were not pinned; update the kit (install.sh), whose pin is the judge's."
+          [ "$$s_got" = "$$s_want" ] || stop "the CPU engine's manifest of $$s_name lists $$s_got, not the pinned $$s_want: an adapter, a template or params that were not pinned; update the kit with \`$$update\`, whose pin is the judge's."
         }
         same_copy() {
           c_source="$$(manifest "$$1" "$$3")" && c_dest="$$(manifest "$$2" "$$3")" &&
@@ -508,13 +542,13 @@ services:
         say "pulling the judge's pinned weights: the engine tag $$tag, model layer sha256 $$sha (about 19 GB, one time only)"
         "$$DENDRA_MODEL_FETCH" model-fetch "$$DENDRA_JUDGE_FETCH_STORE" "$$tag" "$$sha" "$$DENDRA_JUDGE_INDEX_PIN" $$DENDRA_JUDGE_MANIFEST || stop "the pull of $$tag failed."
         got="$$(layer "$$tag")"
-        [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the pinned $$sha: update the kit (install.sh), whose pin is the judge's."
+        [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the pinned $$sha: update the kit with \`$$update\`, whose pin is the judge's."
         blob="$$DENDRA_JUDGE_STORE/models/blobs/sha256-$$sha"
         [ -f "$$blob" ] || stop "the model layer of $$tag is not in the CPU engine's store ($$blob)."
         say "reading the model layer once to check its sha256"
         sum="$$(sha256sum < "$$blob")" || stop "the model layer $$blob could not be read."
         sum="$${sum%% *}"
-        [ "$$sum" = "$$sha" ] || stop "the model layer of $$tag in the CPU engine's store has sha256 $$sum, not the pinned $$sha: the file is damaged; remove it (docker compose exec ollama-cpu ollama rm $$tag) and run docker compose up -d again."
+        [ "$$sum" = "$$sha" ] || stop "the model layer of $$tag in the CPU engine's store has sha256 $$sum, not the pinned $$sha: the file is damaged; remove it with \`$$remove $$tag\`, then run \`$$install\`."
         same "$$tag" "$$DENDRA_JUDGE_STORE" $$DENDRA_JUDGE_MANIFEST
         if [ "$$tag" != "$$id" ]; then
           ollama cp "$$tag" "$$id" || stop "the copy of $$tag under $$id failed (ollama cp)."
@@ -558,6 +592,14 @@ services:
     environment:
       GOMAXPROCS: "4"
       DENDRA_HOST_SETTINGS: "${DENDRA_MINER_CONF:?name the installed settings}"
+      # What the miner needs to write a command the way it runs on this machine (internal/hostcmd): the name of its own
+      # container, which follows the card slot, and what a one-off container needs while the miner is stopped.
+      DENDRA_MINER_CONTAINER: "dendra-miner-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-miner-1"
+      DENDRA_MINER_NETWORK: "dendra-miner-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}_default"
+      DENDRA_MINER_IMAGE: *miner-image
+      DENDRA_TOOLS_IMAGE: *ollama-image
+      DENDRA_KIT_DIR: "${DENDRA_KIT_DIR:-}"
+      DENDRA_WSL_DISTRO: "${DENDRA_WSL_DISTRO:-}"
       DENDRA_INIT_MODEL: "${DENDRA_MODEL_ID:?name the installed work model}"
       DENDRA_JUDGE_UPDATE_LOCK: /data/config/jury-lock
       DENDRA_TELEMETRY_MACHINE_DIR: "/data/telemetry-link"
@@ -616,6 +658,9 @@ services:
       - "${DENDRA_SECRETS_DIR:?the passphrase directory is not named (DENDRA_SECRETS_DIR, written by install.sh in the .env)}:/run/dendra-secrets:ro"
       # The private hardware detail the hw-reader service writes (internal/hwsend reads it, signs it and sends it).
       - "hw-detail:/data/hw:ro"
+      # The socket of the machine's web search (service searcher, below). It is mounted always, empty while the search is off:
+      # the search then starts and stops without the miner. One searcher serves every card, so the volume names no slot.
+      - "search-ask:/data/search/ask:ro"
     # The miner writes only its volumes and /tmp, where its round files live (internal/capacity, internal/hwsend).
     # The image's user, written here as well, so that the guard reads it (dendra_mainnet_compose_nonroot_guard.sh).
     user: "65532:65532"
@@ -692,6 +737,118 @@ services:
     mem_limit: 256m
     restart: unless-stopped
 
+  # The web search of the machine, for all its cards. The profile keeps its three services off: a kit that is installed or
+  # updated starts them only by a command that names it, `--profile search up -d --no-build --no-deps search-door searcher`,
+  # then the same with search-tool once its image is there. Without the tool the search uses the open sources only. The
+  # miner depends on none of them. They read what strangers' sites send, so they hold no key, and only the door has a
+  # network (chain/cmd/dendra-miner/internal/searchdoor).
+  search-door:
+    image: *miner-image
+    profiles: ["search"]
+    logging: *logging
+    # A bridge of its own, with nobody else on it. No port is published: the callers come by the sockets.
+    networks: ["search"]
+    command: ["search-door"]
+    environment:
+      GOMAXPROCS: "4"
+      GOMEMLIMIT: "48MiB"
+    volumes:
+      - "search-open:/data/search/open"
+      - "search-lease:/data/search/lease"
+      - "search-engines:/data/search/engines"
+    # The image's healthcheck reads the miner's state document, which this service never writes.
+    healthcheck:
+      disable: true
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # 16 threads for one Go process + 16 spare = 32 PIDs.
+    pids_limit: 32
+    mem_limit: 64m
+    restart: unless-stopped
+
+  searcher:
+    image: *miner-image
+    profiles: ["search"]
+    logging: *logging
+    network_mode: none
+    # Cards of this machine, and machines that share its internet address: 0 when the miner did not say.
+    command: ["searcher", "--cards", "${DENDRA_SEARCH_CARDS:-1}", "--machines", "${DENDRA_SEARCH_MACHINES:-0}"]
+    environment:
+      GOMAXPROCS: "4"
+      GOMEMLIMIT: "48MiB"
+      # Its digest: a tool that sent too much is not used again until this changes.
+      DENDRA_SEARCH_TOOL_IMAGE: *search-tool-image
+    volumes:
+      - "search-ask:/data/search/ask"
+      - "search-open:/data/search/open:ro"
+      - "search-lease:/data/search/lease:ro"
+      - "search-tool:/data/search/tool:ro"
+      # The counts of the day, the rests and the receipts, without a word of a query. Nobody else mounts it.
+      - "search-state:/data/search/state"
+    # The image's healthcheck reads the miner's state document, which this service never writes.
+    healthcheck:
+      disable: true
+    user: "65532:65532"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # 16 threads for one Go process + 16 spare = 32 PIDs.
+    pids_limit: 32
+    mem_limit: 64m
+    restart: unless-stopped
+
+  # SearXNG, changed by its settings only (search-tool.yml). It reads the pages of the web engines, so it has no network: it
+  # answers the searcher on one socket, and goes out by the door's, to the one engine that is open.
+  search-tool:
+    image: *search-tool-image
+    profiles: ["search"]
+    # No log at all: it writes the whole address of a request that an engine refused, and the reader's words are in it.
+    logging:
+      driver: none
+    network_mode: none
+    # A crash leaves the socket behind, and it would not start on it.
+    entrypoint: ["sh", "-c", "rm -f /run/ask/ask.sock; exec /usr/local/searxng/.venv/bin/granian searx.webapp:app"]
+    environment:
+      SEARXNG_SETTINGS_PATH: "/run/settings.yml"
+      GRANIAN_UDS: "/run/ask/ask.sock"
+      GRANIAN_UDS_PERMISSIONS: "438"   # 0666: who sees the socket is decided by who mounts its volume
+      HOME: "/tmp"
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - "search-engines:/run/door:ro"
+      - "search-tool:/run/ask"
+    configs:
+      - source: search-tool-settings
+        target: "/run/settings.yml"
+    # The image declares two volumes. Without these folders in memory, each container would leave two nameless ones.
+    tmpfs:
+      - "/tmp:size=16m"
+      - "/etc/searxng:size=1m"
+      - "/var/cache/searxng:size=16m"
+    user: "65533:65533"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    cpus: 1.0
+    # It uses about 85 MB, and is the first to go when the machine runs out of memory. Below 1000, a model that fills
+    # most of the memory would go before it.
+    mem_limit: 256m
+    memswap_limit: 256m
+    oom_score_adj: 1000
+    restart: unless-stopped
+
+configs:
+  # Mounted read-only. The tool's user must be able to read it: an installer that copies it gives it the mode 0644.
+  search-tool-settings:
+    file: "${DENDRA_SEARCH_TOOL_SETTINGS:-./search-tool.yml}"
+
+networks:
+  search:
+    name: dendra-${DENDRA_NETWORK}-search
+
 # Every volume is named by its network (see the top of this file).
 volumes:
   model-tools:
@@ -708,3 +865,20 @@ volumes:
     name: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-telemetry-link
   hw-detail:         # the private hardware snapshot is rewritten by the probe
     name: dendra-${DENDRA_NETWORK}${DENDRA_SLOT_SUFFIX:-}-hw-detail
+  # The web search has one set for the machine, whatever the number of cards: these names carry no slot.
+  search-ask:        # the searcher's socket
+    name: dendra-${DENDRA_NETWORK}-search-ask
+  search-open:       # the door's socket to the open sources
+    name: dendra-${DENDRA_NETWORK}-search-open
+  search-lease:      # the door's socket that opens one search engine
+    name: dendra-${DENDRA_NETWORK}-search-lease
+  search-engines:    # the door's socket to that engine
+    name: dendra-${DENDRA_NETWORK}-search-engines
+  search-state:      # the counts, the rests and the receipts of the search
+    name: dendra-${DENDRA_NETWORK}-search-state
+  search-tool:       # the search tool's socket, in memory: the tool can write 1 MB there, and nothing on the disk
+    name: dendra-${DENDRA_NETWORK}-search-tool
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=65533,mode=0755"

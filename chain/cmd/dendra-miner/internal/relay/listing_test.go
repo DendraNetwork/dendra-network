@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -146,4 +147,73 @@ func TestFullListingSharesDeadlineWithSuffixProbe(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The preference goes with a tag and to the miner's own list only, and only the relay's word counts as a wait.
+func TestHoldListingAsksAndReadsThePreference(t *testing.T) {
+	const tag = `"queue"`
+	for _, tc := range []struct {
+		name, applied  string
+		seconds        int
+		status, second int // of the suffix route, then of the second answer
+		asked          string
+		held           bool
+	}{
+		{"held", "wait=3", 3, 200, 304, "wait=3", true},
+		{"changed", "wait=3", 3, 200, 200, "wait=3", true},
+		{"older relay", "", 3, 200, 304, "wait=3", false},
+		{"another preference", "respond-async", 3, 200, 304, "wait=3", false},
+		{"not wanted", "wait=3", 0, 200, 304, "", false},
+		{"full list", "wait=3", 3, 404, 304, "", false},
+		{"failed", "wait=3", 3, 200, 503, "wait=3", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			serveRelayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("suffix") != "" && tc.status != 200 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				asked = append(asked, r.Header.Get("Prefer"))
+				if tc.applied != "" {
+					w.Header().Set("Preference-Applied", tc.applied)
+				}
+				w.Header().Set("ETag", tag)
+				if r.Header.Get("If-None-Match") == tag {
+					w.WriteHeader(tc.second)
+				}
+				if r.Header.Get("If-None-Match") != tag || tc.second == 200 {
+					fmt.Fprint(w, `{"req":["job__m"],"res":[]}`)
+				}
+			})
+			c := Client{URL: "http://localhost:80", ID: "m"}
+			if _, held, err := c.HoldListing(t.Context(), tc.seconds); err != nil || held {
+				t.Fatalf("first list: held %v, %v", held, err)
+			}
+			d, held, err := c.HoldListing(t.Context(), tc.seconds)
+			if held != tc.held || (err != nil) != (tc.second == 503) || err == nil && !reflect.DeepEqual(d["req"], []any{"job__m"}) {
+				t.Fatalf("second list: %v, held %v, %v", d, held, err)
+			}
+			if want := []string{"", tc.asked}; !reflect.DeepEqual(asked, want) {
+				t.Fatalf("preferences %q, want %q", asked, want)
+			}
+		})
+	}
+}
+
+// A piece carries its token and nothing of the miner, and the word of a refusal comes back.
+func TestPostPiece(t *testing.T) {
+	serveRelayFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method != "POST" || r.URL.Path != "/live/job__m" || string(body) != "frame" || r.ContentLength != 5 ||
+			r.Header.Get("X-Dendra-Live") != "token" || r.Header.Get("Content-Type") != "application/octet-stream" || r.Header.Get("X-Dendra-Sig") != "" {
+			t.Errorf("%s %s %q %v", r.Method, r.URL, body, r.Header)
+		}
+		w.WriteHeader(429)
+		fmt.Fprint(w, `{"error":"pace"}`)
+	})
+	c := Client{URL: "http://localhost:80", ID: "m"}
+	if status, word, err := c.PostPiece("job__m", "token", []byte("frame")); status != 429 || word != "pace" || err != nil {
+		t.Fatalf("%d %q %v", status, word, err)
+	}
 }

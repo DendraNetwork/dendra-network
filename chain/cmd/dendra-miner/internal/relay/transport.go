@@ -55,7 +55,7 @@ func call(ctx context.Context, method, target string, body []byte, headers map[s
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
-	if body != nil {
+	if body != nil && r.Header.Get("Content-Type") == "" {
 		r.Header.Set("Content-Type", "application/json")
 	}
 	// HTTP/2 can return context.Canceled even when our timer expired.

@@ -159,11 +159,12 @@ func TestFailedOpeningWithGasReleasesWorker(t *testing.T) {
 					if tc == "unconfirmed height" {
 						out.Header().Del("x-cosmos-block-height")
 					}
-					rows := []any{result}
 					if tc == "partial index" {
-						rows = nil
+						fmt.Fprint(out, `{"total":"1","tx_responses":null}`)
+						break
 					}
-					json.NewEncoder(out).Encode(map[string]any{"total": "1", "tx_responses": rows})
+					raw, _ := json.Marshal(map[string]any{"total": "1", "tx_responses": []any{result}})
+					fmt.Fprint(out, searched(t, r, string(raw)))
 				case r.URL.Path == "/dendra/jobs/v1/job/"+id:
 					fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"fee":"100","state":"open"}}`, id, testAddress)
 				case strings.HasSuffix(r.URL.Path, "/commit"):

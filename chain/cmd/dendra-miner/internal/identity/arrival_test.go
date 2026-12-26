@@ -276,7 +276,7 @@ func TestNewcomerStakeOfTheDay(t *testing.T) {
 	}{
 		{"in the ramp, unfunded", arrivalChain{required: "19333333", roleMin: "20000000", balance: "0"}, true, 0, Deferred, "stake_unfunded", "", "requires a stake of 19.333333 DNDR (19333333 udndr) to register a miner now, and this machine's key " + address + " holds 0 DNDR (0 udndr)"},
 		{"in the ramp, funded", arrivalChain{required: "19333333", roleMin: "20000000", balance: "19333333"}, true, 0, Registered, "", "19333333", "registering at the stake the chain requires of a miner now, 19.333333 DNDR"},
-		{"above an explicit stake_max", arrivalChain{required: "10000000", roleMin: "20000000", balance: "15000000"}, false, 5000000, Refused, "stake_above_cap", "", "above stake_max 5 DNDR"},
+		{"above an explicit stake_max", arrivalChain{required: "10000000", roleMin: "20000000", balance: "15000000"}, false, 5000000, Refused, "stake_above_cap", "", "above stake_max 5 DNDR (5000000 udndr): no registration was attempted. Raise stake_max to register. `bash deploy/mainnet-miner/install.sh --network mainnet --stake-max 10000000` shows the plan"},
 		{"an explicit stake_max of 0 during the welcome", arrivalChain{required: "0", roleMin: "20000000", balance: "0"}, false, 0, Registered, "", "0", "registering at 0 DNDR"},
 		{"the stake omitted is 0", arrivalChain{required: "", roleMin: "20000000", balance: "0"}, true, 0, Registered, "", "0", "registering at 0 DNDR"},
 		{"a chain without the query", arrivalChain{required: "unknown", balance: "0"}, true, 0, Registered, "", "0", "registering at 0 DNDR"},

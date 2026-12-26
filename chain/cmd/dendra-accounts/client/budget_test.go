@@ -153,7 +153,8 @@ func TestBudgetAdmission(t *testing.T) {
 				case strings.Contains(r.URL.Path, "/account_info/"):
 					doc = map[string]any{"info": map[string]any{"address": testAddress, "sequence": fmt.Sprint(len(receipts)), "pub_key": fixtureKey}}
 				case strings.HasSuffix(r.URL.Path, "/txs"):
-					doc = map[string]any{"total": fmt.Sprint(len(receipts)), "tx_responses": receipts}
+					raw, _ := json.Marshal(map[string]any{"total": fmt.Sprint(len(receipts)), "tx_responses": receipts})
+					doc = json.RawMessage(searched(t, r, string(raw)))
 				default:
 					t.Fatalf("unexpected request %s", r.URL)
 				}
@@ -208,7 +209,7 @@ func TestCheckpointWaitsForIndexedSettlement(t *testing.T) {
 		t.Fatal("a gateway answer without an indexed settlement was counted as paid", checkpoint.Paid)
 	}
 	foreign := true
-	fixture := mockSettlement(w, checkpoint.Pending, &foreign, 100)
+	fixture := mockSettlement(t, w, checkpoint.Pending, &foreign, 100)
 	if sent, err := w.step(ctx); sent || err == nil {
 		t.Fatal("foreign receipt concealed a missing debit")
 	}
@@ -253,7 +254,7 @@ func TestRestartKeepsAnIndexedPaymentOnItsSettlementDay(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := false
-	mockSettlement(w, s.Pending, &foreign, 100)
+	mockSettlement(t, w, s.Pending, &foreign, 100)
 	at := w.now().Add(24 * time.Hour)
 	w.now = func() time.Time { return at }
 	base := w.http.Transport
@@ -419,15 +420,15 @@ type settlementFixture struct {
 	settlementHeight string
 }
 
-func installSettlementHistory(w *workload, foreign *bool) {
+func installSettlementHistory(t testing.TB, w *workload, foreign *bool) {
 	s, err := loadState(filepath.Join(w.cfg.dataDir, "state.json"))
 	if err != nil {
 		panic(err)
 	}
-	mockSettlement(w, s.Pending, foreign, 95)
+	mockSettlement(t, w, s.Pending, foreign, 95)
 }
 
-func mockSettlement(w *workload, jobID string, foreign *bool, openFee int64) *settlementFixture {
+func mockSettlement(t testing.TB, w *workload, jobID string, foreign *bool, openFee int64) *settlementFixture {
 	fixture := &settlementFixture{settlementHeight: "41"}
 	network := w.http.Transport
 	w.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -468,7 +469,7 @@ func mockSettlement(w *workload, jobID string, foreign *bool, openFee int64) *se
 				receipts = append(receipts, doc)
 			}
 			raw, _ := json.Marshal(map[string]any{"total": "2", "tx_responses": receipts})
-			body = string(raw)
+			body = searched(t, r, string(raw))
 		default:
 			return network.RoundTrip(r)
 		}
@@ -489,7 +490,7 @@ func TestLegacyOccurrenceNeedsAnIdentifiedArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := false
-	installSettlementHistory(w, &foreign)
+	installSettlementHistory(t, w, &foreign)
 	if sent, err := w.step(context.Background()); err != nil || sent || g.calls.Load() != 0 {
 		t.Fatalf("indexed sentinel released the legacy reservation: sent=%t err=%v", sent, err)
 	}
@@ -679,9 +680,10 @@ func TestSettlementHistoryPages(t *testing.T) {
 			fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, count, key)
 		case strings.HasSuffix(r.URL.Path, "/txs"):
 			pages++
-			var first, last int
-			if _, err := fmt.Sscanf(r.URL.Query().Get("query"), "coin_spent.spender='"+testAddress+"' AND tx.height >= %d AND tx.height <= %d", &first, &last); err != nil || first < 1 || last > count {
-				t.Fatal("unbound history query", err)
+			from, to := searchedBlocks(t, r)
+			first, last := int(from), int(to)
+			if first < 1 || last > count {
+				t.Fatal("unbound history query", first, last)
 			}
 			var rows []string
 			for i := first - 1; i < min(first+99, last); i++ {

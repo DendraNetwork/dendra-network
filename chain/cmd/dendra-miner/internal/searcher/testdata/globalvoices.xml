@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	xmlns:dc="http://purl.org/dc/elements/1.1/"
+	xmlns:atom="http://www.w3.org/2005/Atom">
+<channel>
+	<title>Global Voices</title>
+	<atom:link href="https://globalvoices.org/feed/" rel="self" type="application/rss+xml" />
+	<link>https://globalvoices.org</link>
+	<item>
+		<title>Schools of the valley teach two languages</title>
+		<link>https://globalvoices.org/2026/12/22/schools-of-the-valley-teach-two-languages/</link>
+		<dc:creator><![CDATA[A Writer]]></dc:creator>
+		<pubDate>Tue, 22 Dec 2026 08:19:18 +0000</pubDate>
+		<category><![CDATA[Environment]]></category>
+		<guid isPermaLink="false">https://globalvoices.org/?p=1</guid>
+		<description><![CDATA[Pupils read in both &#8220;from the first year&#8221;.]]></description>
+		<content:encoded><![CDATA[<p>The whole story, which is not read.</p>]]></content:encoded>
+	</item>
+	<item>
+		<title>A harbour town plants 400 trees</title>
+		<link>https://globalvoices.org/2026/12/21/a-harbour-town-plants-400-trees/</link>
+		<dc:creator><![CDATA[A Writer]]></dc:creator>
+		<pubDate>Mon, 21 Dec 2026 10:00:00 +0000</pubDate>
+		<category><![CDATA[Environment]]></category>
+		<guid isPermaLink="false">https://globalvoices.org/?p=1</guid>
+		<description><![CDATA[<p>Neighbours chose where each tree of the harbour goes&nbsp;first.</p>]]></description>
+		<content:encoded><![CDATA[<p>The whole story, which is not read.</p>]]></content:encoded>
+	</item>
+</channel>
+</rss>

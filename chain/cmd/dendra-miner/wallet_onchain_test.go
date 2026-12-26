@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig/netsigtest"
 )
@@ -25,6 +28,9 @@ import (
 // STEP=sign is `dendra-miner wallet sign` itself (walletSignCLI), on the settings an owner-mode install writes (owner
 // and wallet the same address) and a network file signed with the test key, on this process's terminal: the script
 // gives it a pseudo-terminal and types "yes" and the 24 words on it, as an owner would.
+//
+// STEP=stake is `dendra-miner stake read` (stakeRead) with the machine key: the stake it reads, who created the miner, and
+// whether this key can move the stake. dendra_wallet_operator_disposable_test.sh uses it, with STEP=wait.
 func TestWalletOnChain(t *testing.T) {
 	e := func(k string) string { return os.Getenv("DENDRA_WALLET_E2E_" + k) }
 	if e("NODE") == "" {
@@ -44,7 +50,7 @@ func TestWalletOnChain(t *testing.T) {
 		chaincli.Use(nil)
 		chain := &chaincli.Chain{Node: e("NODE"), ChainID: e("CHAIN"), ID: mid, KeyDir: e("KEYRING_DIR"), Backend: "test"}
 		w := &identity.OwnerWait{Chain: chain, KeyDir: e("KEYDIR"), ID: mid, Addr: e("ADDRESS"), Owner: owner, PayoutNamed: true,
-			Project: e("PROJECT"), Payout: payoutOf(owner, owner, os.Stdout), EncPub: e("ENC"), StakeMax: stakeMax, Log: os.Stdout}
+			Payout: payoutOf(owner, owner, os.Stdout), EncPub: e("ENC"), StakeMax: stakeMax, Log: os.Stdout}
 		mining, r, phase := w.Pass(time.Now())
 		prepared := "-"
 		if w.Prepared != nil {
@@ -52,6 +58,22 @@ func TestWalletOnChain(t *testing.T) {
 		}
 		fmt.Printf("KIT_WAIT %v %s %s\n", mining, prepared, strings.ReplaceAll(phase, " ", "_"))
 		fmt.Printf("KIT_RECORD %s %s %s %s\n", r.State, dash(r.Creator), dash(r.Operator), dash(r.PayoutAddress))
+	case "stake":
+		chaincli.Use(nil)
+		chain := &chaincli.Chain{Node: e("NODE"), ChainID: e("CHAIN"), ID: mid, KeyDir: e("KEYRING_DIR"), Backend: "test"}
+		var out bytes.Buffer
+		var doc stakeDoc
+		if rc := stakeRead(chain, e("ADDRESS"), &config.Settings{}, e("KEYDIR"), &out); rc != exitStopped {
+			t.Fatalf("stake read ends with %d: %s", rc, out.String())
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		stake := "-"
+		if doc.Stake != nil {
+			stake = strconv.FormatUint(*doc.Stake, 10)
+		}
+		fmt.Printf("KIT_STAKE %s %s %v\n", stake, dash(doc.Creator), doc.CanSign)
 	case "sign":
 		dir := t.TempDir()
 		conf := filepath.Join(dir, "dendra-miner.conf")
@@ -77,7 +99,7 @@ func TestWalletOnChain(t *testing.T) {
 		})
 		fmt.Printf("KIT_SIGN %d\n", rc)
 	default:
-		t.Fatalf("DENDRA_WALLET_E2E_STEP is %q, not wait or sign", e("STEP"))
+		t.Fatalf("DENDRA_WALLET_E2E_STEP is %q, not wait, stake or sign", e("STEP"))
 	}
 }
 

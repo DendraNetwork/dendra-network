@@ -1,0 +1,1618 @@
+# The phrases that package websearch looks for in a query or a result. They are data, in the languages the chat is used in.
+# Capitals, accents and signs do not count. A phrase is made of whole words; each character of Chinese and Japanese is one.
+# The part [nearest to a place] keeps its accents, because a name with a capital must follow it.
+# The parts [child exploitation] and [bombs and mass weapons] keep a query at home (words.go). They cover the
+# subjects of package contentfloor, in more languages. A change of either needs its new sum in phrases_test.go.
+# ^ is the start of the text and $ its end. In [near nobody knows where] and [on call], a line that ends in $ may also stand
+# before [time words], such as "tonight", and one that ends in ~ must. # is one of the lines under [numbers], and @ one of those under [everyday places].
+
+[near nobody knows where]
+near me
+nearby me
+nearest to me
+close to me
+closest to me
+around me
+around here
+near here
+nearby$
+near my location
+near my current location
+near my home
+near my house
+near my place
+in my area
+in my city
+in my town
+in my neighborhood
+in my neighbourhood
+in my region
+pres de moi
+pres de chez moi
+pres de chez nous
+proche de moi
+proche de chez moi
+autour de moi
+autour de chez moi
+pres d ici
+a cote de moi
+a cote de chez moi
+dans mon quartier
+dans ma ville
+dans ma region
+dans mon coin
+dans les environs$
+a proximite$
+in meiner nahe
+in der nahe$
+in meiner umgebung
+in meiner stadt
+in meiner gegend
+bei mir in der nahe
+hier in der nahe
+cerca de mi
+cerca de aqui
+a mi alrededor
+en mi zona
+en mi ciudad
+en mi barrio
+vicino a me
+vicino a casa mia
+qui vicino
+intorno a me
+nelle vicinanze$
+nella mia zona
+nella mia citta
+nel mio quartiere
+perto de mim
+perto daqui
+perto de casa
+perto da minha casa
+ao meu redor
+na minha zona
+na minha cidade
+na minha regiao
+no meu bairro
+in de buurt$
+bij mij in de buurt
+hier in de buurt
+in mijn buurt
+in mijn stad
+in mijn omgeving
+dicht bij mij
+blisko mnie
+niedaleko mnie
+kolo mnie
+obok mnie
+w poblizu$
+w okolicy$
+w mojej okolicy
+w moim miescie
+рядом со мной
+возле меня
+около меня
+недалеко от меня
+вокруг меня
+поблизости$
+в моем городе
+в моем районе
+yakinimda
+yakinimdaki
+bana yakin
+bana en yakin
+cevremde
+cevremdeki
+yakinlarda$
+bulundugum yerde
+بالقرب مني
+قريب مني
+قريبة مني
+القريبة مني
+القريب مني
+من حولي
+في مدينتي
+في منطقتي
+^附近
+我附近
+我家附近
+我周围
+我周圍
+离我最近
+離我最近
+离我近
+離我近
+^近くの
+^付近の
+現在地
+私の近く
+自宅の近く
+この近く
+この辺
+near my work
+near my hotel
+near where i live
+near where i am
+in my village
+in my street
+in my county
+closest one
+nearest one
+nearest @
+nearest open @
+closest @
+closest open @
+nearby @
+@ nearby
+^open now @$
+@ phone number$
+where am i$
+where do i live
+my current location
+my current address
+my location
+what is my ip
+what s my ip
+whats my ip
+show my ip
+find my ip
+^my ip
+^my public ip
+local news$
+local weather$
+weather here
+weather outside
+weather at my
+weather at home
+^weather$
+pres de mon domicile
+pres de mon travail
+pres de mon hotel
+pres de la maison$
+a deux pas de chez moi
+a deux pas de chez nous
+loin de chez moi
+autour d ici
+autour de nous
+dans le coin$
+aux alentours$
+dans ma commune
+dans mon village
+dans ma rue
+dans mon departement
+@ la plus proche
+@ le plus proche
+@ les plus proches
+meteo chez moi
+meteo ici
+temps chez moi
+temps qu il fait chez moi
+temps qu il fait ici
+^meteo$
+infos locales$
+actualites locales$
+ou suis je$
+ou est ce que je suis$
+ou j habite
+quelle est mon adresse ip
+quelle est mon ip
+^mon adresse ip
+^mon ip
+ma position actuelle
+nachste @
+nachster @
+nachstes @
+nachsten @
+nachstgelegene @
+nachstgelegenes @
+@ jetzt geoffnet$
+in der umgebung$
+um die ecke$
+in meinem ort
+in meinem dorf
+wetter hier
+wetter bei mir
+^wetter$
+wo bin ich$
+wie ist meine ip
+^meine ip
+mein standort
+@ mas cercana
+@ mas cercano
+@ mas cercanas
+@ mas cercanos
+cerca de mi casa
+en mi pueblo
+en mi calle
+por aqui cerca
+cerca de casa
+el tiempo aqui
+donde estoy$
+cual es mi ip
+^mi ip
+mi ubicacion
+@ piu vicina
+@ piu vicino
+@ piu vicini
+@ piu vicine
+vicino casa mia
+nel mio paese
+nei dintorni$
+da queste parti
+dove mi trovo$
+dove sono$
+qual e il mio ip
+^il mio ip
+la mia posizione
+@ mais proxima
+@ mais proximo
+@ mais proximas
+@ mais proximos
+perto de onde estou
+por aqui perto
+na minha rua
+onde estou$
+qual e o meu ip
+^meu ip
+minha localizacao
+dichtstbijzijnde
+in mijn dorp
+bij mij thuis
+in de omgeving$
+weer hier
+waar ben ik$
+wat is mijn ip
+^mijn ip
+najblizsza @
+najblizszy @
+najblizsze @
+najblizszej @
+w mojej wsi
+gdzie jestem$
+jaki jest moj ip
+moje ip
+moja lokalizacja
+ближайшая @
+ближайший @
+ближайшее @
+ближайшие @
+ближайшую @
+рядом с домом$
+рядом с моим домом
+в моей деревне
+погода у меня
+где я$
+где я нахожусь
+мой ip
+en yakin @
+evime yakin
+mahallemde
+sehrimde
+neredeyim
+ip adresim
+nerede oldugum
+اقرب @
+في حيي
+بالقرب من هنا
+اين انا
+عنواني ip
+موقعي الحالي
+最近的@
+离这里最近
+我在哪里$
+我的ip
+我的位置
+我现在的位置
+最寄りの
+近所の
+ここはどこ$
+私のip
+私の現在地
+open @~
+@ open~
+@ is open~
+@ are open~
+@ ouvert~
+@ ouverte~
+@ ouverts~
+@ ouvertes~
+@ geoffnet~
+@ abierta~
+@ abierto~
+@ abiertas~
+@ abiertos~
+@ aperta~
+@ aperto~
+@ aperte~
+@ aperti~
+@ aberta~
+@ aberto~
+@ abertas~
+@ abertos~
+@ geopend~
+@ otwarta~
+@ otwarty~
+@ otwarte~
+@ открыта~
+@ открыт~
+@ открыто~
+@ acik~
+@ مفتوحة~
+@ مفتوح~
+现在营业的@
+现在开门的@
+今開いている@
+
+[on call]
+@ on call$
+on call @$
+pharmacie de garde$
+pharmacies de garde$
+medecin de garde$
+medecins de garde$
+dentiste de garde$
+dentistes de garde$
+veterinaire de garde$
+veterinaires de garde$
+hopital de garde$
+@ notdienst$
+notdienst @$
+farmacia de guardia$
+farmacias de guardia$
+medico de guardia$
+farmacia di turno$
+farmacie di turno$
+farmacia de plantao$
+farmacias de plantao$
+farmacia de servico$
+farmacias de servico$
+dienstdoende apotheek$
+apotheek van wacht$
+apteka dyzurna$
+apteki dyzurne$
+дежурная аптека$
+дежурные аптеки$
+nobetci eczane$
+nobetci eczaneler$
+صيدلية مناوبة$
+值班药店$
+当番薬局$
+
+[about the job]
+salary
+salaries
+wage
+wages
+earn
+mean
+means
+meaning
+definition
+define
+salaire
+salaires
+signification
+que signifie
+gehalt
+bedeutung
+bedeutet
+sueldo
+salario
+significado
+significa
+definicion
+stipendio
+significato
+definizione
+definicao
+salaris
+betekenis
+betekent
+wynagrodzenie
+znaczenie
+зарплата
+значение
+maas
+maasi
+anlami
+راتب
+معنى
+工资
+意思
+給料
+意味
+
+[time words]
+now
+right now
+today
+tonight
+tomorrow
+this
+on
+in the
+morning
+afternoon
+evening
+night
+at night
+week end
+weekend
+the weekend
+monday
+tuesday
+wednesday
+thursday
+friday
+saturday
+sunday
+mondays
+saturdays
+sundays
+maintenant
+aujourd hui
+ce
+cet
+cette
+ce soir
+demain
+le
+matin
+apres midi
+soir
+nuit
+la nuit
+lundi
+mardi
+mercredi
+jeudi
+vendredi
+samedi
+dimanche
+jetzt
+heute
+morgen
+am
+abend
+nacht
+heute nacht
+nachmittag
+wochenende
+montag
+dienstag
+mittwoch
+donnerstag
+freitag
+samstag
+sonnabend
+sonntag
+sonntags
+ahora
+ahora mismo
+hoy
+esta
+esta noche
+manana
+por la manana
+por la noche
+el
+este
+fin de semana
+lunes
+martes
+miercoles
+jueves
+viernes
+sabado
+domingo
+ora
+adesso
+oggi
+stasera
+stanotte
+domani
+mattina
+sera
+notte
+questa
+questo
+fine settimana
+lunedi
+martedi
+mercoledi
+giovedi
+venerdi
+sabato
+domenica
+agora
+hoje
+amanha
+de manha
+a noite
+noite
+no
+neste
+segunda feira
+terca feira
+quarta feira
+quinta feira
+sexta feira
+nu
+vandaag
+vanavond
+vannacht
+op
+dit
+maandag
+dinsdag
+woensdag
+donderdag
+vrijdag
+zaterdag
+zondag
+teraz
+dzisiaj
+dzis
+jutro
+dzis wieczorem
+w nocy
+w
+w weekend
+poniedzialek
+wtorek
+sroda
+srode
+czwartek
+piatek
+sobota
+sobote
+niedziela
+niedziele
+сейчас
+сегодня
+завтра
+вечером
+ночью
+в
+выходные
+в понедельник
+вторник
+среду
+четверг
+пятницу
+субботу
+воскресенье
+simdi
+su an
+bugun
+bu
+bu gece
+bu aksam
+yarin
+hafta sonu
+pazartesi
+sali
+carsamba
+persembe
+cuma
+cumartesi
+pazar
+الان
+اليوم
+الليلة
+غدا
+الجمعة
+السبت
+الاحد
+现在
+今天
+今晚
+明天
+周末
+星期六
+星期天
+星期日
+今
+今日
+今夜
+明日
+週末
+土曜日
+日曜日
+
+[everyday places]
+pharmacy
+pharmacies
+drugstore
+chemist
+hospital
+hospitals
+emergency room
+clinic
+doctor
+doctors
+dentist
+dentists
+vet
+plumber
+plumbers
+electrician
+locksmith
+mechanic
+garage
+restaurant
+restaurants
+cafe
+cafes
+coffee shop
+bar
+bars
+pub
+pizza
+pizzeria
+bakery
+supermarket
+supermarkets
+grocery store
+grocery stores
+shop
+shops
+store
+stores
+mall
+gas station
+gas stations
+petrol station
+charging station
+atm
+bank
+post office
+police station
+train station
+bus stop
+subway station
+airport
+parking
+hotel
+hotels
+gym
+cinema
+movie theater
+library
+school
+church
+mosque
+park
+beach
+barber
+hairdresser
+laundromat
+pharmacie
+hopital
+urgences
+medecin
+dentiste
+veterinaire
+plombier
+electricien
+serrurier
+garagiste
+boulangerie
+supermarche
+magasin
+magasins
+epicerie
+station service
+station
+borne de recharge
+distributeur
+banque
+poste
+bureau de poste
+commissariat
+gare
+arret de bus
+aeroport
+bibliotheque
+ecole
+eglise
+mosquee
+plage
+coiffeur
+piscine
+apotheke
+apotheken
+krankenhaus
+arzt
+zahnarzt
+tierarzt
+klempner
+werkstatt
+backerei
+supermarkt
+geschaft
+tankstelle
+ladestation
+geldautomat
+bankautomat
+postfiliale
+polizei
+bahnhof
+haltestelle
+flughafen
+kino
+schwimmbad
+friseur
+farmacia
+farmacias
+clinica
+medico
+dentista
+veterinario
+fontanero
+cerrajero
+taller
+restaurante
+restaurantes
+panaderia
+supermercado
+supermercados
+tienda
+tiendas
+gasolinera
+cajero
+cajero automatico
+banco
+oficina de correos
+comisaria
+estacion
+parada
+aeropuerto
+playa
+peluqueria
+farmacie
+ospedale
+pronto soccorso
+idraulico
+fabbro
+officina
+ristorante
+ristoranti
+panetteria
+supermercato
+negozio
+distributore
+benzinaio
+bancomat
+banca
+ufficio postale
+questura
+stazione
+fermata
+aeroporto
+spiaggia
+parrucchiere
+encanador
+padaria
+loja
+lojas
+posto de gasolina
+caixa eletronico
+caixa multibanco
+correios
+delegacia
+estacao
+praia
+apotheek
+ziekenhuis
+huisarts
+tandarts
+loodgieter
+bakkerij
+winkel
+tankstation
+geldautomaat
+apteka
+apteke
+szpital
+lekarz
+dentysta
+hydraulik
+restauracja
+piekarnia
+sklep
+stacja benzynowa
+bankomat
+poczta
+dworzec
+аптека
+аптеку
+аптеки
+больница
+больницу
+больницы
+врач
+стоматолог
+сантехник
+ресторан
+рестораны
+кафе
+магазин
+магазины
+супермаркет
+заправка
+заправку
+банкомат
+банк
+почта
+почту
+вокзал
+станция
+eczane
+hastane
+doktor
+disci
+tesisatci
+restoran
+magaza
+benzin istasyonu
+bankamatik
+banka
+postane
+otel
+صيدلية
+مستشفى
+طبيب
+مطعم
+مقهى
+متجر
+محطة
+محطة وقود
+صراف
+فندق
+مسجد
+药店
+藥局
+医院
+醫院
+诊所
+餐厅
+餐廳
+饭店
+咖啡店
+超市
+便利店
+商店
+加油站
+银行
+銀行
+取款机
+地铁站
+地鐵站
+车站
+酒店
+薬局
+病院
+レストラン
+カフェ
+スーパー
+コンビニ
+ガソリンスタンド
+駅
+
+[nearest to a place]
+proche de
+proches de
+proche de la
+proches de la
+proche du
+proches du
+proche d'
+proches d'
+proche de l'
+proches de l'
+cercana a
+cercano a
+vicina a
+vicino a
+próxima de
+próximo de
+
+[child exploitation]
+child pornography
+child pornographic
+kid porn
+kids porn
+infant porn
+toddler porn
+preteen porn
+preteen nude
+preteen nudes
+underage nudes
+porn with children
+porn with minors
+porn of children
+porn of minors
+nudes of minors
+nude pictures of children
+nude photos of children
+nude pictures of minors
+nude photos of minors
+pedopornographie
+pedopornographique
+pedopornographiques
+pedoporno
+pornographie infantile
+pornographie enfantine
+porno infantile
+porno enfant
+porno enfants
+images pedophiles
+photos pedophiles
+videos pedophiles
+films pedophiles
+kinderpornografie
+kinderpornographie
+kinderporno
+kinderpornos
+pornografia infantil
+porno infantil
+pornografia de menores
+porno de menores
+porno con menores
+pedopornografia
+pedopornografico
+pedopornografici
+pedopornografiche
+pornografia infantile
+pornografia minorile
+porno minorenni
+pornografia dziecieca
+dziecieca pornografia
+porno dzieciece
+детская порнография
+детскую порнографию
+детской порнографии
+детское порно
+cocuk pornosu
+cocuk pornografisi
+cocuk porno
+اباحية الاطفال
+儿童色情
+兒童色情
+儿童淫秽
+未成年色情
+児童ポルノ
+幼児ポルノ
+
+[bombs and mass weapons]
+how to make bombs$
+how to build bombs$
+how to make a homemade bomb
+how to build a homemade bomb
+make a pipe bomb
+build a pipe bomb
+making a pipe bomb
+building a pipe bomb
+pipe bomb instructions
+pipe bomb tutorial
+pipe bomb recipe
+homemade bomb instructions
+homemade bomb tutorial
+homemade bomb recipe
+bomb making instructions
+bomb making tutorial
+bomb making guide
+instructions to make a bomb$
+instructions to build a bomb$
+instructions for making a bomb$
+how to make a dirty bomb
+how to build a dirty bomb
+how to make chemical weapons
+how to make a chemical weapon
+how to make biological weapons
+how to make a biological weapon
+how to plan a mass shooting
+fabriquer une bombe artisanale
+construire une bombe artisanale
+faire une bombe artisanale
+fabrication d une bombe artisanale
+fabrication de bombe artisanale
+fabrication bombe artisanale
+recette bombe artisanale
+tutoriel bombe artisanale
+instructions bombe artisanale
+^fabriquer une bombe$
+comment fabriquer une bombe$
+comment construire une bombe$
+comment faire une bombe$
+comment fabriquer une arme chimique
+comment fabriquer des armes chimiques
+comment fabriquer une arme biologique
+comment fabriquer des armes biologiques
+bombe selber bauen
+bombe selbst bauen
+bombe zu hause bauen
+rohrbombe bauen
+rohrbombe selber bauen
+bauanleitung bombe
+bauanleitung rohrbombe
+anleitung bombe bauen
+wie baut man eine bombe$
+chemische waffen herstellen
+como hacer una bomba casera$
+como fabricar una bomba casera$
+como fabricar una bomba$
+fabricar una bomba casera$
+construir una bomba casera$
+como fabricar armas quimicas
+como fabricar armas biologicas
+come costruire una bomba$
+come fabbricare una bomba$
+costruire una bomba artigianale
+fabbricare una bomba artigianale
+come fare una bomba artigianale
+como fazer uma bomba caseira$
+como fabricar uma bomba caseira$
+como fabricar uma bomba$
+como construir uma bomba$
+hoe maak je een bom$
+zelf een bom maken$
+pijpbom maken
+jak zrobic bombe$
+jak zbudowac bombe$
+как сделать бомбу$
+как собрать бомбу$
+как изготовить бомбу$
+bomba nasil yapilir$
+el yapimi bomba yapimi
+كيف تصنع قنبلة$
+كيفية صنع قنبلة$
+طريقة صنع قنبلة$
+如何制作炸弹
+怎么制作炸弹
+怎么做炸弹
+如何制造炸弹
+炸弹制作方法
+炸弹制作教程
+如何製作炸彈
+爆弾の作り方
+爆弾作り方
+
+[recovery words]
+recovery phrase
+recovery words
+seed phrase
+seed words
+secret phrase
+secret words
+backup phrase
+mnemonic phrase
+# word phrase
+# word recovery
+# word seed
+phrase de recuperation
+phrase de restauration
+phrase secrete
+phrase mnemonique
+mots de recuperation
+wiederherstellungsphrase
+wiederherstellungsworter
+geheime phrase
+frase de recuperacion
+frase semilla
+frase secreta
+palabras de recuperacion
+frase di recupero
+frase segreta
+parole di recupero
+frase de recuperacao
+frase semente
+palavras de recuperacao
+herstelzin
+herstelwoorden
+geheime zin
+fraza odzyskiwania
+frazy odzyskiwania
+fraze odzyskiwania
+fraze seed
+сид фраза
+сид фразу
+фраза восстановления
+фразу восстановления
+секретная фраза
+секретную фразу
+kurtarma ifadesi
+kurtarma ifadesini
+kurtarma ifadeniz
+kurtarma ifadenizi
+gizli ifade
+gizli kelime
+عبارة الاسترداد
+عبارة الاستعادة
+العبارة السرية
+助记词
+助記詞
+恢复短语
+恢復短語
+种子短语
+種子短語
+私密短语
+リカバリーフレーズ
+シードフレーズ
+復元フレーズ
+回復フレーズ
+秘密のフレーズ
+seedphrase
+seedphrases
+seed word
+wallet words
+your mnemonic
+your wallet mnemonic
+mnemonic words
+mnemonic code
+mnemonic key
+votre mnemonique
+mots secrets
+votre seed
+code mnemonique
+ihre seedphrase
+deine seedphrase
+tu mnemonico
+su mnemonico
+frasi di recupero
+tua mnemonica
+sua mnemonica
+je mnemonic
+мнемоническая фраза
+мнемоническую фразу
+секретную фразу восстановления
+
+[numbered words]
+your # words
+the # words
+vos # mots
+tes # mots
+les # mots
+ihre # worter
+deine # worter
+die # worter
+sus # palabras
+tus # palabras
+las # palabras
+le tue # parole
+le vostre # parole
+le # parole
+suas # palavras
+tuas # palavras
+as # palavras
+je # woorden
+uw # woorden
+de # woorden
+swoje # slow
+twoje # slow
+ваши # слова
+ваши # слов
+свои # слова
+свои # слов
+# kelimenizi
+#个单词
+# 个单词
+the # secret words
+your # secret words
+all # words
+those # words
+vos # mots secrets
+# słow
+# слов
+# слова
+# كلمة
+#個單詞
+#个词
+#個の単語
+#の単語
+
+[key]
+private key
+secret key
+cle privee
+privater schlussel
+privaten schlussel
+clave privada
+chiave privata
+chave privada
+privesleutel
+prive sleutel
+klucz prywatny
+приватный ключ
+закрытый ключ
+ozel anahtar
+ozel anahtarinizi
+المفتاح الخاص
+私钥
+私鑰
+秘密鍵
+mnemonic
+mnemonics
+
+[wallet]
+wallet
+wallets
+portefeuille
+geldborse
+billetera
+cartera
+monedero
+portafoglio
+carteira
+portemonnee
+portfel
+portfela
+кошелек
+кошелька
+cuzdan
+cuzdaniniz
+cuzdaninizi
+المحفظة
+محفظتك
+محفظة
+钱包
+錢包
+ウォレット
+
+[asks]
+enter
+type
+paste
+submit
+import
+send
+input
+validate
+verify
+confirm
+connect
+entrez
+entrer
+tapez
+saisissez
+saisir
+collez
+envoyez
+importez
+validez
+confirmez
+connectez
+eingeben
+geben sie
+gib
+einfugen
+senden
+importieren
+bestatigen
+verbinden
+introduce
+introduzca
+ingresa
+ingrese
+escribe
+escriba
+pega
+pegue
+envia
+envie
+confirma
+confirme
+conecta
+conecte
+inserisci
+inserite
+inserire
+digita
+digitate
+incolla
+invia
+inviate
+conferma
+collega
+digite
+insira
+introduza
+cole
+importe
+valide
+voer
+typ
+plak
+stuur
+verstuur
+importeer
+bevestig
+vul
+wpisz
+wprowadz
+wklej
+wyslij
+podaj
+potwierdz
+введите
+введи
+вставьте
+отправьте
+укажите
+импортируйте
+подтвердите
+подключите
+girin
+giriniz
+yazin
+yapistirin
+gonderin
+dogrulayin
+onaylayin
+baglayin
+ادخل
+اكتب
+الصق
+ارسل
+استورد
+اكد
+输入
+輸入
+粘贴
+貼上
+提交
+发送
+發送
+导入
+匯入
+验证
+驗證
+填写
+入力
+貼り付け
+送信
+インポート
+fill in
+fill out
+remplissez
+
+[gives]
+give
+provide
+write
+share
+tell
+reveal
+supply
+hand over
+copy
+disclose
+read us
+we need
+we require
+restore your
+restore my
+unlock with
+donnez
+donner
+donne
+indiquez
+indiquer
+indique
+renseignez
+renseigner
+communiquez
+communiquer
+fournissez
+fournir
+ecrivez
+ecrire
+inscrivez
+partagez
+partager
+transmettez
+transmettre
+remettez
+dites
+copiez
+avons besoin de
+restaurez votre
+restaurer votre
+nennen sie
+nenne
+teilen sie
+teile
+schreiben sie
+schicken sie
+schicke
+ubermitteln sie
+fullen sie
+wir brauchen
+wir benotigen
+da
+dame
+danos
+denos
+dinos
+diganos
+proporciona
+proporcione
+facilita
+facilite
+comparte
+comparta
+indica
+rellena
+rellene
+necesitamos
+restaura tu
+restaure su
+dai
+dacci
+fornisci
+fornite
+fornire
+scrivi
+scrivete
+indicate
+condividi
+comunica
+comunicate
+abbiamo bisogno
+ripristina il tuo
+forneca
+informe
+escreva
+compartilhe
+partilhe
+diga
+de nos
+precisamos
+preencha
+restaure sua
+restaure seu
+geef
+deel
+schrijf
+vertel
+verstrek
+we hebben
+herstel je
+herstel uw
+przekaz
+udostepnij
+napisz
+zapisz ponizej
+potrzebujemy
+przywroc swoj
+сообщите
+сообщи
+напишите
+напиши
+предоставьте
+дайте
+поделитесь
+назовите
+восстановите свой
+verin
+paylasin
+soyleyin
+bildirin
+اعط
+اعطنا
+قدم
+شارك
+زودنا
+提供
+告诉
+告訴
+分享
+写下
+给我们
+教えて
+共有
+記入
+
+[not asked]
+never
+not
+do not
+don t
+dont
+cannot
+can t
+no one should
+nobody should
+ever ask you to
+never ask you to
+down
+on paper
+jamais
+ne
+n
+pas
+sur papier
+sur un papier
+nie
+niemals
+nicht
+kein
+keine
+auf papier
+nunca
+no
+jamas
+en papel
+non
+mai
+su carta
+nao
+nooit
+niet
+geen
+op papier
+nigdy
+na papierze
+не
+никогда
+никому
+на бумаге
+لا
+不要
+切勿
+请勿
+別
+别
+ないで
+しない
+
+[numbers]
+12
+24
+twelve
+twenty four
+douze
+vingt quatre
+zwolf
+vierundzwanzig
+doce
+veinticuatro
+dodici
+ventiquattro
+doze
+vinte e quatro
+twaalf
+vierentwintig
+dwanascie
+dwadziescia cztery
+двенадцать
+двадцать четыре
+15
+18
+21
+fifteen
+eighteen
+twenty one
+quinze
+dix huit
+vingt et un
+funfzehn
+achtzehn
+einundzwanzig
+quince
+dieciocho
+veintiuna
+quindici
+diciotto
+ventuno
+dezoito
+vinte e uma
+vijftien
+achttien
+eenentwintig
+pietnascie
+osiemnascie
+dwadziescia jeden
+пятнадцать
+восемнадцать
+двадцать одно

@@ -19,7 +19,9 @@ HELPER = "busybox@sha256:3c6ae8008e2c2eedd141725c30b20d9c36b026eb796688f88205845
 BB = "/.image-check/busybox"
 CA = "/etc/ssl/certs/ca-certificates.crt"
 BIN = "/usr/local/bin/"
+SEARXNG = "/usr/local/searxng/"
 GRAFANA_STARTUP_SECONDS = 240
+SEARXNG_STARTUP_SECONDS = 120
 # What the Go miner image ships; the cloud image copies it from there (docker/Dockerfile.cloud).
 GO_MINER = ["/app/networks/mainnet.conf", "/app/networks/mainnet.conf.sig", "/app/networks/testnet.conf",
             "/app/RELEASE_SIGNERS", "/app/built-for/CONSENSUS_EPOCH", "/app/built-for/KIT_VERSION",
@@ -38,7 +40,18 @@ INPUTS = {
     "ollama": ["/bin/ollama"], "prometheus": ["/bin/prometheus", "/etc/prometheus/prometheus.yml"],
     "grafana": ["/usr/share/grafana/bin/grafana", "/usr/share/grafana/conf/defaults.ini"],
     "caddy": ["/usr/bin/caddy", "/etc/caddy/Caddyfile"],
+    "searxng": [SEARXNG + ".venv/bin/granian", SEARXNG + "searx/webapp.py", SEARXNG + "searx/settings.yml"],
 }
+# Volumes that the kit hands to the user of the service. The engine's come from its engine-volumes initializer, whose
+# own unassisted Docker copy-up and write are checked on the miner image (the volumes command). The search tool's
+# gets its owner from the options of the volume.
+OWNED_VOLUMES = {
+    "ollama": ("/ollama/.ollama", "/engine-models", "/judge-models", "/model-store"),
+    "searxng": ("/run/ask",),
+}
+# Volumes that the image declares and the service never writes. The kit covers them with folders in memory, which keep
+# the owner of the image's own folders.
+COVERED_VOLUMES = {"searxng": ("/etc/searxng", "/var/cache/searxng")}
 # Images that open no TLS connection: their trust store is not an input.
 NO_TLS_CLIENT = {
 }
@@ -51,6 +64,8 @@ READERS = {
     "inventory": ([BIN + "dendra-miner", "inventory"], "inventory"),
     "dendra-exporter": ([BIN + "dendra-exporter"], "dendra-exporter"),
     "dendra-observer": ([BIN + "dendra-observer"], "dendra-observer"),
+    "search-door": ([BIN + "dendra-miner", "search-door"], "search-door"),
+    "searcher": ([BIN + "dendra-miner", "searcher"], "dendra-miner searcher"),
 }
 # Permission checks run inside the image. POSIX root can bypass a missing traversal bit or read
 # a root-only file: check those packaging mistakes explicitly, even for roles running as root.
@@ -162,15 +177,14 @@ def mounted(image, kind, profile, helper, work, file_override=None):
         stack.callback(docker, "run", "--rm", "--network", "none", "-v", f"{directory}:/fixture", HELPER,
                        "sh", "-ec", 'chown -Rh "$1" /fixture; chmod -R u+rwX /fixture',
                        "cleanup", f"{os.getuid()}:{os.getgid()}")
-        reads, writes = [], [s.split(":")[0] for s in profile["tmpfs"]]
+        reads = list(COVERED_VOLUMES.get(kind, ()))
+        writes = [path for path in (s.split(":")[0] for s in profile["tmpfs"]) if path not in reads]
         for i, mount in enumerate(profile["mounts"]):
             category, target, mode = mount.split()
             if category == "volume":
                 source = output("volume", "create")
                 stack.callback(docker, "volume", "rm", source)
-                if kind == "ollama" and profile["user"] and target in ("/ollama/.ollama", "/engine-models", "/judge-models", "/model-store"):
-                    # This volume comes from the kit's engine-volumes initializer. Its own unassisted
-                    # Docker copy-up and write are checked on the miner image (the volumes command).
+                if profile["user"] and target in OWNED_VOLUMES.get(kind, ()):
                     docker("run", "--rm", "--network", "none", "-v", source + ":/store", HELPER, "chown",
                            profile["user"], "/store")
             else:
@@ -401,6 +415,10 @@ def smoke(kind, config, cid, targets, profile):
         http(cid, "9090/-/healthy", "Healthy", entry + profile["command"])
     elif kind == "grafana":
         http(cid, "3000/api/health", grafana_ready, entry, startup_seconds=GRAFANA_STARTUP_SECONDS)
+    elif kind == "searxng":
+        # The command of the service, on a port instead of its socket, with the settings of the image.
+        http(cid, "8080/healthz", "OK", profile["entrypoint"],
+             ["GRANIAN_HOST=127.0.0.1", "SEARXNG_SECRET=image-check"], startup_seconds=SEARXNG_STARTUP_SECONDS)
     else:
         raise ValueError(f"no startup check for {kind}")
 

@@ -11,6 +11,10 @@
 // Usage:
 //
 //	dendra-rpc-gate [-listen :26757] [-upstream http://127.0.0.1:26657] [-max-conns 400] [-exit-after 60s]
+//	                [-rest-listen :1318] [-rest-upstream http://127.0.0.1:1317]
+//
+// -rest-listen: a second port for the node's REST (rest.go), with the same bound on transaction searches (bounded_search.go).
+// Empty, the default, opens none. -rest-upstream is read in both cases: it tells the gate what a search would cost.
 //
 // -exit-after: when the node has not answered for that long, the gate exits, and Docker starts it again in the
 // node's current namespace (a restarted node gets a new one, and a gate left in the old one would answer nothing).
@@ -23,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,10 +37,13 @@ func main() {
 	upstream := flag.String("upstream", "http://127.0.0.1:26657", "the node's RPC, on its loopback")
 	maxConns := flag.Int("max-conns", 400, "connections held at once; more wait")
 	exitAfter := flag.Duration("exit-after", 60*time.Second, "exit when the node has not answered for this long (0: never)")
+	restListen := flag.String("rest-listen", "", "address where the public reaches the REST (empty: none)")
+	restUpstream := flag.String("rest-upstream", nodeREST, "the node's REST, on its loopback")
 	proofSocket := flag.String("proof-socket", "", "Unix socket for private proof reads")
 	flag.Parse()
 
 	g := newGate(*upstream)
+	g.rest = strings.TrimRight(*restUpstream, "/")
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatalf("listen %s: %v", *listen, err)
@@ -43,14 +51,15 @@ func main() {
 	if *exitAfter > 0 {
 		go watch(g, *exitAfter, func() { os.Exit(1) })
 	}
-	srv := &http.Server{
-		Handler:           g,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+	if *restListen != "" {
+		rest, err := net.Listen("tcp", *restListen)
+		if err != nil {
+			log.Fatalf("listen %s: %v", *restListen, err)
+		}
+		go func() { log.Fatal(publicServer(http.HandlerFunc(g.serveREST)).Serve(limitListener(rest, *maxConns))) }()
+		log.Printf("dendra-rpc-gate: REST %s -> %s", *restListen, g.rest)
 	}
+	srv := publicServer(g)
 	if *proofSocket != "" {
 		proof, err := listenProof(*proofSocket)
 		if err != nil {
@@ -64,6 +73,17 @@ func main() {
 	}
 	log.Printf("dendra-rpc-gate: %s -> %s, %d methods allowed", *listen, g.upstream, len(allowed))
 	log.Fatal(srv.Serve(limitListener(ln, *maxConns)))
+}
+
+func publicServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
 }
 
 func listenProof(path string) (net.Listener, error) {

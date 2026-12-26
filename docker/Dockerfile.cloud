@@ -2,9 +2,15 @@
 # MINER_GO_IMAGE is the digest from the same release's signed miner-go-image.txt.
 ARG MINER_GO_IMAGE
 FROM ${MINER_GO_IMAGE} AS miner
+# SearXNG, the search tool, as its authors publish it: the image that deploy/mainnet-miner/docker-compose.yml names, whole. The pod
+# starts it in that folder and nowhere else (docker/cloud-start.sh). Its licence is the AGPL, so a release of this image comes with
+# the source of that version.
+FROM ghcr.io/searxng/searxng:2026.12.11-810901eb5@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e AS search-tool
 FROM ollama/ollama:0.34.4@sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551
 COPY --from=miner /usr/local/bin/dendra-miner /usr/local/bin/dendrad /usr/local/bin/
 COPY --from=miner /app/ /app/
+COPY --from=search-tool / /opt/search-tool/
+COPY deploy/mainnet-miner/search-tool.yml /opt/search-tool/run/settings.yml
 # The memory check uses only the Python standard library. The entry point
 # uses util-linux for the identity lock, process groups and privilege drop.
 # Use the Ollama base's Ubuntu Python package for the memory check.

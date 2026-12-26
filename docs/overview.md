@@ -77,7 +77,7 @@ which exercises the anchored-committee rule, the two-thirds bar and the zero-sea
 
 ```
 curl -s https://api.dendranetwork.com/rest/dendra/jobs/v1/job
-curl -s "https://api.dendranetwork.com/rpc/tx_search?query=%22message.module%3D%27jobs%27%22&per_page=1"
+curl -s "https://api.dendranetwork.com/rpc/tx_search?query=%22message.module%3D%27jobs%27%20AND%20tx.height%3E%3D1%20AND%20tx.height%3C%3D1000%22&per_page=1"
 ```
 
 At launch there is one validator, operated by the project: outside validators and public delegation are closed
@@ -251,14 +251,14 @@ How a machine joins the mainnet:
   connection. The kit asks for it itself.
 - **Wallet.** The bootstrap asks for the address of your wallet. Make it on your own computer. The wallet needs
   no DNDR to join.
-- **Stake.** None before 1 March 2027. The stake the chain asks then rises in a straight line until 31 March 2027, to 20 DNDR for a miner
+- **Stake.** None before 1 February 2027. The stake the chain asks then rises in a straight line until 1 March 2027, to 20 DNDR for a miner
   and 10 DNDR for a judge that does not mine; a machine that does both needs 20 DNDR. Except in owner mode, the
   kit builds that stake from your pay: until the stake reaches the minimum of your role, your pay stays on the
   machine's own key, and the kit stakes from it what the chain asks that day. From then on your pay goes to your
   wallet, and `dendra-miner sweep`, which you run, moves there what that key holds beyond the stake still missing.
   `--no-auto-stake` pays your wallet from the first day and stakes nothing.
-- **Held pay.** Until 31 March 2027, while you hold less than your minimum stake, half of each job or jury payment
-  is held for at least 14 days and then paid to the address your pay was going to when it was held. After 1 March 2027
+- **Held pay.** Until 1 March 2027, while you hold less than your minimum stake, half of each job or jury payment
+  is held for at least 14 days and then paid to the address your pay was going to when it was held. After 1 February 2027
   the project may lower the share to a quarter by a governance vote.
 - **Node.** The mainnet kit also runs a full node, on by default; `--no-node` turns it off. It asks your router
   (UPnP) to open port 26656 so that other nodes can reach yours; `--no-upnp` refuses it.

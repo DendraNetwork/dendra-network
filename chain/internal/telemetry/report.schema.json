@@ -46,7 +46,9 @@
         "inventory",
         "heartbeat",
         "measurements",
-        "health"
+        "health",
+        "judge_stages",
+        "kit_update"
       ]
     },
     "measured_at": {
@@ -97,6 +99,12 @@
             "$ref": "#/$defs/metric"
           },
           "maxItems": 384
+        },
+        "judging": {
+          "$ref": "#/$defs/judgeOutcomes"
+        },
+        "updates": {
+          "$ref": "#/$defs/updateVisits"
         }
       },
       "required": []
@@ -250,6 +258,227 @@
       "required": [
         "model"
       ]
+    },
+    "updateVisits": {
+      "description": "Sent alone, by a miner or a judge, in a kit_update report. The state of the kit's daily update visits.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schedule": {
+          "enum": [
+            "cron",
+            "systemd",
+            "loop",
+            "package",
+            "none",
+            "other"
+          ]
+        },
+        "proof": {
+          "enum": [
+            "ok",
+            "waiting",
+            "silent",
+            "missing",
+            "duplicate",
+            "package",
+            "unproved",
+            "local_changes",
+            "no_git",
+            "no_ssh_keygen",
+            "no_sha256sum",
+            "no_flock",
+            "no_timeout",
+            "no_python3",
+            "no_docker",
+            "no_home",
+            "no_docker_access",
+            "no_clone_access",
+            "no_origin",
+            "no_nvidia_smi",
+            "settings",
+            "tools",
+            "lock",
+            "clone",
+            "signers",
+            "interrupted",
+            "node",
+            "epoch",
+            "docker",
+            "origin",
+            "release",
+            "cards",
+            "judge",
+            "judge_seat",
+            "start",
+            "rollback",
+            "no_write",
+            "other"
+          ]
+        },
+        "since": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "visit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "at": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "result": {
+          "enum": [
+            "none",
+            "current",
+            "updated",
+            "skipped",
+            "checked",
+            "waiting",
+            "available",
+            "failed",
+            "refused",
+            "unmeasured",
+            "other"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "settings",
+            "tools",
+            "lock",
+            "clone",
+            "local_changes",
+            "signers",
+            "interrupted",
+            "node",
+            "epoch",
+            "docker",
+            "origin",
+            "release",
+            "cards",
+            "judge",
+            "judge_seat",
+            "start",
+            "rollback",
+            "other"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "pattern": "^v[0-9]{1,6}[.][0-9]{1,6}[.][0-9]{1,6}$"
+        },
+        "misses": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        }
+      },
+      "required": [
+        "schedule",
+        "proof",
+        "result"
+      ]
+    },
+    "judgeOutcomes": {
+      "description": "Sent alone, by a judge, in a judge_stages report. Counts add up since the given time.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "since": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "period": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "valid": {
+          "$ref": "#/$defs/judgeStageCounts"
+        },
+        "invalid": {
+          "$ref": "#/$defs/judgeStageCounts"
+        },
+        "abstained": {
+          "$ref": "#/$defs/judgeStageCounts"
+        },
+        "refused": {
+          "$ref": "#/$defs/judgeStageCounts"
+        }
+      },
+      "required": [
+        "since",
+        "period"
+      ]
+    },
+    "judgeStageCounts": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "anchor-mismatch",
+          "anchor-shape",
+          "anchor-unreadable",
+          "answer-blank",
+          "answer-hash-unread",
+          "answer-mismatch",
+          "answer-unbound",
+          "coherence",
+          "coherence-held",
+          "coherence-partial",
+          "coherence-unreadable",
+          "commit-over",
+          "context-full",
+          "context-unreadable",
+          "divergence-held",
+          "gen-fail",
+          "instruction-in-data",
+          "invalid-unattributed",
+          "judge-engine-unread",
+          "judge-error",
+          "judge-not-served",
+          "legacy",
+          "legacy-unreadable",
+          "memory-guard",
+          "memory-settings",
+          "multiok",
+          "multiok-unmatched",
+          "multiok-unreadable",
+          "no-reveal",
+          "other",
+          "out-of-time",
+          "over-cap",
+          "prompt-mismatch",
+          "prompt-unreadable",
+          "prompt-unverified",
+          "redo",
+          "relay-unreadable",
+          "relevance",
+          "relevance-unreadable",
+          "request-unreadable",
+          "reveal",
+          "reveal-expired",
+          "reveal-shape",
+          "sc-diverge",
+          "sc-diverge-unmatched",
+          "sc-split",
+          "sc-unreadable",
+          "sc-unstable",
+          "sc-valid",
+          "seal",
+          "seal-conflict",
+          "seal-withheld",
+          "search-unmatched",
+          "seat-placed",
+          "slash",
+          "verdict"
+        ]
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4503599627370496
+      }
     },
     "metric": {
       "type": "object",

@@ -93,6 +93,9 @@ IMAGE_SECURITY_ALLOWS = {
     "python:3.14.11-slim-trixie@sha256:4f5e968fa5626f4e8cd05b669f930d985d25643c98017d71e4a013f42c5debe0":
         "CPython 3.14.11 security fixes, expat included (docs.python.org/release/3.14.11/whatsnew/changelog.html)",
 }
+# Packages of ghcr.io whose authors push the same digest to Docker Hub. GitHub dates a package only for an account that may
+# read packages; Docker Hub dates it for anyone, and the digest says that it is the same image.
+HUB_TWINS = {"searxng/searxng": "searxng/searxng"}
 OLLAMA_NOBLE_DIGEST = "sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551"
 UBUNTU_ARCHIVE = "https://api.launchpad.net/1.0/ubuntu"
 HUB_MANIFEST_TYPES = ", ".join((
@@ -946,6 +949,8 @@ class Index:
                 matching = [row for row in self.read(url) if row["name"] == digest]
             except HTTPError as error:
                 if error.code in {401, 403}:
+                    if package in HUB_TWINS and tag:
+                        return self.container(f"docker.io/{HUB_TWINS[package]}:{tag}@{digest}")
                     raise Unverified(f"GitHub Packages access is required for {repo} (HTTP {error.code})") from error
                 raise
             if not matching:

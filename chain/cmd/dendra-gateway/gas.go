@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // The gas of the gateway's transactions. The mainnet's nodes set a non-zero minimum gas price
@@ -105,10 +107,17 @@ func gasEstimate(out string) (int64, bool) {
 }
 
 // signing holds one lock per signing key: the transactions of one key go one at a time, as the
-// kit's do (chaincli/chain.go::lockFor), so that two questions never race for one sequence.
-var signing sync.Map // key name -> *sync.Mutex
+// kit's do (chaincli/chain.go::lockFor), so that two questions never race for one sequence. A public
+// settlement carries none (unordered.go) and takes its turn all the same.
+var signing sync.Map // key name -> *signingKey
 
-func signLock(key string) *sync.Mutex {
-	m, _ := signing.LoadOrStore(key, &sync.Mutex{})
-	return m.(*sync.Mutex)
+type signingKey struct {
+	sync.Mutex
+	openings atomic.Int32 // openings that wait for the key or are being sent
+	held     time.Time    // since when they go before the payments, 0 for none held back; under the lock
+}
+
+func signLock(key string) *signingKey {
+	k, _ := signing.LoadOrStore(key, &signingKey{})
+	return k.(*signingKey)
 }

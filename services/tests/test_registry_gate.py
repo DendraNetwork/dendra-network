@@ -395,9 +395,12 @@ def test_the_operator_lines_are_the_go_kits(tmp_path):
     v = verdict(tmp_path, True, {"slots": "2"})
     assert not v.serve
     assert go_src.count("is not served: %s") == 1 and v.why().startswith("m (work model) is not served: parallel_slots:")
-    for fragment in ("beside the settings file, then restart (docker compose up -d)",
-                     "the engine runs %d, the registry asks %d"):
-        assert fragment in go_src
+    # Both say the value read and the value asked. The way out differs: the kit names the command that writes its settings
+    # again on this machine (internal/hostcmd), the reference names the line of the .env.
+    for fragment in ("the engine runs %d, the registry asks %d (%s). Write the ",
+                     'kit\'s settings again with "+hostcmd.Reinstall("--yes"), slots, want.ParallelSlots, m.SlotsVar)'):
+        assert go_src.count(fragment) == 1
+    assert "the engine runs 2, the registry asks 1: " in v.why()
     assert "set DENDRA_ENGINE_PARALLEL_SLOTS=1 in the .env beside the settings file, then restart (docker compose up -d)" in v.why()
     assert "is served without the registry's checks, which the chain does not enforce yet: %s" in go_src
 

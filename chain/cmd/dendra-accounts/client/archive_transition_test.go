@@ -85,7 +85,7 @@ func TestAuditFallbackSettlement(t *testing.T) {
 		t.Fatal("unindexed job was released", err)
 	}
 	foreign := false
-	installSettlementHistory(w, &foreign)
+	installSettlementHistory(t, w, &foreign)
 	w.cfg.dayBudget = 100
 	if sent, err := w.step(ctx); sent || err != nil {
 		t.Fatal("unexpected question or invalid receipt", err)
@@ -272,7 +272,7 @@ func TestAuditPaidReplyBehindFragment(t *testing.T) {
 		t.Fatal("unindexed payment allowed a POST", err)
 	}
 	foreign := false
-	installSettlementHistory(w, &foreign)
+	installSettlementHistory(t, w, &foreign)
 	if sent, err := w.step(ctx); !sent || err == nil || gw.calls.Load() != 1 {
 		t.Fatal("expected one paid reply behind the fragment", err)
 	}

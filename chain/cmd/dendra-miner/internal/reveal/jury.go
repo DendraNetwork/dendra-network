@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
@@ -89,7 +90,7 @@ func readJury(c *chaincli.Chain, job string, redo bool, seated *uint64) Jury {
 		last = clip(last, 200)
 		if cliLacksQuery.MatchString(stderr) {
 			return Jury{JuryUnknown, nil, fmt.Sprintf("rc=%d: %s -- this dendrad does not know `query jobs audit-committee`: "+
-				"install a dendrad built from the same source as this worker; no reveal can be sealed until then", exit.ExitCode(), last)}
+				"the kit is incomplete, so no reveal can be sealed: update it with "+hostcmd.Update(""), exit.ExitCode(), last)}
 		}
 		return Jury{JuryUnknown, nil, fmt.Sprintf("rc=%d: %s", exit.ExitCode(), last)}
 	}
@@ -332,4 +333,29 @@ func Disputed(state string) bool {
 		resolved = resolved || m == "resolved"
 	}
 	return disputed && !resolved
+}
+
+// PayeeMiners is how many registered miners the chain pays to the account that it pays the miner id to: the payout address, or
+// the operator when that is empty (x/jobs/keeper/payee.go::PayeeOf). It is 0 when that cannot be told.
+func PayeeMiners(c *chaincli.Chain, id string) int {
+	rows, err := queryAll(c, "list-miner", "miner", nil)
+	if err != nil {
+		return 0
+	}
+	paid, mine := map[string]int{}, ""
+	for _, r := range rows {
+		m := snake(wire.Obj(r))
+		account := wire.Text(m["payout_address"])
+		if account == "" {
+			account = wire.Text(m["operator"])
+		}
+		if account == "" {
+			continue
+		}
+		paid[account]++
+		if wire.Text(m["miner_id"]) == id {
+			mine = account
+		}
+	}
+	return paid[mine]
 }

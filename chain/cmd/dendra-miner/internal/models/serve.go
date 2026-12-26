@@ -18,6 +18,7 @@ import (
 	modelregistrytypes "github.com/DendraNetwork/dendra-network/chain/x/modelregistry/types"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
@@ -108,7 +109,7 @@ func (v Verdict) Why() string {
 	case v.CardReason != "":
 		return v.CardReason
 	case !v.Serve:
-		return fmt.Sprintf("%s (%s model) is not served: %s. A download or update may be incomplete. Run dendra-miner selftest --quick in the miner and check the model settings against the signed release.", v.Model, v.Role, strings.Join(v.Refusals, "; "))
+		return fmt.Sprintf("%s (%s model) is not served: %s. A download or update may be incomplete. Run "+hostcmd.Miner("selftest --quick")+" and check the model settings against the signed release.", v.Model, v.Role, strings.Join(v.Refusals, "; "))
 	case len(v.Warnings) > 0:
 		return fmt.Sprintf("%s (%s model) is served without the registry's checks, which the chain does not enforce yet: %s",
 			v.Model, v.Role, strings.Join(v.Warnings, "; "))
@@ -119,9 +120,9 @@ func (v Verdict) Why() string {
 // Gate checks the models of one process; its verdicts and its measures of the weights files are shared by every
 // caller (the daemon, the declaration, the judge and the reveal of one `run`).
 type Gate struct {
-	cardDir, slot, initializer, repairDir string
-	cardPaused                            bool
-	placementMu                           sync.Mutex
+	cardDir, slot, initializer string
+	cardPaused                 bool
+	placementMu                sync.Mutex
 	// DeferredPlacement completes the startup GPU check if the card was unread at startup.
 	DeferredPlacement func() bool
 	retryPlacement    time.Time
@@ -177,15 +178,9 @@ func GateFromEnv(get func(string) string) *Gate {
 		g.slot = get("DENDRA_GPU_UUID")
 		g.cardPaused = get("DENDRA_CARD_PAUSED") == "1"
 		g.initializer = get("DENDRA_INIT_MODEL")
-		// Only a directory validated as a plain installer argument reaches the command in status.
-		if m := hostSettings.FindStringSubmatch(get("DENDRA_HOST_SETTINGS")); m != nil {
-			g.repairDir = m[1]
-		}
 	}
 	return g
 }
-
-var hostSettings = regexp.MustCompile(`^(/[A-Za-z0-9._/-]+)/dendra(/gpu/[0-9]+)?/dendra-miner[.]conf$`)
 
 func (g *Gate) now() time.Time {
 	if g.Now != nil {
@@ -265,22 +260,16 @@ func (g *Gate) CardVerdict(role Role, id, engineModel string) Verdict {
 		policy := workmodel.Read(g.cardDir, g.slot, g.now())
 		v.CardReason = policy.Refusal(id, g.initializer)
 		if g.cardPaused {
-			v.CardReason = "Work is paused until the bound card returns. Check the connection and driver with nvidia-smi -L. When the original card appears, run bash deploy/mainnet-miner/kit_update.sh and check the selected model."
+			v.CardReason = "Work is paused until the bound card returns. Check the connection and driver with nvidia-smi -L. When the original card appears, run " + hostcmd.Update("") + " and check the selected model."
 		}
 		if v.CardReason == "" && engineModel != id {
 			v.CardReason = policy.Refusal(engineModel, g.initializer)
 		}
 		v.CardNotice = policy.Notice()
-		if g.repairDir != "" {
-			v.CardNotice = strings.Replace(v.CardNotice, "kit_update.sh", "kit_update.sh --dir "+g.repairDir, 1)
-		}
 		if v.CardReason == "" && !g.placementReady() {
-			v.CardReason = "The work engine has not confirmed GPU placement. The model must use the card. Check the driver with nvidia-smi and run bash deploy/mainnet-miner/kit_update.sh. Check that the model appears on the card."
+			v.CardReason = "The work engine has not confirmed GPU placement. The model must use the card. Check the driver with nvidia-smi and run " + hostcmd.Update("") + ". Check that the model appears on the card."
 		}
 		if v.CardReason != "" {
-			if g.repairDir != "" {
-				v.CardReason = strings.Replace(v.CardReason, "kit_update.sh", "kit_update.sh --dir "+g.repairDir, 1)
-			}
 			v.Serve = false
 			v.Refusals = []string{v.CardReason}
 		}
@@ -361,10 +350,10 @@ func (g *Gate) check(reg Registry, armed bool, role Role, id, engineModel string
 	switch {
 	case !known:
 		unknown = append(unknown, fmt.Sprintf("the model registry holds no model %q: name a registered model in the models= line "+
-			"of the settings file (dendrad query modelregistry models)", id))
+			"of the settings file ("+hostcmd.Dendrad("query modelregistry models")+" lists them)", id))
 	case rec.Fiche.Unreadable != "":
 		differs = append(differs, "its registry record is unreadable by this kit ("+rec.Fiche.Unreadable+
-			"): update the kit (install.sh), whose reader is older than the chain's records")
+			"): update the kit with "+hostcmd.Update("")+", whose reader is older than the chain's records")
 	default:
 		m := g.machine(role)
 		var d, u []string
@@ -413,38 +402,38 @@ func (g *Gate) configuration(f Fiche, m Machine) (digest string, differs, unknow
 		version = engine.Version
 	}
 	if name, err := version(m.Endpoint); err != nil {
-		unknown = append(unknown, fmt.Sprintf("engine: the version of the engine at %s could not be read (%v): start the engine "+
-			"(docker compose up -d) and check the engine= line of the settings file", m.Endpoint, err))
+		unknown = append(unknown, fmt.Sprintf("engine: the version of the engine at %s could not be read (%v): check that it "+
+			"runs with "+hostcmd.Docker("ps -a")+" and check the engine= line of the settings file", m.Endpoint, err))
 	} else if run.Engine = name; name != want.Engine {
-		differs = append(differs, fmt.Sprintf("engine: this machine runs %s, the registry asks %s: update the kit (install.sh), "+
-			"whose compose file pins the engine", name, want.Engine))
+		differs = append(differs, fmt.Sprintf("engine: this machine runs %s, the registry asks %s: run "+hostcmd.Update("")+", "+
+			"since the kit's compose file pins the engine", name, want.Engine))
 	}
 	slots, err := strconv.ParseUint(strings.TrimSpace(m.Slots), 10, 32)
 	switch {
 	case strings.TrimSpace(m.Slots) == "":
-		unknown = append(unknown, fmt.Sprintf("parallel_slots: %s is not set in the miner's environment: update the kit's compose "+
-			"file (install.sh), which gives it to the engine and the miner (the registry asks %d)", m.SlotsVar, want.ParallelSlots))
+		unknown = append(unknown, fmt.Sprintf("parallel_slots: %s is not set in the miner's environment: write the kit's "+
+			"settings again with "+hostcmd.Reinstall("--yes")+", which gives it to the engine and the miner (the registry asks %d)", m.SlotsVar, want.ParallelSlots))
 	case err != nil:
-		unknown = append(unknown, fmt.Sprintf("parallel_slots: %s=%q is not a whole number: set %s=%d in the .env beside the settings "+
-			"file, then restart (docker compose up -d)", m.SlotsVar, m.Slots, m.SlotsVar, want.ParallelSlots))
+		unknown = append(unknown, fmt.Sprintf("parallel_slots: %s=%q is not a whole number: the registry asks %d. Write the "+
+			"kit's settings again with "+hostcmd.Reinstall("--yes"), m.SlotsVar, m.Slots, want.ParallelSlots))
 	default:
 		if run.ParallelSlots = uint32(slots); run.ParallelSlots != want.ParallelSlots {
-			differs = append(differs, fmt.Sprintf("parallel_slots: the engine runs %d, the registry asks %d: set %s=%d in the .env "+
-				"beside the settings file, then restart (docker compose up -d)", slots, want.ParallelSlots, m.SlotsVar, want.ParallelSlots))
+			differs = append(differs, fmt.Sprintf("parallel_slots: the engine runs %d, the registry asks %d (%s). Write the "+
+				"kit's settings again with "+hostcmd.Reinstall("--yes"), slots, want.ParallelSlots, m.SlotsVar))
 		}
 	}
 	kv := strings.TrimSpace(m.KVCache)
 	switch {
 	case kv == "":
-		unknown = append(unknown, fmt.Sprintf("kv_cache_type: %s is not set in the miner's environment: update the kit's compose "+
-			"file (install.sh), which gives it to the engine and the miner (the registry asks %s)", m.KVCacheVar, want.KvCacheType))
+		unknown = append(unknown, fmt.Sprintf("kv_cache_type: %s is not set in the miner's environment: write the kit's "+
+			"settings again with "+hostcmd.Reinstall("--yes")+", which gives it to the engine and the miner (the registry asks %s)", m.KVCacheVar, want.KvCacheType))
 	case !kvCacheType.MatchString(kv):
-		unknown = append(unknown, fmt.Sprintf("kv_cache_type: %s=%q is not a cache type: set %s=%s in the .env beside the settings "+
-			"file, then restart (docker compose up -d)", m.KVCacheVar, m.KVCache, m.KVCacheVar, want.KvCacheType))
+		unknown = append(unknown, fmt.Sprintf("kv_cache_type: %s=%q is not a cache type: the registry asks %s. Write the "+
+			"kit's settings again with "+hostcmd.Reinstall("--yes"), m.KVCacheVar, m.KVCache, want.KvCacheType))
 	default:
 		if run.KvCacheType = kv; kv != want.KvCacheType {
-			differs = append(differs, fmt.Sprintf("kv_cache_type: the engine runs %s, the registry asks %s: set %s=%s in the .env "+
-				"beside the settings file, then restart (docker compose up -d)", kv, want.KvCacheType, m.KVCacheVar, want.KvCacheType))
+			differs = append(differs, fmt.Sprintf("kv_cache_type: the engine runs %s, the registry asks %s (%s). Write the "+
+				"kit's settings again with "+hostcmd.Reinstall("--yes"), kv, want.KvCacheType, m.KVCacheVar))
 		}
 	}
 	if len(differs) > 0 || len(unknown) > 0 {
@@ -461,10 +450,14 @@ func (g *Gate) weightsOf(f Fiche, m Machine, engineModel string) (digest string,
 	if read == nil {
 		read = engine.ReadWeights
 	}
+	service, download := "ollama", "model-init"
+	if strings.HasPrefix(m.SlotsVar, "DENDRA_JUDGE_") {
+		service, download = "ollama-cpu", "judge-model-init"
+	}
 	state, d, detail := read(m.Endpoint, engineModel)
 	if state != engine.WeightsFound {
 		return "", nil, []string{"its weights could not be read on the engine (" + detail + "): wait for the download to finish " +
-			"(docker compose logs model-init), or pull the model again"}
+			"(" + hostcmd.Logs(download) + "), or pull the model again"}
 	}
 	d = strings.ToLower(d)
 	var want *Artifact
@@ -474,8 +467,8 @@ func (g *Gate) weightsOf(f Fiche, m Machine, engineModel string) (digest string,
 			want = &payload[i]
 		}
 	}
-	pullAgain := fmt.Sprintf("remove the model from the engine and pull it again (docker compose exec ollama ollama rm %s, then "+
-		"docker compose up -d)", engineModel)
+	pullAgain := "remove the model from the engine with " + hostcmd.Service("exec", service, "ollama rm "+engineModel) +
+		", then pull it again with " + hostcmd.Service("start", download, "")
 	switch {
 	case len(payload) == 0:
 		return d, nil, []string{"its registry record names no weights file to check the engine's against"}
@@ -483,8 +476,8 @@ func (g *Gate) weightsOf(f Fiche, m Machine, engineModel string) (digest string,
 		return "", []string{fmt.Sprintf("the engine serves weights %s, which are not among the files the registry lists for it: %s",
 			d, pullAgain)}, nil
 	case strings.TrimSpace(m.ModelsDir) == "":
-		return d, nil, []string{fmt.Sprintf("the engine's model store is not mounted in the miner (%s is not set): update the kit's "+
-			"compose file (install.sh), which mounts it read-only", m.ModelsDirVar)}
+		return d, nil, []string{fmt.Sprintf("the engine's model store is not mounted in the miner (%s is not set): write the "+
+			"kit's settings again with "+hostcmd.Reinstall("--yes")+", which mounts it read-only", m.ModelsDirVar)}
 	}
 	path := filepath.Join(m.ModelsDir, "models", "blobs", "sha256-"+d)
 	st, err := os.Stat(path)

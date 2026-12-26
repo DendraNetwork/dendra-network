@@ -29,6 +29,10 @@ func TestKitThresholds(t *testing.T) {
 	if !ok || strings.Join(rows, "\n") != table {
 		t.Fatal(rows, table)
 	}
+	// The kit leaves a card alone under the free memory that the smallest model needs.
+	if need := fmt.Sprintf("kit_smallest_need_mb(){ printf '%d\\n'; }", classes[len(classes)-1].need); !strings.Contains(string(b), need) {
+		t.Fatal("the kit does not hold", need)
+	}
 }
 
 func TestWorkModelEvidence(t *testing.T) {

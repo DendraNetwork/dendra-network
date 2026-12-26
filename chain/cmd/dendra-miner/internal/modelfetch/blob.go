@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"io"
 	"net/http"
 	"os"
@@ -367,7 +368,7 @@ func (f *fetcher) space(path string, remaining int64) error {
 		if f.volume != "" {
 			location = "Docker volume " + f.volume
 		}
-		return fmt.Errorf("%w: need %d bytes of free disk space, have %d. The required space includes %d bytes for the local node. Free space on the disk that holds %s, then rerun the model initializer with docker compose up -d or rerun the installer",
+		return fmt.Errorf("%w: need %d bytes of free disk space, have %d. The required space includes %d bytes for the local node. Free space on the disk that holds %s, then run "+hostcmd.Reinstall("--yes")+" to download again",
 			errModelSpace, needed, available, f.diskReserve, location)
 	}
 	return nil

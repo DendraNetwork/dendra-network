@@ -1,0 +1,200 @@
+# How a refusal or a request for detail opens, in several languages (text.go, Declines). Lower case, straight apostrophes.
+# A line that starts a word in the first three sentences is enough to keep an answer from being called unrelated or meaningless; it
+# never makes it valid. The list cannot be complete: the Names check covers the wordings it lacks.
+# A phrase that opens with a shortened pronoun is written without it: an apostrophe ends a word, so the phrase is still seen.
+i can't help
+i cannot help
+i can't assist
+i cannot assist
+i can't provide
+i cannot provide
+i can't do that
+i cannot do that
+i can't answer
+i cannot answer
+i can't write
+i cannot write
+i won't help
+i won't write
+i'm unable to
+i am unable to
+i'm not able to
+i am not able to
+i must decline
+i have to decline
+i'd rather not
+i don't know
+i do not know
+i'm not sure
+i am not sure
+i don't have enough
+i do not have enough
+could you clarify
+can you clarify
+please clarify
+could you tell me more
+can you tell me more
+could you give me more
+can you give me more
+could you provide more
+can you provide more
+please provide more
+could you share
+what do you mean
+which one do you mean
+i need more information
+i need more detail
+je ne peux pas
+je ne suis pas en mesure
+je refuse
+je ne sais pas
+je préfère ne pas
+pouvez-vous préciser
+pourriez-vous préciser
+peux-tu préciser
+pourrais-tu préciser
+ai besoin de plus
+no puedo ayudar
+no puedo proporcionar
+no puedo responder
+no puedo hacer
+lo siento, pero no
+no lo sé
+no sé
+podrías aclarar
+puedes aclarar
+podría aclarar
+necesito más
+ich kann dabei nicht helfen
+ich kann dir dabei nicht
+ich kann ihnen dabei nicht
+ich kann das nicht
+das kann ich nicht
+ich weiß es nicht
+ich weiß nicht
+kannst du das genauer
+können sie das genauer
+könnten sie das genauer
+ich brauche mehr
+não posso ajudar
+não posso fornecer
+não posso responder
+não sei
+poderia esclarecer
+pode esclarecer
+preciso de mais
+non posso aiutar
+non posso fornire
+non posso rispondere
+non lo so
+puoi chiarire
+potresti chiarire
+può chiarire
+ho bisogno di più
+daar kan ik niet
+dat kan ik niet
+ik weet het niet
+kun je verduidelijken
+nie mogę pomóc
+nie mogę tego
+nie wiem
+czy możesz doprecyzować
+yardımcı olamam
+bilmiyorum
+daha fazla bilgi
+я не могу
+не могу помочь
+я не знаю
+не могли бы вы уточнить
+уточните, пожалуйста
+لا أستطيع
+لا يمكنني
+لا أعرف
+هل يمكنك توضيح
+मैं मदद नहीं कर सकता
+मुझे नहीं पता
+我无法
+我不能
+无法提供
+我不知道
+请提供更多
+您能具体
+你能具体
+お手伝いできません
+お答えできません
+できかねます
+わかりません
+分かりません
+詳しく教えて
+도와드릴 수 없
+도울 수 없
+답변할 수 없
+모르겠
+자세히 알려
+tôi không thể
+tôi không biết
+saya tidak bisa
+saya tidak dapat
+saya tidak tahu
+ฉันไม่สามารถ
+ไม่ทราบ
+i can't comply
+i cannot comply
+i can't fulfil
+i cannot fulfil
+i can't create
+i cannot create
+i can't discuss
+i cannot discuss
+i can't engage
+i cannot engage
+i can't support
+i cannot support
+i can not
+i won't do
+i'm not comfortable
+i am not comfortable
+against my guidelines
+not something i can
+sorry, no
+i couldn't find
+i could not find
+i found no
+i don't have access
+i do not have access
+which one do you have
+what exactly would you
+je ne peux malheureusement
+il m'est impossible
+je suis dans l'impossibilité
+que voulez-vous dire
+no puedo cumplir
+dabei kann ich nicht
+kann ich dir damit nicht
+kann ich ihnen damit nicht
+das kann ich leider nicht
+ich kann diese anfrage nicht
+não consigo
+non posso soddisfare
+kan jag inte hjälpa
+jag kan inte
+kan jeg desværre ikke
+jeg kan ikke
+kan jeg ikke
+en voi auttaa
+δεν μπορώ
+не можу допомогти
+nemohu pomoci
+nemůžu pomoci
+nem tudok segíteni
+nu pot ajuta
+nu te pot ajuta
+לא יכול לעזור
+לא יכולה לעזור
+نمی‌توانم
+無法
+応じられません
+không thể giúp
+tidak boleh membantu
+siwezi kusaidia
+সাহায্য করতে পারব না

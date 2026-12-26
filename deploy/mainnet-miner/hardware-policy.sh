@@ -80,6 +80,10 @@ MODELS
   return 1
 }
 
+# The memory in MiB that the smallest work model needs free on its card. The signed miner decides with the same number
+# (internal/workmodel/policy.go::classes).
+kit_smallest_need_mb(){ printf '6977\n'; }
+
 kit_card_vram(){
   local readings index uuid mb smallest=""
   readings="$(kit_card_memory "$@")" || return 1

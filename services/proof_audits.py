@@ -8,19 +8,28 @@ import json
 import socket
 from urllib.parse import quote, urlencode
 
-from c3_gate import _count, _search_heights
-
 DAY_S = 24 * 60 * 60
 SUSPENDED_AUDIT_QUORUM = 2147483647  # Proposal 6 (R345).
 REPLY_LIMIT = 4 * 1024 * 1024
+BLOCK_LIMIT = 32 * 1024 * 1024  # one block can pay thousands of accounts, at about 500 bytes each
+WINDOW_READ_S = 8  # one build's share of the window: a whole day takes about three builds after a restart
 BLOCK_EVENTS = {
     "audit_requested": "committee", "redo_committee_anchored": "committee",
     "audit_round_opened": "replacements", "audit_rejudged": "commit_end",
     "audit_draw_deferred": "eligibles", "audit_retention_unwound": "job_id",
 }
 TX_EVENTS = ("verdict_sealed", "verdict_revealed")
+OTHER_EVENT = {"type": None}
 VOTES = {"VERDICT_VOTE_VALID": "valid", "VERDICT_VOTE_INVALID": "invalid",
          "VERDICT_VOTE_ABSTAIN": "abstained", "VERDICT_VOTE_ABSTAIN_ANSWER": "abstained"}
+
+
+def _audit_events_only(doc):
+    """Drop the other events of a block as soon as each one is parsed: a block that pays thousands of accounts
+    holds as many of them, and kept they would take several times the size of the reply."""
+    if "attributes" in doc and doc["type"] not in BLOCK_EVENTS and doc["type"] not in TX_EVENTS:
+        return OTHER_EVENT
+    return doc
 
 
 def socket_rpc_reader(path):
@@ -37,10 +46,12 @@ def socket_rpc_reader(path):
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError("the proof socket refused the RPC read")
-            raw = response.read(REPLY_LIMIT + 1)
-            if len(raw) > REPLY_LIMIT:
+            whole_block = route == "/block_results"
+            limit = BLOCK_LIMIT if whole_block else REPLY_LIMIT
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
                 raise ValueError("proof RPC reply exceeds its limit")
-            doc = json.loads(raw)
+            doc = json.loads(raw, object_hook=_audit_events_only if whole_block else None)
             if doc.get("error") is not None or not isinstance(doc["result"], dict):
                 raise ValueError("the proof RPC reply has no result")
             return doc["result"]
@@ -122,52 +133,25 @@ def _attrs(event):
     return attrs
 
 
-def _tx_rows(rpc, lo, hi, kind):
-    query = f"{kind}.job_id EXISTS AND tx.height >= {lo} AND tx.height <= {hi}"
-    seen = set()
-    for page in range(1, 51):
-        doc = rpc("/tx_search", {"query": f'"{query}"', "page": str(page), "per_page": "20",
-                                 "order_by": '"asc"'})
-        total = _uint(doc["total_count"])
-        for tx in doc.get("txs") or ():
-            height, tx_hash = _uint(tx["height"]), tx["hash"]
-            if tx_hash in seen or not lo <= height <= hi:
-                raise ValueError("unexpected transaction search result")
-            seen.add(tx_hash)
-            result = tx["tx_result"]
-            if _uint(result.get("code", 0)) == 0:
-                events = [event for event in result["events"] if event["type"] == kind]
-                if not events:
-                    raise ValueError("the indexed transaction has no matching event")
-                for event in events:
-                    yield height, kind, _attrs(event)
-        if len(seen) == total:
-            return
-        if len(seen) > total or not doc.get("txs"):
-            break
-    raise ValueError("incomplete transaction index read")
+def _block_events(rpc, height):
+    """The audit events of one block: its own, then those of the transactions it accepted.
 
-
-def _event_rows(rpc, lo, hi):
-    heights = set()
-    for kind, field in BLOCK_EVENTS.items():
-        query = f"{kind}.{field} EXISTS AND block.height >= {lo} AND block.height <= {hi}"
-        found, complete = _search_heights(rpc, query, per_page=10, max_pages=60)
-        if not complete or any(not lo <= h <= hi for h in found):
-            raise ValueError("incomplete block event index read")
-        heights.update(found)
-    for height in sorted(heights):
-        block = rpc("/block_results", {"height": str(height)})
-        if _uint(block["height"]) != height:
-            raise ValueError("unexpected block result height")
-        for event in block["finalize_block_events"]:
-            kind = event["type"]
-            if kind in BLOCK_EVENTS:
-                attrs = _attrs(event)
-                if BLOCK_EVENTS[kind] in attrs:
-                    yield height, kind, attrs
-    for kind in TX_EVENTS:
-        yield from _tx_rows(rpc, lo, hi, kind)
+    Blocks are read by their height. A search of the event index costs a walk over every row it holds of an
+    event since the genesis, however few blocks are asked for, so it slows down as the chain grows."""
+    block = rpc("/block_results", {"height": str(height)})
+    if _uint(block["height"]) != height:
+        raise ValueError("unexpected block result height")
+    for event in block["finalize_block_events"] or ():
+        field = BLOCK_EVENTS.get(event["type"])
+        if field is not None:
+            attrs = _attrs(event)
+            if field in attrs:
+                yield event["type"], attrs
+    for result in block["txs_results"] or ():
+        if _uint(result.get("code", 0)) == 0:
+            for event in result.get("events") or ():
+                if event["type"] in TX_EVENTS:
+                    yield event["type"], _attrs(event)
 
 
 def _tally(events, models):
@@ -206,7 +190,8 @@ def _summary(counts, eligible, unwinds, without_jury, models):
 
 
 def read_window(rpc, height, models, without_jury, cache, clock):
-    """Advance the indexed window in bounded chunks and publish only a complete read."""
+    """Read the blocks the window gained since the last build, for WINDOW_READ_S at most, and publish only a
+    complete window."""
     def block_time(h):
         header = rpc("/header", {"height": str(h)})["header"]
         if header["chain_id"] != "dendra" or _uint(header["height"]) != h:
@@ -215,8 +200,7 @@ def read_window(rpc, height, models, without_jury, cache, clock):
 
     status = rpc("/status", {})
     sync = status["sync_info"]
-    if (status["node_info"]["network"] != "dendra" or _uint(sync["latest_block_height"]) < height
-            or _count(rpc, f"block.height = {height}") != 1):
+    if status["node_info"]["network"] != "dendra" or _uint(sync["latest_block_height"]) < height:
         return None
     oldest = _uint(sync["earliest_block_height"])
     end = block_time(height)
@@ -231,17 +215,14 @@ def read_window(rpc, height, models, without_jury, cache, clock):
     for h in list(blocks):
         if h < start:
             del blocks[h]
-    deadline = clock() + 8
-    while cache["through"] < height:
-        lo = cache["through"] + 1
-        hi = min(height, lo + 127)
-        by_height = {}
-        for h, kind, attrs in _event_rows(rpc, lo, hi):
-            by_height.setdefault(h, []).append((kind, attrs))
-        blocks.update({h: _tally(events, models) for h, events in by_height.items()})
-        cache["through"] = hi
-        if hi < height and clock() >= deadline:
+    deadline = clock() + WINDOW_READ_S
+    for h in range(cache["through"] + 1, height + 1):
+        if clock() >= deadline:
             return None
+        events = list(_block_events(rpc, h))
+        if events:
+            blocks[h] = _tally(events, models)
+        cache["through"] = h
     counts, eligible, unwinds = Counter(), {}, set()
     for h in sorted(blocks):
         c, e, u = blocks[h]

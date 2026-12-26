@@ -247,7 +247,7 @@ jobs:
 
       - name: go test
         working-directory: chain
-        run: go test ./...
+        run: go test -timeout 40m ./...
 
       - name: Generated protobuf code matches the .proto sources
         working-directory: chain

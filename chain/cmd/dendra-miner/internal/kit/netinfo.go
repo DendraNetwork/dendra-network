@@ -5,13 +5,13 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netinfo"
 )
 
 // CheckEvery is how often the health task reads the kit the network publishes (miner.py::KIT_CHECK_S).
@@ -21,44 +21,10 @@ const CheckEvery = time.Hour
 // the kit the latest release carries, and the floor and the instant from which the network refuses a kit below it.
 var NetworkInfoKeys = []string{"KIT_VERSION", "KIT_MIN", "KIT_DEADLINE"}
 
-// infoValue is the character set of a value (miner.py::_NETWORK_INFO_VALUE, deploy/join.sh::_load_config_url).
-var infoValue = regexp.MustCompile(`^[A-Za-z0-9:/._@,-]+$`)
-
-// splitLines is Python's str.splitlines: every line boundary Python knows, not only "\n".
-func splitLines(s string) []string {
-	return strings.FieldsFunc(s, func(r rune) bool {
-		switch r {
-		case '\n', '\r', '\v', '\f', 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029:
-			return true
-		}
-		return false
-	})
-}
-
-func pyStrip(s string) string {
-	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
-}
-
 // ParseNetworkInfo is miner.py::parse_network_info: the kit keys of a network-info text, as strings.
 // A line that is not KEY=VALUE, a key outside the three, or a value outside the character set is dropped;
 // nothing is interpreted, and a later line wins.
-func ParseNetworkInfo(text string) map[string]string {
-	out := map[string]string{}
-	for _, line := range splitLines(text) {
-		line = pyStrip(line)
-		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
-			continue
-		}
-		k, v, _ := strings.Cut(line, "=")
-		k, v = pyStrip(k), pyStrip(v)
-		for _, known := range NetworkInfoKeys {
-			if k == known && v != "" && infoValue.MatchString(v) {
-				out[k] = v
-			}
-		}
-	}
-	return out
-}
+func ParseNetworkInfo(text string) map[string]string { return netinfo.Parse(text, NetworkInfoKeys...) }
 
 // Status is the comparison of this kit with the network's (miner.py::kit_status), with the field
 // names the Python heartbeat carries. Behind is nil until both numbers are known, and Why says which one
@@ -170,7 +136,7 @@ func Banner(st Status, hint string) string {
 		return ""
 	}
 	if hint == "" {
-		hint = "run bash deploy/mainnet-miner/kit_update.sh or check the automatic update log if enabled"
+		hint = "run " + hostcmd.Update("") + " or check the automatic update log if enabled"
 	}
 	version := "None"
 	if st.Version != nil {

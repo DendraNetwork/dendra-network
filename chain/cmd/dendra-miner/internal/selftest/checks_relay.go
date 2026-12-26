@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	relayclient "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
@@ -122,7 +123,7 @@ func c6Write(ctx context.Context, c *Ctx) Result {
 	if anchored == "" {
 		return result(id, name, KO, "no encryption key is anchored on chain for "+c.MID,
 			"clients seal every job to the key the chain anchors for the miner; with none, no job can be sealed to this one",
-			"dendrad tx jobs rotate-miner-keys "+c.MID+" --new-enc-pubkey <the daemon's key>")
+			"review "+hostcmd.Dendrad("tx jobs rotate-miner-keys --help")+" with the owner before anchoring a key")
 	}
 	relay := strings.TrimRight(c.Env.Get("DENDRA_RELAY", ""), "/")
 	if relay == "" {

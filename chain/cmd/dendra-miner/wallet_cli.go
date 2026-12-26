@@ -12,6 +12,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/confine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wallet"
 )
@@ -162,7 +163,7 @@ func walletSignCLI(args []string, getenv func(string) string) int {
 	}
 	defer wallet.Clear(key)
 	if !strings.EqualFold(addr, s.Owner) {
-		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Nothing was signed. Check the paper for a different wallet or a copied word. Run dendra-miner wallet recover --case wallet and check that the paper matches.")
+		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Nothing was signed. Check the paper for a different wallet or a copied word. Run "+hostcmd.Miner("wallet recover --case wallet")+" and check that the paper matches.")
 		return exitRefused
 	}
 	_, height, err := identity.SignAndSend(c, plan, key)
@@ -234,6 +235,14 @@ func recoverMachineText(which, owner, network string) string {
 	if ownerArg == "" {
 		ownerArg = "<the wallet address you wrote down with the words>"
 	}
+	// A new machine starts with one card and this one's place says nothing about it.
+	here := hostcmd.Where{}
+	if which == "passphrase" {
+		here = hostcmd.Here()
+	}
+	if here.Container == "" {
+		here.Container = "dendra-miner-" + network + "-miner-1"
+	}
 	var b strings.Builder
 	if which == "machine" {
 		fmt.Fprintln(&b, "The machine is lost: the miner, its stake and its income belong to the wallet, not to the machine.")
@@ -247,15 +256,15 @@ func recoverMachineText(which, owner, network string) string {
 		fmt.Fprintln(&b, "")
 		fmt.Fprintln(&b, "1. The old keys volume cannot be opened without its passphrase, and the installer refuses while it is")
 		fmt.Fprintln(&b, "   there. If the passphrase may be found again, copy the volume first; then stop the miner and remove it:")
-		fmt.Fprintf(&b, "     docker compose -p dendra-miner-%s down\n", network)
-		fmt.Fprintf(&b, "     docker volume rm dendra-%s-miner-keys\n", network)
+		fmt.Fprintln(&b, "     "+here.Compose("down"))
+		fmt.Fprintln(&b, "     "+here.Docker("volume rm "+here.KeysVolume()))
 		fmt.Fprintln(&b, "   and install the miner again, naming the same wallet, with the --model, --judge and --stake-max of")
 		fmt.Fprintln(&b, "   the first install:")
 	}
-	fmt.Fprintf(&b, "     bash deploy/mainnet-miner/install.sh --network %s --owner %s --yes\n", network, ownerArg)
+	fmt.Fprintln(&b, "     "+here.Install("--network "+network+" --owner "+ownerArg+" --yes"))
 	fmt.Fprintln(&b, "2. The miner starts, makes its new key and prepares the update-miner that names it the operator.")
 	fmt.Fprintln(&b, "3. Sign it with the wallet, on that machine's own terminal (the 24 words are typed, never shown):")
-	fmt.Fprintf(&b, "     docker compose -p dendra-miner-%s exec miner dendra-miner wallet sign\n", network)
+	fmt.Fprintln(&b, "     "+here.Miner("wallet sign"))
 	fmt.Fprintln(&b, "   or sign it offline with the wallet's own key, as the miner's log shows (owner mode).")
 	fmt.Fprintln(&b, "4. Once the chain records the new key as the operator, the miner mines again; its stake and its")
 	fmt.Fprintln(&b, "   payout address did not change.")
@@ -297,7 +306,7 @@ func recoverWallet(getenv func(string) string, owner string, out io.Writer) int 
 	case strings.EqualFold(addr, owner):
 		fmt.Fprintf(t, "These words are the wallet %s, the owner of this miner: the paper is right.\n", addr)
 	default:
-		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Check the paper for a different wallet or a copied word. Run dendra-miner wallet recover --case wallet and check that the paper matches.")
+		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Check the paper for a different wallet or a copied word. Run "+hostcmd.Miner("wallet recover --case wallet")+" and check that the paper matches.")
 		return exitFailed
 	}
 	return 0

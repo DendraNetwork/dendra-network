@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 )
 
@@ -39,7 +40,7 @@ func c3Registration(_ context.Context, c *Ctx) Result {
 		return check(Unmeasured, "the signing key of "+c.MID+" was not read", addr)
 	}
 	if reg.rec.Operator != addr {
-		return check(KO, "the signing address differs from the registered operator", "A different keys volume may be mounted. Check docker volume ls, restore the original volume and rerun dendra-miner selftest --only C3.")
+		return check(KO, "the signing address differs from the registered operator", "A different keys volume may be mounted. Check "+hostcmd.Docker("volume ls")+", restore the original volume and rerun "+hostcmd.Miner("selftest --only C3")+".")
 	}
 	anchored, err := hex.DecodeString(strings.TrimSpace(reg.rec.VRFPubkey))
 	if err != nil || len(anchored) != ed25519.PublicKeySize {

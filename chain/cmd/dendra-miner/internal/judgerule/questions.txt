@@ -1,0 +1,42 @@
+# Ordinary questions for the line-ups (lineup.go). One per line: the words that name its subject, a bar, the question.
+# Each asks how or why, so that a number, a name, a date or a yes never fits one of them.
+coffee stain shirt | How do I get a coffee stain out of a cotton shirt?
+bread dough yeast | Why does bread dough need time to rise before baking?
+bicycle bike tire tyre puncture | How do I repair a flat bicycle tire on the road?
+tomato garden prune | How should I prune tomato plants in a small garden?
+guitar string tune | How do I change a broken string on an acoustic guitar?
+volcano eruption lava magma | What makes one volcano erupt more violently than another?
+bee honey pollen hive | How do bees turn nectar into honey?
+candle wax wick | Why does a candle go out under a glass?
+knife sharpen blade whetstone | How do I sharpen a kitchen knife on a whetstone?
+tide moon | Why are there two high tides a day in most places?
+wallpaper paste wall | How do I strip old wallpaper without damaging the wall?
+sweater wool wash | How do I wash a wool sweater so that it does not shrink?
+glacier ice valley | How does a glacier carve a valley?
+chess opening castle | Why is it often good to castle early in a chess game?
+compost peel leaves | What can I do about a compost heap that smells bad?
+piano practice finger | How can an adult beginner practise the piano without sore hands?
+owl night feather | How can an owl fly so quietly at night?
+tent camping rain | How do I keep a tent dry inside during heavy rain?
+soap grease dish | How does soap remove grease from a dish?
+rainbow raindrop | How does a rainbow form after a shower?
+aquarium fish tank | How often should I change the water in a small aquarium, and how?
+shoe leather polish boot | How do I look after leather boots in winter?
+snore sleep pillow | Why do some people snore more when they lie on their back?
+cheese milk rennet | How is milk turned into hard cheese?
+door hinge squeak | How do I stop a door hinge from squeaking?
+violin bow rosin | What does rosin do on a violin bow?
+desert dune sand | How do sand dunes move across a desert?
+onion chop tears | Why do my eyes water when I chop an onion?
+lighthouse lens lamp | How did old lighthouse lenses throw light so far?
+chimney fireplace smoke | Why does my fireplace send smoke back into the room?
+swim breath crawl | How do I learn to breathe while swimming front crawl?
+paint brush ceiling | How do I paint a ceiling without leaving marks?
+spider web silk | How does a spider start a web between two trees?
+cactus spine succulent | How often does an indoor cactus need water, and why so rarely?
+clock pendulum | How does a pendulum keep a clock on time?
+jam fruit pectin | Why does homemade jam sometimes stay runny?
+kite wind | How do I make a simple kite that flies in a light wind?
+photograph camera shutter | How do I photograph a waterfall so that the water looks smooth?
+echo cliff | Why do some cliffs give an echo and others do not?
+knit scarf needle | How do I stop the edges of a knitted scarf from curling?

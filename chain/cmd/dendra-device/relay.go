@@ -17,6 +17,8 @@ import (
 	"strings"
 
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 )
 
 // The relay carries the sealed request to the miner and the sealed answer back. It is assumed
@@ -184,6 +186,7 @@ type sealedAnswer struct {
 	CT     []byte
 	InTok  int64 // telemetry the miner declares; never used as money
 	OutTok int64
+	Proof  seal.ProofField // of the words, for verifyEngagement
 }
 
 // answer reads the sealed answer; nil with no error when there is none yet.
@@ -199,10 +202,11 @@ func (r *relay) answer(ctx context.Context, objKey string) (*sealedAnswer, error
 		return nil, fmt.Errorf("the relay answered %d for the answer", status)
 	}
 	var doc struct {
-		Nonce  string `json:"nonce"`
-		CT     string `json:"ct"`
-		InTok  *int64 `json:"in_tok"`
-		OutTok *int64 `json:"out_tok"`
+		Nonce  string          `json:"nonce"`
+		CT     string          `json:"ct"`
+		InTok  *int64          `json:"in_tok"`
+		OutTok *int64          `json:"out_tok"`
+		Proof  seal.ProofField `json:"proof"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, errors.New("the relay's answer is not a document of the expected shape")
@@ -212,7 +216,7 @@ func (r *relay) answer(ctx context.Context, objKey string) (*sealedAnswer, error
 	if err1 != nil || err2 != nil || len(nonce) == 0 || len(ct) == 0 {
 		return nil, errors.New("the relay's answer is not hexadecimal")
 	}
-	out := &sealedAnswer{Nonce: nonce, CT: ct}
+	out := &sealedAnswer{Nonce: nonce, CT: ct, Proof: doc.Proof}
 	if doc.InTok != nil {
 		out.InTok = *doc.InTok
 	}

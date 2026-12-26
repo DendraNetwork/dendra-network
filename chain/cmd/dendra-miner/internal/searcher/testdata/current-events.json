@@ -1,0 +1,52 @@
+{
+ "batchcomplete": true,
+ "query": {
+  "pages": [
+   {
+    "ns": 100,
+    "title": "Portal:Current events/2026 December 20",
+    "missing": true,
+    "fullurl": "https://en.wikipedia.org/wiki/Portal:Current_events/2026_December_20",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Portal:Current_events/2026_December_20"
+   },
+   {
+    "pageid": 21,
+    "ns": 100,
+    "title": "Portal:Current events/2026 December 21",
+    "contentmodel": "wikitext",
+    "fullurl": "https://en.wikipedia.org/wiki/Portal:Current_events/2026_December_21",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Portal:Current_events/2026_December_21",
+    "revisions": [
+     {
+      "slots": {
+       "main": {
+        "contentmodel": "wikitext",
+        "contentformat": "text/x-wiki",
+        "content": "{{Current events|year=2026|month=12|day=21|top=yes}}\n\n<!-- All news items below this line -->\n'''Science'''\n*[[Example comet]]\n**A comet is seen from [[Example Island|the island]] for the first time in 80 years. [https://news.example/comet (''Example Post'')]\n\n<!-- All news items above this line -->\n{{Current events|bottom=yes}}"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "pageid": 22,
+    "ns": 100,
+    "title": "Portal:Current events/2026 December 22",
+    "contentmodel": "wikitext",
+    "fullurl": "https://en.wikipedia.org/wiki/Portal:Current_events/2026_December_22",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Portal:Current_events/2026_December_22",
+    "revisions": [
+     {
+      "slots": {
+       "main": {
+        "contentmodel": "wikitext",
+        "contentformat": "text/x-wiki",
+        "content": "{{Current events|year=2026|month=12|day=22|top=yes}}\n\n<!-- All news items below this line -->\n'''Business and economy'''\n*[[Harbours of the example coast]]\n**The [[Port of Example City|harbour]] of [[Example City]] opens again after a week of repairs.<ref name=\"a\">{{cite web|url=https://x.example}}</ref> [https://news.example/harbour-1 (''The Example Times'')]\n'''Culture'''\n*A bridge of 1897 is listed as a [[Monument (building)|monument]]. [https://news.example/bridge (Example Post)] {{small|{{lang|fr|in French}}}}\n<!-- * A line that nobody published. -->\n{{Current events|bottom=yes}}"
+       }
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

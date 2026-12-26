@@ -13,6 +13,7 @@ import (
 
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
@@ -53,12 +54,9 @@ type judgeAudit struct {
 	redoSettled, redoVector, redoAdjudicated, redoVotes bool
 	// redoPending: the vote judged for such a seat and not yet on the chain, posted again by a later pass.
 	redoPending judgeTruth
-	// An abstention still to seal on the sealed juries of the job (judge_sealed.go::noteAbstention): its vote, and
-	// whether it is final (sealed at once) or retried (sealed in the last share of the commit phase).
+	// An abstention still to seal on the sealed juries of the job (judge_sealed.go::noteAbstention), and whether it is
+	// final (sealed at once) or retried (sealed in the last share of the commit phase).
 	abstainPending, abstainFinal bool
-	abstainVote                  int32
-	// answerBound: the last judgement read an answer bound to the primary's commitment (judgeResult.Bound).
-	answerBound bool
 }
 
 type judgeWorker struct {
@@ -80,6 +78,11 @@ type judgeWorker struct {
 	// known; seatsCause is the last cause printed for not using it, "" once it answers.
 	seatsOff   time.Time
 	seatsCause string
+	listed     time.Time // when the dispute list was last asked for (relist)
+	// unproven: the engine has not answered since the start; it is tried again from probeAt (prove).
+	unproven   bool
+	probeAt    time.Time
+	stopCounts func() // ends the writer of the stage counts (judgeTally.keep)
 }
 
 type judgeUsageError string
@@ -116,7 +119,14 @@ func openJudge(id, relay, dir string, options judgeOptions) (*judgeWorker, error
 		clear(sk)
 		return nil, err
 	}
+	w.stopCounts = w.ledger.tally.keep()
 	return w, nil
+}
+
+// close writes the last stage counts and forgets the encryption key.
+func (w *judgeWorker) close() {
+	w.stopCounts()
+	clear(w.sk)
 }
 
 func judgeSecurityFlag(s string) (bool, error) {
@@ -175,21 +185,19 @@ func judgeConfigFromEnv() judgeConfig {
 
 func (w *judgeWorker) start(plain bool) error {
 	w.config = judgeConfigFromEnv()
-	if err := w.engine.probe(); err != nil {
-		return err
-	}
+	w.unproven = true
 	var err error
 	w.model, w.source, err = w.chain.judgeModel(w.options.model)
 	if err != nil {
 		return err
 	}
 	w.engine.model = w.model
-	w.modelFlags()
 	w.trace = os.Getenv("DENDRA_JUDGE_TRACE")
 	if w.trace == "1" {
 		w.trace = filepath.Join(w.dir, "judge-trace-"+w.chain.ID+".jsonl")
 	}
 	w.ledger = newJudgeLedger(w.model, w.source, plain)
+	w.ledger.tally = openJudgeTally(filepath.Join(w.dir, "judge-stages-"+w.chain.ID+".json"), w.chain.ChainID, time.Now())
 	w.ledger.flush(true)
 	return nil
 }
@@ -230,8 +238,11 @@ type judgeObservation struct {
 	now      time.Time
 }
 
-func (w *judgeWorker) pass() error {
-	serves := w.judgeServes()
+func (w *judgeWorker) pass() error { return w.passWhile(w.judgeServes()) }
+
+// passWhile is one pass. A judge that cannot judge now (its serve gate refuses, or its engine has not answered since
+// the start) still answers its seats, without an engine call.
+func (w *judgeWorker) passWhile(serves bool) error {
 	jobs, err := w.listJobs()
 	if err != nil {
 		if dErr := w.sealedKeep(); dErr != nil {
@@ -239,11 +250,15 @@ func (w *judgeWorker) pass() error {
 		}
 		return err
 	}
-	if !serves {
-		// A judge the gate refuses takes no new work, but the votes it sealed are still sealed and revealed, and
-		// the abstentions it was retrying are sealed by their deadline: those transactions name no model.
-		w.sealedAbstentions(jobs)
-		return w.sealedDuties(jobs)
+	defer func() { w.closeCounts(jobs) }()
+	var down error
+	if serves && w.unproven {
+		jobs, down = w.prove(jobs)
+	}
+	if !serves || w.unproven {
+		jobs = w.holdSeats(jobs)
+		w.ledger.flush(false)
+		return errors.Join(down, w.sealedDuties(jobs))
 	}
 	defer func() {
 		w.engine.afterPass()
@@ -256,15 +271,11 @@ func (w *judgeWorker) pass() error {
 	// due (consensus review R5).
 	endReads := w.sealedPass(jobs)
 	for _, job := range jobs {
-		if !job.disputed || job.primary == w.chain.ID || !judgeJobID.MatchString(job.id) {
+		a := w.auditOf(job)
+		if a == nil {
 			continue
 		}
 		w.sealedTickDue(time.Now())
-		a := w.audits[job.id]
-		if a == nil {
-			a = &judgeAudit{}
-			w.audits[job.id] = a
-		}
 		now := time.Now()
 		w.watchSeats(judgeObservation{judgeJob: job, audit: a}, now)
 		if a.done || now.Before(a.next) {
@@ -310,6 +321,7 @@ func (w *judgeWorker) pass() error {
 		}
 		observed = append(observed, judgeObservation{job, a, rev, readable, now})
 	}
+	jobs = w.sealed.jobs
 	endReads()
 	markers, err := w.markerRollout(observed)
 	if err != nil {
@@ -340,20 +352,91 @@ func (w *judgeWorker) pass() error {
 		}
 		return 0
 	})
-	w.judgeEach(slow, jobs, w.judge)
+	jobs = w.judgeEach(slow, jobs, w.judge)
 	return w.sealedDuties(jobs)
+}
+
+// auditOf is what this judge knows of a job, nil when the job is not one it may judge.
+func (w *judgeWorker) auditOf(job judgeJob) *judgeAudit {
+	if !job.disputed || job.primary == w.chain.ID || !judgeJobID.MatchString(job.id) {
+		return nil
+	}
+	a := w.audits[job.id]
+	if a == nil {
+		a = &judgeAudit{}
+		w.audits[job.id] = a
+	}
+	return a
+}
+
+// prove asks the engine for an answer before the first judgement, and again every judgeSeatRecheckMax until one comes.
+// The seats of the jobs are answered meanwhile. It returns the job list as it is known at the end.
+func (w *judgeWorker) prove(jobs []judgeJob) ([]judgeJob, error) {
+	if time.Now().Before(w.probeAt) {
+		return jobs, nil
+	}
+	defer w.sealedPass(jobs)()
+	var err error
+	w.whileEngine(func() { err = w.engine.probe() })
+	w.probeAt = time.Now().Add(judgeSeatRecheckMax)
+	w.unproven = err != nil
+	if err == nil {
+		w.modelFlags() // the first read of the weights the verdicts name
+	} else {
+		err = fmt.Errorf("the judge's engine gave no answer (%w), so nothing is judged and the seats are sealed as abstentions in time. "+
+			"The engine is tried again in %s: check that it runs and holds the model", err, judgeSeatRecheckMax)
+	}
+	return w.sealed.jobs, err
+}
+
+// holdSeats is the pass of a judge that cannot judge now. It finds its seats as any pass does, and a seat without a vote
+// holds an abstention sealed in the last share of its commit phase, unless the judge can judge again before.
+func (w *judgeWorker) holdSeats(jobs []judgeJob) []judgeJob {
+	const stage = "judge-not-served"
+	defer w.sealedPass(jobs)()
+	for _, job := range jobs {
+		a := w.auditOf(job)
+		if a == nil {
+			continue
+		}
+		w.sealedTickDue(time.Now())
+		o := judgeObservation{judgeJob: job, audit: a}
+		w.watchSeats(o, time.Now())
+		if !a.abstainPending || a.abstainFinal || a.vote != judgeUnknown || w.ledger.pending[job.id] == stage {
+			continue
+		}
+		if w.ledger.abstain(job.id, stage) {
+			fmt.Printf("[judge] %s: %s waits: %s\n", w.chain.ID, job.id, judgeReason(stage))
+		}
+		w.noteAbstention(o, stage, false)
+	}
+	w.sealedAbstentions(w.sealed.jobs)
+	return w.sealed.jobs
+}
+
+// waitForModel waits for the judge's model on its engine (judgeseat.WaitModel), which can take the time of a download,
+// and answers the judge's seats meanwhile.
+func (w *judgeWorker) waitForModel(endpoint string, alive func() bool, sleep func(time.Duration), log func(string)) {
+	judgeseat.WaitModel(endpoint, w.model, w.chain.ID, alive, func(d time.Duration) {
+		if err := w.passWhile(false); err != nil {
+			fmt.Fprintln(os.Stderr, "judge pass:", err)
+		}
+		sleep(d)
+	}, log)
 }
 
 // judgeEach judges the observations of a pass, and looks at the abstentions waiting on sealed juries before each
 // judgement and after the last: a judgement can take longer than the late seal's margin (sealedAbstainMargin). The
-// engine calls of a judgement run beside the sealed duties of the pass (whileEngine).
-func (w *judgeWorker) judgeEach(slow []judgeObservation, jobs []judgeJob, judge func(judgeObservation)) {
+// engine calls of a judgement run beside the sealed duties of the pass (whileEngine). It returns the job list as it is
+// known at the end (relist).
+func (w *judgeWorker) judgeEach(slow []judgeObservation, jobs []judgeJob, judge func(judgeObservation)) []judgeJob {
 	defer w.sealedPass(jobs)()
 	for _, o := range slow {
-		w.sealedAbstentions(jobs)
+		w.sealedAbstentions(w.sealed.jobs)
 		judge(o)
 	}
-	w.sealedAbstentions(jobs)
+	w.sealedAbstentions(w.sealed.jobs)
+	return w.sealed.jobs
 }
 
 func (w *judgeWorker) retry(a *judgeAudit) {
@@ -440,8 +523,15 @@ func (w *judgeWorker) watchSeats(o judgeObservation, now time.Time) {
 
 func (w *judgeWorker) already(id string, a *judgeAudit) bool {
 	d, _, _ := w.chain.judgeRead("get-commit", w.verdictKey(id))
-	if obj(d["commit"]) == nil {
+	commit := obj(d["commit"])
+	if commit == nil {
 		return false
+	}
+	switch text(commit["result_commit"]) {
+	case "0":
+		w.ledger.tally.posted(id, judgeFalse)
+	case "1":
+		w.ledger.tally.posted(id, judgeTrue)
 	}
 	w.ledger.already(id)
 	a.done = true
@@ -519,6 +609,7 @@ func (w *judgeWorker) send(o judgeObservation, vote judgeTruth, missing bool) {
 		v, _ := judgeCommit(vote)
 		w.ledger.anchored[v]++
 		w.ledger.changed = true
+		w.ledger.tally.posted(o.id, vote)
 		w.ledger.answered(o.id)
 		o.audit.done = true
 		o.audit.vote = judgeUnknown
@@ -531,6 +622,7 @@ func (w *judgeWorker) send(o judgeObservation, vote judgeTruth, missing bool) {
 			fmt.Printf("[judge] %s adjudicate-dispute %s: %s %s\n", w.chain.ID, o.id, state, detail)
 		}
 	case "already-set":
+		w.ledger.tally.posted(o.id, vote)
 		w.ledger.already(o.id)
 		o.audit.done = true
 		o.audit.vote = judgeUnknown
@@ -540,6 +632,9 @@ func (w *judgeWorker) send(o judgeObservation, vote judgeTruth, missing bool) {
 		}
 		if status == "refused" {
 			w.ledger.refusal(o.id, detail)
+		}
+		if judgeVoteRefused(status, detail) {
+			w.ledger.tally.refused(o.id, "verdict")
 		}
 		fmt.Printf("[judge] %s verdict %s for %s: %s\n", w.chain.ID, status, o.id, detail)
 	}
@@ -619,10 +714,18 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	}
 	// The engine calls of a judgement (the model's load, then the judgement itself) run beside the sealed duties
 	// (whileEngine); the load notes what it measured on a ledger of its own, taken in once it returns.
+	ctx, done := w.boundJudgement(o)
+	defer done()
+	// Whatever made the seat wait before, a seat sealed from here without a verdict lacked the time of this judgement.
+	w.ledger.tally.waits(o.id, errJudgeOutOfTime.stage)
 	var load judgeLedger
 	var err error
 	w.whileEngine(func() { err = w.engine.beforeAudit(&load) })
 	w.ledger.takeLoad(load)
+	if err != nil && ctx.Err() != nil {
+		w.outOfTime(o)
+		return
+	}
 	if err != nil {
 		w.abstain(o, judgeErrorStage(err), err.Error(), true)
 		return
@@ -639,12 +742,17 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	}
 	cfg := w.config
 	cfg.ambiguityVote = cfg.ambiguityVote && !o.audit.agreed
+	cfg.search, limit = w.searchOf(o, req, limit)
 	var r judgeResult
 	started := time.Now()
 	w.whileEngine(func() {
 		r, err = w.memo.revealed(o.id, o.primary, w.model, o.reveal, limit, cfg, w.engine.calls(&w.chain))
 	})
 	o.audit.split = o.audit.split || r.Split
+	if cutShort(ctx, r, err) {
+		w.outOfTime(o)
+		return
+	}
 	if err != nil {
 		if judgeOOM(err.Error()) {
 			w.engine.noteOOM(&w.ledger)
@@ -656,6 +764,7 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 		w.abstain(o, stage, err.Error(), judgeRetry(stage))
 		return
 	}
+	o.reveal = judgeTraced(o.reveal)
 	w.writeTrace(o, r)
 	if r.Verdict == judgeUnknown {
 		w.abstainOn(o, r)
@@ -663,11 +772,39 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	}
 	w.engine.telemetry.Add("audit", time.Since(started), 0, 0)
 	o.audit.vote = r.Verdict
+	w.ledger.tally.verdict(o.id, r.Verdict, r.Stage)
 	w.ledger.answered(o.id)
 	w.send(o, r.Verdict, false)
 }
 
-// abstainOn abstains on a judgement that reached no verdict, with what it read of the answer's binding.
+// outOfTime ends a judgement cut by its time bound. The abstention waits as a retried one does: it is sealed in the last
+// share of the commit phase, and nothing is written for a seat whose phase is over. The job is done once every seat holds
+// its vote or can hold none. Otherwise the clock ran ahead of the chain, or a seat with a later deadline was placed
+// meanwhile, and a verdict can still come: the job is judged again.
+func (w *judgeWorker) outOfTime(o judgeObservation) {
+	end, why := errJudgeOutOfTime, errJudgeOutOfTime.why
+	left, known := w.commitBlocksLeft(o)
+	over := known && left <= 0
+	if over {
+		end, why = errJudgeCommitOver, errJudgeCommitOver.why
+	}
+	w.noteAbstention(o, end.stage, false)
+	w.sealedAbstentions([]judgeJob{o.judgeJob})
+	if over = over || w.sealedHeld(o); !over {
+		why = "the judgement took the time set for it and a seat can still be sealed, so the job will be judged again"
+	}
+	if w.ledger.abstain(o.id, end.stage) {
+		fmt.Printf("[judge] %s abstention on %s (stage %s): %s\n", w.chain.ID, o.id, end.stage, why)
+	}
+	if !over {
+		o.audit.next = time.Now().Add(judgeSeatRecheck(w.options.pause))
+		return
+	}
+	o.audit.done = true
+	w.ledger.conclude(o.id)
+}
+
+// abstainOn abstains on a judgement that reached no verdict.
 func (w *judgeWorker) abstainOn(o judgeObservation, r judgeResult) {
 	switch r.Stage {
 	case "sc-unreadable", "multiok-unreadable":
@@ -675,7 +812,6 @@ func (w *judgeWorker) abstainOn(o judgeObservation, r judgeResult) {
 	case "instruction-in-data":
 		o.audit.screened = true
 	}
-	o.audit.answerBound = r.Bound
 	w.abstain(o, r.Stage, judgeReason(r.Stage), judgeRetry(r.Stage))
 }
 
@@ -725,6 +861,8 @@ func judgeReason(s string) string {
 		return "the divergence guard held the invalid vote"
 	case "coherence-held":
 		return "the answer read without its question looks like word salad, and the divergence guard held the invalid vote"
+	case "search-unmatched":
+		return "the answer differs from what the judge's model makes of the texts found"
 	case "sc-diverge", "sc-unstable", "multiok":
 		return "the answer could not be judged unambiguously"
 	case "gen-fail":
@@ -745,6 +883,8 @@ func judgeReason(s string) string {
 		return "the revealed answer does not open the answer digest the primary committed"
 	case "answer-unbound":
 		return "the commit carries no answer digest, which the kit floor now requires"
+	case "judge-not-served":
+		return "the judge's model cannot be served now, so the seat is sealed as an abstention near its deadline unless it can be judged before"
 	case "answer-hash-unread":
 		return "this juror's dendrad cannot read the answer hash the chain may carry"
 	default:
@@ -769,8 +909,7 @@ func (w *judgeWorker) missing(o judgeObservation, rollout bool, seen, missing ma
 			return
 		}
 		// An absent reveal is an abstention the judge tries again: on a sealed jury it is sealed `ABSTAIN` in the last
-		// share of the commit phase unless the reveal comes first (judge_sealed.go::noteAbstention), never
-		// ABSTAIN_ANSWER, since the judge cannot tell the primary's silence from the relay's or the network's.
+		// share of the commit phase unless the reveal comes first (judge_sealed.go::noteAbstention).
 		w.noteAbstention(o, "no-reveal", false)
 		if w.options.abandon != 0 && o.now.Sub(a.first) >= w.options.abandon {
 			a.done = true
@@ -803,6 +942,7 @@ func (w *judgeWorker) missing(o judgeObservation, rollout bool, seen, missing ma
 		}
 	}
 	if !w.already(o.id, a) {
+		w.ledger.tally.verdict(o.id, judgeFalse, "no-reveal")
 		w.send(o, judgeFalse, true)
 	}
 }

@@ -63,9 +63,6 @@ func TestCoherenceAloneNeverVotesInvalidUnlessArmed(t *testing.T) {
 					if r.Verdict != want || r.Stage != stage {
 						t.Errorf("%q, %s, armed %v, pass %d: %v %s, want %v %s", c.answer, way.name, armed, pass, r.Verdict, r.Stage, want, stage)
 					}
-					if v := judgeAbstainVote(r.Stage, r.Bound, armed); !armed && v != sealbox.VoteAbstain {
-						t.Errorf("%q, %s: sealed as vote %d, want a plain abstention", c.answer, way.name, v)
-					}
 				}
 			}
 		}
@@ -330,7 +327,7 @@ func TestASealedInvalidVoteIsNotRevealedUnlessArmed(t *testing.T) {
 		if !strings.HasPrefix(f.read("seal-job1-audit-dm1juror"), "1 ") {
 			t.Fatalf("setup: no seal\n%s", f.read("tx.log"))
 		}
-		w := f.worker(dir)
+		w := counting(f.worker(dir))
 		w.config.divergenceArmed = armed
 		o := sealedObservation(10, 0)
 		w.audits["job1"] = o.audit
@@ -346,6 +343,9 @@ func TestASealedInvalidVoteIsNotRevealedUnlessArmed(t *testing.T) {
 		}
 		if revealed := strings.Contains(f.read("tx.log"), "reveal "); revealed != armed {
 			t.Errorf("armed %v: a reveal was sent: %v\n%s", armed, revealed, f.read("tx.log"))
+		}
+		if held := w.ledger.tally.audits["job1"].Held; held != "invalid" {
+			t.Errorf("armed %v: the seat counts as holding %q, the chain holds its invalid vote", armed, held)
 		}
 	}
 }

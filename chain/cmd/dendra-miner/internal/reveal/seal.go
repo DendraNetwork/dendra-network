@@ -201,7 +201,7 @@ func openEnvelope(blob wire.Object, sk []byte, ephHex, job string, promptNonce [
 		}
 		pt, err = a.Open(nil, nonce, ct, []byte(job))
 	} else {
-		pt, err = seal.OpenAnswerBytes(a, job, promptNonce, seal.Sealed{Nonce: nonce, CT: ct})
+		pt, _, err = seal.OpenAnswerBytes(a, job, promptNonce, seal.Sealed{Nonce: nonce, CT: ct})
 	}
 	if err != nil {
 		return "", err

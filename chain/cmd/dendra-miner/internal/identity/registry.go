@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -163,8 +164,8 @@ func IdentityMismatchText(mid, operator, addr, slot, creator string) string {
 		mine = "\n             That creator is this machine's key: this machine can sign it."
 	}
 	region := Shell([]string{NoRegion})
-	return fmt.Sprintf("[daemon] IDENTITY MISMATCH: '%s' is registered on-chain for another operator. This machine cannot submit work. Check for a swapped volume with docker volume ls and restore the original keys in %s. Verify with dendra-miner selftest --only C3.\n"+
-		"If the change was intentional, only the registered creator can assign this machine. Review dendrad tx jobs update-miner --help first.%s Replace <that key> with the creator's key name.\n"+
+	return fmt.Sprintf("[daemon] IDENTITY MISMATCH: '%s' is registered on-chain for another operator. This machine cannot submit work. Check for a swapped volume with "+hostcmd.Docker("volume ls")+" and restore the original keys in %s. Verify with "+hostcmd.Miner("selftest --only C3")+".\n"+
+		"If the change was intentional, only the registered creator can assign this machine. Review "+hostcmd.Dendrad("tx jobs update-miner --help")+" first.%s Replace <that key> with the creator's key name.\n"+
 		"    dendrad tx jobs update-miner %s %s %s 0 --from <that key>", mid, where, mine, mid, addr, region)
 }
 
@@ -217,10 +218,10 @@ func CheckEncKey(r Registration, mid, local, said, keyringFlags string, log io.W
 		state = EncOK
 	}
 	if state != said {
-		rotate := "Review dendrad tx jobs rotate-miner-keys --help with the owner before changing any key. Run dendra-miner selftest --only C3 to check registration."
+		rotate := "Review " + hostcmd.Dendrad("tx jobs rotate-miner-keys --help") + " with the owner before changing any key. Run " + hostcmd.Miner("selftest --only C3") + " to check registration."
 		switch {
 		case state == EncMismatch:
-			logf(log, "[daemon] encryption key mismatch for %s. This machine cannot open jobs or prove availability. A different volume may be mounted. Check docker volume ls and restore the original backup. %s", mid, rotate)
+			logf(log, "[daemon] encryption key mismatch for %s. This machine cannot open jobs or prove availability. A different volume may be mounted. Check "+hostcmd.Docker("volume ls")+" and restore the original backup. %s", mid, rotate)
 		case state == EncUnanchored:
 			logf(log, "[daemon] no encryption key anchored on chain for %s. Clients need a registered key to send work. Registration may be incomplete. %s", mid, rotate)
 		case said == EncMismatch:
@@ -239,12 +240,12 @@ func VRFKeyNotice(mid, vpk string, onchain *string) string {
 	}
 	if *onchain == "" {
 		if vpk != "" {
-			return fmt.Sprintf("[daemon] NO VRF KEY anchored on chain for %s. This machine has one, but registration may be incomplete. Review dendrad tx jobs rotate-miner-keys --help with the owner and check dendra-miner selftest --only C3.", mid)
+			return fmt.Sprintf("[daemon] NO VRF KEY anchored on chain for %s. This machine has one, but registration may be incomplete. Review "+hostcmd.Dendrad("tx jobs rotate-miner-keys --help")+" with the owner and check "+hostcmd.Miner("selftest --only C3")+".", mid)
 		}
-		return "[daemon] NO VRF KEY, on-chain or locally. The image may be incomplete. Restore the verified release and run dendra-miner selftest --only C3 to check the registration."
+		return "[daemon] NO VRF KEY, on-chain or locally. The image may be incomplete. Restore the verified release and run " + hostcmd.Miner("selftest --only C3") + " to check the registration."
 	}
 	if vpk != "" && strings.ToLower(strings.TrimSpace(*onchain)) != strings.ToLower(strings.TrimSpace(vpk)) {
-		return fmt.Sprintf("[daemon] VRF key mismatch for %s. The registered key differs from the local one, so proofs fail. Check docker volume ls for a switched volume. Restore the matching backup and run dendra-miner selftest --only C3.", mid)
+		return fmt.Sprintf("[daemon] VRF key mismatch for %s. The registered key differs from the local one, so proofs fail. Check "+hostcmd.Docker("volume ls")+" for a switched volume. Restore the matching backup and run "+hostcmd.Miner("selftest --only C3")+".", mid)
 	}
 	return ""
 }

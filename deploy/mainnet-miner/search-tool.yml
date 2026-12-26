@@ -1,0 +1,41 @@
+# The settings of the search tool, SearXNG, which docker-compose.yml starts from the image of its authors. The program is not
+# changed: what differs from its own settings is here.
+use_default_settings:
+  engines:
+    # The searcher asks nothing of a tool that has other engines than these
+    # (chain/cmd/dendra-miner/internal/searcher/web_tool.go::enginePages). Each takes one request for a search, and none
+    # of their modules answers a test meant for people: an engine that wants one has refused, and is left alone.
+    keep_only: [duckduckgo, bing, brave, bing news, brave.news]
+general:
+  debug: false
+  enable_metrics: false
+search:
+  formats: [json]
+  safe_search: 2
+  autocomplete: ""
+  favicon_resolver: ""
+  # How long it leaves an engine alone after a refusal, in seconds. The searcher keeps longer rests, on disk: these hold if
+  # it is at fault, and are short enough not to hide its next request.
+  suspended_times:
+    SearxEngineAccessDenied: 1800
+    SearxEngineCaptcha: 1800
+    SearxEngineTooManyRequests: 1800
+    cf_SearxEngineCaptcha: 1800
+    cf_SearxEngineAccessDenied: 1800
+    recaptcha_SearxEngineCaptcha: 1800
+server:
+  # It signs the cookies of a web page that nobody opens: the only caller is the searcher, by a socket.
+  secret_key: "unix-socket-only-no-session"
+  limiter: false
+  image_proxy: false
+  public_instance: false
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 5.0
+  max_redirects: 0
+  enable_http2: true
+  # Its only way out: the socket of the search door, which opens one engine at a time. "localhost" is not looked at.
+  proxies:
+    all://: "socks5h://localhost/run/door/door.sock"
+# None: two of them would download lists when it starts.
+plugins: {}

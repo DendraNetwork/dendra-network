@@ -3,6 +3,8 @@ package identity
 import (
 	"strings"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
 // PayeeLine says in plain words where the chain pays the income of rec (x/jobs/keeper/payee.go::PayeeOf), and
@@ -16,9 +18,9 @@ func PayeeLine(mid string, rec Registration, addr string) string {
 	case payee == "":
 		return "[daemon] " + mid + ": the chain's record names no payee."
 	case strings.EqualFold(payee, addr):
-		return "[daemon] " + mid + ": the chain pays this miner's income to " + payee + ", this machine's key: whoever takes this machine, its backup or its passphrase file takes the income. Name a wallet (install.sh --wallet dendra1..., the setting wallet) to have it paid elsewhere."
+		return "[daemon] " + mid + ": the chain pays this miner's income to " + payee + ", this machine's key: whoever takes this machine, its backup or its passphrase file takes the income. To have it paid elsewhere, name your wallet with " + hostcmd.Option("--wallet", "dendra1...") + ". Put its address there and check the plan, then add --yes."
 	case strings.EqualFold(rec.Creator, addr):
-		return "[daemon] " + mid + ": the chain pays this miner's income to " + payee + ", a key this machine does not hold. But this machine's key created the miner: whoever takes this machine, its backup or its passphrase file can change the payout and delete the miner, whose stake then goes back to this key once unbonded. Owner mode (install.sh --owner) keeps that power off this machine."
+		return "[daemon] " + mid + ": the chain pays this miner's income to " + payee + ", a key this machine does not hold. But this machine's key created the miner: whoever takes this machine, its backup or its passphrase file can change the payout and delete the miner, whose stake then goes back to this key once unbonded. The installer's owner mode (--owner-signs) keeps that power off this machine."
 	default:
 		return "[daemon] " + mid + ": the chain pays this miner's income to " + payee + ", a key this machine does not hold."
 	}

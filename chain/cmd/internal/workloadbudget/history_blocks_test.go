@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,6 +20,7 @@ type blockIndex struct {
 	wrong   map[int]int64
 	from    []int64
 	loaded  []int
+	ranges  int // Searches between two heights: the node walks every receipt of the signer.
 }
 
 func (x *blockIndex) get(_ context.Context, path string, height int64, out any) error {
@@ -33,7 +35,13 @@ func (x *blockIndex) get(_ context.Context, path string, height int64, out any) 
 		return json.Unmarshal(fmt.Appendf(nil, `{"info":{"address":"owner","sequence":"%d","pub_key":{"@type":"/cosmos.crypto.secp256k1.PubKey","key":"fixture-key"}}}`, len(x.blocks)), out)
 	}
 	var first, last int64
-	if _, err := fmt.Sscanf(u.Query().Get("query"), "coin_spent.spender='owner' AND tx.height >= %d AND tx.height <= %d", &first, &last); err != nil || height != x.head || last > x.head {
+	query := u.Query().Get("query")
+	_, err = fmt.Sscanf(query, "coin_spent.spender='owner' AND tx.height = %d", &first)
+	if last = first; err != nil {
+		x.ranges++
+		_, err = fmt.Sscanf(query, "coin_spent.spender='owner' AND tx.height >= %d AND tx.height <= %d", &first, &last)
+	}
+	if err != nil || height != x.head || last > x.head {
 		x.t.Fatalf("unbound history query %s at %d", path, height)
 	}
 	var rows []string
@@ -55,7 +63,7 @@ func (x *blockIndex) get(_ context.Context, path string, height int64, out any) 
 }
 
 func (x *blockIndex) read(reader *Reader, pending string) (History, error) {
-	x.from, x.loaded = nil, nil
+	x.from, x.loaded, x.ranges = nil, nil, 0
 	return reader.Read(x.t.Context(), x.get, "owner", "fixture", "2026-12-08", pending)
 }
 
@@ -92,8 +100,8 @@ func TestHistorySearchesOnlyTheBlocksItNeeds(t *testing.T) {
 		x.head += 3
 		x.blocks = append(x.blocks, x.head)
 		x.mustRead(reader, "")
-		if len(x.from) > 2 || x.loaded[len(x.loaded)-1] > 50 {
-			t.Fatalf("head %d: searches from %v loaded %v", x.head, x.from, x.loaded)
+		if len(x.from) != 3 || x.ranges != 0 || slices.Max(x.loaded) > 1 { // One search for each new block.
+			t.Fatalf("head %d: searches from %v loaded %v, %d over the whole index", x.head, x.from, x.loaded, x.ranges)
 		}
 	}
 	x.mustRead(reader, "")
@@ -101,9 +109,9 @@ func TestHistorySearchesOnlyTheBlocksItNeeds(t *testing.T) {
 		t.Fatalf("an unchanged history took %d searches", len(x.from))
 	}
 
-	// A selected job adds the one page that holds it.
+	// A selected job adds the one block that holds it.
 	h := x.mustRead(reader, "job-100")
-	if len(x.loaded) != 2 || x.loaded[1] > 100 || h.Cost != 2 || len(h.Receipts) != 1 {
+	if len(x.loaded) != 2 || x.loaded[1] > 100 || x.ranges != 0 || h.Cost != 2 || len(h.Receipts) != 1 {
 		t.Fatalf("job page: loaded %v, cost %d, %d receipts", x.loaded, h.Cost, len(h.Receipts))
 	}
 	x.altered = map[int]bool{100: true}

@@ -15,6 +15,7 @@ import (
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	kitwallet "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wallet"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
@@ -120,7 +121,7 @@ func PlanOwnerSign(c *chaincli.Chain, keydir, keyringDir, owner, payout string, 
 	case RegistryPresent:
 		p.Sub = "update-miner"
 		if !strings.EqualFold(r.Creator, owner) {
-			return p, errors.New("this miner was registered by a different wallet, not by the owner in the settings. Verify the owner settings and check dendra-miner stake read before signing")
+			return p, errors.New("this miner was registered by a different wallet, not by the owner in the settings. Verify the owner settings and check " + hostcmd.Miner("stake read") + " before signing")
 		}
 	default:
 		return p, fmt.Errorf("the registration of %s could not be read (%s): nothing is signed on a guess", mid, r.Why)
@@ -177,7 +178,7 @@ func PlanOwnerSign(c *chaincli.Chain, keydir, keyringDir, owner, payout string, 
 		return p, errors.New("the prepared transaction is not a create-miner or an update-miner")
 	}
 	if !isMachineKey(mine, p.Operator) {
-		return p, fmt.Errorf("the prepared %s names an operator that is not a key of this machine. Check for a changed volume with docker volume ls and verify dendra-miner selftest --only C3 before signing", p.Sub)
+		return p, fmt.Errorf("the prepared %s names an operator that is not a key of this machine. Check for a changed volume with "+hostcmd.Docker("volume ls")+" and verify "+hostcmd.Miner("selftest --only C3")+" before signing", p.Sub)
 	}
 	all := []sdk.Msg{msgs[0]}
 	bal, read := Balance(c, p.Operator)
@@ -215,7 +216,7 @@ func PlanOwnerSign(c *chaincli.Chain, keydir, keyringDir, owner, payout string, 
 		return p, err
 	}
 	if fee := p.Fee.AmountOf("udndr"); fee.GT(sdkmath.NewInt(FeeCap)) {
-		return p, fmt.Errorf("the fee would be %s udndr, above the cap of %d udndr the words may sign: sign it offline instead (dendra-miner wallet recover names the way)", fee, FeeCap)
+		return p, fmt.Errorf("the fee would be %s udndr, above the cap of %d udndr the words may sign: sign it offline instead ("+hostcmd.Miner("wallet recover")+" names the way)", fee, FeeCap)
 	}
 	an, seq, err := OwnerAccount(owner, c.NodeFlags())
 	if err != nil {

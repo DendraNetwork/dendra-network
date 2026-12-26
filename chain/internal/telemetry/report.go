@@ -121,6 +121,21 @@ func (r Report) Payload() (Payload, error) {
 	if err != nil {
 		return p, err
 	}
+	if r.Kind == JudgeStages {
+		if r.Role == Judge && p.Judging != nil && p.Judging.valid(r.Measured) && p.Updates == nil && p.Inventory == nil && len(p.Metrics) == 0 && r.Window == 0 {
+			return p, nil
+		}
+		return p, errors.New("body does not match report kind")
+	}
+	if r.Kind == KitUpdate {
+		if r.Role != Node && p.Updates != nil && p.Updates.valid(r.Measured) && p.Judging == nil && p.Inventory == nil && len(p.Metrics) == 0 && r.Window == 0 {
+			return p, nil
+		}
+		return p, errors.New("body does not match report kind")
+	}
+	if p.Judging != nil || p.Updates != nil {
+		return p, errors.New("body does not match report kind")
+	}
 	switch r.Kind {
 	case Inventory:
 		if p.Inventory != nil && len(p.Metrics) == 0 && r.Window == 0 {
@@ -166,6 +181,10 @@ func (s Scope) EnrollmentKind() string { return "telemetry-enroll/" + s.Network 
 type Payload struct {
 	Inventory *Hardware `json:"hardware,omitempty"`
 	Metrics   []Metric  `json:"metrics,omitempty"`
+	// Judging and Updates each go in a report of their own kind: a collector refuses a whole report that has a field it does
+	// not know.
+	Judging *JudgeOutcomes `json:"judging,omitempty"`
+	Updates *UpdateVisits  `json:"updates,omitempty"`
 }
 
 type Hardware struct {

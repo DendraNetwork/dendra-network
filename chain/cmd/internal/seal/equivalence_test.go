@@ -142,7 +142,7 @@ func TestSealIsTheGatewaysSealingByteForByte(t *testing.T) {
 			miner, eph, nonce := fixedKeys(t, n)
 			pub := miner.PublicKey().Bytes()
 			old, oldKey, oerr := legacySealPromptPadded("job-1", pub, prompt, pad, eph, nonce)
-			got, gotKey, gerr := sealWith("job-1", pub, eph, nonce, prompt, pad)
+			got, gotKey, gerr := sealWith("job-1", pub, eph, nonce, prompt, pad, OfferText)
 			if oerr != nil || gerr != nil {
 				t.Fatalf("%s pad=%v: legacy %v, new %v", name, pad, oerr, gerr)
 			}

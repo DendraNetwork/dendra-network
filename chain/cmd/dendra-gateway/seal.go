@@ -40,7 +40,12 @@ func sealPrompt(jobID string, minerPub []byte, prompt string) (*sealedSubmission
 // not, refuses the padded text as invalid UTF-8. The option is therefore off unless the operator
 // sets DENDRA_SEAL_PAD=1 for a committee of miners known to strip.
 func sealPromptPadded(jobID string, minerPub []byte, prompt string, pad bool) (*sealedSubmission, []byte, error) {
-	sub, key, err := seal.PromptPadded(jobID, minerPub, prompt, pad)
+	return sealPromptOffering(jobID, minerPub, prompt, pad, seal.OfferText)
+}
+
+// sealPromptOffering is sealPromptPadded with an offer to read an envelope (search_answer.go).
+func sealPromptOffering(jobID string, minerPub []byte, prompt string, pad bool, offer seal.Offer) (*sealedSubmission, []byte, error) {
+	sub, key, err := seal.PromptOffering(jobID, minerPub, prompt, pad, offer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -64,4 +69,16 @@ func (sub *submission) openResult(member string, result sealed) (string, error) 
 		return seal.Open(sub.jid, sub.keys[member], seal.Sealed{Nonce: result.nonce, CT: result.ct})
 	}
 	return openResult(sub.jid, sub.keys[member], sub.promptNonce[member], result)
+}
+
+// openAnswer is openResult for a prompt that may have offered a search: ask then keeps the envelope and gives its answer.
+func (sub *submission) openAnswer(ask *searchAsk, member string, result sealed) (string, error) {
+	if !sub.offer.Envelope() {
+		return sub.openResult(member, result)
+	}
+	text, form, err := seal.OpenAnswerForm(sub.jid, sub.keys[member], sub.promptNonce[member], seal.Sealed{Nonce: result.nonce, CT: result.ct})
+	if err != nil {
+		return "", err
+	}
+	return ask.read(member, text, form), nil
 }

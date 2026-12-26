@@ -11,7 +11,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
+	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -108,8 +109,6 @@ type Receipt struct {
 	}
 }
 
-var hashPattern = regexp.MustCompile("^[A-Fa-f0-9]{64}$")
-
 func (r Receipt) Debit(address string) (int64, error) {
 	var total int64
 	for _, e := range r.Events {
@@ -174,44 +173,100 @@ type History struct {
 	Network                  string
 	Settled, FailedOpen      bool
 	Receipts                 []Receipt
-	allOpenings              map[string]Opening // Also holds openings with an indexed settlement, for refund proof.
+	allOpenings              []jobOpening // Also holds openings with an indexed settlement, for refund proof.
 	expired, expiredToday    int64
+}
+
+type jobOpening struct {
+	Job string
+	Opening
 }
 
 type ReadJSON func(context.Context, string, int64, any) error
 
-// Reader keeps the totals and fingerprints of finalized index pages in memory.
-// Each snapshot reads the pinned account, the live tail and the pages for its
-// selected job. Receipt bodies live only for the duration of a read.
+// A Reader keeps the running total of one signer's debits, with the fingerprint of every receipt
+// it added. A read asks the node only for the blocks after the last one: the account sequence at
+// the pinned height proves that no receipt is missing, so a total without its end is never returned.
 //
-// The index loads every transaction a search matches before it cuts a page, so each
-// search names the blocks it needs. A finalized page holds whole blocks.
+// The index walks every receipt of the signer for a search between two heights, and loads each
+// one it matches before it cuts a page. A search of one block reads that block alone.
+//
+// Keep saves the total in a file. CheckDaily compares it with the complete history. Any doubt
+// drops the total, and the next read starts again from the first block. A complete read that finds
+// less than was proved is refused, and done again every floorRetry until the node is repaired.
 type Reader struct {
 	mu     sync.Mutex
 	prefix historyPrefix
+	floor  *provenTotal // A total in doubt: the read that replaces it cannot find less.
+
+	path     string
+	log      func(string, ...any)
+	lock     *os.File
+	saved    int  // The receipts in the file.
+	stored   bool // Nothing but new receipts is missing from the file.
+	nextSave time.Time
+	unproven bool // The last receipt of the file is still to compare with the index.
+	unsaid   bool // A doubt is not in the file yet.
+
+	lineage   int // Changes when the total is dropped.
+	checking  bool
+	nextCheck time.Time
+	pause     time.Duration
+}
+
+// A provenTotal is the sum of every debit up to a block.
+type provenTotal struct {
+	Height int64     `json:"height"`
+	Total  int64     `json:"total"`
+	Retry  time.Time `json:"retry,omitzero"` // Set by a refusal: when the whole history is read again.
 }
 
 type historyPrefix struct {
-	address, network, day string
-	key                   signingKey
-	history               History
-	seen                  map[string]bool
-	jobPages              map[string][]int
-	pages                 []historyPage
-	height                int64 // Every receipt up to this block is in pages: the next one was seen above it.
+	address, network string
+	key              signingKey
+	history          History // The openings of the entries, and the head and time of the last read.
+	total            int64
+	days             map[string]int64 // The debits of each UTC day.
+	seen             map[[8]byte]bool // The end of each hash: the entries hold it whole.
+	entries          []entry
+	height           int64     // Every receipt up to this block is in entries.
+	checked          time.Time // When the last complete read or comparison began.
 }
 
-// A historyPage holds the signer's receipts in the blocks after low, up to high.
-type historyPage struct {
-	low, high int64
-	rows      uint64
-	digest    [sha256.Size]byte
+type digest [sha256.Size]byte
+
+func (d digest) end() [8]byte { return [8]byte(d[len(d)-8:]) }
+
+// An entry is what the running total keeps of one receipt, in signer order.
+type entry struct {
+	Hash    digest   `json:"hash"`
+	Height  int64    `json:"height"`
+	Day     string   `json:"day"`
+	Debit   int64    `json:"debit"`
+	Fee     int64    `json:"fee,omitempty"`     // The escrow, when the receipt opens Jobs[0].
+	Jobs    []string `json:"jobs,omitempty"`    // The signer's workload jobs it names.
+	Settled []string `json:"settled,omitempty"` // The jobs it settles.
+	Print   digest   `json:"print"`             // The fingerprint of the whole receipt.
 }
 
 const (
-	indexRows   = 100 // The most receipts the node returns at once.
-	liveRows    = 50  // A longer tail becomes a finalized page.
-	indexBlocks = 500 // A first read searches this many blocks at a time.
+	indexRows   = 100  // The most receipts the node returns at once.
+	liveRows    = 50   // A longer end is closed below its last block first.
+	indexBlocks = 500  // A first read searches this many blocks at a time,
+	maxBlocks   = 2000 // and up to this many while they hold few receipts.
+	exactBlocks = 32   // Up to this many new blocks are searched one by one.
+	saveRows    = 200  // New receipts between two writes of the file.
+
+	// A total without a complete comparison for this long is read again from the first block.
+	staleHistory = 48 * time.Hour
+	floorRetry   = 10 * time.Minute
+)
+
+var (
+	errIncomplete = errors.New("incomplete indexed workload history")
+	errMissing    = errors.New("missing workload receipts")
+	errChanged    = errors.New("historical workload page changed")
+	errSequence   = errors.New("missing or mismatched workload signer sequence")
 )
 
 func Read(ctx context.Context, get ReadJSON, address, network, day, pending string) (History, error) {
@@ -223,34 +278,37 @@ func (reader *Reader) Read(ctx context.Context, get ReadJSON, address, network, 
 	return reader.ReadWithHash(ctx, get, address, network, day, pending, "")
 }
 
+type blockHeader struct {
+	Time    time.Time
+	Height  json.Number
+	ChainID string `json:"chain_id"`
+}
+
+func latestBlock(ctx context.Context, get ReadJSON) (blockHeader, error) {
+	var head struct{ Block struct{ Header blockHeader } }
+	err := get(ctx, "/cosmos/base/tendermint/v1beta1/blocks/latest", 0, &head)
+	return head.Block.Header, err
+}
+
 func (reader *Reader) ReadWithHash(ctx context.Context, get ReadJSON, address, network, day, pending, hash string) (History, error) {
 	reader.mu.Lock()
 	defer reader.mu.Unlock()
 	var h History
-	var head struct {
-		Block struct {
-			Header struct {
-				Time    time.Time
-				Height  json.Number
-				ChainID string `json:"chain_id"`
-			}
-		}
-	}
-	if err := get(ctx, "/cosmos/base/tendermint/v1beta1/blocks/latest", 0, &head); err != nil {
+	head, err := latestBlock(ctx, get)
+	if err != nil {
 		return h, err
 	}
-	if head.Block.Header.Time.IsZero() || head.Block.Header.Time.UTC().Format(time.DateOnly) != day {
+	if head.Time.IsZero() || head.Time.UTC().Format(time.DateOnly) != day {
 		return h, errors.New("node and driver disagree on the current UTC day")
 	}
-	height, err := head.Block.Header.Height.Int64()
+	height, err := head.Height.Int64()
 	if err != nil || height < 1 {
 		return h, errors.New("unavailable block height for workload admission")
 	}
-	h.Head = height
-	h.Time = head.Block.Header.Time
-	if network != "" && head.Block.Header.ChainID != network {
+	if network != "" && head.ChainID != network {
 		return h, errors.New("workload node and telemetry network differ")
 	}
+	h.Head, h.Time, h.Network = height, head.Time, head.ChainID
 	var account struct {
 		Info *struct {
 			Address  string
@@ -268,196 +326,403 @@ func (reader *Reader) ReadWithHash(ctx context.Context, get ReadJSON, address, n
 	if err != nil {
 		return h, err
 	}
+
+	reader.load()
 	p := &reader.prefix
-	chain := head.Block.Header.ChainID
-	h.Network = chain
-	key := account.Info.Public
-	if p.seen == nil || p.address != address || p.network != chain || p.day != day || p.key != key {
-		*p = historyPrefix{address: address, network: chain, day: day, key: key, seen: map[string]bool{}, jobPages: map[string][]int{}}
+	if p.seen == nil || p.address != address || p.network != h.Network {
+		if p.seen != nil {
+			reader.logf("the signer total is that of %s on %s: the whole history of %s is read", p.address, p.network, address)
+		}
+		reader.floor = nil
+		reader.restart(address, h.Network)
 	}
-	if height < p.history.Head || h.Time.Before(p.history.Time) || seq < uint64(len(p.seen)) {
-		return h, errors.New("signer history precedes a verified page")
+	if len(p.entries) > 0 && p.key != account.Info.Public {
+		reader.doubt(errors.New("the signer's public key changed"))
 	}
-	incomplete := errors.New("incomplete indexed workload history")
-	missing := errors.New("missing workload receipts")
+	p.key = account.Info.Public
+	if height < p.history.Head || h.Time.Before(p.history.Time) || seq < uint64(len(p.entries)) {
+		return h, fmt.Errorf("signer history precedes a verified page: the node is at block %d of %s with %d transactions of the signer, the total covers %d up to block %d of %s; wait for the node to catch up%s",
+			height, h.Time.Format(time.RFC3339), seq, len(p.entries), p.history.Head, p.history.Time.Format(time.RFC3339), reader.discard("if it now follows another chain"))
+	}
+	if len(p.entries) > 0 && h.Time.Sub(p.checked) > staleHistory {
+		reader.doubt(errors.New("no complete comparison for two days"))
+	}
+	if f := reader.floor; f != nil && !f.Retry.IsZero() {
+		// A longer wait than the refusal set means that the clock moved back.
+		if wait := time.Until(f.Retry); wait <= 0 || wait > floorRetry {
+			reader.doubt(errors.New("a higher total was proved before"))
+		}
+	}
+	if n := uint64(len(p.entries)); n > 0 && (reader.unproven || seq == n) {
+		// A new receipt proves by its sequence that it follows the last one. Without any, or
+		// with a total read from the file, the last receipt is compared with the index.
+		if _, err := p.reread(ctx, get, height, p.lastBlock()); err == errChanged {
+			reader.doubt(errors.New("the last receipt changed in the index"))
+		} else if err != nil {
+			return h, err
+		}
+	}
+	reader.unproven = false
+	if p.height == 0 {
+		p.checked = h.Time // A complete read begins.
+	}
+	if reader.unsaid {
+		if err := reader.save(); err != nil {
+			return h, fmt.Errorf("cannot record a doubt on the signer total: %w; nothing is answered until %s can be written: free its disk or repair its folder", err, reader.path)
+		}
+	}
+
+	var found []Receipt // The receipts of the pending job among those read now.
+	fresh := map[int64]bool{}
 	retried := false
-	readBlocks := func(low, high int64, expected func(total uint64) bool) ([]Receipt, uint64, error) {
-		// The transaction service searches the Comet index independently of the gRPC context.
-		query := url.Values{"query": {fmt.Sprintf("coin_spent.spender='%s' AND tx.height >= %d AND tx.height <= %d", address, low+1, high)}, "order_by": {"ORDER_BY_ASC"}, "limit": {strconv.Itoa(indexRows)}, "page": {"1"}}
-		path := "/cosmos/tx/v1beta1/txs?" + query.Encode()
-		fetch := func(ctx context.Context) ([]Receipt, uint64, error) {
-			var data struct {
-				Total    *string
-				Receipts *[]Receipt `json:"tx_responses"`
-			}
-			if err := get(ctx, path, height, &data); err != nil {
-				return nil, 0, err
-			}
-			if data.Total == nil || data.Receipts == nil {
-				return nil, 0, incomplete
-			}
-			total, err := strconv.ParseUint(*data.Total, 10, 64)
-			if err != nil || !expected(total) {
-				return nil, 0, incomplete
-			}
-			if uint64(len(*data.Receipts)) != min(total, indexRows) {
-				return nil, 0, missing
-			}
-			return *data.Receipts, total, nil
-		}
-		rows, total, err := fetch(ctx)
-		if retried || err != incomplete && err != missing {
-			return rows, total, err
-		}
-		// The index can still be catching up to the pinned account sequence.
-		retried = true
-		retry, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		if err := waitHistoryRetry(retry); err != nil {
-			return nil, 0, err
-		}
-		return fetch(retry)
-	}
-	for span := int64(indexBlocks); ; {
-		remaining := seq - uint64(len(p.seen))
+	start, before := p.height, len(p.entries)
+	for span := int64(indexBlocks); p.height < height || uint64(len(p.entries)) < seq; {
+		remaining := seq - uint64(len(p.entries))
 		low, high := p.height, height
 		if remaining > 4*liveRows {
 			high = min(low+span, height)
 		}
-		rows, total, err := readBlocks(low, high, func(total uint64) bool {
+		expected := func(total uint64) bool {
 			return total == remaining || total < remaining && high < height
-		})
+		}
+		var rows []Receipt
+		var total uint64
+		if start > 0 && high-low <= exactBlocks {
+			rows, err = searchBlocks(ctx, get, address, low, high, height)
+			total = uint64(len(rows))
+			if err == nil && !expected(total) {
+				err = errIncomplete
+			}
+		} else {
+			rows, total, err = searchRange(ctx, get, address, low, high, height, expected)
+		}
+		if !retried && (err == errIncomplete || err == errMissing) {
+			// The index can still be catching up to the pinned account sequence. Search again
+			// from the last receipt: a later one can only be above it.
+			retried = true
+			low = p.lastBlock()
+			retry, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err = waitHistoryRetry(retry); err == nil {
+				rows, total, err = searchRange(retry, get, address, low, high, height, expected)
+			}
+			cancel()
+		}
 		if err != nil {
 			return h, err
 		}
-		complete := total > liveRows || high < height
-		if complete {
+		closed := high
+		if total > liveRows || high < height {
 			// The last receipt proves by its sequence that none is missing below its block.
 			whole, last := 0, int64(0)
 			if len(rows) > 0 {
 				cut := rows[len(rows)-1]
-				signers, sequence := cut.Tx.Auth.Signers, strconv.Itoa(len(p.seen)+len(rows)-1)
+				signers, sequence := cut.Tx.Auth.Signers, strconv.Itoa(len(p.entries)+len(rows)-1)
 				if last, err = cut.Height.Int64(); err != nil || last <= low || last > high || len(signers) != 1 || signers[0].Sequence != sequence {
-					return h, errors.New("missing or mismatched workload signer sequence")
+					return h, errSequence
 				}
 				whole = slices.IndexFunc(rows, func(r Receipt) bool { return r.Height == cut.Height })
 			}
 			switch {
 			case whole > 0:
-				rows, high, span = rows[:whole], last-1, indexBlocks
+				rows, closed, span = rows[:whole], last-1, min(span, maxBlocks)
+				if total <= liveRows {
+					span = min(2*span, maxBlocks)
+				} else if total > indexRows {
+					span = max(span/2, indexBlocks)
+				}
 			case high < height:
 				span *= 2
 				continue
 			case total > indexRows:
 				return h, errors.New("too many workload receipts in one block")
-			default:
-				complete = false
 			}
 		}
-		h.Total, h.Today = p.history.Total, p.history.Today
-		h.OpenFees, h.Openings = p.history.OpenFees, p.history.Openings
-		h.allOpenings = p.history.allOpenings
-		if !complete {
-			h.OpenFees, h.Openings = maps.Clone(h.OpenFees), maps.Clone(h.Openings)
-			h.allOpenings = maps.Clone(h.allOpenings)
-		}
-		seen := make(map[string]bool, len(rows))
-		if err := p.addPage(&h, rows, seen, complete); err != nil {
-			reader.prefix = historyPrefix{}
-			return h, err
-		}
-		if !complete {
-			hash = strings.ToUpper(hash)
-			h.HashIndexed = seen[hash] || p.seen[hash]
-			if pending != "" {
-				collect := func(rows []Receipt) {
-					for _, r := range rows {
-						if slices.Contains(r.workloadJobs(address), pending) {
-							h.Receipts = append(h.Receipts, r)
-						}
-					}
-				}
-				for _, number := range p.jobPages[pending] {
-					page := p.pages[number]
-					indexed, _, err := readBlocks(page.low, page.high, func(total uint64) bool { return total == page.rows })
-					if err != nil {
-						return h, err
-					}
-					digest, err := pageDigest(indexed)
-					if err != nil || digest != page.digest {
-						reader.prefix = historyPrefix{}
-						return h, errors.New("historical workload page changed")
-					}
-					collect(indexed)
-				}
-				collect(rows)
-				if err := h.pendingCost(address, pending); err != nil {
-					return h, err
-				}
+		for _, r := range rows {
+			e, err := newEntry(r, address, p.key, len(p.entries))
+			if err == nil && (e.Height <= low || e.Height > closed || e.Height < p.lastBlock() || e.Day > day || r.Time.After(h.Time)) {
+				err = errors.New("receipt outside account snapshot")
 			}
-			return h, nil
+			if err == nil {
+				err = p.add(e)
+			}
+			if err != nil {
+				reader.doubt(err)
+				return h, err
+			}
+			if pending != "" && slices.Contains(e.Jobs, pending) {
+				found, fresh[e.Height] = append(found, r), true
+			}
 		}
-		digest, err := pageDigest(rows)
+		p.height, p.history.Head, p.history.Time = closed, height, h.Time
+		reader.keep(max(saveRows, reader.saved/4))
+	}
+	p.history.Head, p.history.Time = height, h.Time
+	if f := reader.floor; f != nil {
+		if total := p.totalAt(f.Height); total < f.Total {
+			if f.Retry.IsZero() {
+				f.Retry, reader.stored = time.Now().UTC().Add(floorRetry), false
+				reader.keep(saveRows)
+			}
+			return h, fmt.Errorf("signer debit history went backwards: %d udndr at block %d after %d were proved there; repair the transaction index of the node, the whole history is read again after %s%s",
+				total, f.Height, f.Total, f.Retry.Format(time.RFC3339), reader.discard("if the lower total is the true one"))
+		}
+		reader.floor, reader.stored = nil, false
+	}
+	if start == 0 || len(p.entries)-before > liveRows {
+		reader.stored = false // A long read is saved to its end.
+	}
+	reader.keep(saveRows)
+
+	h.Total, h.Today = p.total, p.days[day]
+	h.OpenFees, h.Openings = maps.Clone(p.history.OpenFees), maps.Clone(p.history.Openings)
+	h.allOpenings = slices.Clip(p.history.allOpenings) // Shared: the prefix only appends to it.
+	var wanted digest
+	h.HashIndexed = wanted.UnmarshalText([]byte(hash)) == nil && p.has(wanted)
+	if pending == "" {
+		return h, nil
+	}
+	last := int64(0)
+	for _, e := range p.entries {
+		if e.Height == last || fresh[e.Height] || !slices.Contains(e.Jobs, pending) {
+			continue
+		}
+		last = e.Height
+		rows, err := p.reread(ctx, get, height, last)
 		if err != nil {
-			reader.prefix = historyPrefix{}
+			if err == errChanged {
+				reader.doubt(err)
+			}
 			return h, err
 		}
-		p.pages = append(p.pages, historyPage{low, high, uint64(len(rows)), digest})
-		p.height = high
-		maps.Copy(p.seen, seen)
-		p.history = h
+		for _, r := range rows {
+			if slices.Contains(r.workloadJobs(address), pending) {
+				h.Receipts = append(h.Receipts, r)
+			}
+		}
+	}
+	h.Receipts = append(h.Receipts, found...)
+	return h, h.pendingCost(address, pending)
+}
+
+// discard tells the operator how to give up the saved total, when there is one.
+func (reader *Reader) discard(when string) string {
+	if reader.path == "" {
+		return ""
+	}
+	return fmt.Sprintf("; %s, stop this service, remove %s and start it again", when, reader.path)
+}
+
+func (reader *Reader) restart(address, network string) {
+	reader.prefix = historyPrefix{address: address, network: network, days: map[string]int64{}, seen: map[[8]byte]bool{}}
+	reader.saved, reader.unproven = 0, false
+	reader.lineage++
+}
+
+// doubt drops the running total. The file says so before another read, so a restart cannot use
+// the old total again. The dropped total stays as a floor for the complete read that follows.
+func (reader *Reader) doubt(cause error) {
+	p := &reader.prefix
+	total := p.totalAt(p.height) // Without the receipts of a block still being added.
+	if reader.floor == nil && total > 0 {
+		reader.floor = &provenTotal{Height: p.height, Total: total}
+	}
+	if reader.floor != nil {
+		reader.floor.Retry = time.Time{}
+	}
+	reader.logf("signer total %d udndr at block %d is in doubt: %v; the whole history is read again", total, p.height, cause)
+	key, head, seen, checked := p.key, p.history.Head, p.history.Time, p.checked
+	reader.restart(p.address, p.network)
+	p.key, p.history.Head, p.history.Time, p.checked = key, head, seen, checked
+	reader.unsaid = reader.path != ""
+	if reader.unsaid {
+		_ = reader.save() // On an error the next read tries again before anything else.
 	}
 }
 
-func (p *historyPrefix) addPage(h *History, rows []Receipt, seen map[string]bool, complete bool) error {
-	page := len(p.pages)
-	for i, r := range rows {
-		hash := strings.ToUpper(r.Hash)
-		date := r.Time.UTC().Format(time.DateOnly)
-		signers := r.Tx.Auth.Signers
-		receiptHeight, err := r.Height.Int64()
-		if !hashPattern.MatchString(hash) || p.seen[hash] || seen[hash] || r.Time.IsZero() || date > p.day {
-			return errors.New("invalid workload receipt")
-		}
-		if len(signers) != 1 || p.key.Type != "/cosmos.crypto.secp256k1.PubKey" || p.key.Key == "" ||
-			signers[0].Public != p.key || signers[0].Sequence != strconv.Itoa(len(p.seen)+i) {
-			return errors.New("missing or mismatched workload signer sequence")
-		}
-		if err != nil || receiptHeight <= p.height || receiptHeight > h.Head || r.Time.After(h.Time) {
-			return errors.New("receipt outside account snapshot")
-		}
-		seen[hash] = true
-		n, err := r.Debit(p.address)
-		if err != nil || n > math.MaxInt64-h.Total {
-			return errors.New("invalid indexed workload debit")
-		}
-		h.Total += n
-		if date == p.day {
-			h.Today += n
-		}
-		if err := h.recordOpening(r, p.address, n); err != nil {
-			return err
-		}
-		if complete {
-			for _, id := range r.workloadJobs(p.address) {
-				pages := p.jobPages[id]
-				if len(pages) == 0 || pages[len(pages)-1] != page {
-					p.jobPages[id] = append(pages, page)
-				}
-			}
-		}
-		for _, m := range r.Tx.Body.Messages {
-			if r.Code != nil && *r.Code == 0 && m.Type == "/dendra.jobs.v1.MsgSettleSemantic" && m.Creator == p.address {
-				delete(h.Openings, m.JobID)
-			}
+// lastBlock is the block of the last receipt added, or zero.
+func (p *historyPrefix) lastBlock() int64 {
+	if len(p.entries) == 0 {
+		return 0
+	}
+	return p.entries[len(p.entries)-1].Height
+}
+
+func (p *historyPrefix) has(hash digest) bool {
+	return p.seen[hash.end()] && slices.ContainsFunc(p.entries, func(e entry) bool { return e.Hash == hash })
+}
+
+func (p *historyPrefix) totalAt(height int64) (total int64) {
+	for _, e := range p.entries {
+		if e.Height <= height {
+			total += e.Debit
 		}
 	}
+	return total
+}
+
+// search returns the signer's receipts in some blocks, in signer order, and how many the index holds.
+func search(ctx context.Context, get ReadJSON, address, blocks string, head int64, expected func(total uint64) bool) ([]Receipt, uint64, error) {
+	// The transaction service searches the Comet index independently of the gRPC context.
+	query := url.Values{"query": {fmt.Sprintf("coin_spent.spender='%s' AND %s", address, blocks)}, "order_by": {"ORDER_BY_ASC"}, "limit": {strconv.Itoa(indexRows)}, "page": {"1"}}
+	var data struct {
+		Total    *string
+		Receipts *[]Receipt `json:"tx_responses"`
+	}
+	if err := get(ctx, "/cosmos/tx/v1beta1/txs?"+query.Encode(), head, &data); err != nil {
+		return nil, 0, err
+	}
+	if data.Total == nil || data.Receipts == nil {
+		return nil, 0, errIncomplete
+	}
+	total, err := strconv.ParseUint(*data.Total, 10, 64)
+	if err != nil || !expected(total) {
+		return nil, 0, errIncomplete
+	}
+	if uint64(len(*data.Receipts)) != min(total, indexRows) {
+		return nil, 0, errMissing
+	}
+	return *data.Receipts, total, nil
+}
+
+// searchRange covers the blocks after low, up to high.
+func searchRange(ctx context.Context, get ReadJSON, address string, low, high, head int64, expected func(total uint64) bool) ([]Receipt, uint64, error) {
+	return search(ctx, get, address, fmt.Sprintf("tx.height >= %d AND tx.height <= %d", low+1, high), head, expected)
+}
+
+// searchBlocks asks for each block after low, up to high, by itself.
+func searchBlocks(ctx context.Context, get ReadJSON, address string, low, high, head int64) ([]Receipt, error) {
+	var rows []Receipt
+	for block := low + 1; block <= high; block++ {
+		found, total, err := search(ctx, get, address, fmt.Sprintf("tx.height = %d", block), head, func(uint64) bool { return true })
+		if err != nil {
+			return nil, err
+		}
+		if total > indexRows {
+			return nil, errors.New("too many workload receipts in one block")
+		}
+		for _, r := range found {
+			if at, err := r.Height.Int64(); err != nil || at != block {
+				return nil, errIncomplete
+			}
+		}
+		rows = append(rows, found...)
+	}
+	return rows, nil
+}
+
+// reread returns the receipts of one block already in the total, after comparing each with its entry.
+func (p *historyPrefix) reread(ctx context.Context, get ReadJSON, head, block int64) ([]Receipt, error) {
+	first := sort.Search(len(p.entries), func(i int) bool { return p.entries[i].Height >= block })
+	last := sort.Search(len(p.entries), func(i int) bool { return p.entries[i].Height > block })
+	same := func(rows []Receipt) bool {
+		if len(rows) != last-first {
+			return false
+		}
+		for i, r := range rows {
+			if e, err := newEntry(r, p.address, p.key, first+i); err != nil || !reflect.DeepEqual(e, p.entries[first+i]) {
+				return false
+			}
+		}
+		return true
+	}
+	for retried := false; ; retried = true {
+		rows, err := searchBlocks(ctx, get, p.address, block-1, block, head)
+		if err != nil {
+			return nil, err
+		}
+		if same(rows) {
+			return rows, nil
+		}
+		if retried {
+			return nil, errChanged
+		}
+		if err := waitHistoryRetry(ctx); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// newEntry checks one receipt of the signer at its place in the sequence.
+func newEntry(r Receipt, address string, key signingKey, sequence int) (entry, error) {
+	e := entry{Day: r.Time.UTC().Format(time.DateOnly), Jobs: r.workloadJobs(address)}
+	if r.Time.IsZero() || e.Hash.UnmarshalText([]byte(r.Hash)) != nil {
+		return e, errors.New("invalid workload receipt")
+	}
+	signers := r.Tx.Auth.Signers
+	if len(signers) != 1 || key.Type != "/cosmos.crypto.secp256k1.PubKey" || key.Key == "" ||
+		signers[0].Public != key || signers[0].Sequence != strconv.Itoa(sequence) {
+		return e, errSequence
+	}
+	var err error
+	if e.Height, err = r.Height.Int64(); err != nil || e.Height < 1 {
+		return e, errors.New("receipt outside account snapshot")
+	}
+	if e.Debit, err = r.Debit(address); err != nil {
+		return e, errors.New("invalid indexed workload debit")
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return e, err
+	}
+	e.Print = sha256.Sum256(raw)
+	if r.Code == nil || *r.Code != 0 {
+		return e, nil
+	}
+	messages := r.Tx.Body.Messages
+	if len(messages) == 1 && messages[0].Type == "/dendra.jobs.v1.MsgOpenJob" && messages[0].Creator == address {
+		var fee json.Number
+		if err := json.Unmarshal(messages[0].Fee, &fee); err != nil {
+			return e, err
+		}
+		if e.Fee, err = fee.Int64(); err != nil || e.Fee < 1 || e.Fee > e.Debit {
+			return e, errors.New("opening escrow exceeds its indexed debit")
+		}
+		if len(e.Jobs) != 1 {
+			return e, errors.New("indexed opening without a job")
+		}
+	}
+	for _, m := range messages {
+		if m.Type == "/dendra.jobs.v1.MsgSettleSemantic" && m.Creator == address && m.JobID != "" {
+			e.Settled = append(e.Settled, m.JobID)
+		}
+	}
+	return e, nil
+}
+
+func (h *History) recordOpening(id string, o Opening) error {
+	if _, exists := h.OpenFees[id]; exists {
+		return errors.New("duplicate indexed opening")
+	}
+	if h.OpenFees == nil {
+		h.OpenFees, h.Openings = map[string]int64{}, map[string]Opening{}
+	}
+	h.OpenFees[id], h.Openings[id] = o.Fee, o
+	h.allOpenings = append(h.allOpenings, jobOpening{id, o})
 	return nil
 }
 
-func pageDigest(rows []Receipt) ([sha256.Size]byte, error) {
-	raw, err := json.Marshal(rows)
-	return sha256.Sum256(raw), err
+// add puts the next receipt in the total. On an error the prefix is only good to drop.
+func (p *historyPrefix) add(e entry) error {
+	if p.has(e.Hash) {
+		return errors.New("invalid workload receipt")
+	}
+	if e.Debit < 1 || e.Debit > math.MaxInt64-p.total {
+		return errors.New("invalid indexed workload debit")
+	}
+	if e.Fee > 0 {
+		o := Opening{Hash: fmt.Sprintf("%X", e.Hash), Day: e.Day, Fee: e.Fee, Debit: e.Debit, Height: e.Height}
+		if err := p.history.recordOpening(e.Jobs[0], o); err != nil {
+			return err
+		}
+	}
+	for _, id := range e.Settled {
+		delete(p.history.Openings, id)
+	}
+	p.seen[e.Hash.end()] = true
+	p.total += e.Debit
+	p.days[e.Day] += e.Debit
+	p.entries = append(p.entries, e)
+	return nil
 }
 
 func isWorkloadMessage(kind string) bool {
@@ -519,40 +784,6 @@ func (h *History) pendingCost(address, pending string) error {
 			break
 		}
 	}
-	return nil
-}
-
-func (h *History) recordOpening(r Receipt, address string, debit int64) error {
-	if len(r.Tx.Body.Messages) != 1 || r.Code == nil || *r.Code != 0 {
-		return nil
-	}
-	m := r.Tx.Body.Messages[0]
-	if m.Type != "/dendra.jobs.v1.MsgOpenJob" || m.Creator != address {
-		return nil
-	}
-	var fee json.Number
-	if err := json.Unmarshal(m.Fee, &fee); err != nil {
-		return err
-	}
-	escrow, err := fee.Int64()
-	if err != nil || escrow < 1 || escrow > debit {
-		return errors.New("opening escrow exceeds its indexed debit")
-	}
-	if _, exists := h.OpenFees[m.JobID]; exists {
-		return errors.New("duplicate indexed opening")
-	}
-	height, err := r.Height.Int64()
-	if err != nil || height < 1 || height > h.Head {
-		return errors.New("invalid opening height")
-	}
-	if h.OpenFees == nil {
-		h.OpenFees = map[string]int64{}
-		h.Openings = map[string]Opening{}
-		h.allOpenings = map[string]Opening{}
-	}
-	h.OpenFees[m.JobID] = escrow
-	h.Openings[m.JobID] = Opening{Hash: strings.ToUpper(r.Hash), Day: r.Time.UTC().Format(time.DateOnly), Fee: escrow, Debit: debit, Height: height}
-	h.allOpenings[m.JobID] = h.Openings[m.JobID]
 	return nil
 }
 

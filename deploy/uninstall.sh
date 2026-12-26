@@ -246,7 +246,7 @@ if [ "$NETWORK" = mainnet ]; then
   fi
   slots="$(printf '%s\n' "$CTRS" | sed -nE 's/^dendra-miner-mainnet-g([1-9][0-9]?)[|].*/\1/p'
     printf '%s\n' "$VOLS" | sed -nE 's/^dendra-mainnet-g([1-9][0-9]?)-.*/\1/p')"
-  projects=(); model_volumes=(); kept_volumes=(); keys=(); key_dirs=()
+  projects=(); model_volumes=(); search_volumes=(); kept_volumes=(); keys=(); key_dirs=()
   GCTRS=""; blocked=""; blocked_project=""; blocked_miner=""; blocked_why=""
   for slot in $(printf '%s\n' 0 "$slots" | sort -run); do
     [[ $slot =~ ^(0|[1-9][0-9]?)$ ]] && [ "$slot" -le 63 ] || continue
@@ -265,6 +265,7 @@ if [ "$NETWORK" = mainnet ]; then
       case "$v" in
         "$GV-miner-keys") GHAS_KEYS=1; keys+=("$v"); key_dirs+=("$slot_dir") ;;
         "$GV-ollama-models"|"$GV-ollama-judge-models") model_volumes+=("$v") ;;
+        dendra-mainnet-search-*) [ "$slot" != 0 ] || search_volumes+=("$v") ;;
         "$GV-"*) [[ $v =~ ^dendra-mainnet-g[0-9]+- ]] && [ "$slot" = 0 ] || kept_volumes+=("$v") ;;
       esac
     done <<< "$VOLS"
@@ -304,7 +305,7 @@ EOF
   GTESTNET=0
   [ -z "$(node_kit_containers)" ] || GTESTNET=1
   printf '%s\n' "$CTRS" | awk -F'|' -v a="$MINER_KIT" -v b="$REPO_P/deploy/testnet-miner" '$2 == a || $2 == b { f = 1 } END { exit f ? 0 : 1 }' && GTESTNET=1
-  printf '%s\n' "$VOLS" | grep -qE '^dendra-miner(-g[0-9]+)?_miner-keys$' && GTESTNET=1
+  printf '%s\n' "$VOLS" | grep -E '^dendra-miner(-g[0-9]+)?_miner-keys$' >/dev/null && GTESTNET=1
 
   say "  docker       : $DOCKER"
   say "  projects     : ${projects[*]:-none}"
@@ -358,11 +359,27 @@ EOF
     add "${down[*]}   (keeping volumes)"
   done
   for v in "${model_volumes[@]}"; do add "docker volume rm $v   (model weights)"; done
+  # The web engine goes only when this kit downloaded it and no other container is made from it.
+  GSEARCH="$GKIT/search.sh"; search_images=()
+  if [ -n "$GCHAIN" ] && [ -f "$GSEARCH" ] && [ "$DOCKER" = up ] && [[ " ${projects[*]} ${search_volumes[*]}" == *" dendra-"* ]]; then
+    mapfile -t search_images < <(bash "$GSEARCH" "$GCHAIN" images)
+  else GSEARCH=""; fi
+  for v in "${search_volumes[@]}"; do add "docker volume rm $v   (web search)"; done
+  for v in "${search_images[@]}"; do add "docker image rm $v   (web engine, kept if another container uses it)"; done
   managed_cron=0
   if [ -n "$GCHAIN" ] && [ -r "$GKIT/update-cron.sh" ] &&
-     [[ $GCRON_LINES == *"# dendra-kit-update:$NETWORK:"* || ${_t:-} == *"mainnet-miner/network-boot.sh $GCHAIN"* ]]; then
+     [[ $GCRON_LINES == *"# dendra-kit-update:$NETWORK:"* || $GCRON_LINES == *"# dendra-node-watch:$NETWORK:"* || ${_t:-} == *"mainnet-miner/network-boot.sh $GCHAIN"* ]]; then
     managed_cron=1
     add "Remove the kit schedule for $GDIR"
+  fi
+  # The systemd timer or the background process that makes the visits where no cron runs (update-schedule.sh).
+  # Its units can outlive the file they run: an update without sudo may leave them when it moves the visits to cron.
+  managed_schedule=0
+  # shellcheck disable=SC2034,SC2030,SC2031  # timer_files, from update-schedule.sh, reads DIR
+  if [ -n "$GCHAIN" ] && [ -r "$GKIT/update-schedule.sh" ] &&
+     { [ -f "$GCHAIN/schedule-tick.sh" ] || ( source "$GKIT/update-schedule.sh"; DIR="$GDIR"; timer_files ); }; then
+    managed_schedule=1
+    add "Remove the kit's own schedule for $GDIR (systemd timer or background process)"
   fi
   [ "${#APP_FILES[@]}" -gt 0 ] && add "remove the application files: $(_list "${APP_FILES[@]}")"
   GWORK="$PLAN"
@@ -438,6 +455,12 @@ EOF
     remove_app=1
   fi
   if [ "$remove_app" = 1 ]; then
+    # The app's alert setting goes below. The .env line it replaced must not send alerts again after a reinstall.
+    alert_line='^(# Refused alert address: |[ \t]*(export[ \t]+)?DENDRA_MINER_ALERT_URL[ \t]*=)'
+    if [ -e "$GCHAIN/app/alerts.env" ] && [ -n "$(sed -nE "/$alert_line/p" "$GCHAIN/.env")" ]; then
+      sed -i -E "/$alert_line/d" "$GCHAIN/.env" || fail "cannot remove the old alert address from $GCHAIN/.env"
+      say "  [OK] the alert address the app had replaced is removed from $GCHAIN/.env"
+    fi
     rm -f -- "$GCHAIN/app/judge-cron-managed" "$GCHAIN/app/judge-request.json" "$GCHAIN/app/judge-result" || fail "cannot remove judge switch files"
     rm -f -- "$GCHAIN/app/cron-managed" "$GCHAIN/app/run.lock" "$GCHAIN/app-public/url" "$GCHAIN/app-public/local-url" "$GCHAIN/app/access-token" "$GCHAIN/app/https.pem" "$GCHAIN/app/fingerprint" "$GCHAIN/app/started" "$GCHAIN/app/kit-clone" "$GCHAIN/app/alerts.env" "$GCHAIN/app/alert-state.json" "$GCHAIN/app/install_app.sh" "$GCHAIN/app/dendra.svg" "$GCHAIN/app/dendra-miner" || fail "cannot remove the miner app files"
   fi
@@ -449,6 +472,16 @@ EOF
     GCRON_LINES="$(crontab -l | grep -v '^[[:space:]]*#' | grep -F 'mainnet-miner/kit_update.sh' || true)"
     [ -n "$GCRON_LINES" ] || GCRON=none
   fi
+  if [ "$managed_schedule" = 1 ]; then
+    source "$GKIT/update-schedule.sh" || fail "cannot read the kit's update schedule helper"
+    # shellcheck disable=SC2034  # update-schedule.sh reads these two
+    { DIR="$GDIR"; CHAINDIR="$GCHAIN"; }
+    # shellcheck disable=SC2329  # schedule_timer, from update-schedule.sh, calls it
+    priv(){ if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
+    # The background process ends by itself once its file is gone.
+    rm -f -- "$GCHAIN/schedule-tick.sh" "$GCHAIN/.kit-update.probe" || fail "cannot remove the kit's schedule file"
+    schedule_timer off || fail "cannot remove the kit's systemd timer $(timer_unit).timer"
+  fi
 
   # Before the containers go, since the script may need the miner's image. It is bounded, reads nothing from the
   # terminal, and its failure does not keep the miner installed.
@@ -459,6 +492,8 @@ EOF
     ( cd / && "${_bound[@]}" bash "$GUPNP" "${GUPNP_ARGS[@]}" </dev/null ) || GUPNP_RC=$?
     [ "$GUPNP_RC" = 0 ] || warn "upnp.sh remove exited $GUPNP_RC (see above): the removal goes on."
   fi
+  # Before the projects, whose removal takes the images of their containers with it.
+  [ -z "$GSEARCH" ] || bash "$GSEARCH" "$GCHAIN" remove || warn "the containers of the web search are left to the removal of the project."
   for GP in "${projects[@]}"; do
     step "removing the miner project $GP"
     down_args "$GP"
@@ -468,6 +503,14 @@ EOF
     docker volume rm "$v" >/dev/null 2>&1 || fail "docker volume rm $v failed (still used by a container?)."
     say "  [OK] volume $v removed"
   done
+  for v in "${search_volumes[@]}"; do
+    if docker volume rm "$v" >/dev/null 2>&1; then say "  [OK] volume $v removed"; else warn "docker volume rm $v failed. Check docker ps -a, then run it again."; fi
+  done
+  for v in "${search_images[@]}"; do
+    if docker image rm "$v" >/dev/null 2>&1; then say "  [OK] image $v removed"; else say "  image $v kept: another container uses it"; fi
+  done
+  # The choice of the miner stays with the settings: a search that was turned off stays off at the next installation.
+  [ -z "$GSEARCH" ] || rm -f -- "$GCHAIN/web-search.last" "$GCHAIN/web-search.images" "$GCHAIN/web-search.yml" "$GCHAIN/web-search.refused"
   if [ "${#APP_FILES[@]}" -gt 0 ]; then
     rm -f -- "${APP_FILES[@]}"
     rmdir "$CONFIG_DIR" 2>/dev/null || true
@@ -513,7 +556,7 @@ VOLS=""
 if [ "$DOCKER" = up ]; then
   VOLS="$(docker volume ls -q 2>/dev/null)" || unmeasurable "docker volume ls failed: the volumes cannot be listed."
 fi
-has_vol(){ printf '%s\n' "$VOLS" | grep -qxF -- "$1"; }
+has_vol(){ printf '%s\n' "$VOLS" | grep -xF -- "$1" >/dev/null; }
 # A project name whose containers were started from another directory belongs to another clone: its
 # volumes are not this clone's to back up or remove, even though the names match.
 _foreign(){ # _foreign <project> <kit> <kit, physical path> -> 0 when another directory started it
@@ -649,7 +692,7 @@ for _se in "$MINER_KIT"/gpu/*/.env; do
   _sd="$(sed -n 's/^DENDRA_SECRETS_DIR=//p' "$_se" 2>/dev/null | head -1 | tr -d '\r')"
   case "$_sd" in /*) : ;; *) continue ;; esac
   [ "$_sd" != "$SECRETS_DIR" ] && [ -e "$_sd/keyring-passphrase" ] || continue
-  printf '%s\n' "$SECRETS_OTHERS" | grep -qxF -- "$_sd" || SECRETS_OTHERS="${SECRETS_OTHERS:+$SECRETS_OTHERS
+  printf '%s\n' "$SECRETS_OTHERS" | grep -xF -- "$_sd" >/dev/null || SECRETS_OTHERS="${SECRETS_OTHERS:+$SECRETS_OTHERS
 }$_sd"
 done
 # Is that directory one of its own? The same check join.sh and encrypt-keys.sh source. Only --delete-keys
@@ -895,7 +938,7 @@ done
 [ "$NET_RIG" = present ] && add "docker network rm dendra-rig   (the shared judge's network, once every miner project is down)"
 if [ "$KEEP_NODE" = 0 ]; then
   for p in $NODE_PROJ; do add "docker compose -p $p down --rmi all"; done
-  [ -z "$NODE_PROJ" ] || add "Remove unused local node image tags, including the legacy default"
+  [ -z "$NODE_PROJ" ] || add "docker image rm dendra.invalid/node:latest   (the node image tag of this kit, when no container uses it)"
 fi
 [ -n "$MODEL_VOLS" ] && add "docker volume rm $MODEL_VOLS   (model weights: downloaded again on a next install)"
 if [ "$KEEP_NODE" = 0 ]; then
@@ -1031,7 +1074,7 @@ if [ "$BACKUP_NEEDED" = 1 ]; then
     printf '%s\n' "$_bo" | sed 's/^/  /'
     [ "$_brc" = 0 ] || fail "the encrypted backup of $v failed (backup-keys.sh exited $_brc, see above): nothing was removed."
     # The kit's passphrase file is in the backup only when an archive of this run says it carries it.
-    if [ "$_sd" = "$SECRETS_DIR" ] && [ "$SECRETS_PRESENT" = 1 ] && printf '%s\n' "$_bo" | grep -q 'with the keyring passphrase file'; then
+    if [ "$_sd" = "$SECRETS_DIR" ] && [ "$SECRETS_PRESENT" = 1 ] && printf '%s\n' "$_bo" | grep 'with the keyring passphrase file' >/dev/null; then
       SECRETS_IN_BACKUP=1
     fi
   done
@@ -1040,7 +1083,7 @@ if [ "$BACKUP_NEEDED" = 1 ]; then
       _a="$BACKUP/$v.keys.tar.enc"
       ( set -o pipefail; umask 077; docker run --rm --network none -v "$v:/k:ro" --entrypoint tar "$TARIMG" -C /k --exclude=./data -cf - . | openssl enc -e -aes-256-cbc -salt -pbkdf2 -iter "$BK_ITER" -md sha256 -pass fd:3 -out "$_a" 3< <(printf '%s\n' "$DKB_PP") ) 2>/dev/null || fail "the encrypted backup of the node keys in $v failed: nothing was removed."
       chmod 600 "$_a"
-      openssl enc -d -aes-256-cbc -pbkdf2 -iter "$BK_ITER" -md sha256 -pass fd:3 -in "$_a" 3< <(printf '%s\n' "$DKB_PP") 2>/dev/null | tar -tf - 2>/dev/null | grep -qxF ./config/priv_validator_key.json || fail "the encrypted archive of $v does not open to a config/priv_validator_key.json: nothing was removed."
+      openssl enc -d -aes-256-cbc -pbkdf2 -iter "$BK_ITER" -md sha256 -pass fd:3 -in "$_a" 3< <(printf '%s\n' "$DKB_PP") 2>/dev/null | tar -tf - 2>/dev/null | grep -xF ./config/priv_validator_key.json >/dev/null || fail "the encrypted archive of $v does not open to a config/priv_validator_key.json: nothing was removed."
       say "  [OK] $_a  (config/ and keyrings, chain data excluded; encrypted with the same passphrase, read back and opened)"
     done
   fi
@@ -1070,13 +1113,11 @@ if [ "$KEEP_NODE" = 0 ] && [ -n "$NODE_PROJ" ]; then
     step "removing the node project $p"
     ( cd / && docker compose -p "$p" down --rmi all ) || fail "docker compose -p $p down --rmi all failed (see above)."
   done
-  # Compose removes the image named by the current file. Older installs may still have the former tag.
-  for i in dendra.invalid/node:latest dendra/node:latest; do
-    docker image inspect "$i" >/dev/null 2>&1 || continue
-    if users="$(docker ps -a -q --filter "ancestor=$i")" && [ -z "$users" ]; then
-      docker image rm "$i" >/dev/null || warn "the local node image tag $i is still present"
-    fi
-  done
+  # Compose removes the images its containers ran. A node pinned to another image can leave this kit's own tag behind.
+  i=dendra.invalid/node:latest
+  if docker image inspect "$i" >/dev/null 2>&1 && users="$(docker ps -a -q --filter "ancestor=$i")" && [ -z "$users" ]; then
+    docker image rm "$i" >/dev/null || warn "the local node image tag $i is still present"
+  fi
 fi
 
 # 4.3 Volumes, by name. The keys only under --delete-keys, and only here, after the verified backup.

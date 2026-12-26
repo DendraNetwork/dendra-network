@@ -6,12 +6,14 @@ import (
 	"time"
 )
 
-// NewRelayHTTPClient keeps connections across polls and checks idle HTTP/2 connections for a response.
+// NewRelayHTTPClient keeps one connection across polls and checks idle HTTP/2 connections for a response. While the relay
+// holds a list, another call opens a second connection: it closes after use, or each miner would keep two on the relay.
 // The relay sets deadlines on individual requests.
 func NewRelayHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = tlsOnlyProxy
 	t.ForceAttemptHTTP2 = true
+	t.MaxIdleConnsPerHost = 1
 	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second}
 	return NetworkClient(0, t)
 }

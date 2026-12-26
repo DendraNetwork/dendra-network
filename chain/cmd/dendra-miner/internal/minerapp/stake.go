@@ -29,6 +29,7 @@ type stakeControls struct {
 	AutoMode, AutoTarget, AutoCap string
 	AutoPaused                    bool
 	StakeReadError                string
+	ClearPause                    string // the command that reads the chain and lifts a pause
 	StakeAddPending               bool
 	AutoUnreadable                bool // the saved settings could not be read: staking is paused until they are saved again
 }
@@ -171,7 +172,7 @@ func (i *installation) saveAutoStake(ctx context.Context, t target, mode, raw st
 
 // stakeView is the Stake page: the groups of figures, and the controls.
 func (i *installation) stakeView(ctx context.Context, t target) ([]group, *stakeControls) {
-	ctl := &stakeControls{}
+	ctl := &stakeControls{ClearPause: i.commands(t).Miner("stake clear-pause")}
 	g := group{Title: "Stake"}
 	w := group{Title: "Withdrawals sent from this machine"}
 	d := i.doc(ctx, t.CID, minerBin, "stake", "read")

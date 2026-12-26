@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Maintain one daily update per kit in the installing user's crontab.
+# Maintain one daily update per kit in the installing user's crontab, with the line that makes a visit late when the
+# computer was off at its hour, finishes an update that was cut, and answers the installer's test visit.
 read_kit_crontab(){
   if crontab -l > "$1" 2> "$2"; then return 0; fi
   if grep -qi '^no crontab for ' "$2" && [ ! -s "$1" ]; then return 2; fi
@@ -94,6 +95,11 @@ install_kit_update_cron(){
       if [ "$schedule_update" = 1 ]; then
         local entry="$minute $hour * * * bash -lc 'bash $script --cron --network $NETWORK --dir $cron_dir' $mark"
         printf '%s\n' "$entry" || return 1
+        # The date of .kit-update.next is when the next visit is due (update-schedule.sh::next_visit). An empty one, or one
+        # that a wrong clock wrote, is due too (still_ahead). The line does nothing once the daily one is gone (kit_update.sh).
+        # Earlier kits remove a line with the last mark, so none of them runs it after an update was undone.
+        printf "* * * * * cd %s && { test -e .kit-update.probe || ! test -s .kit-update.next || test -n \"\$(find .kit-update.next '(' -mmin +0 -o -newermt '+8 days' ')' 2>/dev/null)\"; } && bash -lc 'bash %s --due --network %s --dir %s' >/dev/null 2>&1 # dendra-kit-update, late visits # dendra-node-watch:%s:%s\n" \
+          "$CHAINDIR" "$script" "$NETWORK" "$cron_dir" "$NETWORK" "${mark##*:}" || return 1
         if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
           [ -r "$KITDIR/control.sh" ] || return 1
           printf "* * * * * bash -lc 'bash %s/control.sh --dir %s watch >> %s/node-watch.log 2>&1' # dendra-node-watch:%s:%s\n" \
@@ -102,7 +108,7 @@ install_kit_update_cron(){
           local pid_changed="test -e /run/docker.pid && { test /run/docker.pid -nt $checked || test /run/docker.pid -ot $checked; }"
           local socket_changed="test -e /run/docker.sock && { test /run/docker.sock -nt $socket || test /run/docker.sock -ot $socket; }"
           local changed="{ $pid_changed || { $socket_changed; }; }"
-          # An operator who lost crontab access can still opt out.
+          # DENDRA_AUTO_UPDATE=0 stops this recovery alone. The updates do not read it.
           printf "* * * * * %s && grep -Fxqs DENDRA_AUTO_UPDATE=1 %s/.env && bash -lc 'timeout -k 2 15 bash %s/network-boot.sh %s /run/docker.pid /run/docker.sock' >/dev/null 2>&1 # dendra-node-watch:%s:%s\n" \
             "$changed" "$CHAINDIR" "$KITDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
         fi

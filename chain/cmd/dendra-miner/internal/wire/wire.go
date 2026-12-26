@@ -7,6 +7,7 @@ package wire
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -130,13 +131,18 @@ var ErrRedirect = errors.New("HTTP redirect refused")
 // HTTPJSON is an engine's request: at most MaxHTTPBody bytes of the answer, no redirect followed. An engine is
 // not a network address (CheckTransport): a card on the LAN stays reachable unencrypted.
 func HTTPJSON(method, url string, body []byte, headers map[string]string, timeout time.Duration) ([]byte, int, error) {
-	return doJSON(&http.Client{Timeout: timeout, CheckRedirect: noRedirect}, method, url, body, headers, limitOrMax(MaxHTTPBody))
+	return HTTPJSONContext(context.Background(), method, url, body, headers, timeout)
+}
+
+// HTTPJSONContext is HTTPJSON, ended early when ctx is over.
+func HTTPJSONContext(ctx context.Context, method, url string, body []byte, headers map[string]string, timeout time.Duration) ([]byte, int, error) {
+	return doJSON(ctx, &http.Client{Timeout: timeout, CheckRedirect: noRedirect}, method, url, body, headers, limitOrMax(MaxHTTPBody))
 }
 
 // NetworkJSON is a request to a network address (the relay): held to CheckTransport through NetworkClient,
 // no redirect followed, at most limit bytes of the answer.
 func NetworkJSON(method, url string, body []byte, headers map[string]string, timeout time.Duration, limit int64) ([]byte, int, error) {
-	return doJSON(NetworkClient(timeout, nil), method, url, body, headers, limitOrMax(limit))
+	return doJSON(context.Background(), NetworkClient(timeout, nil), method, url, body, headers, limitOrMax(limit))
 }
 
 func limitOrMax(limit int64) int64 {
@@ -148,8 +154,8 @@ func limitOrMax(limit int64) int64 {
 
 // doJSON sends one request and reads its answer up to limit bytes; one byte more is ErrBodyBound, a
 // redirect (a 3xx other than 304) is ErrRedirect with its status.
-func doJSON(c *http.Client, method, url string, body []byte, headers map[string]string, limit int64) ([]byte, int, error) {
-	r, err := http.NewRequest(method, url, bytes.NewReader(body))
+func doJSON(ctx context.Context, c *http.Client, method, url string, body []byte, headers map[string]string, limit int64) ([]byte, int, error) {
+	r, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}

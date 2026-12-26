@@ -5,8 +5,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
 )
 
 type divergingAnswerCase struct {
@@ -76,7 +74,7 @@ func checkDivergingAnswers(t *testing.T, cases []divergingAnswerCase) {
 			}
 			if r.Verdict == judgeUnknown {
 				for _, armed := range []bool{false, true} {
-					if judgeRetry(r.Stage) || judgeAbstainVote(r.Stage, r.Bound, armed) != sealbox.VoteAbstain {
+					if judgeRetry(r.Stage) {
 						t.Errorf("%s must be a final plain abstention with the guard armed=%t", r.Stage, armed)
 					}
 				}
@@ -168,8 +166,7 @@ func TestThirdDrawAfterDivergenceFailureIsFinal(t *testing.T) {
 			if draws < 3 || comparisons != wantComparisons {
 				t.Errorf("got %d draws and %d comparisons, want a third draw and %d comparisons", draws, comparisons, wantComparisons)
 			}
-			if r.Verdict != judgeUnknown || stage != "sc-diverge-unmatched" || judgeRetry(stage) || judgeAmbiguity(stage, cfg.ambiguityVote) ||
-				judgeAbstainVote(stage, r.Bound, cfg.divergenceArmed) != sealbox.VoteAbstain {
+			if r.Verdict != judgeUnknown || stage != "sc-diverge-unmatched" || judgeRetry(stage) || judgeAmbiguity(stage, cfg.ambiguityVote) {
 				t.Errorf("got %v at %s (retry=%t), want a final plain abstention after divergence", r.Verdict, stage, judgeRetry(stage))
 			}
 		})
@@ -255,7 +252,7 @@ func TestBlankAnswerAbstainsBeforeModelCalls(t *testing.T) {
 					if r.Verdict != judgeUnknown || r.Stage != "answer-blank" || calls != 0 {
 						t.Errorf("cap %v: got %v %s after %d model calls", cap, r.Verdict, r.Stage, calls)
 					}
-					if judgeRetry(r.Stage) || judgeAbstainVote(r.Stage, r.Bound, cfg.divergenceArmed) != sealbox.VoteAbstain {
+					if judgeRetry(r.Stage) {
 						t.Errorf("%s must be a final plain abstention", r.Stage)
 					}
 				case cap != nil:

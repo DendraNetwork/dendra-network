@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
 // PassphraseFile is where the passphrase is mounted (modea/keyring.py::PASSPHRASE_FILE).
@@ -234,7 +235,7 @@ func OpenKeyring(dir string) (*Keyring, error) {
 	k.Backend = BackendTest
 	clearNote := "the miner's keyring is the test keyring (" + filepath.Join(dir, backendDir(BackendTest)) + "): its key is stored unencrypted, in the miner-keys volume and in every backup of it."
 	if state == BackendTest && source == "file" {
-		clearNote += " A passphrase is available. Review the migration with dendra-miner keys plan " + dir + "."
+		clearNote += " A passphrase is available. Review the migration with " + hostcmd.Miner("keys plan "+dir) + "."
 	} else if state == "none" {
 		clearNote += " No passphrase file at " + path + ", so a new key is created unencrypted."
 	}

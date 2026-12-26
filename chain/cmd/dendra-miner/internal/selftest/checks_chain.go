@@ -3,6 +3,7 @@ package selftest
 import (
 	"context"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"strings"
 	"time"
 )
@@ -10,10 +11,10 @@ import (
 // nodeFix is miner_selftest.py::_node_fix: the remedy that names the node this miner reads.
 func nodeFix(node string) string {
 	if strings.Contains(node, "://host.docker.internal:") || strings.HasPrefix(node, "host.docker.internal:") {
-		return "this miner reaches its node through host.docker.internal. Check that the host RPC is reachable, or review the node settings with bash deploy/mainnet-miner/install.sh --network mainnet"
+		return "this miner reaches its node through host.docker.internal. Check that the host RPC is reachable, or review the node settings with " + hostcmd.Reinstall("")
 	}
 	if alias := aliasOf(node); alias != "" {
-		return fmt.Sprintf("this miner reads its own node (%s): docker compose -p %s ps; docker compose -p %s logs --tail 50 node",
+		return fmt.Sprintf("this miner reads its own node (%s): check "+hostcmd.Docker("ps -a --filter label=com.docker.compose.project=%s")+" and "+hostcmd.Docker("logs --tail 50 %s-node-1"),
 			alias, alias, alias)
 	}
 	name := node
@@ -59,7 +60,7 @@ func c1RPC(ctx context.Context, c *Ctx) Result {
 	id, name := "C1", Names["C1"]
 	if c.node == "" {
 		return result(id, name, KO, "DENDRA_NODE is empty", "the miner has no chain to read or to sign through",
-			"review the node settings with bash deploy/mainnet-miner/install.sh --network mainnet")
+			"review the node settings with "+hostcmd.Reinstall(""))
 	}
 	wait := c.Opts.HeightWait
 	st, err := rpcStatus(ctx, c.rpc)
@@ -169,8 +170,11 @@ func c2Sync(ctx context.Context, c *Ctx) Result {
 	}
 	bound, bnote := c.lagBound()
 	if lag == nil {
-		return result(id, name, Unmeasured, "the node says it is "+flag+"; its lag behind the network was not measured",
-			lagNote, "run dendra-miner selftest --only C2 --reference-rpc <public RPC URL> using the RPC from the signed network declaration")
+		again := "run " + hostcmd.Miner("selftest --only C2") + " again when the network's RPC answers"
+		if ref == "" {
+			again = "run " + hostcmd.Miner("selftest --only C2 --reference-rpc <public RPC URL>") + " using the RPC from the signed network declaration"
+		}
+		return result(id, name, Unmeasured, "the node says it is "+flag+"; its lag behind the network was not measured", lagNote, again)
 	}
 	measured := fmt.Sprintf("%s, %d block(s) behind the network", flag, *lag)
 	if bound == nil {

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
-	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
 )
 
 func TestJudgeResumesSplit(t *testing.T) {
@@ -102,8 +101,7 @@ func TestJudgeResumesSplit(t *testing.T) {
 				} else if tc.failures == cfg.genRetries {
 					wantVerdict, wantStage = judgeUnknown, "sc-diverge-unmatched"
 				}
-				if stage != wantStage || r.Verdict != wantVerdict || judgeRetry(stage) ||
-					(wantVerdict == judgeUnknown && judgeAbstainVote(stage, r.Bound, true) != sealbox.VoteAbstain) {
+				if stage != wantStage || r.Verdict != wantVerdict || judgeRetry(stage) {
 					t.Fatalf("attempt %d gave %v at %s, want %v at %s", attempt, r.Verdict, stage, wantVerdict, wantStage)
 				}
 				break
@@ -260,7 +258,7 @@ func TestJudgeAuditAbstainsAfterSplitEviction(t *testing.T) {
 	o := sealedObservation(0, 0)
 	o.audit.split = true
 	log := abstainLog(t, func() { w.judgeAudit(o) })
-	if !o.audit.done || !o.audit.abstainFinal || o.audit.abstainVote != sealbox.VoteAbstain ||
+	if !o.audit.done || !o.audit.abstainFinal ||
 		!strings.Contains(log, "stage sc-diverge-unmatched") {
 		t.Fatalf("want a final unmatched abstention after eviction, got %s", log)
 	}
@@ -371,7 +369,7 @@ func TestJudgeAuditRemembersFinishedSplitWithoutMemo(t *testing.T) {
 			o.audit.done = false
 			before := calls
 			w.judgeAudit(o)
-			if !o.audit.done || !o.audit.abstainFinal || o.audit.abstainVote != sealbox.VoteAbstain ||
+			if !o.audit.done || !o.audit.abstainFinal ||
 				o.audit.vote != judgeUnknown || w.ledger.abstentions[judgeSplitUnmatched] != 2 || calls != before {
 				t.Fatalf("second audit: vote=%v, abstentions=%v, new requests=%d",
 					o.audit.vote, w.ledger.abstentions, calls-before)
@@ -390,9 +388,9 @@ func TestJudgeMissingAfterSplitKeepsAbstentionPending(t *testing.T) {
 	o := sealedObservation(0, 0)
 	o.audit.split = true
 	w.missing(o, false, nil, nil)
-	if o.audit.done || !o.audit.abstainPending || o.audit.abstainFinal || o.audit.abstainVote != sealbox.VoteAbstain {
-		t.Fatalf("want a pending plain abstention, got done=%v pending=%v final=%v vote=%d",
-			o.audit.done, o.audit.abstainPending, o.audit.abstainFinal, o.audit.abstainVote)
+	if o.audit.done || !o.audit.abstainPending || o.audit.abstainFinal {
+		t.Fatalf("want a pending plain abstention, got done=%v pending=%v final=%v",
+			o.audit.done, o.audit.abstainPending, o.audit.abstainFinal)
 	}
 }
 

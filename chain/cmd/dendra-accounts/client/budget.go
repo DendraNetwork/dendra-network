@@ -669,6 +669,7 @@ func (w *workload) debits(ctx context.Context, day, pending string) (history, er
 	if err != nil {
 		return history{}, err
 	}
+	w.historyReader.CheckDaily(context.WithoutCancel(ctx), w.getAt)
 	h := history{indexed: indexed, head: indexed.Head, total: indexed.Total, today: indexed.Today, cost: indexed.Cost, settled: indexed.Settled}
 	for _, r := range indexed.Receipts {
 		h.receipts = append(h.receipts, receipt{Receipt: r})

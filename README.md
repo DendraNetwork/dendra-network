@@ -28,10 +28,10 @@ The last command prints the plan. Add `--yes` to apply it.
 The kit sizes the model for the smallest card by default. On Linux, add `--gpus all` to run a separate identity and model on each card.
 For Windows and the judge role, see the [miner guide](https://miner.dendranetwork.com/#install).
 
-No stake before 1 March 2027; it then rises until 31 March 2027, to 20 DNDR for a miner, 10 DNDR for a judge only. Except in owner
+No stake before 1 February 2027; it then rises until 1 March 2027, to 20 DNDR for a miner, 10 DNDR for a judge only. Except in owner
 mode, pay stays on the machine's own key until your role's minimum is reached, then goes to your wallet;
 `dendra-miner sweep` moves there what that key holds beyond the stake still missing. `--no-auto-stake` pays your
-wallet from day one and stakes nothing. Until 31 March 2027, under the minimum, half of each job or jury payment is held for at least 14
+wallet from day one and stakes nothing. Until 1 March 2027, under the minimum, half of each job or jury payment is held for at least 14
 days. [Details](docs/overview.md#join-the-public-network).
 
 ## Verify a kit

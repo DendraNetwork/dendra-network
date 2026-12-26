@@ -26,6 +26,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/confine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
@@ -171,6 +172,8 @@ type healthKit struct {
 	mine  *uint64
 	fetch func(string) (string, error)
 	next  time.Time
+
+	search *webSearch // hears the text of each reading (search_network.go)
 }
 
 // healthKitRetry is the delay before a failed reading of the network-info file is made again (a chosen bound, not a
@@ -184,11 +187,20 @@ func newHealthKit(n *config.Network, mine *uint64) *healthKit {
 	return &healthKit{url: n.ConfigURL, mine: mine, fetch: kit.Fetch}
 }
 
+// read fetches the file, and lets the search hear what it says.
+func (h *healthKit) read(url string) (string, error) {
+	text, err := h.fetch(url)
+	if err == nil {
+		h.search.heard(text)
+	}
+	return text, err
+}
+
 func (h *healthKit) tick(board *status.Board, now time.Time, log func(string)) {
 	if h.url == "" || now.Before(h.next) {
 		return
 	}
-	st := kit.StatusOf(h.mine, h.url, h.fetch, now)
+	st := kit.StatusOf(h.mine, h.url, h.read, now)
 	if judgeFloorNote(st) {
 		h.next = now.Add(kit.CheckEvery)
 	} else {
@@ -313,15 +325,15 @@ func startupHelp(why string) string {
 	case why == "user":
 		return "A container user override can cause this. Remove it and check that id -u in the container prints 65532."
 	case why == "serve guard":
-		return "Work needs a model on the card. Check nvidia-smi and Docker GPU access, then run dendra-miner selftest --serve-guard in the container."
+		return "Work needs a model on the card. Check nvidia-smi and Docker GPU access, then run " + hostcmd.Miner("selftest --serve-guard") + "."
 	case why == "key directory" || strings.HasPrefix(why, "identity"):
-		return "A different volume or a second miner can block access. Check docker volume ls and restore the original mount. Keep the existing keys."
+		return "A different volume or a second miner can block access. Check " + hostcmd.Docker("volume ls") + " and restore the original mount. Keep the existing keys."
 	case why == "chain" || why == "network":
 		return "A different network or a partial update can cause this. Check git status --short in the release folder and restore the verified network files."
 	case why == "relay token":
 		return "Check that the private token file is mounted for the image user. Run id -u in the container and check for 65532."
 	default:
-		return "A missing file or manual edit can cause this. Restore the installed settings and check the options with dendra-miner run --help."
+		return "A missing file or manual edit can cause this. Restore the installed settings and check the options with " + hostcmd.Stopped("run --help") + "."
 	}
 }
 
@@ -334,7 +346,7 @@ func runCLI(args []string) int {
 	given := flags.String("id", "", "the miner's key name (MINER_ID). A previously resolved dm1 identity takes precedence")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		if !errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(os.Stderr, "Invalid run options. Use named options only. Check dendra-miner run --help for the accepted names.")
+			fmt.Fprintln(os.Stderr, "Invalid run options. Use named options only. Check "+hostcmd.Stopped("run --help")+" for the accepted names.")
 		}
 		return exitRefused
 	}
@@ -346,7 +358,7 @@ func runCLI(args []string) int {
 	// G76 (audit B2): the daemon holds the keys; it never runs as root, whatever the compose file or the
 	// `docker run --user` says. The image runs as 65532 (docker/Dockerfile.miner-go, USER nonroot).
 	if effectiveUID() == 0 {
-		return refuse("user", errors.New("dendra-miner run does not run as root (uid 0); run it as the image's user 65532"))
+		return refuse("user", errors.New(hostcmd.Miner("run")+" does not run as root (uid 0); run it as the image's user 65532"))
 	}
 	s, err := config.Load(*conf)
 	if err != nil {
@@ -361,7 +373,7 @@ func runCLI(args []string) int {
 		s.Models = []string{"auto"}
 	}
 	if len(s.Models) == 0 {
-		return refuse("models", errors.New("models=auto is not read yet; name the served model ids, as the registry knows them (dendrad query modelregistry current-models)"))
+		return refuse("models", errors.New("models=auto is not read yet; name the served model ids, as the registry knows them ("+hostcmd.StoppedDendrad("query modelregistry current-models")+")"))
 	}
 	if *given != "" && !safeKey.MatchString(*given) {
 		return refuse("identity", errors.New("--id is not a key name (value hidden)"))
@@ -463,7 +475,7 @@ func runCLI(args []string) int {
 	payout := payoutOf(s.Wallet, op.Owner, os.Stderr)
 	if op.Owner != "" {
 		w := &identity.OwnerWait{Role: registrationRole(s), Chain: op.Chain, KeyDir: *keydir, ID: op.ID, Addr: op.Address, Owner: op.Owner, PayoutNamed: s.Wallet != "",
-			Project: "dendra-miner-" + s.Network, EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub, Payout: payout, StakeMax: ownerStakeCap(s), Log: os.Stderr}
+			EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub, Payout: payout, StakeMax: ownerStakeCap(s), Log: os.Stderr}
 		for {
 			ok, reg, _ := w.Pass(time.Now())
 			if ok {
@@ -555,6 +567,7 @@ func runCLI(args []string) int {
 	bootSigner := &relay.Signer{Chain: &m.chain.Chain, Address: m.address, Dir: m.dir}
 
 	hk := newHealthKit(n, m.kit)
+	hk.search = m.search
 	roles := newRoleGate()
 	sup := supervise.New()
 	// A daily account refusal must reach the same state file as the periodic heartbeat
@@ -581,8 +594,7 @@ func runCLI(args []string) int {
 		}},
 		{Name: "daemon", Core: true, Watchdog: daemonWatchdog, Run: func(ctx context.Context, beat func()) error {
 			var told adviceMemo
-			for {
-				beat()
+			return m.poll(ctx, beat, func() error {
 				// The bootstrap deposits wait for the registration (miner.py::_bootstrap_deposits).
 				if now := time.Now(); bootstrapDue(registered.Load(), boot, now) {
 					bootstrapRound(boot, m, op.Chain, op.Enc.Pub, bootSigner, now, log)
@@ -591,19 +603,17 @@ func runCLI(args []string) int {
 				if s.CPUJudgeOnly() {
 					m.epochTick()
 					m.presence()
-				} else if err := m.pass(); err != nil {
+					return nil
+				}
+				err := m.passHeld(ctx, pollWait)
+				if err != nil {
 					fmt.Fprintln(os.Stderr, "miner pass:", err)
-					told.tell(err, "Check the node and engine with dendra-miner selftest and look for a successful pass in dendra-miner status --json.")
+					told.tell(err, "Check the node and engine with "+hostcmd.Miner("selftest")+" and look for a successful pass in "+hostcmd.Miner("status --json")+".")
 				} else {
 					told.tell(nil, "")
 				}
-				beat()
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-time.After(3 * time.Second):
-				}
-			}
+				return err
+			})
 		}},
 		{Name: "health", Run: func(ctx context.Context, beat func()) error {
 			for {
@@ -621,6 +631,7 @@ func runCLI(args []string) int {
 			}
 		}},
 	}
+	tasks = append(tasks, m.searchTasks()...)
 	// Share the job listing between settlement, the judge and the reveal worker.
 	walks := &jobwalk.Shared{Fresh: jobwalk.FreshDefault}
 	m.settlements.walks = walks
@@ -859,19 +870,19 @@ func runCLI(args []string) int {
 		if err != nil {
 			return fmt.Errorf("judge startup: %w", err)
 		}
-		defer clear(w.sk)
+		defer w.close()
 		w.chain.CommitKit = commitKit
 		w.walks = walks
 		judge.Started(w.model)
 		defer judge.Stopped()
 		defer startJudgeTelemetry(ctx, n, w, log)()
-		judgeseat.WaitModel(s.JudgeEngine, w.model, m.id, func() bool { return ctx.Err() == nil }, time.Sleep, log)
+		w.waitForModel(s.JudgeEngine, func() bool { return ctx.Err() == nil }, time.Sleep, log)
 		var told adviceMemo
 		for {
 			beat()
 			if err := w.pass(); err != nil {
 				fmt.Fprintln(os.Stderr, "judge pass:", err)
-				told.tell(err, "Check the judge engine, role and memory with dendra-miner selftest --only C10,C11,C12.")
+				told.tell(err, "Check the judge engine, role and memory with "+hostcmd.Miner("selftest --only C10,C11,C12")+".")
 			} else {
 				told.tell(nil, "")
 			}
@@ -900,7 +911,7 @@ func runCLI(args []string) int {
 		registered: registered.Load})...)
 	if err := sup.Run(ctx, tasks); err != nil {
 		fmt.Fprintln(os.Stderr, "miner stopped:", err)
-		fmt.Fprintln(os.Stderr, "A required task stopped. Check docker ps -a for a stopped service. After restart, check dendra-miner status --health in the container.")
+		fmt.Fprintln(os.Stderr, "A required task stopped. Check "+hostcmd.Docker("ps -a")+" for a stopped service. After restart, check "+hostcmd.Miner("status --health")+".")
 		return exitFailed
 	}
 	service.acknowledgeStop()
@@ -916,7 +927,7 @@ func statusCLI(args []string) int {
 	health := flags.Bool("health", false, "exit 0 when the miner is healthy, 1 when not")
 	hourly := flags.Bool("hourly", false, "print the last hourly health report")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || (*asJSON && *health) || (*hourly && (*asJSON || *health)) {
-		fmt.Fprintln(os.Stderr, "status accepts one of --json, --health or --hourly. Remove extra options and run dendra-miner status --health")
+		fmt.Fprintln(os.Stderr, "status accepts one of --json, --health or --hourly. Remove extra options and run "+hostcmd.Miner("status --health"))
 		return exitRefused
 	}
 	if *hourly {
@@ -926,7 +937,7 @@ func statusCLI(args []string) int {
 			// exit 3 with any text as an unreadable report and shows `health unread` instead of `health never`.
 			if !os.IsNotExist(err) {
 				fmt.Fprintln(os.Stderr, "hourly health report unreadable:", err)
-				fmt.Fprintln(os.Stderr, "The report exists but could not be read. Check the miner state volume, then run dendra-miner status --hourly again after the next report.")
+				fmt.Fprintln(os.Stderr, "The report exists but could not be read. Check the miner state volume, then run "+hostcmd.Miner("status --hourly")+" again after the next report.")
 			}
 			return exitUnproven
 		}
@@ -936,6 +947,7 @@ func statusCLI(args []string) int {
 	if !*asJSON && !*health {
 		if _, err := os.Stat(appPublicDir); err == nil {
 			fmt.Println("Project notice:", status.Notice(appPublicDir))
+			fmt.Println("Kit updates:", kitUpdateLine(appPublicDir, time.Now()))
 		}
 		if raw, err := os.ReadFile(filepath.Join(appPublicDir, "url")); err == nil {
 			fmt.Printf("Miner app: %s\n", strings.TrimSpace(string(raw)))
@@ -948,7 +960,7 @@ func statusCLI(args []string) int {
 		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "unhealthy:", err)
-			fmt.Fprintf(os.Stderr, "The miner needs a running core task and a report within %s of this clock. Check the service and clock with date -u, then run dendra-miner status --health again.\n", status.MaxAge)
+			fmt.Fprintf(os.Stderr, "The miner needs a running core task and a report within %s of this clock. Check the service and clock with date -u, then run "+hostcmd.Miner("status --health")+" again.\n", status.MaxAge)
 			return exitFailed
 		}
 		return exitStopped
@@ -997,7 +1009,7 @@ func statusCLI(args []string) int {
 		b, _ := json.Marshal(unread)
 		fmt.Println(string(b))
 		if !*asJSON {
-			fmt.Fprintln(os.Stderr, "The miner status could not be read. Startup may still be in progress. Run dendra-miner status --health and check that it exits successfully.")
+			fmt.Fprintln(os.Stderr, "The miner status could not be read. Startup may still be in progress. Run "+hostcmd.Miner("status --health")+" and check that it exits successfully.")
 		}
 		return exitUnproven
 	}

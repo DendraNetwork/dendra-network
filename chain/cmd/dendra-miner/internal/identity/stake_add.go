@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
@@ -117,7 +118,7 @@ func stakeAddFloor(dir string) (uint64, error) {
 		recovery := floorWithoutMarker
 		if StakeAddPending(dir) {
 			recovery = "Stop the miner and any stake commands, and keep " + topUpMarker + " in place. " +
-				"If the marker proves the most recent settlement, move only the damaged floor aside and run dendra-miner stake clear-pause to rebuild it before restarting. " +
+				"If the marker proves the most recent settlement, move only the damaged floor aside and run " + hostcmd.Miner("stake clear-pause") + " to rebuild it before restarting. " +
 				"Otherwise, restore the floor to a verified height on the same chain that includes all settled adds."
 		}
 		return 0, fmt.Errorf("%s: %s. Expected a positive block height in decimal digits (at most %d) with an optional trailing newline. %s",
@@ -255,7 +256,7 @@ func (a *StakeAddition) pauseReason(c *chaincli.Chain, dir string) string {
 	}
 	return "The earlier add-stake is still pending. " + heights +
 		"Clearing its marker requires a confirmed result, proof of expiry, or a confirmed sequence advance for a legacy add. " +
-		"Run dendra-miner stake clear-pause to check the chain again before retrying. " +
+		"Run " + hostcmd.Miner("stake clear-pause") + " to check the chain again before retrying. " +
 		"If the check succeeds but the marker remains, check that the stake directory is writable."
 }
 

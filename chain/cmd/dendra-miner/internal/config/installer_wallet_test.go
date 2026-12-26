@@ -266,7 +266,7 @@ func TestInstallerWalletNewOnATerminal(t *testing.T) {
 	if s.Owner != "" || s.Wallet != installerWallet(t) {
 		t.Fatalf("owner %q, wallet %q, want the new wallet %s", s.Owner, s.Wallet, installerWallet(t))
 	}
-	for _, want := range []string{"[ok] new wallet " + installerWallet(t), "exec miner dendra-miner sweep", "dendra-miner wallet recover"} {
+	for _, want := range []string{"[ok] new wallet " + installerWallet(t), "docker exec dendra-miner-testnet-miner-1 dendra-miner sweep", "docker exec -it dendra-miner-testnet-miner-1 dendra-miner wallet recover"} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("the output does not say %q:\n%s", want, b)
 		}

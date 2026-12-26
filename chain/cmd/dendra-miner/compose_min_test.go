@@ -165,6 +165,8 @@ func TestMainnetComposeGoPIDBudgets(t *testing.T) {
 		"miner":            19*goThreads + 16,
 		"inventory-init":   goThreads + 16,
 		"hw-reader":        goThreads + 32 + 16,
+		"search-door":      goThreads + 16,
+		"searcher":         goThreads + 16,
 		"upnp":             goThreads + 16,
 		"node":             64 + 2*goThreads + 32,
 		"node-observer":    goThreads + 16,
@@ -196,7 +198,7 @@ func TestMainnetComposeGoPIDBudgets(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		for service, cfg := range compose.Services {
-			if service == "node-net" { // The namespace holder runs sh and sleep.
+			if service == "node-net" || service == "search-tool" { // The namespace holder runs sh and sleep, and SearXNG is in Python.
 				continue
 			}
 			t.Run(name+"/"+service, func(t *testing.T) {

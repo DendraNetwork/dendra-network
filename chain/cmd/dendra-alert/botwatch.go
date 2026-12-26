@@ -13,9 +13,21 @@ import (
 // it stops its filter of recovery phrases stops with it, in silence. So it is watched from here, from outside: the
 // container's state and its health check, which says whether Discord still answers the bot.
 
-// botRestartsFire is the count of automatic restarts worth a message. The container's restart: on-failure:5
-// (community/discord-bot/compose.yml) gives up after five, and the alert comes before that.
+// botRestartsFire is the count of automatic restarts worth a first message. The container's restart: unless-stopped
+// (dendra/ops/hote/mainnet-host/compose/bot.yml) never gives up, so a bot that keeps stopping is up at most readings:
+// its count is what shows it. Docker sets the count back to zero when the container is recreated, and when someone
+// starts the same container by hand: the message gives it as a floor.
 const botRestartsFire = 3
+
+// botRestartsStep is the count the last message was due at: 3, 6, 12, 24... A loop has no end of its own, and one
+// message a restart would bury the channel.
+func botRestartsStep(restarts int) int {
+	step := botRestartsFire
+	for restarts/2 >= step {
+		step *= 2
+	}
+	return step
+}
 
 // Once the bot is reinstalled on the host, the owner sets DENDRA_ALERT_BOT_EXPECTED=1 and the check turns from
 // "watch the container if there is one" into "the bot must be there, and must be watchable":
@@ -107,8 +119,8 @@ func (a *app) checkBot(ctx context.Context) checkResult {
 	}
 	if restarts >= botRestartsFire {
 		fs = append(fs, finding{
-			Key: "bot-restarts", Fingerprint: strconv.Itoa(restarts),
-			Text: fmt.Sprintf("The Discord bot restarted %d times; Docker stops restarting it after five.", restarts),
+			Key: "bot-restarts", Fingerprint: strconv.Itoa(botRestartsStep(restarts)),
+			Text: fmt.Sprintf("The Discord bot stopped and Docker started it again, at least %d times. Its log says why it stops.", restarts),
 			Read: read,
 		})
 	}

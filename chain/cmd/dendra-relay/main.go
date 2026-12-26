@@ -16,6 +16,10 @@
 //	GET  /list?suffix=<s>      the keys ending with <s>, with an ETag and 304 revalidation
 //	GET  /request-price       the active signed request price, open
 //	GET  /stats                aggregate counters, on the token
+//	POST /live/<jid>__<mid>    one sealed piece of an answer being written, on the token of the stream
+//	GET  /live/<jid>__<mid>    the pieces so far, in memory for a few minutes, on the same token
+//
+// A read of /list?suffix=, /res or /live that sends `Prefer: wait=N` is held up to N seconds (wait.go).
 //
 // Persistence is not optional: every deposit is written, the store is reloaded at startup, and the
 // relay refuses to start when the store is not writable, since starting without persistence would

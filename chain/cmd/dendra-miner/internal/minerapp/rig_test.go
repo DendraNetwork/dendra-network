@@ -209,7 +209,7 @@ func TestRepairCommands(t *testing.T) {
 	}{
 		{2, "docker start atlas-g2-miner-1", "running"},
 		{3, "docker ps -a --filter label=com.docker.compose.project=dendra-miner-mainnet-g3", "one verified miner"},
-		{1, "docker exec atlas-g1-miner-1 " + minerBin + " status --json", "registered"},
+		{1, "docker exec atlas-g1-miner-1 dendra-miner status --json", "registered"},
 	} {
 		body := exchange(s, "GET", fmt.Sprintf("/?slot=%d", tc.slot), "", "", "", nil).Body.String()
 		for _, want := range []string{"<code>" + tc.command + "</code>", "Copy", "Read", "Needed", tc.need, "How to check"} {
@@ -220,7 +220,7 @@ func TestRepairCommands(t *testing.T) {
 	}
 	s = rig(t)
 	body := exchange(s, "GET", "/?slot=1", "", "", "", nil).Body.String()
-	if !strings.Contains(body, "docker exec miner-b "+minerBin+" status --hourly") {
+	if !strings.Contains(body, "docker exec miner-b dendra-miner status --hourly") {
 		t.Fatal("missing hourly check")
 	}
 }
@@ -417,7 +417,7 @@ func TestFirstStepsAndStakeRepair(t *testing.T) {
 	dir := slotDir(s)
 	put(t, dir, "record", fmt.Sprintf(`{"miner":{"miner_id":"atlas-g1","creator":%q,"operator":%q}}`, operator, operator))
 	b := exchange(s, "GET", "/?slot=1", "", "", "", nil).Body.String()
-	for _, want := range []string{"For your first payment", "Stake is below", "Read</dt><dd>0 DNDR", "Needed</dt><dd>1 DNDR", "docker exec atlas-g1-miner-1 " + minerBin + " stake read"} {
+	for _, want := range []string{"For your first payment", "Stake is below", "Read</dt><dd>0 DNDR", "Needed</dt><dd>1 DNDR", "docker exec atlas-g1-miner-1 dendra-miner stake read"} {
 		if !strings.Contains(b, want) {
 			t.Errorf("missing %q", want)
 		}
@@ -623,5 +623,35 @@ func TestStopRequestIsKept(t *testing.T) {
 	}
 	if _, err := os.Lstat(mark); err != nil {
 		t.Fatal("a refused start dropped the stop request")
+	}
+}
+
+// The app reads the slot's settings for the kit's folder and, on a Windows PC, for the distribution: its commands
+// run from any folder, and from PowerShell.
+func TestPageCommandsNameTheKitAndTheDistribution(t *testing.T) {
+	s := sampleRig(t, 4, true)
+	dir := filepath.Join(s.install.root, "gpu", "2")
+	raw, err := os.ReadFile(filepath.Join(dir, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, dir, ".env", string(raw)+"\nDENDRA_KIT_DIR=/srv/kit/deploy/mainnet-miner\nDENDRA_WSL_DISTRO=Ubuntu-24.04")
+	target, err := s.install.target(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := s.install.commands(target)
+	for got, want := range map[string]string{
+		on.Miner("stake read"): "wsl.exe -d Ubuntu-24.04 --exec docker exec dendra-miner-mainnet-g2-miner-1 dendra-miner stake read",
+		on.Update("--plan"): "wsl.exe -d Ubuntu-24.04 --exec bash /srv/kit/deploy/mainnet-miner/kit_update.sh --dir " +
+			filepath.Dir(s.install.root) + " --plan",
+	} {
+		if got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	}
+	body := exchange(s, "GET", "/?slot=2", "", "", "", nil).Body.String()
+	if want := "<code>wsl.exe -d Ubuntu-24.04 --exec docker start atlas-g2-miner-1</code>"; !strings.Contains(body, want) {
+		t.Errorf("the page lacks %s", want)
 	}
 }

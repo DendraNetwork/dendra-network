@@ -113,6 +113,35 @@ func mustRefuse(t *testing.T, name string, v Verdict, words ...string) {
 	}
 }
 
+// A weights problem of the judge's model sends the reader to the judge's engine and its download, on this card's slot.
+func TestAWeightsProblemNamesItsOwnEngine(t *testing.T) {
+	t.Setenv("DENDRA_MINER_CONTAINER", "dendra-miner-mainnet-g2-miner-1")
+	w := newServeWorld(t)
+	for _, c := range []struct {
+		m                     Machine
+		engine, download, not string
+	}{
+		{w.gate.Work, "ollama", "model-init", "judge-model-init"},
+		{w.gate.Judge, "ollama-cpu", "judge-model-init", "g2-model-init"},
+	} {
+		w.weightsState, w.engineDigest = "found", strings.Repeat("e", 64)
+		_, differs, _ := w.gate.weightsOf(*w.fiche(), c.m, "text-a")
+		w.weightsState = "absent"
+		_, _, unknown := w.gate.weightsOf(*w.fiche(), c.m, "text-a")
+		if len(differs) != 1 || len(unknown) != 1 {
+			t.Fatalf("%s: %q %q", c.engine, differs, unknown)
+		}
+		for text, want := range map[string]string{
+			differs[0] + " ": "`docker exec dendra-miner-mainnet-g2-" + c.engine + "-1 ollama rm text-a`, then pull it again with `docker start dendra-miner-mainnet-g2-" + c.download + "-1`",
+			unknown[0]:       "`docker logs dendra-miner-mainnet-g2-" + c.download + "-1`",
+		} {
+			if !strings.Contains(text, want) || strings.Contains(text, c.not) {
+				t.Errorf("%s: %q is not said, or another service is named: %s", c.engine, want, text)
+			}
+		}
+	}
+}
+
 // The machine that runs what the record asks is served, armed or not: config_hash is the digest of what it runs,
 // written exactly as the chain's vector (x/modelregistry/types/g8_model_test.go::TestComputeDigestVector, speculative
 // off), weights_hash the blob's, and the context the record's.
@@ -338,7 +367,7 @@ func TestGateNamesEveryDifferingField(t *testing.T) {
 	w.gate.Work.Slots, w.gate.Work.KVCache, w.version = "1", "f16", "ollama-0.33.0"
 	for _, armed := range []bool{true, false} {
 		v := w.check(armed)
-		mustRefuse(t, "differs", v, "parallel_slots", WorkSlotsEnv+"=4", "kv_cache_type", WorkKVCacheEnv+"=q8_0",
+		mustRefuse(t, "differs", v, "parallel_slots", "the registry asks 4 ("+WorkSlotsEnv+")", "kv_cache_type", "the registry asks q8_0 ("+WorkKVCacheEnv+")",
 			"engine", "ollama-0.33.0", "ollama-0.34.4")
 		if v.ConfigHash != "" && v.Serve {
 			t.Fatalf("%+v", v)

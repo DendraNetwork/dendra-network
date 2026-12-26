@@ -52,6 +52,14 @@ UNSTABLE_GOSEC_SITES = {
         "gosec v2.23.0 is not deterministic on G703 here: the taint rule reported the os.MkdirAll call of the "
         "unserved declarations folder in the whole battery of the v1.0.2 wave on 2dcac14 and not in the next one on "
         "30f3f5a, which changed only public-assets/CHANGELOG.md (2026-12-05).")),
+    ("G703", "cmd/dendra-miner/internal/searcher/receipts.go", "receipts.add"): dict(max_rank=2, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the path joins the searcher's own folder and today's date, "
+        "and the taint rule reported the os.Lstat and os.OpenFile calls in two runs on two merged trees and in "
+        "neither of two later runs on the same trees, their function unchanged (2026-12-23).")),
+    ("G703", "cmd/dendra-gateway/settle_queue.go", "settleQueue.putAway"): dict(max_rank=3, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the path joins the gateway's own folder and a checked job "
+        "number, and the taint rule reported the os.Remove, os.MkdirAll and os.Rename calls in three of six runs on "
+        "one tree (2026-12-23).")),
 }
 
 

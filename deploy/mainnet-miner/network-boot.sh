@@ -92,6 +92,41 @@ recover_networks() (
   if [[ -e $pid ]]; then touch -r "$pid" "$app/network-checked"; else touch "$app/network-checked"; fi
 )
 
+usage(){
+  local kit found='' root distro=''
+  kit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 2
+  for root in "${HOME:-}"/dendra-miner/*/; do
+    if grep -Fxqs DENDRA_NETWORK=mainnet "$root.env"; then found=${root%/}; break; fi
+  done
+  # On a Windows PC the command starts with wsl.exe, which PowerShell and the WSL shell both find.
+  [[ -z $found ]] || distro=$(sed -n 's/^DENDRA_WSL_DISTRO=//p' "$found/.env")
+  distro=${distro:-${WSL_DISTRO_NAME:-}}
+  [[ $distro =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] && distro="wsl.exe -d $distro --exec " || distro=''
+  {
+    echo "$1"
+    echo "This script starts the mainnet miner's containers again when Docker restarted them in the wrong order."
+    echo "It needs the installed folder, the one that holds the miner's .env file. Run:"
+    echo "  ${distro}bash $kit/network-boot.sh ${found:-$HOME/dendra-miner/dendra}"
+    [[ -n $found ]] || echo "No installed mainnet miner was found in ${HOME:-}/dendra-miner. If you installed with --dir, use that folder and its chain folder."
+  } >&2
+  exit 2
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-  recover_networks mainnet "$1" "" "${2:-}" "${3:-}"
+  case ${1:-} in
+    '') usage "No installed folder was given." ;;
+    -h|--help) usage "How to use network-boot.sh:" ;;
+  esac
+  [[ $# == 1 || $# == 3 ]] || usage "$# arguments were given. One is needed: the installed folder."
+  [[ -d $1 ]] || usage "There is no folder $1."
+  [[ -r $1/.env ]] || usage "$1 has no readable .env file, so no miner is installed there."
+  grep -Fxqs DENDRA_NETWORK=mainnet "$1/.env" || usage "$1/.env does not select the mainnet (DENDRA_NETWORK=mainnet)."
+  [[ -d $1/app ]] || usage "$1 has no app folder, so its installation did not finish."
+  recover_networks mainnet "$1" "" "${2:-}" "${3:-}" && exit 0
+  # The scheduled run passes three arguments and only writes the log. A person sees the reason here.
+  if [[ $# == 1 ]]; then
+    echo "The containers could not all be checked or started. The reason is also in $1/kit-update.log:" >&2
+    cat "$1/app/network-pending" >&2 2>/dev/null || echo "Another update may be running. Try again in a few minutes." >&2
+  fi
+  exit 1
 fi

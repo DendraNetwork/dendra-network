@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"io"
 	"io/fs"
 	"os"
@@ -46,7 +47,7 @@ func RentedHost(getenv func(string) string) string {
 }
 
 // ErrNoTerminal is the refusal outside an interactive terminal: the words would reach a pipe, a file or a log.
-var ErrNoTerminal = errors.New("this is not an interactive terminal: the 24 words are shown and typed on the miner's own terminal only, never through a pipe, a file or a log (run it with docker compose exec, without -T, from a terminal)")
+var ErrNoTerminal = errors.New("this is not an interactive terminal: the 24 words are shown and typed on the miner's own terminal only, never through a pipe, a file or a log (run it from a terminal, as in " + hostcmd.Miner("wallet sign") + ")")
 
 // IsTerminal is the check of the standard input and output; a variable so that a test can run the flows on a
 // fabricated terminal, and the real check is held by TestWalletRefusesAPipe.

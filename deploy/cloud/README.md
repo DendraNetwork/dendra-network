@@ -37,6 +37,8 @@ Copy the complete `ghcr.io/dendranetwork/dendra-miner-cloud@sha256:…` printed 
 4. Select the image's default entry point and user. Disable any SSH or notebook launch mode that replaces the entry point. The initial root process prepares the volume, then switches to UID 65532 before opening keys or starting Ollama. On a provider with an on-start command, use `exec /opt/dendra/docker/cloud-start.sh`. End the rental in the provider console when finished.
 5. The first start downloads and verifies the mainnet model and embedder. Allow time and disk space for both. The Go miner checks that the work model is on the GPU. The pod creates its work key and waits for the owner to register it. The owner pays the registration stake and fee. The operator account also needs funds to exist on chain.
 
+The pod can search the web for the questions of its jobs once the release allows its model. Leave `DENDRA_WEB_SEARCH` unset to keep it on, set it to `sources` for the open sources only, or to `off`. If several of your machines share one internet address, set `DENDRA_WEB_SEARCH_MACHINES` to their number. While the search runs, only root and the miner's user can write in `/tmp`.
+
 The address in `DENDRA_PAYOUT_ADDRESS` is both the owner and the beneficiary. Only the owner can change the payout or withdraw the stake. The provider can read the pod's work key and its passphrase on the attached volume and can act as the miner. Keep the owner key on your own computer. Back up the entire `dendra-mainnet/` directory privately, including the keyring, passphrase, encryption and VRF keys, and state. A local file lock prevents a second concurrent start on the same host. Use one live pod per volume.
 
 ### Sign the registration on your own computer

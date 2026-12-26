@@ -25,6 +25,8 @@ type modelInfo struct {
 	paramCount  int64
 	license     string
 	priced      bool // a text model whose three prices were read and are above zero
+
+	weights []string // the hashes that a commit may name (x/modelregistry/types/model.go::WeightsMatch)
 }
 
 // readModelInfo reads the registry fields of one work row's model object. A price is read only
@@ -54,6 +56,13 @@ func readModelInfo(id string, model map[string]any) modelInfo {
 		info.priceOut = priceOut
 	}
 	info.paramCount, _ = read("param_count", "paramCount")
+	files, _ := model["artifacts"].([]any)
+	for _, file := range files {
+		artifact, _ := file.(map[string]any)
+		if hash, _ := artifact["sha256"].(string); hash != "" && (artifact["role"] == "ARTIFACT_ROLE_WEIGHTS" || artifact["role"] == "ARTIFACT_ROLE_ADAPTER") {
+			info.weights = append(info.weights, hash)
+		}
+	}
 	info.priced = okMin && okIn && okOut && info.kind == "MODEL_KIND_TEXT"
 	return info
 }

@@ -101,11 +101,25 @@ func (m *miner) handle(jid string, req object, weights string) (object, string, 
 	if err != nil {
 		return nil, "", "", "", jobStageError{"decrypt", "invalid request envelope"}
 	}
-	answer, inTok, outTok, err := m.engine.Answer(string(prompt), limit, 0)
+	// The client may ask to read the words while the model writes them. The answer sealed below stays the only answer.
+	words, answered := m.openLive(jid, k, req), false
+	defer func() { words.end(answered) }()
+	var answer string
+	var out []byte // the bytes sealed: the answer, or the envelope around it
+	var inTok, outTok int
+	// A miner whose model may not search answers as if nothing was offered: the gateway reads that as such, and every juror
+	// can judge a plain text.
+	offer := seal.OfferOf(k, nonce)
+	envelope := offer.Envelope() && m.search.allows(m.engine.Model)
+	if envelope {
+		answer, out, inTok, outTok, err = m.answerOffered(jid, string(prompt), limit, offer, words)
+	} else {
+		answer, inTok, outTok, err = m.engine.AnswerLive(string(prompt), limit, 0, words.tell())
+		out = []byte(answer)
+	}
 	if err != nil {
 		return nil, "", "", "", jobStageError{"generation", "generation failed"}
 	}
-	out := []byte(answer)
 	defer clear(out)
 	commit, err := m.engine.Embedding(answer)
 	if err != nil {
@@ -114,7 +128,7 @@ func (m *miner) handle(jid string, req object, weights string) (object, string, 
 	// The salt the reveal sends the jurors as psalt (reveal.PromptSalt): it hides the question in pcommit and keys
 	// the answer hash, so neither can be computed from the chain alone.
 	salt := reveal.PromptSalt(m.sk, jid)
-	pcommit := minerPromptCommit(salt, string(prompt), answer, time.Now())
+	pcommit := minerPromptCommit(salt, string(prompt), string(out), time.Now())
 	// The answer hash binds the exact bytes sealed to the relay below, which the reveal opens and sends the jurors,
 	// to this job, this miner, the weights the commit names and the salt (F15, x/jobs/types/answer_hash.go).
 	answerHash := jobstypes.AnswerHash(jid, m.id, weights, salt, out)
@@ -123,11 +137,36 @@ func (m *miner) handle(jid string, req object, weights string) (object, string, 
 		return nil, "", "", "", err
 	}
 	aad := []byte(jid)
-	if writeAnswerV1 {
+	if envelope {
+		if aad, err = seal.EnvelopeAAD(jid, k, nonce); err != nil {
+			return nil, "", "", "", err
+		}
+	} else if writeAnswerV1 {
 		aad = seal.AnswerAAD(jid, k, nonce)
 	}
 	sealed := a.Seal(nil, n, out, aad)
-	return object{"nonce": hex.EncodeToString(n), "ct": hex.EncodeToString(sealed), "in_tok": inTok, "out_tok": outTok}, commit, pcommit, answerHash, nil
+	answered = true
+	body := object{"nonce": hex.EncodeToString(n), "ct": hex.EncodeToString(sealed), "in_tok": inTok, "out_tok": outTok}
+	if m.search.can(m.engine.Model) {
+		body["web_search"] = true // for the gateway, which offers a search while enough miners can make one
+	}
+	addProof(body, jid, k, nonce, salt)
+	return body, commit, pcommit, answerHash, nil
+}
+
+// proofRoom is the longest sealed answer, in hexadecimal figures, that leaves room for a proof in one deposit to the relay
+// (cmd/dendra-relay/config.go::maxBody).
+const proofRoom = 1<<20 - 1024
+
+// addProof puts the salt of the answer hash beside the sealed answer, sealed for the requester alone, who can then compare
+// the words he reads with the commit. An answer without a proof is a good answer: nothing here stops it.
+func addProof(body object, jid string, key, promptNonce []byte, salt string) {
+	if len(text(body["ct"])) > proofRoom {
+		return
+	}
+	if proof, err := seal.SealProof(jid, key, promptNonce, salt); err == nil {
+		body["proof"] = object(proof.Field())
+	}
 }
 
 // anchoredResult is the result_commit of the answer's commit under key, from its journal entry e. On a chain that

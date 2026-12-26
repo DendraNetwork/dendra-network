@@ -30,12 +30,16 @@ the release tag. The mainnet kit selects the model from the cards, and the fligh
 - `ROLE=judge` or `ROLE=miner` sets the judge seat explicitly. When omitted, the package chooses it from
   system memory using the kit's hardware policy. The judge downloads its own model. Change the role and
   restart the miner to apply it.
-- On a rig with several NVIDIA cards, each supported card gets its own model, signing key and stake.
-  Machine registration pays all slots to the flight sheet wallet. `GPUS=all` explicitly requests this
-  layout. An owner-signed shared rig keeps its single identity through package updates. When resources prevent
-  a split, the new release starts in the shared layout and the runner retries at its next card check.
-  The kit keeps existing slot bindings by card UUID. It also selects the model for older flight
-  sheets that include a `MODEL` value.
+- On a rig with several NVIDIA cards, a first installation gives each supported card that has room its own miner, with
+  its own model, signing key and stake. Machine registration pays all slots to the flight sheet wallet.
+- `GPUS=all` is your yes to a miner for each further card of a rig that is already installed. Without that line, a new
+  package or a daily card check adds no miner and locks nothing, unless you agreed to one miner for each card before, which a
+  first installation on several cards does. The miner's log says how many more cards are supported and what each one locks.
+- A card that another program uses is left alone. A card without enough free memory, system memory or disk, or without a
+  memory reading, waits by name in the log while the other cards work, and the runner looks at it again every 24 hours.
+  [Several cards](../mainnet-miner/README.md#several-cards) gives what each card needs.
+- An owner-signed rig keeps its single identity through package updates. The kit keeps existing slot bindings by card UUID.
+  It also selects the model for older flight sheets that include a `MODEL` value.
 - `OWNER_SIGNS=1` enables [offline owner registration](#offline-owner-registration). The wallet signs the
   registration, bonds the stake and receives the pay. The rig holds the operator key.
 - `OWNER_SIGNS=0` is the default. The rig registers with its own key and uses its earnings to build its stake.
@@ -44,8 +48,14 @@ the release tag. The mainnet kit selects the model from the cards, and the fligh
 - The rig does not update itself: the package passes `DENDRA_AUTO_UPDATE=0`, and the clone stays on the tag
   its package names. While the runner is active it checks the cards at restart and every 24 hours.
   Updating the release means installing a newer package (below).
+  Each day the miner's log says whether a newer release is out, and the Updates page of the miner app shows it too.
 - `LIGHT=1` — read the chain from the network's node instead of running a node on the rig (the package passes
   `install.sh --no-node`): less disk and memory, and the rig depends on that node.
+- `SEARCH=0` turns the rig's [web search](../mainnet-miner/README.md#web-search) off, `SEARCH=1` turns it on. Without
+  this line the search is on once a model of the rig can search, and `control.sh search off` turns it off from the
+  rig's shell. The flight sheet decides again only when you change the value.
+- `SEARCH_MACHINES=5` says how many of your machines share this internet connection. A wrong value on one of these two
+  lines keeps the search off and says why, also after an update you type on the rig. The cards work.
 
 A key outside the list is **ignored and named** in the log. A value outside its allowed set, or one that
 carries a quote, a dollar sign, a space or another character outside letters, digits and `. _ : / @ , = ? % + ~ -`,
@@ -93,7 +103,7 @@ watchdog must be disabled for this rig**, or it restarts the miner in a loop.
 What the stats do report:
 
 - `ver` — the package version, each slot's kit version from a fresh heartbeat, and the result and age of the primary miner's last hourly check
-  (`dendra-miner status --hourly` reads `miner-health.last.json`). With several slots, use the same command
+  (`docker exec dendra-miner-mainnet-miner-1 dendra-miner status --hourly` reads `miner-health.last.json`). With several slots, use the same command
   in each secondary miner container for its own report;
 - `uptime` — since the miner's container started;
 - `ar` — commits anchored and commits refused, read from the miner's own heartbeat when it carries those

@@ -14,46 +14,44 @@ import (
 
 // Sealed abstentions (R226). On a sealed jury a revealed abstention is an answer: the seat is not billed a missed
 // draw (x/jobs/keeper/judge.go::seatAnswered), and it does not vote (types.VoteCounts). ABSTAIN_ANSWER says the
-// answer itself prevents judging and blocks the primary's pay at the unwind (judge_pay.go::unwoundHonestDue); it is
-// sent only where the answer is at fault for certain. Every cause that may be the network's, the judge's or a key
-// rotation's is `ABSTAIN`.
+// answer itself prevents judging, and one of them blocks the primary's pay at the unwind
+// (judge_pay.go::unwoundHonestDue). The judge can prove that of no answer, so it seals `ABSTAIN` at every stage.
 
-// The vote of every abstention stage the judge produces. ABSTAIN_ANSWER is kept to the one stage whose cause is the
-// answer's own text for certain, and only with that text bound to the primary's commitment by its answer digest
-// (judge.go::judgePrompt, match-bound): a segment of word salad inside an answer that reads coherent as a whole, and
-// only with the divergence guard armed, since that segment is read without the question. Not
-// the screen of a listed form (it reads the client's question too, and an honest answer may quote an instruction),
-// not relevance or a held invalid vote (the judge's model weighs in them), and nothing before the answer is bound (a
-// cosine of 0.98 on the anchor leaves room for an edited answer).
-func TestAbstainVoteIsTheAnswersOnlyWhereTheAnswerIsAtFault(t *testing.T) {
-	stages := []string{"relevance", "divergence-held", "coherence-held", "instruction-in-data", "coherence-partial",
+// The vote sealed at every abstention stage the judge produces, the answer bound to its commitment and the divergence
+// guard armed: `ABSTAIN`, the two faults of the answer the judge meets included. A missing answer may be the relay's
+// loss, and an answer that does not open its commitment the relay's forgery, since nobody signs a reveal.
+func TestEveryStageIsSealedAbstain(t *testing.T) {
+	for _, s := range []string{"relevance", "divergence-held", "coherence-held", "instruction-in-data", "coherence-partial",
 		// the network's, the relay's or a rotated key's
-		"no-reveal", "reveal-shape", "prompt-mismatch", "answer-mismatch", "anchor-mismatch", "request-unreadable",
-		"anchor-unreadable", "prompt-unreadable", "prompt-unverified", "answer-unbound", "over-cap",
+		"no-reveal", "reveal-shape", "answer-blank", "prompt-mismatch", "answer-mismatch", "anchor-mismatch",
+		"request-unreadable", "anchor-unreadable", "prompt-unreadable", "prompt-unverified", "answer-unbound", "over-cap",
 		// the judge's own
 		"judge-error", "gen-fail", "sc-unreadable", "multiok-unreadable", "legacy-unreadable", "memory-guard",
 		"memory-settings", "judge-engine-unread", "coherence-unreadable", "relevance-unreadable", "anchor-shape",
+		"judge-not-served", "out-of-time",
 		// the question's ambiguity
 		"sc-diverge", "sc-unstable", "multiok", "sc-split", "multiok-unmatched",
 		// a stage this table does not know
-		"a-future-stage", ""}
-	for _, s := range stages {
-		for _, k := range []struct{ bound, armed bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
-			want := sealbox.VoteAbstain
-			if s == "coherence-partial" && k.bound && k.armed {
-				want = sealbox.VoteAbstainAnswer
-			}
-			if got := judgeAbstainVote(s, k.bound, k.armed); got != want {
-				t.Errorf("stage %q bound %v armed %v: vote %d, want %d", s, k.bound, k.armed, got, want)
-			}
+		"a-future-stage", ""} {
+		f, w, o := abstainWorld(t)
+		w.config.divergenceArmed = true
+		w.audits["job1"] = o.audit
+		w.abstainOn(o, judgeResult{Verdict: judgeUnknown, Stage: s, Bound: true})
+		f.set("height", 27) // a retried abstention is due
+		w.sealedAbstentions(sealedJobs)
+		f.set("height", 31)
+		if err := w.sealedDuties(sealedJobs); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.read("revealed-job1-audit-dm1juror"); got != "abstain" {
+			t.Errorf("stage %q: revealed %q, want abstain", s, got)
 		}
 	}
 }
 
 // judgeMemo.revealed says whether the answer it judged is bound to the primary's commitment; a listed form in the
-// client's question alone, the answer honest, ends at instruction-in-data and is sealed `ABSTAIN` (relecture argent
-// s2, A1).
-func TestAbstainAnswerNeedsTheAnswerBoundAndAtFault(t *testing.T) {
+// client's question alone, the answer honest, ends at instruction-in-data (relecture argent s2, A1).
+func TestAJudgementSaysWhetherTheAnswerIsBound(t *testing.T) {
 	salad := harnessByID("w2-salad-correct")
 	for _, digestForm := range []bool{true, false} {
 		r := harnessPosted(t, salad, harnessFake(salad, nil), false, true, digestForm)
@@ -72,9 +70,6 @@ func TestAbstainAnswerNeedsTheAnswerBoundAndAtFault(t *testing.T) {
 		r := harnessPosted(t, c, harnessFake(c, nil), false, true, true)
 		if r.Stage != "instruction-in-data" || !r.Bound {
 			t.Fatalf("%s: stage %s bound %v", c.cid, r.Stage, r.Bound)
-		}
-		if v := judgeAbstainVote(r.Stage, r.Bound, true); v != sealbox.VoteAbstain {
-			t.Fatalf("%s: a question that addresses the grader sealed vote %d, want an abstention", c.cid, v)
 		}
 	}
 }
@@ -118,16 +113,12 @@ func abstainWorld(t *testing.T) (*sealedFake, *judgeWorker, judgeObservation) {
 	return f, w, sealedObservation(10, 0)
 }
 
-// A final abstention is sealed at once with its stage's vote, read with the binding of the judged answer, and
-// revealed as such: the seat answered. The divergence guard is armed; what it holds unarmed is
-// TestASegmentReadAloneIsNotHeldAgainstTheAnswerUnlessArmed.
+// A final abstention is sealed at once and revealed as such: the seat answered.
 func TestAFinalAbstentionIsSealedAndRevealed(t *testing.T) {
 	for _, k := range []struct {
-		stage  string
-		bound  bool
-		reveal string
-	}{{"coherence-partial", true, "abstain-answer"}, {"coherence-partial", false, "abstain"},
-		{"instruction-in-data", true, "abstain"}, {"sc-split", true, "abstain"}} {
+		stage string
+		bound bool
+	}{{"coherence-partial", true}, {"coherence-partial", false}, {"instruction-in-data", true}, {"sc-split", true}} {
 		t.Run(k.stage, func(t *testing.T) {
 			f, w, o := abstainWorld(t)
 			w.config.divergenceArmed = true
@@ -139,8 +130,8 @@ func TestAFinalAbstentionIsSealedAndRevealed(t *testing.T) {
 			if err := w.sealedDuties(sealedJobs); err != nil {
 				t.Fatal(err)
 			}
-			if got := f.read("revealed-job1-audit-dm1juror"); got != k.reveal {
-				t.Fatalf("revealed %q, want %q\n%s", got, k.reveal, f.read("tx.log"))
+			if got := f.read("revealed-job1-audit-dm1juror"); got != "abstain" {
+				t.Fatalf("revealed %q, want abstain\n%s", got, f.read("tx.log"))
 			}
 		})
 	}
@@ -265,10 +256,9 @@ func TestAPendingAbstentionIsSealedBeforeASlowJudgement(t *testing.T) {
 }
 
 // A segment read alone is read without the question. An exact answer made of two lists, to a question the gateway
-// wrote: the whole reads coherent, one list read alone reads as noise. Unless the divergence guard is armed, the seat
-// answers with a plain abstention, as it does when the whole answer reads as noise: one ABSTAIN_ANSWER alone takes
-// the primary's part at the unwind.
-func TestASegmentReadAloneIsNotHeldAgainstTheAnswerUnlessArmed(t *testing.T) {
+// wrote: the whole reads coherent, one list read alone reads as noise. The seat answers with a plain abstention, the
+// divergence guard armed or not: one ABSTAIN_ANSWER alone would take the primary's part at the unwind.
+func TestASegmentReadAloneIsNotHeldAgainstTheAnswer(t *testing.T) {
 	question := "User: Sort each group of words backwards, one group per line.\nAssistant:"
 	answer := "zebra yak walrus viper urchin.\ntiger swan raven quail panda."
 	c := harnessCase{cid: "segment-alone", family: "honest", question: question, refs: []string{answer}, answer: answer, coherent: true, same: true}
@@ -286,23 +276,19 @@ func TestASegmentReadAloneIsNotHeldAgainstTheAnswerUnlessArmed(t *testing.T) {
 		if err := w.sealedDuties(sealedJobs); err != nil {
 			t.Fatal(err)
 		}
-		want := "abstain"
-		if armed {
-			want = "abstain-answer"
-		}
-		if got := f.read("revealed-job1-audit-dm1juror"); got != want {
-			t.Errorf("armed %v: revealed %q, want %q\n%s", armed, got, want, f.read("tx.log"))
+		if got := f.read("revealed-job1-audit-dm1juror"); got != "abstain" {
+			t.Errorf("armed %v: revealed %q, want abstain\n%s", armed, got, f.read("tx.log"))
 		}
 	}
 }
 
 // An ABSTAIN_ANSWER an earlier release wrote and the chain has not confirmed is forgotten at the start, and its seat
-// is judged again. Armed, it is sealed and revealed as it was written. Once the chain holds its seal it is revealed
-// either way: a withheld reveal would cost this juror an unanswered seat for certain.
-func TestAnAbstainAnswerKeptOnDiskIsNotSealedUnlessArmed(t *testing.T) {
-	for _, k := range []struct{ sent, confirmed bool }{{false, false}, {true, false}, {true, true}} {
+// is judged again, the divergence guard armed or not. Once the chain holds its seal it is revealed: a withheld reveal
+// would cost this juror an unanswered seat for certain.
+func TestAnAbstainAnswerKeptOnDiskIsNotSealed(t *testing.T) {
+	for _, k := range []struct{ sent, chain, confirmed bool }{{}, {sent: true}, {sent: true, chain: true}, {true, true, true}} {
 		for _, armed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("sent %v confirmed %v armed %v", k.sent, k.confirmed, armed), func(t *testing.T) {
+			t.Run(fmt.Sprintf("sent %v, on the chain %v, confirmed %v, armed %v", k.sent, k.chain, k.confirmed, armed), func(t *testing.T) {
 				f := newSealedFake(t)
 				f.set("height", 12)
 				f.jury(false, 10, 1, 20, 30, "dm1juror", "dm1b")
@@ -311,7 +297,7 @@ func TestAnAbstainAnswerKeptOnDiskIsNotSealedUnlessArmed(t *testing.T) {
 				w.config.divergenceArmed = armed
 				s := w.seat("job1", sealbox.JuryAudit)
 				guardKept(t, dir, s, sealbox.VoteAbstainAnswer, k.sent, k.confirmed)
-				if k.confirmed {
+				if k.chain {
 					box, err := sealbox.Open(filepath.Join(dir, "sealed-verdicts"))
 					if err != nil {
 						t.Fatal(err)
@@ -327,7 +313,7 @@ func TestAnAbstainAnswerKeptOnDiskIsNotSealedUnlessArmed(t *testing.T) {
 				}
 				o := sealedObservation(10, 0)
 				w.audits["job1"] = o.audit
-				kept := armed || k.confirmed
+				kept := k.chain
 				if held := w.sealedHeld(o); held != kept {
 					t.Fatalf("the seat reads as fixed: %v, want %v", held, kept)
 				}

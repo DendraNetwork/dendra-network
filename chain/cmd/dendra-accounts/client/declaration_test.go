@@ -91,10 +91,7 @@ func TestDetachedDeclarations(t *testing.T) {
 				case strings.Contains(r.URL.Path, "/account_info/"):
 					json.NewEncoder(out).Encode(map[string]any{"info": map[string]any{"address": testAddress, "sequence": strconv.Itoa(len(rows)), "pub_key": fixtureKey}})
 				case id == "txs" && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
-					var first, last int64
-					if _, err := fmt.Sscanf(r.URL.Query().Get("query"), "coin_spent.spender='"+testAddress+"' AND tx.height >= %d AND tx.height <= %d", &first, &last); err != nil {
-						t.Fatal("unbound history query", err)
-					}
+					first, last := searchedBlocks(t, r)
 					found := []json.RawMessage{}
 					for _, raw := range rows {
 						var row struct{ Height json.Number }

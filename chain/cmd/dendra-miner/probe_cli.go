@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 )
@@ -33,7 +34,7 @@ func probeCLI(args []string) int {
 	once := flags.Bool("once", false, "one reading, then exit (--hw)")
 	root := flags.String("root", "/", "directory /proc and /sys are read under (--hw)")
 	usage := func(reason string) int {
-		fmt.Fprintln(os.Stderr, reason, "Check for missing or combined options with dendra-miner probe --help.")
+		fmt.Fprintln(os.Stderr, reason, "Check for missing or combined options with "+hostcmd.Miner("probe --help")+".")
 		return exitRefused
 	}
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
@@ -46,7 +47,7 @@ func probeCLI(args []string) int {
 		d, err := workmodel.UpdateBudget(*out, os.Stdin, *first, time.Now(), *installed)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			fmt.Fprintln(os.Stderr, "The kit needs one reliable memory reading per card. Check nvidia-smi and run bash deploy/mainnet-miner/kit_update.sh to check the model again.")
+			fmt.Fprintln(os.Stderr, "The kit needs one reliable memory reading per card. Check nvidia-smi and run "+hostcmd.Update("")+" to check the model again.")
 			return exitUnproven
 		}
 		if notice := d.Notice(); notice != "" {

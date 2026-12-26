@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 )
@@ -48,6 +49,20 @@ func TestFinalAnswerPreservesLiteralDelimiters(t *testing.T) {
 		got, err := finalAnswer(frame + answer)
 		if got != answer || err != nil {
 			t.Errorf("framed answer became %q (%v)", got, err)
+		}
+	}
+}
+
+// The client would see nothing of it, and a judge would find an answer without content.
+func TestFinalAnswerRefusesATextThatShowsNothing(t *testing.T) {
+	for _, answer := range []string{"", " \n\t", "\u200b", "\u2800 \n", "<think>private</think>\ufeff"} {
+		if got, err := finalAnswer(answer); !errors.Is(err, ErrNoFinalAnswer) || got != "" {
+			t.Errorf("%q became the answer %q (%v), want a refusal", answer, got, err)
+		}
+	}
+	for _, answer := range []string{"?", "\u200b.", "\U0001f44d", "\u0646\u200c\u0645"} {
+		if got, err := finalAnswer(answer); got != answer || err != nil {
+			t.Errorf("%q became %q (%v)", answer, got, err)
 		}
 	}
 }

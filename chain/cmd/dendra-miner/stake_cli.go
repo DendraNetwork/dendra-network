@@ -16,6 +16,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/units"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
@@ -126,7 +127,7 @@ func stakePlan(in stakeInput) stakeDecision {
 		return refuse(exitUnproven, "the miner's stake could not be read: nothing was sent")
 	}
 	if !strings.EqualFold(in.Record.Creator, in.Address) {
-		return refuse(exitRefused, "Only the creator of the miner moves its stake. This machine did not create it. The owner wallet signs it. Check who can sign with dendra-miner stake read.")
+		return refuse(exitRefused, "Only the creator of the miner moves its stake. This machine did not create it. The owner wallet signs it. Check who can sign with "+hostcmd.Miner("stake read")+".")
 	}
 	if !in.BalanceRead || in.Balance < 0 {
 		return refuse(exitUnproven, "the balance of this machine's key could not be read: nothing was sent")
@@ -651,7 +652,7 @@ func stakeSend(c *chaincli.Chain, addr string, s *config.Settings, keydir, op st
 			return reply(stakeReply{Plan: d.Plan, Why: fmt.Sprintf("the add-stake failed at height %d", result.Height)}, exitFailed)
 		}
 		// Keep the verb's unknown outcome when the node refused admission without a result in a block.
-		return reply(stakeReply{Plan: d.Plan, Unknown: true, Why: "the add-stake has an unknown outcome (" + why + "): run dendra-miner stake clear-pause and read the stake again before retrying"}, exitFailed)
+		return reply(stakeReply{Plan: d.Plan, Unknown: true, Why: "the add-stake has an unknown outcome (" + why + "): run " + hostcmd.Miner("stake clear-pause") + " and read the stake again before retrying"}, exitFailed)
 	}
 	notSent := func() { _ = identity.EndStakeWithdrawal(keydir) } // a withdrawal proven not sent lifts its marker
 	policyNote := ""
@@ -666,7 +667,7 @@ func stakeSend(c *chaincli.Chain, addr string, s *config.Settings, keydir, op st
 		if err := identity.BeginStakeWithdrawal(keydir, marker); err != nil {
 			why := "the automatic staking pause could not be saved: " + err.Error()
 			if _, exists, _ := identity.ReadWithdrawalMarker(keydir); exists {
-				why = "an earlier withdrawal is not confirmed and the chain did not settle it: run dendra-miner stake clear-pause to read what the chain holds and lift the pause, then send this withdrawal again"
+				why = "an earlier withdrawal is not confirmed and the chain did not settle it: run " + hostcmd.Miner("stake clear-pause") + " to read what the chain holds and lift the pause, then send this withdrawal again"
 			}
 			return reply(stakeReply{Plan: d.Plan, Why: why}, exitRefused)
 		}

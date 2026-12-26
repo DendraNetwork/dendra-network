@@ -50,11 +50,21 @@ func storeReply(dir string, reply workloadReply) error {
 }
 
 func storeJournalJSON(dir, name string, value any) error {
+	return storeJSON(dir, name, value, 0600)
+}
+
+func storeJSON(dir, name string, value any, mode os.FileMode) error {
 	f, err := os.CreateTemp(dir, ".writing-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
+	if mode != 0600 { // the mode it was made with
+		if err = f.Chmod(mode); err != nil {
+			f.Close()
+			return err
+		}
+	}
 	err = json.NewEncoder(f).Encode(value)
 	if err == nil {
 		err = f.Sync()

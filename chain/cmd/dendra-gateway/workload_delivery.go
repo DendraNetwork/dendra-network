@@ -132,6 +132,7 @@ func (g *gateway) workloadScreen(r *http.Request) func(string) bool {
 func (m *txMeter) observePrimary(row map[string]any) {
 	now := time.Now().UTC()
 	m.firstTokenAt = &now
+	m.saysSearch, _ = row["web_search"].(bool)
 	if n, ok := uintField(row["in_tok"]); ok {
 		m.inputTokens = &n
 	}
@@ -150,6 +151,7 @@ func (n *networkJobs) finishPrivate(p *pendingResult, answer *string, client str
 	if !utf8.ValidString(*answer) {
 		return nil, errors.New("invalid UTF-8 in primary answer")
 	}
+	n.share.answered(p.Primary, m.saysSearch, noProof, p.Model)
 	if m.screen == nil || !m.screen(*answer) {
 		return nil, errPrivateOutput
 	}

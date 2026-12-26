@@ -399,7 +399,7 @@ func TestJudgeTokenCountsOnRealEngine(t *testing.T) {
 	const window = 2048
 	e := &judgeEngine{model: model, endpoint: endpoint, numCtx: window, timeout: 2 * time.Minute,
 		reference: engine{Model: model, Endpoint: endpoint, NumCtx: window}}
-	if _, err := judgeEngineCall("POST", endpoint, "/api/generate",
+	if _, err := e.call("POST", endpoint, "/api/generate",
 		object{"model": model, "prompt": "", "stream": false, "options": e.loadOptions()}, e.timeout); err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestJudgeTokenCountsOnRealEngine(t *testing.T) {
 	}
 	// The model leaves memory between two calls, as when the work model takes its place.
 	judgeRoom(t)
-	if _, err := judgeEngineCall("POST", endpoint, "/api/generate",
+	if _, err := e.call("POST", endpoint, "/api/generate",
 		object{"model": model, "prompt": "", "stream": false, "keep_alive": 0}, e.timeout); err != nil {
 		t.Fatal(err)
 	}

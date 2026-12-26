@@ -124,6 +124,48 @@ func TestLastVerifiedCard(t *testing.T) {
 	check(now, model, true)
 }
 
+// One miner for several cards keeps its model while another program fills the other cards, and stops when they are all full.
+func TestBusyCardBesideAFreeOne(t *testing.T) {
+	dir := t.TempDir()
+	day := time.Unix(86400*20000, 0)
+	free, busy := "GPU-11111111-2222-3333-4444-555555555555 8192 7900", "GPU-66666666-7777-8888-9999-000000000000 8192 512"
+	for offset, rows := range []string{free + "\n" + busy, busy + "\n" + free, busy + "\n" + free} {
+		d, err := UpdateBudget(dir, strings.NewReader(rows), offset == 0, day.Add(time.Duration(offset)*24*time.Hour), "")
+		if err != nil || d.Model != "text-8gb" {
+			t.Fatalf("day %d with one card free: %+v %v", offset, d, err)
+		}
+	}
+	full := strings.Replace(free, "7900", "512", 1) + "\n" + busy
+	var d Decision
+	for offset := 3; offset < 5; offset++ {
+		var err error
+		if d, err = UpdateBudget(dir, strings.NewReader(full), false, day.Add(time.Duration(offset)*24*time.Hour), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if d.Model != "" {
+		t.Fatalf("two days with every card full: %+v", d)
+	}
+}
+
+// The larger card can have more free memory than the smaller one has in total. The budget must still be one that is read back.
+func TestFreeLargeCardBesideASmallOne(t *testing.T) {
+	dir := t.TempDir()
+	day := time.Unix(86400*20000, 0)
+	large, small := "GPU-11111111-2222-3333-4444-555555555555", "GPU-66666666-7777-8888-9999-000000000000"
+	for offset := range 4 {
+		now := day.Add(time.Duration(offset) * 24 * time.Hour)
+		rows := large + " 24576 24100\n" + small + " 8192 7900"
+		d, err := UpdateBudget(dir, strings.NewReader(rows), offset == 0, now, "")
+		if err != nil || d.Model != "text-8gb" {
+			t.Fatalf("day %d: %+v %v", offset, d, err)
+		}
+		if b, _, choice, ok := readBudget(dir); !ok || choice != d.Model {
+			t.Fatalf("day %d: the budget is not read back: %+v %q %v", offset, b, choice, ok)
+		}
+	}
+}
+
 func TestFirstBusyCardRecovers(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(86400*20000, 0)

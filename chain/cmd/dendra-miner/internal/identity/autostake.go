@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"math"
 	"strconv"
 	"strings"
@@ -88,7 +89,7 @@ func (r *Registrar) TopUp() string {
 	defer unlock()
 	policy := r.stakePolicy()
 	if policy.Mode == AutoStakeUnreadable {
-		return r.said(TopUpPolicyUnread, "[daemon] "+r.ID+": auto-stake is paused: its saved settings could not be read, so no stake is added. Save the automatic staking settings again from the app (or dendra-miner stake auto-stake minimum|off|target <udndr>) to resume.")
+		return r.said(TopUpPolicyUnread, "[daemon] "+r.ID+": auto-stake is paused: its saved settings could not be read, so no stake is added. Save the automatic staking settings again from the app (or run "+hostcmd.Miner("stake auto-stake minimum")+", with off or target and an amount in place of minimum) to resume.")
 	}
 	add := r.topUp
 	if r.StakeDir != "" {
@@ -155,10 +156,10 @@ func (r *Registrar) TopUp() string {
 		return r.short(now, at, ramp, held, required)
 	}
 	if policy.Mode == AutoStakeOff {
-		return r.said(TopUpBelow, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+": "+short(stake)+" Auto-stake is off (auto_stake=off): add "+dndr(missing)+" yourself (dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <the miner's creator>).")
+		return r.said(TopUpBelow, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+": "+short(stake)+" Auto-stake is off (auto_stake=off): add "+dndr(missing)+" yourself. "+hostcmd.Miner("stake add "+strconv.FormatUint(missing, 10))+" shows the plan, and --yes at its end sends it.")
 	}
 	if !strings.EqualFold(rec.Creator, r.Addr) {
-		return r.said(TopUpNotCreator, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+", but its creator is "+rec.Creator+", not this machine's key: only that key adds stake (dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <that key>). "+short(stake))
+		return r.said(TopUpNotCreator, "[daemon] "+r.ID+": "+need+", and this miner holds "+dndr(stake)+", but its creator is "+rec.Creator+", not this machine's key: only that key adds stake. On the computer that holds it, run `dendrad tx jobs add-stake "+r.ID+" "+strconv.FormatUint(missing, 10)+" --from <that key>` with the network options of the wallet guide. "+short(stake))
 	}
 	// An unconfirmed withdrawal is read back from the chain by its hash before the pause is judged: a proof lifts the pause.
 	switch ResolveStakeWithdrawal(r.Chain, r.StakeDir) {
@@ -168,11 +169,11 @@ func (r *Registrar) TopUp() string {
 		logf(r.Log, "[daemon] %s: the chain shows the unconfirmed withdrawal failed: nothing was unbonded and the pause is lifted.", r.ID)
 	}
 	if StakeWithdrawalPending(r.StakeDir, now) {
-		return r.said(TopUpPending, "[daemon] "+r.ID+": auto-stake is paused while a withdrawal is pending, its release time is unknown, or its send is not confirmed (dendra-miner stake clear-pause reads it and lifts the pause on request). "+short(stake))
+		return r.said(TopUpPending, "[daemon] "+r.ID+": auto-stake is paused while a withdrawal is pending, its release time is unknown, or its send is not confirmed ("+hostcmd.Miner("stake clear-pause")+" reads it and lifts the pause on request). "+short(stake))
 	}
 	if !r.StakeAuto {
 		if stake >= r.StakeMax {
-			return r.said(TopUpCapped, "[daemon] "+r.ID+": "+need+", above stake_max "+dndr(r.StakeMax)+": nothing is added. "+short(stake)+" Raise stake_max (install.sh --stake-max) to complete it.")
+			return r.said(TopUpCapped, "[daemon] "+r.ID+": "+need+", above stake_max "+dndr(r.StakeMax)+": nothing is added. "+short(stake)+" Raise stake_max to complete it. "+hostcmd.Option("--stake-max", strconv.FormatUint(target, 10))+" shows the plan, and --yes at its end applies it.")
 		}
 		missing = min(missing, r.StakeMax-stake)
 	}

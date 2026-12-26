@@ -1,0 +1,39 @@
+{
+ "batchcomplete": true,
+ "continue": {
+  "gsroffset": 4,
+  "continue": "gsroffset||"
+ },
+ "query": {
+  "pages": [
+   {
+    "pageid": 1000,
+    "ns": 0,
+    "title": "Alte Brücke",
+    "index": 1,
+    "extract": "Die Alte Brücke ist aus Stein.\nSie ist 49 Meter hoch.",
+    "contentmodel": "wikitext",
+    "pagelanguage": "de",
+    "touched": "2026-12-22T06:40:05Z",
+    "lastrevid": 1,
+    "length": 9000,
+    "fullurl": "https://de.wikipedia.org/wiki/Alte_Br%C3%BCcke",
+    "canonicalurl": "https://de.wikipedia.org/wiki/Alte_Br%C3%BCcke"
+   },
+   {
+    "pageid": 1001,
+    "ns": 0,
+    "title": "Brücken der Stadt",
+    "index": 2,
+    "extract": "Die Stadt hat elf Brücken.",
+    "contentmodel": "wikitext",
+    "pagelanguage": "de",
+    "touched": "2026-12-22T06:40:05Z",
+    "lastrevid": 1,
+    "length": 9000,
+    "fullurl": "https://de.wikipedia.org/wiki/Br%C3%BCcken_der_Stadt",
+    "canonicalurl": "https://de.wikipedia.org/wiki/Br%C3%BCcken_der_Stadt"
+   }
+  ]
+ }
+}

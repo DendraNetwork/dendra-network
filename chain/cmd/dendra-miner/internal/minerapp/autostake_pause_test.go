@@ -22,7 +22,7 @@ func TestAutoStakePageSaysThePauses(t *testing.T) {
 	}
 	put(t, slotDir(s), "stake-read", `{"auto_stake":{"mode":"minimum"},"auto_stake_paused":true,`+doc[1:])
 	body = exchange(s, "GET", "/?slot=1&view=stake", "", "", "", nil).Body.String()
-	if !strings.Contains(body, "dendra-miner stake clear-pause") || strings.Contains(body, "saved settings could not be read") {
+	if !strings.Contains(body, "<code>docker exec dendra-miner-mainnet-g1-miner-1 dendra-miner stake clear-pause</code>") || strings.Contains(body, "saved settings could not be read") {
 		t.Error("a withdrawal pause does not name the command, or is mistaken for unreadable settings")
 	}
 }
@@ -41,7 +41,7 @@ func TestAutoStakePageShowsTheWaitingAdd(t *testing.T) {
 			doc := fmt.Sprintf(stakeDoc, operator, operator, tc.canSign, "99980000", "500000000")
 			put(t, slotDir(s), "stake-read", fmt.Sprintf(`{"auto_stake":{"mode":%q},"auto_stake_paused":true,"auto_stake_add_pending":true,`, tc.mode)+doc[1:])
 			body := exchange(s, "GET", "/?slot=1&view=stake", "", "", "", nil).Body.String()
-			if !strings.Contains(body, "An add-stake is waiting for confirmation") || !strings.Contains(body, "dendra-miner stake clear-pause") {
+			if !strings.Contains(body, "An add-stake is waiting for confirmation") || !strings.Contains(body, "<code>docker exec dendra-miner-mainnet-g1-miner-1 dendra-miner stake clear-pause</code>") {
 				t.Error("the page did not identify the waiting add-stake and name the recovery command")
 			}
 			if !strings.Contains(body, "see how to resume") {

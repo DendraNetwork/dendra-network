@@ -16,6 +16,8 @@ const (
 	bodyTooLarge
 	gateBusy
 	invalidRPC
+	searchUnbounded
+	searchBusy
 )
 
 var refusalNames = [...]string{
@@ -25,6 +27,8 @@ var refusalNames = [...]string{
 	bodyTooLarge:     "body_too_large",
 	gateBusy:         "busy",
 	invalidRPC:       "invalid_rpc",
+	searchUnbounded:  "search_unbounded",
+	searchBusy:       "search_busy",
 }
 
 type methodStats struct {
@@ -48,11 +52,13 @@ type gateStats struct {
 }
 
 func newGateStats() *gateStats {
-	stats := &gateStats{since: time.Now().UTC(), methods: make(map[string]*methodStats, len(allowed)+1)}
+	stats := &gateStats{since: time.Now().UTC(), methods: make(map[string]*methodStats, len(allowed)+3)}
 	for name := range allowed {
 		stats.methods[name] = new(methodStats)
 	}
 	stats.methods["batch"] = new(methodStats)
+	stats.methods["rest"] = new(methodStats)     // every call of the REST but the search
+	stats.methods["rest_txs"] = new(methodStats) // the REST search
 	return stats
 }
 

@@ -1,0 +1,70 @@
+{
+ "batchcomplete": true,
+ "continue": {
+  "gsroffset": 4,
+  "continue": "gsroffset||"
+ },
+ "query": {
+  "pages": [
+   {
+    "pageid": 1000,
+    "ns": 0,
+    "title": "Bridges of Example City",
+    "index": 2,
+    "extract": "Example City has eleven bridges. The oldest crosses the harbour.",
+    "contentmodel": "wikitext",
+    "pagelanguage": "en",
+    "touched": "2026-12-22T06:40:05Z",
+    "lastrevid": 1,
+    "length": 9000,
+    "fullurl": "https://en.wikipedia.org/wiki/Bridges_of_Example_City",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Bridges_of_Example_City"
+   },
+   {
+    "pageid": 1001,
+    "ns": 0,
+    "title": "Old Bridge",
+    "index": 1,
+    "extract": "The Old Bridge is a stone bridge.\nIt is 49 metres high and 275 metres long.",
+    "contentmodel": "wikitext",
+    "pagelanguage": "en",
+    "touched": "2026-12-22T06:40:05Z",
+    "lastrevid": 1,
+    "length": 9000,
+    "fullurl": "https://en.wikipedia.org/wiki/Old_Bridge",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Old_Bridge"
+   },
+   {
+    "pageid": 1002,
+    "ns": 0,
+    "title": "Bridge (disambiguation)",
+    "index": 3,
+    "extract": "Bridge may refer to:",
+    "contentmodel": "wikitext",
+    "pagelanguage": "en",
+    "touched": "2026-12-22T06:40:05Z",
+    "lastrevid": 1,
+    "length": 9000,
+    "fullurl": "https://en.wikipedia.org/wiki/Bridge_(disambiguation)",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Bridge_(disambiguation)",
+    "pageprops": {
+     "disambiguation": ""
+    }
+   },
+   {
+    "pageid": 1003,
+    "ns": 0,
+    "title": "Bridge without text",
+    "index": 4,
+    "extract": "",
+    "contentmodel": "wikitext",
+    "pagelanguage": "en",
+    "touched": "2026-12-22T06:40:05Z",
+    "lastrevid": 1,
+    "length": 9000,
+    "fullurl": "https://en.wikipedia.org/wiki/Bridge_without_text",
+    "canonicalurl": "https://en.wikipedia.org/wiki/Bridge_without_text"
+   }
+  ]
+ }
+}

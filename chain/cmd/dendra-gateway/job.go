@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/live"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -26,6 +30,11 @@ const (
 	commitWait      = 180 // seconds of commit wait before the last settlement attempt
 	settleThreshBps = 7000
 	openJobTimeout  = 45 // seconds the assigned-committee poll may wait for the seed reveal
+
+	answerMax    = 600 * time.Second // the longest wait for an answer when DENDRA_TIMEOUT is not set
+	answerMargin = 2                 // blocks left to a miner between its answer and the end of its job
+	answerLook   = 5                 // seconds between two looks at the height of the chain
+	answerStill  = time.Minute       // for a height that does not grow: such a chain pays nobody
 )
 
 // Unknown keeps an unread confirmation separate from a readable unpaid job.
@@ -34,6 +43,7 @@ type settleOut struct {
 	Settled         bool
 	Unknown         bool
 	Reason          string
+	until           time.Time // set when the settlement may still enter a block, up to this time (unordered.go)
 }
 
 // jobResult is everything one completed (or refused) job carries back to the gateway. The
@@ -57,7 +67,10 @@ type jobResult struct {
 	RepOutTok    int64
 	FeeEscrow    *int64 // the flat rate leaves both fees out; the client reads them as unknown
 	FeeActual    *int64
-	GasUdndr     *int64 // the fees of the free question's transactions, as read (runFree)
+	GasUdndr     *int64        // the fees of the free question's transactions, as read (runFree)
+	queued       bool          // the settlement queue pays this job after the reply (settle_queue.go)
+	opened       *openedAnswer // for the reader of this answer alone (proof.go)
+	waited       time.Duration // up to the answer, or to the end of the wait; the payment is not in it
 }
 
 // jobRunner is the client engine the gateway calls, as an interface so a test can replace it
@@ -93,11 +106,15 @@ type submission struct {
 	fromV105    bool // set only when resuming a v1.0.5 pending journal entry
 	servedModel string
 	jid         string
+	height      int64 // the block that holds the opening, 0 when it was not read
 	committee   []string
 	keys        map[string][]byte
 	promptNonce map[string][]byte // the nonce of the prompt sealed for each member
 	beacon      string
 	undelivered []string
+	offer       seal.Offer              // of the prompts (search_answer.go)
+	saysSearch  map[string]bool         // the members that left the word that they can search beside their answer
+	opened      map[string]openedAnswer // for the proof of the answer (proof.go); nil keeps nothing
 }
 
 // networkJobs is the real engine: it speaks to the chain and to the relay.
@@ -107,6 +124,12 @@ type networkJobs struct {
 	relay  *relayClient
 	signer *relaySigner
 	logf   func(string, ...any)
+
+	settlements  *settleQueue // nil settles before the reply
+	onlyAnswered bool         // settleOnlyAnswered
+	reply        *liveReply   // of the one question this engine was copied for, when its reader wants the words live
+	asking       *searchAsk   // of that question, when its reader wants a search
+	share        *searchShare // nil counts nothing
 }
 
 func runeLen(s string) int { return utf8.RuneCountInString(s) }
@@ -146,7 +169,11 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 	if len(meter) > 0 {
 		m = meter[0]
 	}
-	served, err := n.chain.openJobModel(jid, fee, client, model, m)
+	opening := m
+	if opening == nil {
+		opening = &txMeter{}
+	}
+	served, err := n.chain.openJobModel(jid, fee, client, model, opening)
 	if err != nil {
 		// Keep the opening guard and whether the transaction was sent.
 		var before *beforeEscrowError
@@ -155,7 +182,11 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		}
 		return nil, &submitError{err.Error()}
 	}
-	comm, err := n.chain.assignedCommittee(jid, k, openJobTimeout, 2*time.Second)
+	poll := 2 * time.Second
+	if n.chain.useREST() { // one local read, where the CLI starts a process
+		poll = 500 * time.Millisecond
+	}
+	comm, err := n.chain.assignedCommittee(jid, k, openJobTimeout, poll)
 	if err != nil {
 		var before *beforeEscrowError
 		if errors.As(err, &before) {
@@ -163,6 +194,7 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		}
 		return nil, &submitError{err.Error()}
 	}
+	m.reached(stageCommittee)
 	if m != nil && m.workloadID != "" && len(comm) > 0 {
 		at := time.Now().UTC()
 		m.drawTime = &at
@@ -218,7 +250,7 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		if err != nil {
 			return nil, fmt.Errorf("the anchored key of %s is not hex: %w", mid, err)
 		}
-		sub, key, err := sealPromptPadded(jid, pub, prompt, n.cfg.sealPad)
+		sub, key, err := sealPromptOffering(jid, pub, prompt, n.cfg.sealPad, n.asking.offerNow())
 		if err != nil {
 			return nil, err
 		}
@@ -229,12 +261,20 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 		// retry after a lost response answers 409 while the sealed prompt sits there readable.
 		st := "refused"
 		for attempt := 0; attempt < 3; attempt++ {
-			st = n.relay.putStatus("req", jid+"__"+mid, map[string]any{
+			// The relay counts requests over a few seconds: a retry with no pause meets the same refusal.
+			time.Sleep(time.Duration(attempt) * time.Second)
+			body := map[string]any{
 				"client_eph_pk": hex.EncodeToString(sub.clientEphPK),
 				"nonce":         hex.EncodeToString(sub.sealedPrompt.nonce),
 				"ct":            hex.EncodeToString(sub.sealedPrompt.ct),
 				"max_out":       maxOut,
-			}, mid, 0, n.signer)
+			}
+			if n.reply != nil && mid == comm[0] { // only the primary writes for the reader
+				if hash, ok := live.TokenHash(live.Token(key, jid, mid)); ok {
+					body[live.BodyField] = hash
+				}
+			}
+			st = n.relay.putStatus("req", jid+"__"+mid, body, mid, 0, n.signer)
 			if st == "ok" || st == "exists" {
 				break
 			}
@@ -251,17 +291,28 @@ func (n *networkJobs) submitJob(prompt string, fee int64, client, model string, 
 	if len(undelivered) > 0 {
 		n.logf("job %s: %d/%d committee member(s) were never handed the prompt -> %s",
 			jid, len(undelivered), len(comm), strings.Join(undelivered, ", "))
+	} else {
+		m.reached(stageDeposit)
 	}
-	return &submission{servedModel: served, jid: jid, committee: comm, keys: keys, promptNonce: nonces, beacon: beacon, undelivered: undelivered}, nil
+	return &submission{servedModel: served, jid: jid, height: openingHeight(opening), committee: comm, keys: keys, promptNonce: nonces, beacon: beacon, undelivered: undelivered,
+		offer: n.asking.offerNow(), saysSearch: map[string]bool{}, opened: map[string]openedAnswer{}}, nil
 }
 
 // jobResults opens the answers available at the relay. A missing or undecryptable answer is
 // nil: the poll decides on what is really there.
 func (n *networkJobs) jobResults(sub *submission, private ...*txMeter) map[string]*string {
-	out := map[string]*string{}
+	out, _ := n.awaitResults(sub, time.Time{}, private...)
+	return out
+}
+
+// awaitResults is one look at every answer. The relay may hold it for the ones that are not there, up to the deadline;
+// held says that it did.
+func (n *networkJobs) awaitResults(sub *submission, deadline time.Time, private ...*txMeter) (out map[string]*string, held bool) {
+	out = map[string]*string{}
 	for _, mid := range sub.committee {
 		out[mid] = nil
-		r := n.relay.get("res", sub.jid+"__"+mid, 1)
+		r, proof, waited := n.relay.result(sub.jid+"__"+mid, waitUntil(deadline))
+		held = held || waited
 		if r == nil {
 			continue
 		}
@@ -270,19 +321,23 @@ func (n *networkJobs) jobResults(sub *submission, private ...*txMeter) map[strin
 		if errNonce != nil || errCt != nil {
 			continue
 		}
-		text, err := sub.openResult(mid, sealed{nonce: nonce, ct: ct})
+		text, err := sub.openAnswer(n.asking, mid, sealed{nonce: nonce, ct: ct})
 		if err != nil {
 			continue
 		}
 		out[mid] = &text
+		sub.keepOpened(mid, sealed{nonce: nonce, ct: ct}, proof)
+		if can, _ := r["web_search"].(bool); can && sub.saysSearch != nil {
+			sub.saysSearch[mid] = true
+		}
 		if len(private) > 0 && private[0] != nil && mid == private[0].primary && text != "" {
 			private[0].observePrimary(r)
 		}
 	}
-	return out
+	return out, held
 }
 
-// waitResults polls until every member's answer is in, or the deadline passes. A committee
+// waitResults looks until every member's answer is in, or the deadline passes. A committee
 // member that never answers is a fact the caller reads in the result, never an error.
 func (n *networkJobs) waitResults(sub *submission, timeoutS int, private ...*txMeter) map[string]*string {
 	deadline := time.Now().Add(time.Duration(timeoutS) * time.Second)
@@ -291,7 +346,9 @@ func (n *networkJobs) waitResults(sub *submission, timeoutS int, private ...*txM
 		return results
 	}
 	for {
-		results = n.jobResults(sub, private...)
+		var held bool
+		started := time.Now()
+		results, held = n.awaitResults(sub, deadline, private...)
 		all := true
 		for _, mid := range sub.committee {
 			if results[mid] == nil {
@@ -302,8 +359,64 @@ func (n *networkJobs) waitResults(sub *submission, timeoutS int, private ...*txM
 		if all || !time.Now().Before(deadline) {
 			return results
 		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(relayPause(started, held))
 	}
+}
+
+// waitAnswer is waitResults, then a longer wait while nobody has answered and the chain can still pay the job: a miner that
+// answers late is paid for it, and the reader should have what was paid. An operator who set DENDRA_TIMEOUT chose the wait:
+// it is not made longer.
+func (n *networkJobs) waitAnswer(sub *submission, timeoutS int) map[string]*string {
+	started := time.Now()
+	results := n.waitResults(sub, timeoutS)
+	silent := func() bool {
+		for _, answer := range results {
+			if answer != nil {
+				return false
+			}
+		}
+		return true
+	}
+	if timeoutS <= 0 || n.cfg.timeoutSet || !silent() || len(sub.undelivered) >= len(sub.committee) {
+		return results
+	}
+	last := n.chain.payableUntil(sub.height)
+	var head int64
+	for grew := time.Now(); last > 0 && silent(); {
+		if now := n.chain.heightNow(); now > head {
+			head, grew = now, time.Now()
+		}
+		left := answerMax - time.Since(started)
+		if left < time.Second || head >= last || time.Since(grew) >= answerStill {
+			break
+		}
+		results = n.waitResults(sub, int(min(answerLook, left/time.Second)))
+	}
+	return results
+}
+
+// payableUntil is the last block up to which an answer to a job opened at this height is worth waiting for, 0 when that is
+// not known. From job_early_expiry_blocks after the opening on, anybody can have a job that nobody served closed without a
+// payment (x/jobs/keeper/msg_server_declare_unserved.go::DeclareUnserved).
+func (c *chainClient) payableUntil(opened int64) int64 {
+	params, _ := c.jobsParams()
+	value, _ := gField(params, "job_early_expiry_blocks", "jobEarlyExpiryBlocks")
+	blocks, ok := uintField(value)
+	if !ok || opened <= 0 || blocks <= answerMargin || blocks > math.MaxInt64-opened {
+		return 0
+	}
+	return opened + blocks - answerMargin
+}
+
+// heightNow is the height of the chain, 0 when it cannot be read.
+func (c *chainClient) heightNow() int64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	head, err := c.latestHeight(ctx)
+	if err != nil {
+		return 0
+	}
+	return head
 }
 
 // canonicalAnswer is the answer given by the most members that answered at all. A tie goes
@@ -362,52 +475,90 @@ func median(a []int64) int64 {
 	return s[len(s)/2]
 }
 
-// settleWhenReady waits until the required commits are anchored, then settles, retrying while
-// the deadline holds. The threshold is mode-aware: in optimistic mode only the primary
-// commits, so a threshold set on the full committee would expire on every job for nothing.
-func (c *chainClient) settleWhenReady(jid string, reward int64, committee []string, client string) (*settleOut, error) {
-	return c.settleWhenReadyMetered(jid, reward, committee, client, nil, workloadbudget.MaxSettlements)
+// settleWhenReady settles a job before its reply (settle_queue.go::settleQueue.payFirst). true: its
+// miner is not paid yet, and the queue follows it.
+func (n *networkJobs) settleWhenReady(sub *submission, reward int64, client string, unanswered bool, meter *txMeter, maxTries int) (*settleOut, bool, error) {
+	if n.settlements == nil {
+		s, err := n.chain.settleWhenReadyMetered(sub.jid, reward, sub.committee, client, meter, maxTries)
+		return s, false, err
+	}
+	return n.settlements.payFirst(sub.jid, reward, sub.committee, client, unanswered, meter, maxTries)
 }
 
-// settleWhenReadyMetered is settleWhenReady that records its broadcasts in the meter and sends
+// settleWhenReadyMetered waits until the required commits are anchored, then settles, retrying while
+// the deadline holds. The threshold is mode-aware: in optimistic mode only the primary
+// commits, so a threshold set on the full committee would expire on every job for nothing.
+// It records its broadcasts in the meter and sends
 // at most maxTries settlements (0 is no bound): every settlement included in a block pays its
 // fee, whether it settled or not, and the free budget reserves the gas of a bounded number.
 func (c *chainClient) settleWhenReadyMetered(jid string, reward int64, committee []string, client string, meter *txMeter, maxTries int) (*settleOut, error) {
+	return c.settleWhenReadyUntil(context.Background(), commitWait*time.Second, jid, reward, committee, client, meter, maxTries)
+}
+
+// settleWhenReadyUntil is settleWhenReadyMetered with its wait for a commit, which stop also ends.
+// A settlement already sent is followed to its verdict all the same.
+func (c *chainClient) settleWhenReadyUntil(stop context.Context, wait time.Duration, jid string, reward int64, committee []string, client string, meter *txMeter, maxTries int) (*settleOut, error) {
 	need := len(committee)
 	if c.verificationMode() == 1 {
 		need = 1
 	}
 	tries := 0
 	last := &settleOut{Reason: "no settlement was sent: the bound of attempts is zero"}
-	deadline := time.Now().Add(commitWait * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) && stop.Err() == nil {
 		if maxTries > 0 && tries >= maxTries {
 			return last, nil
 		}
-		anchored := 0
-		for _, mid := range committee {
-			if c.commitAnchored(jid + "__" + mid) {
-				anchored++
+		if last.Unknown { // the job was not read after the last settlement: no other is sent before it is
+			paid, known := c.jobSettlementStatus(jid)
+			if last.Settled, last.Unknown = paid, !known; paid {
+				return last, nil
 			}
 		}
-		if anchored >= need {
+		if !last.Unknown && c.commitsAnchored(jid, committee, meter) >= need {
+			meter.reached(stageCommit)
 			tries++
 			s, err := c.settleMetered(jid, reward, client, settleThreshBps, meter)
 			if err != nil {
 				return nil, err
 			}
-			if s.Settled || c.cfg.workloadGate && s.Unknown {
+			if s.Settled || !s.until.IsZero() || c.cfg.workloadGate && s.Unknown {
 				return s, nil
 			}
 			last = s
 		}
-		time.Sleep(3 * time.Second)
+		select {
+		case <-stop.Done():
+		case <-time.After(3 * time.Second):
+		}
 	}
-	if maxTries > 0 && tries >= maxTries {
+	if stop.Err() != nil || last.Unknown || maxTries > 0 && tries >= maxTries {
 		return last, nil
 	}
 	// The commit may have arrived at the very end: one last attempt.
 	return c.settleMetered(jid, reward, client, settleThreshBps, meter)
+}
+
+// commitsAnchored counts the miners of the committee whose commit is on chain. The meter, which can be nil, sees each of them.
+func (c *chainClient) commitsAnchored(jid string, committee []string, meter *txMeter) int {
+	anchored := 0
+	for _, mid := range committee {
+		if commit, got := c.anchoredCommit(jid + "__" + mid); got == readThere {
+			meter.sawCommit(c, jid, commit)
+			anchored++
+		}
+	}
+	return anchored
+}
+
+// nobodyCommitted says that the chain holds no commit of these miners, by its own answer for each.
+func (c *chainClient) nobodyCommitted(jid string, committee []string) bool {
+	for _, mid := range committee {
+		if c.readCommit(jid+"__"+mid) != readAbsent {
+			return false
+		}
+	}
+	return true
 }
 
 func (n *networkJobs) quick(prompt string, fee, reward int64, client, model string, timeoutS int) (*jobResult, error) {
@@ -420,15 +571,21 @@ func (n *networkJobs) quick(prompt string, fee, reward int64, client, model stri
 	if err != nil {
 		return submitRefused(err)
 	}
-	results := n.waitResults(sub, timeoutS)
-	s, err := n.chain.settleWhenReady(sub.jid, reward, sub.committee, client)
-	if err != nil {
+	results := n.waitAnswer(sub, timeoutS)
+	answer := canonicalAnswer(sub.committee, results)
+	r := &jobResult{
+		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results,
+		Answer: answer, Beacon: sub.beacon, opened: sub.openedFor(answer, results),
+	}
+	if r.Answer == nil && n.onlyAnswered {
+		return r, nil
+	}
+	meter := &txMeter{}
+	meter.compareLater(sub.jid, r.opened, n.chain.knownWeights(sub.servedModel))
+	if r.Settle, _, err = n.settleWhenReady(sub, reward, client, r.Answer == nil, meter, workloadbudget.MaxSettlements); err != nil {
 		return nil, err
 	}
-	return &jobResult{
-		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results,
-		Answer: canonicalAnswer(sub.committee, results), Settle: s, Beacon: sub.beacon,
-	}, nil
+	return r, nil
 }
 
 // quickMetered prices by real work, in two phases: escrow the maximum
@@ -446,7 +603,7 @@ func (n *networkJobs) quickMetered(prompt string, base, perToken, outAllow int64
 	if err != nil {
 		return submitRefused(err)
 	}
-	results := n.waitResults(sub, timeoutS)
+	results := n.waitAnswer(sub, timeoutS)
 	answer := canonicalAnswer(sub.committee, results)
 	repIn, repOut := n.jobTokens(sub.jid, sub.committee)
 	// Bill on what the client can verify: it sent the prompt and opened the response.
@@ -459,21 +616,26 @@ func (n *networkJobs) quickMetered(prompt string, base, perToken, outAllow int64
 	outTok := min64(outAllow, billOut)
 	actualFee := min64(base+perToken*(inTok+outTok), feeMax) // never above the escrow
 	reward := max64(1, actualFee/int64(k))
-	s, err := n.chain.settleWhenReady(sub.jid, reward, sub.committee, client)
-	if err != nil {
-		return nil, err
-	}
 	// The chain ignores the reward argument in both modes: SettleSemantic shares the whole
 	// escrow less the burn among the winners (msg_server_settle_semantic.go, `per :=
 	// distributable / uint64(nWin)`, only the remainder of the division going back), and
 	// settleOptimistic pays it whole. The cost is the escrow, never reward x k.
 	feeActual := feeMax
 	feeEscrow := feeMax
-	return &jobResult{
-		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
+	r := &jobResult{
+		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer,
 		Beacon: sub.beacon, InTok: inTok, OutTok: outTok, Truncated: truncated,
-		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual,
-	}, nil
+		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual, opened: sub.openedFor(answer, results),
+	}
+	if answer == nil && n.onlyAnswered {
+		return r, nil
+	}
+	meter := &txMeter{}
+	meter.compareLater(sub.jid, r.opened, n.chain.knownWeights(sub.servedModel))
+	if r.Settle, _, err = n.settleWhenReady(sub, reward, client, r.Answer == nil, meter, workloadbudget.MaxSettlements); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 // freeSettleTries bounds the settlements one free question sends (settleWhenReadyMetered).
@@ -482,8 +644,10 @@ const freeSettleTries = workloadbudget.PricedSettlements
 // quickPriced runs one free question at a fixed escrow, the registry price of the question
 // (pricing.go::questionFee), and records every broadcast in the meter. The chain pays the whole
 // escrow whatever the reward argument, in both modes (SettleSemantic, settleOptimistic), so the
-// cost reported is the escrow.
+// cost reported is the escrow. The settlement queue pays the job after the reply (settle_queue.go);
+// when it cannot take the job, the payment comes first.
 func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, model string, timeoutS int, meter *txMeter) (*jobResult, error) {
+	asked := time.Now()
 	mode := n.chain.verificationMode()
 	if mode < 0 {
 		return nil, &beforeEscrowError{errors.New("verification mode could not be read")}
@@ -492,10 +656,18 @@ func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, mo
 	if meter != nil && meter.workloadID != "" && mode != 1 {
 		return nil, &beforeEscrowError{errors.New("the opening simulation cannot certify a drawable primary in this verification mode")}
 	}
+	if n.reply != nil && mode != 1 { // several answers and a vote: no single text to show before it
+		plain := *n
+		plain.reply = nil
+		n = &plain
+	}
 	k := n.chain.submitCommitteeK()
 	sub, err := n.submitJob(prompt, fee, client, model, k, outAllow, meter)
 	if err != nil {
 		return submitRefused(err)
+	}
+	if n.asking != nil {
+		n.asking.opened = len(sub.committee) > 0 && !slices.Contains(sub.undelivered, sub.committee[0])
 	}
 	if meter != nil && meter.workloadID != "" {
 		if len(sub.committee) == 0 {
@@ -514,8 +686,19 @@ func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, mo
 		result := n.waitResults(primary, timeoutS, meter)
 		return n.finishPrivate(&pending, result[primary.committee[0]], client, meter)
 	}
-	results := n.waitResults(sub, timeoutS)
+	stopWords := n.reply.follow(n.relay, sub)
+	results := n.waitAnswer(sub, timeoutS)
+	stopWords()
 	answer := canonicalAnswer(sub.committee, results)
+	waited := time.Since(asked)
+	for miner, text := range results {
+		if text != nil && *text != "" {
+			n.countSearch(sub, miner, sub.saysSearch[miner])
+		}
+	}
+	if answer != nil {
+		meter.reached(stageAnswer)
+	}
 	repIn, repOut := n.jobTokens(sub.jid, sub.committee)
 	inTok := promptTokens(prompt)
 	billOut := int64(1)
@@ -524,20 +707,28 @@ func (n *networkJobs) quickPriced(prompt string, fee, outAllow int64, client, mo
 	}
 	truncated := billOut >= outAllow
 	outTok := min64(outAllow, billOut)
-	reward := max64(1, fee/int64(max(1, len(sub.committee))))
-	s, err := n.chain.settleWhenReadyMetered(sub.jid, reward, sub.committee, client, meter, freeSettleTries)
-	if err != nil {
-		return nil, err
-	}
 	// The cost is the escrow in both modes, as in quickMetered: the chain shares it whole
 	// whatever the reward argument.
 	feeActual := fee
 	feeEscrow := fee
-	return &jobResult{
-		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer, Settle: s,
+	r := &jobResult{
+		ServedModel: sub.servedModel, JID: sub.jid, Committee: sub.committee, Results: results, Answer: answer,
 		Beacon: sub.beacon, InTok: inTok, OutTok: outTok, Truncated: truncated,
-		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual,
-	}, nil
+		RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &feeEscrow, FeeActual: &feeActual, waited: waited, opened: sub.openedFor(answer, results),
+	}
+	if answer == nil && n.onlyAnswered {
+		return r, nil
+	}
+	meter.compareLater(sub.jid, r.opened, n.chain.knownWeights(sub.servedModel))
+	record := queuedSettlement{Client: client, Height: openingHeight(meter), Unanswered: answer == nil}
+	if r.queued = n.settlements.add(sub.jid, sub.committee, meter, record); r.queued {
+		return r, nil
+	}
+	reward := max64(1, fee/int64(max(1, len(sub.committee))))
+	if r.Settle, r.queued, err = n.settleWhenReady(sub, reward, client, answer == nil, meter, freeSettleTries); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 // submitRefused sorts a submission failure: a refusal is a failed job (the draft's
@@ -564,6 +755,7 @@ func errTypeName(err error) string {
 // when the job failed, and the client result a success reads its metadata from.
 type outcome struct {
 	tryNextFreeModel bool
+	notAdmitted      bool // the ledger refused the question before anything was sent
 	fail             *failureMark
 	res              *jobResult
 	errName          string
@@ -789,6 +981,12 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, credential string, 
 	}
 	var answer string
 	var out outcome
+	if g.asking.wanted() {
+		var done bool
+		if answer, out, prices, done = g.runFreeSearch(engine, prompt, model, inTok, outAllow, prices, &ask); done {
+			return answer, out
+		}
+	}
 	for _, price := range prices {
 		answer, out = g.runFreeModel(engine, prompt, outAllow, price, &ask)
 		if !out.tryNextFreeModel {
@@ -796,6 +994,54 @@ func (g *gateway) runFree(msgs []chatMessage, model, bucket, credential string, 
 		}
 	}
 	return answer, out
+}
+
+// runFreeSearch runs the question with its search, whose escrow and whose tokens are those of the longest path. done false
+// leaves the question to be run without its search on the models it returns, at the price it then has.
+func (g *gateway) runFreeSearch(engine pricedRunner, prompt, model string, inTok, outAllow int64, prices []freeModelPrice, question *questionAsk) (
+	answer string, out outcome, left []freeModelPrice, done bool) {
+	search := g.asking
+	if jobs, ok := engine.(*networkJobs); ok && jobs.chain.verificationMode() != 1 {
+		search.refuse(g, searchManyAnswers) // several miners, whose sources would differ
+		return "", outcome{}, prices, false
+	}
+	longest, fail, _ := g.freePrices(engine, model, inTok+searchInTok, outAllow+searchOutTok)
+	if fail != nil {
+		search.refuse(g, searchPrice)
+		return "", outcome{}, prices, false
+	}
+	// The names are those the jobs are opened with: a question that names none goes to a model that may search, if there is one.
+	longest = slices.DeleteFunc(longest, func(p freeModelPrice) bool { return !g.share.opens(p.model) })
+	if len(longest) == 0 {
+		search.refuse(g, searchModelClosed)
+		return "", outcome{}, prices, false
+	}
+	ask := *question
+	ask.tokens += searchInTok + searchOutTok
+	day := g.quota.today()
+	search.begin(g)
+	defer func() {
+		search.end(g)
+		if made, _ := search.searched(); !made && ask.tokensCharged { // nothing was searched: the visitor used an ordinary question
+			g.quota.giveTokensBack(ask.buckets, searchInTok+searchOutTok, day)
+		}
+	}()
+	for _, price := range longest {
+		if answer, out = g.runFreeModel(engine, prompt, outAllow, price, &ask); !out.tryNextFreeModel {
+			break
+		}
+		prices = slices.DeleteFunc(prices, func(p freeModelPrice) bool { return p.model == price.model })
+	}
+	question.tokensCharged = ask.tokensCharged // the question without its search does not use them again
+	switch {
+	case out.notAdmitted:
+		search.refuse(g, searchAllowance)
+	case out.tryNextFreeModel && len(prices) > 0:
+		search.refuse(g, searchPrice)
+	default:
+		return answer, out, nil, true
+	}
+	return "", outcome{}, prices, false
 }
 
 func (g *gateway) runFreeModel(engine pricedRunner, prompt string, outAllow int64, price freeModelPrice, ask *questionAsk) (string, outcome) {
@@ -807,37 +1053,49 @@ func (g *gateway) runFreeModel(engine pricedRunner, prompt string, outAllow int6
 	ask.udndr = reservation
 	lim := freeLimits{maxInflight: g.cfg.freeMaxInflight, maxInflightIP: g.cfg.freeMaxInflightIP}
 	if fail, msg := g.quota.admit(*ask, lim, func() (int64, error) { return engine.balanceUdndr(g.gwAddr) }); fail != nil {
-		return msg, outcome{fail: fail}
+		return msg, outcome{fail: fail, notAdmitted: true}
 	}
 	meter := &txMeter{}
+	meter.startStages(price.model)
+	held, books := *ask, g.books()
+	meter.closed = func() { // the queue ends the payment, maybe before this function returns
+		spent, paid := books.freeSpend(held, fee, meter.records())
+		books.quota.book(held, spent, !paid)
+		books.forgetBalance()
+	}
 	asked := time.Now()
 	r, err := engine.quickPriced(prompt, fee, outAllow, g.cfg.subsidyClient, price.model, g.cfg.timeout, meter)
 	waited := time.Since(asked)
-	recs := meter.records()
-	spent, paid := questionSpend(recs, fee, g.cfg.gasReserve, ask.udndr)
-	g.quota.release(*ask, spent, !paid)
-	ask.tokensCharged = ask.tokensCharged || paid
-	if spent > 0 {
-		g.status.mu.Lock()
-		g.status.at = time.Time{}
-		g.status.mu.Unlock()
+	if r != nil && r.waited > 0 {
+		waited = r.waited
 	}
+	recs := meter.records()
+	var paid bool
+	if r != nil && r.queued {
+		// The reader's slot is free; the money stays held until the payment is over.
+		paid = true
+		g.quota.freeSlot(held)
+		g.forgetBalance()
+	} else {
+		var spent int64
+		spent, paid = g.freeSpend(held, fee, recs)
+		g.quota.release(held, spent, !paid)
+		if spent > 0 {
+			g.forgetBalance()
+		}
+		if r != nil {
+			meter.logStages(g.logf, r.JID)
+		}
+	}
+	ask.tokensCharged = ask.tokensCharged || paid
 	var gas int64
 	for _, rec := range recs {
-		if rec.fee > g.cfg.gasReserve {
-			g.logf("ledger: the %s of question %s paid a fee of %d udndr, above DENDRA_GAS_RESERVE_UDNDR (%d): raise the reserve",
-				rec.sub, ask.id, rec.fee, g.cfg.gasReserve)
-		}
 		if rec.class == txIncludedOK || rec.class == txIncludedFailed {
 			if rec.fee >= 0 {
 				gas = satAdd(gas, rec.fee)
 			} else {
 				gas = satAdd(gas, g.cfg.gasReserve)
 			}
-		}
-		if rec.class == txUnknown {
-			g.logf("ledger: the %s of question %s has no known outcome (tx %s): its reservation of %d udndr is spent; read it back with `dendrad query tx`",
-				rec.sub, ask.id, rec.hash, ask.udndr)
 		}
 	}
 	if err != nil {
@@ -859,7 +1117,7 @@ func (g *gateway) runFreeModel(engine pricedRunner, prompt string, outAllow int6
 		return "[Dendra] the network could not process the request (please retry).",
 			outcome{fail: &failureMark{http: 502, code: "upstream_error"}, errName: errTypeName(err)}
 	}
-	if r != nil {
+	if r != nil && !r.queued { // the gas of a payment still to come is unknown, and is left out
 		r.GasUdndr = &gas
 	}
 	if r == nil || r.Err != "" {
@@ -867,12 +1125,58 @@ func (g *gateway) runFreeModel(engine pricedRunner, prompt string, outAllow int6
 			outcome{fail: &failureMark{http: 502, code: "no_result"}, res: r}
 	}
 	if r.Answer == nil || *r.Answer == "" {
+		// A search too: a model whose miners are silent would keep the first place for the readers who ask for one.
 		g.speed.observe(price.model, max(waited, time.Duration(g.cfg.timeout)*time.Second))
 		return "[Dendra] no committee response within the deadline (please retry).",
 			outcome{fail: &failureMark{http: 504, code: "no_committee_response"}, res: r}
 	}
+	if g.asking.offered() { // its time is not observed: a search takes longer than the answer the next reader waits for
+		if g.asking.unreadable {
+			return unreadableAnswer, outcome{fail: &failureMark{http: 502, code: "answer_unreadable"}, res: r}
+		}
+		return plainMarks(*r.Answer, true), outcome{res: r}
+	}
 	g.speed.observe(price.model, waited)
 	return *r.Answer, outcome{res: r}
+}
+
+// books is the gateway for the money of a question alone. Its payment can last long after the reply, and must not keep the
+// words of the reply or the sources of its search, which the gateway of that one question holds (live.go::with,
+// search_answer.go::with).
+func (g *gateway) books() *gateway {
+	return &gateway{cfg: g.cfg, logf: g.logf, quota: g.quota, status: g.status}
+}
+
+// freeSpend is what a finished question cost the ledger, with a line for what needs the operator.
+func (g *gateway) freeSpend(ask questionAsk, fee int64, recs []txRecord) (spent int64, paid bool) {
+	for _, rec := range recs {
+		if rec.fee > g.cfg.gasReserve {
+			g.logf("ledger: the %s of question %s paid a fee of %d udndr, above DENDRA_GAS_RESERVE_UDNDR (%d): raise the reserve",
+				rec.sub, ask.id, rec.fee, g.cfg.gasReserve)
+		}
+		if rec.class == txUnknown {
+			g.logf("ledger: the %s of question %s has no known outcome (tx %s): its reservation of %d udndr is spent; read it back with `dendrad query tx`",
+				rec.sub, ask.id, rec.hash, ask.udndr)
+		}
+	}
+	return questionSpend(recs, fee, g.cfg.gasReserve, ask.udndr)
+}
+
+// forgetBalance makes the next read of /v1/free/status ask the chain again.
+func (g *gateway) forgetBalance() {
+	g.status.mu.Lock()
+	g.status.at = time.Time{}
+	g.status.mu.Unlock()
+}
+
+// openingHeight is the block that holds the opening of a question, 0 when no block was read.
+func openingHeight(meter *txMeter) int64 {
+	for _, rec := range meter.records() {
+		if rec.sub == "open-job" && rec.class == txIncludedOK {
+			return rec.height
+		}
+	}
+	return 0
 }
 
 // messagesToPrompt flattens the message list into the single prompt the miner infers.

@@ -19,6 +19,63 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.8
+
+`kit_version` moves from 11 to 12; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A kit
+from `v1.0.2` to `v1.0.7` with a working daily update takes it by itself. On HiveOS, install the release package.
+
+### The miner kit
+
+- **Every installation and every update now turns the daily update on, and tests it.** It does so even where you had
+  turned it off; `--no-auto-update` is still accepted and no longer does. The installer asks your scheduler (cron, a
+  systemd timer or a background process) for a test visit and says whether it worked. You can take the schedule off:
+  the README of the kit gives the command, and nothing puts it back before your next installation or update. A HiveOS
+  rig still updates through its flight sheet.
+- **Some machines must be updated once by hand.** On `v1.0.7` or earlier, the daily visit of a machine with a local
+  node could be refused every day because the node watch held the lock (`another run holds the update lock` in
+  `kit-update.log`), and a machine with no running scheduler got no visit. In your clone, by default
+  `~/dendra-network-mainnet` (on Windows, inside Ubuntu), run `bash deploy/mainnet-miner/kit_update.sh`.
+- **An update no longer leaves a miner off.** Your miner works until the new release has its images, its engine and its
+  model ready. An update cut in the middle, by a power cut for example, is finished minutes after the machine is back,
+  not the next day. If the new release does not report, the previous one returns. A miner you stopped in the app or
+  with `control.sh stop` stays stopped. The app and `dendra-miner status` show the last visit.
+- **A rig can mine with every card that fits.** A card that cannot no longer holds back the others: it is named with
+  the value read, the value needed and what to do. A card needs 6,977 MiB free.
+- **No DNDR is locked for a further card without your yes.** The kit says what each card locks and gives the command,
+  your options with `--gpus all --yes`; on HiveOS, `GPUS=all` in the flight sheet. An update alone adds no card.
+- **The judge misses fewer draws.** A judge whose engine cannot serve still answers its seat with an abstention, a jury
+  drawn during a long audit is seen in time, and every abstention is now the plain `ABSTAIN`.
+- **Web search from your own machine, for every text model.** Your machine can search the web, with its own connection,
+  for the people who ask its models a question. `bash deploy/mainnet-miner/control.sh search off` turns it off. The chat
+  of the project does not offer it yet: each model is tried first, then opened.
+- **Words as they are written.** When a request asks for it, the miner is told at once and sends its words encrypted
+  while the model writes.
+- **Messages.** Commands the kit advises run as written, a damaged alert address no longer blocks an update, and the
+  app can show a verified project notice as a browser notification.
+- **Private telemetry** also carries the kind of schedule and the last update visit and, on a judge, counts of audit
+  outcomes by stage: never a question, an answer or a job.
+
+### The chat and the wallet
+
+- **A new chat page.** It fits one screen on a phone and a computer, shows formatting, tables, code and formulas, and
+  lets you edit, continue, ask again, compare two answers and share. Words appear as they are written, and an answer
+  cut by a lost connection can be taken up for 15 minutes.
+- **Proof, word for word.** For an answer from a `v1.0.8` miner, the page recomputes the fingerprint and compares it
+  with the chain, and a verified link lets someone else do the same. It proves who wrote the words, not that they are
+  right or which model wrote them.
+- **Saved chats** stay on your device, encrypted, only if you turn them on.
+- **The wallet has its own address,** `wallet.dendranetwork.com`. It can be kept on the device under a password of at
+  least 12 characters and locks by itself; your 24 words remain the only recovery.
+- **Stake from the wallet.** It shows your miners, adds or withdraws stake, and can let another account do either for 7,
+  30 or 90 days. It can never send your funds, but while allowed to add it can lock your whole balance.
+
+### For integrators
+
+- The final chunk of an answer can carry `dendra.proof`; `"dendra_stream": "live"` streams words as they are written,
+  and `/v1/chat/resume` takes the reply up again. Without `DENDRA_TIMEOUT`, a gateway waits up to 600 s for a miner.
+- `web_search_options` asks for a search. When none is possible the question goes on without it, and `dendra.search`
+  says why.
+
 ## v1.0.7
 
 `kit_version` moves from 10 to 11; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A

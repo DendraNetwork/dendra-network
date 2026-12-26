@@ -107,14 +107,14 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 			opening := open(1, 40, 0, id)
 			if f.settlement {
 				settle := fmt.Sprintf(`{"txhash":"%064X","height":"190","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
-				fmt.Fprintf(out, `{"total":"2","tx_responses":[%s,%s]}`, opening, settle)
+				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, settle)))
 			} else if f.included {
 				declaration := fmt.Sprintf(`{"txhash":"%064X","height":"163","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgDeclareUnserved","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
-				fmt.Fprintf(out, `{"total":"2","tx_responses":[%s,%s]}`, opening, declaration)
+				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, declaration)))
 			} else if f.otherOpening != "" {
-				fmt.Fprintf(out, `{"total":"2","tx_responses":[%s,%s]}`, opening, open(2, 190, 1, f.otherOpening))
+				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, open(2, 190, 1, f.otherOpening))))
 			} else {
-				fmt.Fprintf(out, `{"total":"1","tx_responses":[%s]}`, opening)
+				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"1","tx_responses":[%s]}`, opening)))
 			}
 		case strings.HasSuffix(r.URL.Path, "/txs") && strings.Contains(r.URL.Query().Get("query"), "message.action EXISTS"):
 			if f.unreadable || f.commit {

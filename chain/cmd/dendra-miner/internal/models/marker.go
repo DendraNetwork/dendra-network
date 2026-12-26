@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	modelregistrytypes "github.com/DendraNetwork/dendra-network/chain/x/modelregistry/types"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
 // MarkerJudge is the model an epoch marker names: the judge in force at the reading (an epoch marker must name a
@@ -23,7 +25,7 @@ func MarkerJudge(c Chain) (id, weights, config string, err error) {
 	}
 	f := reg.Models[reg.Judge].Fiche
 	if f.Unreadable != "" {
-		return "", "", "", fmt.Errorf("the registry record of the judge %s is unreadable by this kit (%s): update the kit (install.sh)",
+		return "", "", "", fmt.Errorf("the registry record of the judge %s is unreadable by this kit (%s): update the kit with "+hostcmd.Update(""),
 			reg.Judge, f.Unreadable)
 	}
 	for _, a := range f.Payload() {

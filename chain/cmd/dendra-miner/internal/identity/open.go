@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
@@ -138,7 +139,7 @@ func Open(o Options) (*Opened, error) {
 	if !enc.Sealed {
 		why := "no passphrase was available to seal it."
 		if kr.Backend == BackendTest {
-			why = fmt.Sprintf("the legacy keyring also stores keys unencrypted. Use dendra-miner keys plan %q to inspect the migration to encrypted storage.", o.KeyDir)
+			why = "the legacy keyring also stores keys unencrypted. Use " + hostcmd.Miner("keys plan "+o.KeyDir) + " to inspect the migration to encrypted storage."
 		}
 		logf(o.Log, "[daemon] WARNING: the encryption key %s/%s.sk is stored unencrypted (mode 0600): %s", o.KeyDir, id, why)
 	}
@@ -146,7 +147,7 @@ func Open(o Options) (*Opened, error) {
 	// us"): the aligned name reads back as the key the identity was resolved with.
 	if st, again := kr.ReadKey(id); st != KeyPresent || again != addr {
 		clear(enc.SK)
-		return refuse("keyring", Unreadable(fmt.Sprintf("the saved key does not read back as the original signer (state %s). Check for a changed key volume with docker volume ls and restore the matching backup.", st)))
+		return refuse("keyring", Unreadable(fmt.Sprintf("the saved key does not read back as the original signer (state %s). Check for a changed key volume with "+hostcmd.Docker("volume ls")+" and restore the matching backup.", st)))
 	}
 	v, err := OpenVRFKey(o.KeyDir, id, kr)
 	if err != nil {

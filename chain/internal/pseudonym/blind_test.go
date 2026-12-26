@@ -271,7 +271,15 @@ func TestNonCanonicalSignatureIsRefused(t *testing.T) {
 	k := issuer(t)
 	pub := k.Public()
 	limit := new(big.Int).Lsh(big.NewInt(1), uint(8*((pub.N.BitLen()+7)/8)))
-	for i := 0; i < 60; i++ {
+	// Only a signature under limit-N has a second form of the same length. A modulus close to the limit leaves almost
+	// none, so such a key is drawn again: at least one token in sixteen then has one.
+	for enough := new(big.Int).Rsh(limit, 4); new(big.Int).Sub(limit, pub.N).Cmp(enough) < 0; pub = k.Public() {
+		var err error
+		if k, err = NewIssuerKey(DefaultKeyBits, 1, 1_000_000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 600; i++ {
 		tok, _, _ := buy(t, k)
 		shifted := new(big.Int).Add(new(big.Int).SetBytes(tok.Sig), pub.N)
 		if shifted.Cmp(limit) >= 0 {
@@ -283,5 +291,5 @@ func TestNonCanonicalSignatureIsRefused(t *testing.T) {
 		}
 		return
 	}
-	t.Fatal("no token small enough in 60 draws: the bench is blind")
+	t.Fatal("no token small enough in 600 draws: the bench is blind")
 }

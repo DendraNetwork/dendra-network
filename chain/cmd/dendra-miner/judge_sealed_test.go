@@ -193,14 +193,26 @@ func (f *sealedFake) clock(round, commitEnd, revealEnd int) {
 func (f *sealedFake) worker(dir string) *judgeWorker {
 	w := &judgeWorker{chain: chain{chaincli.Chain{ID: "dm1juror", ChainID: "dendra-bench", Backend: "test", Node: f.node}}, dir: dir,
 		audits: map[string]*judgeAudit{}, ledger: newJudgeLedger("judge", "test", false)}
+	f.t.Cleanup(func() { // a reading of the list may outlive its pass, not the files of the bench
+		if r := w.sealed.read; r != nil {
+			select {
+			case <-r.done:
+			case <-time.After(20 * time.Second):
+			}
+		}
+	})
 	return w
 }
 
 func (f *sealedFake) sealRPC() {
 	f.t.Helper()
 	f.node = judgeTestHTTP(f.t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/abci_query" { // a stray request of another program of the machine is no fault of the judge
+			http.NotFound(w, r)
+			return
+		}
 		q := r.URL.Query()
-		if r.URL.Path != "/abci_query" || q.Get("path") != `"/store/jobs/key"` || q.Get("height") != f.read("height") {
+		if q.Get("path") != `"/store/jobs/key"` || q.Get("height") != f.read("height") {
 			f.t.Errorf("unexpected seal query %s", r.URL)
 			http.Error(w, "unexpected query", http.StatusBadRequest)
 			return
@@ -796,7 +808,7 @@ func TestSealedJudgeConfirmsALandedReveal(t *testing.T) {
 func TestSealedDutiesKeepOtherChainsAndMinersRecords(t *testing.T) {
 	f := newSealedFake(t)
 	f.set("height", 10)
-	f.jury(false, 10, 1, 20, 30, "dm1juror")
+	f.jury(false, 10, 1, 20, 30, "dm1juror", "dm1other") // another miner of the same machine holds a seat too
 	w := f.worker(t.TempDir())
 	box, err := w.sealedBox()
 	if err != nil {
@@ -806,6 +818,7 @@ func TestSealedDutiesKeepOtherChainsAndMinersRecords(t *testing.T) {
 		{ChainID: "dendra-other", JobID: "job1", MinerID: "dm1juror", Jury: sealbox.JuryAudit},
 		{ChainID: "dendra-other", JobID: "job9", MinerID: "dm1juror", Jury: sealbox.JuryAudit},
 		{ChainID: "dendra-bench", JobID: "job9", MinerID: "dm1other", Jury: sealbox.JuryAudit},
+		{ChainID: "dendra-bench", JobID: "job1", MinerID: "dm1other", Jury: sealbox.JuryAudit},
 	}
 	for _, s := range others {
 		if _, err := box.Create(s, sealbox.VoteValid); err != nil {

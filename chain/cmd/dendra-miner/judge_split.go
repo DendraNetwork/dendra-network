@@ -27,6 +27,9 @@ func (s *judgeSplit) started() bool { return len(s.refs) != 0 || s.stage != "" }
 
 func (s *judgeSplit) failed(err error, c judgeConfig, resumable bool) (judgeResult, error) {
 	stage := judgeErrorStage(err)
+	if stage == errJudgeOutOfTime.stage {
+		return judgeResult{}, err // cut from outside: it says nothing about the references
+	}
 	if stage == "context-full" {
 		s.stage = stage
 		return judgeResult{}, err

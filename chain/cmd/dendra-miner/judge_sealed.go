@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -294,6 +297,16 @@ type sealedState struct {
 	every        time.Duration
 	orphanCursor int
 	last         time.Time
+	// ticked ends each turn while a judgement is bounded (boundJudgement); block is a bench's block time.
+	ticked func()
+	block  time.Duration
+	read   *listRead // the reading of the job list under way (relist)
+}
+
+// listRead is a reading of the job list that runs beside the duties. over: the pass that started it has ended.
+type listRead struct {
+	done chan jobList
+	over bool
 }
 
 type sealedClockCache struct {
@@ -301,24 +314,26 @@ type sealedClockCache struct {
 	clock    juryClock
 }
 
-// sealedBox forgets votes held by the divergence guard only if no broadcast was attempted.
+// sealedBox forgets the votes this judge no longer sends (heldUnconfirmed) only if no broadcast was attempted.
 func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
 	if w.sealed.box == nil {
 		b, err := sealbox.Open(filepath.Join(w.dir, "sealed-verdicts"))
 		if err != nil {
 			return nil, err
 		}
-		if !w.config.divergenceArmed {
-			n, err := b.Forget(func(r sealbox.Record) bool {
-				return r.Seat.ChainID == w.chain.ChainID && r.Seat.MinerID == w.chain.ID &&
-					w.heldUnconfirmed(r) && len(r.Rounds) == 0
-			})
-			if err != nil {
-				return nil, err
+		n, err := b.Forget(func(r sealbox.Record) bool {
+			drop := r.Seat.ChainID == w.chain.ChainID && r.Seat.MinerID == w.chain.ID &&
+				w.heldUnconfirmed(r) && len(r.Rounds) == 0
+			if drop {
+				w.ledger.tally.dropped(r.Seat.JobID)
 			}
-			if n > 0 {
-				fmt.Printf("[judge] %s: dropped %d unsubmitted vote(s) held by the divergence guard\n", w.chain.ID, n)
-			}
+			return drop
+		})
+		if err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			fmt.Printf("[judge] %s: dropped %d unsubmitted vote(s) that this judge does not send: an invalid vote held by the divergence guard, or an abstention held against the answer\n", w.chain.ID, n)
 		}
 		w.sealed.box = b
 		w.sealed.clocks = map[sealbox.Seat]sealedClockCache{}
@@ -327,9 +342,11 @@ func (w *judgeWorker) sealedBox() (*sealbox.Box, error) {
 	return w.sealed.box, nil
 }
 
+// heldUnconfirmed says whether a record holds a vote this judge does not send and the chain is not known to hold: an
+// invalid vote while the divergence guard is not armed, or an ABSTAIN_ANSWER an earlier release wrote.
 func (w *judgeWorker) heldUnconfirmed(r sealbox.Record) bool {
-	return !w.config.divergenceArmed && r.Confirmed == 0 && !r.Revealed &&
-		(r.Vote == sealbox.VoteInvalid || r.Vote == sealbox.VoteAbstainAnswer)
+	return r.Confirmed == 0 && !r.Revealed &&
+		(r.Vote == sealbox.VoteAbstainAnswer || r.Vote == sealbox.VoteInvalid && !w.config.divergenceArmed)
 }
 
 // jurySeal reads the commitment from the jobs store (keeper.go::NewKeeper and msg_server_verdict.go::SealVerdict).
@@ -412,13 +429,17 @@ func (w *judgeWorker) reconcileSeal(r *sealbox.Record, latest int64) (bool, erro
 		if err := w.sealed.box.Remove(r.Seat); err != nil {
 			return false, err
 		}
+		w.ledger.tally.dropped(r.Seat.JobID)
 		if a := w.audits[r.Seat.JobID]; a != nil {
+			// Its seat is bare again. The next judgement may come too late, so an abstention waits meanwhile.
 			a.done = false
+			w.noteAbstention(judgeObservation{judgeJob: judgeJob{id: r.Seat.JobID}, audit: a}, "seat-placed", false)
 		}
 		return false, nil
 	}
 	if seal.ChainId != r.Seat.ChainID || seal.Seal != r.Seal(seal.Round) {
 		w.sealed.said[r.Seat] = sealedConflict
+		w.ledger.tally.refused(r.Seat.JobID, "seal-conflict")
 		fmt.Printf("[judge] %s %s jury of %s: the chain's seal differs from the kept vote and salt; the seat cannot be opened\n",
 			w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID)
 		return false, nil
@@ -495,25 +516,30 @@ func (c *chain) blockEvents(h int64) ([]blockEvent, error) {
 }
 
 // juryClockAt reads the clock of a jury anchored at `anchored`, following the replacement rounds of an
-// audit jury through the blocks already committed. A clock read final is kept for the life of the process.
+// audit jury through the blocks already committed. A clock is kept, and read on only once its commit phase is over:
+// no round opens before.
 func (w *judgeWorker) juryClockAt(s sealbox.Seat, anchored, latest int64) (juryClock, error) {
-	if cached, ok := w.sealed.clocks[s]; ok && cached.anchored == anchored && (cached.clock.final || !cached.clock.sealed) {
-		return cached.clock, nil
-	}
-	events, err := w.chain.blockEvents(anchored)
-	if err != nil {
-		return juryClock{}, err
-	}
 	redo := s.Jury == sealbox.JuryRedo
-	c, found, err := anchorClock(events, s.JobID, redo)
-	if err != nil {
-		return juryClock{}, err
+	cached, known := w.sealed.clocks[s]
+	c := cached.clock
+	if known = known && cached.anchored == anchored; known && (c.final || !c.sealed) {
+		return c, nil
 	}
-	if !found {
-		return juryClock{}, fmt.Errorf("no anchoring event for %s at height %d", s.JobID, anchored)
-	}
-	if c.sealed && c.commitEnd > anchored {
-		c.commitBlocks = c.commitEnd - anchored
+	if !known {
+		events, err := w.chain.blockEvents(anchored)
+		if err != nil {
+			return juryClock{}, err
+		}
+		var found bool
+		if c, found, err = anchorClock(events, s.JobID, redo); err != nil {
+			return juryClock{}, err
+		}
+		if !found {
+			return juryClock{}, fmt.Errorf("no anchoring event for %s at height %d", s.JobID, anchored)
+		}
+		if c.sealed && c.commitEnd > anchored {
+			c.commitBlocks = c.commitEnd - anchored
+		}
 	}
 	// A round opens only in the block of the previous commit_end, so one read per round, bounded by the
 	// four rounds the parameters allow (x/jobs/types/params_judges.go::validateJudges).
@@ -604,10 +630,14 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 	if r.Vote == sealbox.VoteInvalid && !w.config.divergenceArmed {
 		if w.sealed.said[r.Seat] != sealedWithheld {
 			w.sealed.said[r.Seat] = sealedWithheld
+			w.ledger.tally.refused(r.Seat.JobID, "seal-withheld")
 			fmt.Printf("[judge] %s %s jury of %s: the sealed invalid vote is held: %s\n",
 				w.chain.ID, juryName(r.Seat.Jury), r.Seat.JobID, judgeReason("divergence-held"))
 		}
 		return nil
+	}
+	if c := w.sealed.clocks[r.Seat].clock; r.Confirmed != 0 && c.sealed && latest <= c.commitEnd {
+		return nil // sealed: nothing to read before the commit phase ends
 	}
 	members, anchored, absent, err := w.chain.juryAnchor(r.Seat.JobID, r.Seat.Jury == sealbox.JuryRedo)
 	if err != nil || absent {
@@ -641,6 +671,9 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 			fmt.Printf("[judge] %s: verdict sealed, round %d (%s)\n", tag, round, status)
 			return nil
 		}
+		if judgeVoteRefused(status, detail) {
+			w.ledger.tally.refused(r.Seat.JobID, "seal")
+		}
 		fmt.Printf("[judge] %s: seal round %d %s: %s\n", tag, round, status, detail)
 	case sealedReveal:
 		if r.Confirmed == 0 {
@@ -666,10 +699,14 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 				}
 				return nil
 			}
+			if judgeVoteRefused(status, detail) {
+				w.ledger.tally.refused(r.Seat.JobID, "reveal")
+			}
 			fmt.Printf("[judge] %s: reveal round %d %s: %s\n", tag, n, status, detail)
 		}
 	case sealedExpired, sealedWait, sealedDone:
 		if step == sealedExpired && w.sealed.said[r.Seat] != sealedExpired {
+			w.ledger.tally.refused(r.Seat.JobID, "reveal-expired")
 			fmt.Printf("[judge] %s: the reveal phase ended at %d without a reveal from this seat\n", tag, c.revealEnd)
 		}
 		w.sealed.said[r.Seat] = step
@@ -704,6 +741,9 @@ func (w *judgeWorker) sealedMove(states map[string]judgeJob) error {
 		r := &records[i]
 		if r.Seat.ChainID != w.chain.ChainID || r.Seat.MinerID != w.chain.ID {
 			continue
+		}
+		if !w.heldUnconfirmed(*r) {
+			w.ledger.tally.holds(r.Seat.JobID, r.Vote)
 		}
 		job := states[r.Seat.JobID]
 		if states != nil && (job.resolved || (r.Revealed && !job.disputed)) {
@@ -793,7 +833,11 @@ func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryC
 		}
 		if due != nil && !due(c, latest) {
 			if held, lErr := box.Load(s); lErr != nil || held == nil {
-				pending = pending || latest+1 <= c.commitEnd // past the commit phase nothing can be sealed
+				if latest+1 <= c.commitEnd {
+					pending = true
+				} else if lErr == nil {
+					w.ledger.tally.missed(o.id) // past the commit phase nothing can be sealed
+				}
 			}
 			continue
 		}
@@ -819,6 +863,7 @@ func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryC
 				return false, false, err
 			}
 		}
+		w.ledger.tally.holds(o.id, r.Vote)
 		if r.Vote != v && v != sealbox.VoteAbstain && v != sealbox.VoteAbstainAnswer {
 			fmt.Printf("[judge] %s %s jury of %s: keeps the vote it wrote first\n", w.chain.ID, juryName(jury), o.id)
 		}
@@ -830,11 +875,17 @@ func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryC
 }
 
 // Sealed abstentions (R226). A judge that abstains on a sealed jury seals its abstention, so that it answers and is
-// not billed a missed draw (x/jobs/keeper/judge.go::seatAnswered): a final abstention at once, with the vote of its
-// stage; an abstention it will try again (an engine that failed, an absent reveal) only once a verdict can no longer
-// be expected in time, in the last share of the jury's commit phase, as `ABSTAIN`. A seal is never replaced, so an
-// early `ABSTAIN` would forfeit the vote a later attempt could have found. On a jury in the open nothing is posted, as
-// before.
+// not billed a missed draw (x/jobs/keeper/judge.go::seatAnswered): a final abstention at once; an abstention it will try
+// again (an engine that failed, an absent reveal) only once a verdict can no longer be expected in time, in the last
+// share of the jury's commit phase. A seal is never replaced, so an early `ABSTAIN` would forfeit the vote a later
+// attempt could have found. On a jury in the open nothing is posted, as before.
+
+// judgeAbstainVote is the vote of every abstention, whatever its stage. One ABSTAIN_ANSWER among the reveals takes the
+// half of the pay that the unwind would return to the primary (x/jobs/keeper/judge_pay.go::unwoundHonestDue), and this
+// judge can prove neither of the two faults it could name. A missing answer: the relay may have lost it. An answer that
+// does not open its commitment: a reveal is sealed to the judge's public key and signed by nobody, so the relay can
+// forge one. The rest is the reading of a model.
+const judgeAbstainVote = sealbox.VoteAbstain
 
 // The late seal of a retried abstention: the last sealedAbstainShare-th of the jury's own commit phase, and never
 // fewer than sealedAbstainFloor blocks, the time a seal needs to be simulated, broadcast and included. Both are
@@ -854,36 +905,19 @@ func sealedAbstainDue(c juryClock, latest int64) bool {
 	return c.sealed && latest+1 <= c.commitEnd && latest+1+sealedAbstainMargin(c.commitBlocks) > c.commitEnd
 }
 
-// judgeAbstainVote is the vote of an abstention stage. ABSTAIN_ANSWER says the answer itself prevents judging and
-// blocks the primary's pay at the unwind (x/jobs/keeper/judge_pay.go::unwoundHonestDue), so it is kept to the one
-// stage whose cause is the answer's own text, and only once that text is bound to the primary's commitment by its
-// answer digest (bound, judge.go::judgePrompt match-bound; before, a cosine of 0.98 on the anchor leaves room for an
-// edited answer): coherence-partial, a segment of word salad in an answer that reads coherent as a whole. That segment
-// is read without the question, where an exact answer can look like noise, so it takes the divergence guard (armed) as
-// the same reading of the whole answer does (coherence-held). Everything else is `ABSTAIN`: the screen of a listed form (it reads the client's question too, and an honest
-// answer may quote an instruction), relevance and a held invalid vote (divergence-held, coherence-held: the judge's
-// model weighs in them), an absent or unusable reveal (the relay may lose or forge one), a commitment that does not
-// open (a rotated key gives another salt), a cap the relay serves, the judge's engine, memory or model, an ambiguous
-// question, and any stage this list does not know.
-func judgeAbstainVote(stage string, bound, armed bool) int32 {
-	if armed && stage == "coherence-partial" && bound {
-		return sealbox.VoteAbstainAnswer
-	}
-	return sealbox.VoteAbstain
-}
-
 // noteAbstention records an abstention for the sealed juries of a job: a final one is sealed at once (and kept
 // pending if the seal could not be fixed), a retried one waits for sealedAbstentions.
 func (w *judgeWorker) noteAbstention(o judgeObservation, stage string, final bool) {
 	a := o.audit
+	w.ledger.tally.waits(o.id, stage)
 	if !final {
 		if !a.abstainPending {
-			a.abstainPending, a.abstainFinal, a.abstainVote = true, false, sealbox.VoteAbstain
+			a.abstainPending, a.abstainFinal = true, false
 		}
 		return
 	}
-	a.abstainPending, a.abstainFinal, a.abstainVote = true, true, judgeAbstainVote(stage, a.answerBound, w.config.divergenceArmed)
-	if _, pending, err := w.sendSealedVote(o, a.abstainVote, nil); err == nil && !pending {
+	a.abstainPending, a.abstainFinal = true, true
+	if _, pending, err := w.sendSealedVote(o, judgeAbstainVote, nil); err == nil && !pending {
 		a.abstainPending = false
 	}
 }
@@ -898,12 +932,18 @@ func (w *judgeWorker) sealedAbstentions(jobs []judgeJob) {
 		}
 		o := judgeObservation{judgeJob: j, audit: a}
 		var due func(juryClock, int64) bool
-		vote := a.abstainVote
+		vote := judgeAbstainVote
 		if fixed, ok := sealedVote(a.vote); ok {
 			// A transport retry can outlast the commit phase. Seal the verdict already reached.
 			vote = fixed
 		} else if !a.abstainFinal {
-			due = sealedAbstainDue
+			due = func(c juryClock, latest int64) bool {
+				late := sealedAbstainDue(c, latest)
+				if late {
+					w.ledger.tally.late(j.id)
+				}
+				return late
+			}
 		}
 		_, pending, err := w.sendSealedVote(o, vote, due)
 		if err != nil {
@@ -1026,7 +1066,12 @@ const sealedEvery = 5 * time.Second
 // sealedEvery after the opening: the pass's own duties have just run, or will at its end.
 func (w *judgeWorker) sealedPass(jobs []judgeJob) func() {
 	w.sealed.passing, w.sealed.jobs, w.sealed.last = true, jobs, time.Now()
-	return func() { w.sealed.passing, w.sealed.jobs = false, nil }
+	return func() {
+		w.sealed.passing, w.sealed.jobs = false, nil
+		if w.sealed.read != nil {
+			w.sealed.read.over = true
+		}
+	}
 }
 
 // sealedTurn is the turn of the sealed duties: sealedEvery unless a bench sets its own.
@@ -1045,24 +1090,149 @@ func (w *judgeWorker) sealedTickDue(now time.Time) {
 	}
 }
 
-// sealedTick is one turn of the sealed duties of the pass under way: the seats of its disputed jobs read again
-// where due (watchSeats), the abstentions due (sealedAbstentions), then every seat that holds a record
-// (sealedDuties). Outside a pass it does nothing: it has no job list to forget seats by.
+// sealedTick is one turn of the sealed duties of the pass under way: the abstentions due (sealedAbstentions), every
+// seat that holds a record (sealedDuties), then the seats of its disputed jobs read again where due (watchSeats) and the
+// job list (relist). The known deadlines come first, since a slow node can make the seat reads of many jobs last. Outside
+// a pass it does nothing: it has no job list to forget seats by.
 func (w *judgeWorker) sealedTick() {
 	if !w.sealed.passing {
 		return
-	}
-	now := time.Now()
-	for _, j := range w.sealed.jobs {
-		if a := w.audits[j.id]; a != nil && j.disputed {
-			w.watchSeats(judgeObservation{judgeJob: j, audit: a}, now)
-		}
 	}
 	w.sealedAbstentions(w.sealed.jobs)
 	if err := w.sealedDuties(w.sealed.jobs); err != nil {
 		fmt.Printf("[judge] %s sealed duties: %v\n", w.chain.ID, err)
 	}
+	now := time.Now()
+	for _, j := range w.sealed.jobs {
+		if a := w.auditOf(j); a != nil {
+			w.watchSeats(judgeObservation{judgeJob: j, audit: a}, now)
+		}
+	}
+	w.relist(now)
+	if w.sealed.ticked != nil {
+		w.sealed.ticked()
+	}
 	w.sealed.last = time.Now()
+}
+
+// relist reads the dispute list again during a pass that lasts, at the pace of the seats (judgeSeatRecheck). The reading
+// runs on a goroutine of its own and a later turn takes its answer: a node can take minutes to give the list, and the
+// seats already known have their deadlines meanwhile. One reading runs at a time, and one that outlives its pass is dropped.
+// The next turn finds this judge's seats on the jobs it adds, so a jury drawn during a long judgement is answered in time.
+// The next pass judges the new jobs; until then their seats hold a retried abstention. A job the new list leaves out
+// stays, as a node that is catching up may omit one.
+func (w *judgeWorker) relist(now time.Time) {
+	if w.sealed.read == nil {
+		if now.Sub(w.listed) < judgeSeatRecheck(w.options.pause) {
+			return
+		}
+		r, walk := &listRead{done: make(chan jobList, 1)}, now.Before(w.seatsOff)
+		w.sealed.read = r
+		go func() {
+			defer func() {
+				if p := recover(); p != nil {
+					r.done <- jobList{err: fmt.Errorf("the job list: %v", p)}
+				}
+			}()
+			r.done <- w.askList(walk)
+		}()
+		return
+	}
+	r := w.sealed.read
+	var list jobList
+	select {
+	case list = <-r.done:
+		w.sealed.read = nil
+	default:
+		return
+	}
+	if r.over {
+		return
+	}
+	jobs, err := w.takeList(list)
+	if err != nil {
+		return // the pass keeps the list it has, and the next one says why the list does not read
+	}
+	for _, old := range w.sealed.jobs {
+		if !slices.ContainsFunc(jobs, func(j judgeJob) bool { return j.id == old.id }) {
+			jobs = append(jobs, old)
+		}
+	}
+	w.sealed.jobs = jobs
+}
+
+// boundJudgement gives the engine calls of a judgement one time bound, the deadline of the job's seats: they are cut once
+// every seat holds its vote, the late abstention included, and in any case when the last commit phase would end by the
+// clock, should the height no longer read. Once that phase is over the time is spent at once, and the engine is asked
+// nothing. A seat on a jury in the open, or whose clock does not read, sets no bound. A seat placed meanwhile has its own
+// deadline, so the bound is set again.
+func (w *judgeWorker) boundJudgement(o judgeObservation) (ctx context.Context, done func()) {
+	block := sealedEvery // one block, as the turn of the duties
+	if w.sealed.block > 0 {
+		block = w.sealed.block
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	clock := time.AfterFunc(math.MaxInt64, cancel)
+	var placed [2]int64
+	bound := func() {
+		placed = [2]int64{o.audit.auditAt, o.audit.redoAt}
+		clock.Stop()
+		if left, known := w.commitBlocksLeft(o); known && left <= 0 {
+			cancel()
+		} else if known {
+			clock.Reset(time.Duration(left) * block)
+		}
+	}
+	bound()
+	w.engine.ctx = ctx
+	w.sealed.ticked = func() {
+		if w.sealedHeld(o) {
+			cancel()
+		} else if placed != [2]int64{o.audit.auditAt, o.audit.redoAt} {
+			bound()
+		}
+	}
+	return ctx, func() { clock.Stop(); cancel(); w.engine.ctx, w.sealed.ticked = nil, nil }
+}
+
+// cutShort says whether a judgement ended on its time bound. A verdict reached before the cut stands.
+func cutShort(ctx context.Context, r judgeResult, err error) bool {
+	return ctx.Err() != nil && (err != nil || r.Verdict == judgeUnknown)
+}
+
+// commitBlocksLeft counts the blocks left in the commit phase of the job's seats that hold no vote yet, the longest of
+// them. known=false: one of these seats has no such deadline, or it does not read.
+func (w *judgeWorker) commitBlocksLeft(o judgeObservation) (left int64, known bool) {
+	box, err := w.sealedBox()
+	if err != nil {
+		return 0, false
+	}
+	latest, err := w.chain.latestHeight()
+	if err != nil {
+		return 0, false
+	}
+	for _, redo := range []bool{false, true} {
+		on, at, jury := o.audit.onAudit, o.audit.auditAt, sealbox.JuryAudit
+		if redo {
+			on, at, jury = o.audit.onRedo, o.audit.redoAt, sealbox.JuryRedo
+		}
+		if !on {
+			continue
+		}
+		if at == 0 {
+			return 0, false
+		}
+		s := w.seat(o.id, jury)
+		if r, err := box.Load(s); err == nil && r != nil {
+			continue
+		}
+		c, err := w.juryClockAt(s, at, latest)
+		if err != nil || !c.sealed {
+			return 0, false
+		}
+		left, known = max(left, c.commitEnd-latest), true
+	}
+	return left, known
 }
 
 // whileEngine runs one engine call on a goroutine of its own and, until it returns, the sealed duties of the pass

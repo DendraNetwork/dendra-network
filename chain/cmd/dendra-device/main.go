@@ -467,6 +467,9 @@ func report(w io.Writer, o *outcome) {
 		fmt.Fprintf(w, "verified:   %d of %d committee member(s): answer opened under the miner's anchored key, commitment on chain\n",
 			len(o.Verified), len(o.Committee))
 	}
+	if len(o.OtherWords) > 0 {
+		fmt.Fprintf(w, "warning:    "+otherWords+"\n", strings.Join(o.OtherWords, ", "))
+	}
 	if o.Escrow > 0 {
 		label := "escrowed:   "
 		if o.Settled {

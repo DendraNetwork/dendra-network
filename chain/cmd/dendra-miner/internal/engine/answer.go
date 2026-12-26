@@ -35,17 +35,25 @@ var (
 // Answer serves a job: the model reasons first, and only its final answer is returned and counted. When the reasoning
 // is refused by the engine or passes its allowance, the job is asked again without it, within the same bound.
 func (e *Engine) Answer(prompt string, limit int, bound time.Duration) (string, int, int, error) {
+	return e.AnswerLive(prompt, limit, bound, nil)
+}
+
+// AnswerLive is Answer, and tells what the model is doing while it does it. A nil tell hears nothing, and the engine gets
+// the same requests as before. The answer returned is the only one: the words told are the same, or were withdrawn.
+func (e *Engine) AnswerLive(prompt string, limit int, bound time.Duration, tell Tell) (string, int, int, error) {
 	if e.Name == "mock" {
-		return e.Generate(prompt, limit, bound)
+		return e.direct(prompt, limit, bound, tell)
 	}
 	if bound == 0 {
 		bound = inferenceTimeout()
 	}
 	started := time.Now()
 	if until, ok := resting.Load(e.restKey()); ok && started.Before(until.(time.Time)) {
-		return e.Generate(prompt, limit, bound)
+		return e.direct(prompt, limit, bound, tell)
 	}
-	answer, inTok, outTok, err := e.reason(prompt, outputLimit(limit), bound)
+	words := newTeller(tell, true)
+	answer, inTok, outTok, err := e.reason(prompt, OutputLimit(limit), bound, words)
+	words.end(answer, err)
 	if err == nil {
 		return answer, inTok, outTok, nil
 	}
@@ -53,15 +61,34 @@ func (e *Engine) Answer(prompt string, limit int, bound time.Duration) (string, 
 	if left <= 0 {
 		return "", 0, 0, err
 	}
-	return e.Generate(prompt, limit, left)
+	return e.direct(prompt, limit, left, tell)
 }
 
 func (e *Engine) restKey() [2]string { return [2]string{e.Endpoint, e.Model} }
 
 func (e *Engine) rest() { resting.Store(e.restKey(), time.Now().Add(reasoningRest)) }
 
+// openStream asks the engine for a streamed generation. The caller closes the body.
+func openStream(ctx context.Context, url string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, errors.New("inference engine refused")
+	}
+	return resp, nil
+}
+
 // reason streams one generation, so that the reasoning and the answer are each held to their own limit.
-func (e *Engine) reason(prompt string, limit int, bound time.Duration) (string, int, int, error) {
+func (e *Engine) reason(prompt string, limit int, bound time.Duration, words *teller) (string, int, int, error) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
@@ -81,20 +108,11 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration) (string, 
 	if err != nil {
 		return "", 0, 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(e.Endpoint, "/")+"/api/generate", bytes.NewReader(body))
-	if err != nil {
-		return "", 0, 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	resp, err := openStream(ctx, strings.TrimRight(e.Endpoint, "/")+"/api/generate", body)
 	if err != nil {
 		return "", 0, 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", 0, 0, errors.New("inference engine refused")
-	}
 	var last struct {
 		Model           string `json:"model"`
 		Response        string `json:"response"`
@@ -104,6 +122,7 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration) (string, 
 		PromptEvalCount uint32 `json:"prompt_eval_count"`
 		EvalCount       uint32 `json:"eval_count"`
 		EvalDuration    int64  `json:"eval_duration"`
+		PromptEvalTime  int64  `json:"prompt_eval_duration"`
 	}
 	var thinking, response strings.Builder
 	var thought, visible int
@@ -124,6 +143,7 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration) (string, 
 			defer patience.Stop()
 		}
 		if last.Thinking != "" {
+			words.reasoning()
 			thinking.WriteString(last.Thinking)
 			if thought++; thought > reasoningTokens {
 				if time.Since(first) > reasoningTime*2/3 {
@@ -135,6 +155,7 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration) (string, 
 		if last.Response != "" {
 			patience.Stop()
 			response.WriteString(last.Response)
+			words.write(last.Response)
 			visible++
 		}
 	}
@@ -155,6 +176,7 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration) (string, 
 		tokens, spent = 0, 0
 	}
 	e.Telemetry.NoteRate(last.Model, uint64(tokens), spent, time.Now())
+	e.noteReading(uint64(last.PromptEvalCount), time.Duration(last.PromptEvalTime), time.Now())
 	e.Telemetry.Add("generation", time.Since(started), tokens, spent)
 	if spent > 0 {
 		// The speed covers every word generated; the duration does too.

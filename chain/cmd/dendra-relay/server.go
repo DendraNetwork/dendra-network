@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/live"
 )
 
 // Header names of a signed write. The address is never sent: the relay derives it from the key.
@@ -109,6 +111,8 @@ type relay struct {
 	counters   *counterSet
 	antireplay *Antireplay
 	admissions binaryAdmissions
+	waits      *waitBook
+	live       *liveBook
 
 	registry        MinerRegistry
 	jobs            JobRegistry
@@ -138,6 +142,8 @@ func newRelay(cfg config) *relay {
 		store:        newStoreSet(),
 		listCache:    newListCache(),
 		counters:     newCounterSet(),
+		waits:        newWaitBook(),
+		live:         newLiveBook(),
 		now:          clock,
 		t0:           clock(),
 		rate:         map[string][]float64{},
@@ -230,9 +236,14 @@ func (s *relay) helpForWhy(why string) string {
 }
 
 // send writes one response and counts it. The counting lives here so no branch can forget it:
-// every response passes through this one place.
+// every response passes through this one place, except the pieces of an answer (answerLive).
 func (s *relay) send(w http.ResponseWriter, code int, body []byte, headers ...string) {
 	s.counters.add(fmt.Sprintf("http_%d", code), 1)
+	s.reply(w, code, body, headers...)
+}
+
+// reply writes one response.
+func (s *relay) reply(w http.ResponseWriter, code int, body []byte, headers ...string) {
 	h := w.Header()
 	if code != http.StatusNotModified {
 		h.Set("Content-Type", "application/json")
@@ -243,7 +254,7 @@ func (s *relay) send(w http.ResponseWriter, code int, body []byte, headers ...st
 	}
 	w.WriteHeader(code)
 	if len(body) > 0 && code != http.StatusNotModified {
-		_, _ = w.Write(body)
+		_, _ = w.Write(body) // #nosec G705 -- the content type above is JSON, never a page
 	}
 }
 
@@ -310,32 +321,47 @@ func (s *relay) authed(r *http.Request) bool {
 	return cur || prev
 }
 
-// rateOK is the sliding window per address. It applies to every route, the open ones included:
-// opening a route removes the need for a secret, never the need for a bound. The table purges
-// itself, so a stream of addresses cannot grow it without end.
+// carriesToken says whether the request shows a valid token. A relay without a token knows none, so
+// nobody is favoured there, where authed lets everyone in.
+func (s *relay) carriesToken(r *http.Request) bool {
+	got := []byte(r.Header.Get("X-Dendra-Token"))
+	cur := subtle.ConstantTimeCompare(got, []byte(s.cfg.token)) == 1 && s.cfg.token != ""
+	prev := subtle.ConstantTimeCompare(got, []byte(s.cfg.tokenPrev)) == 1 && s.cfg.tokenPrev != ""
+	return cur || prev
+}
+
+// rateOK is the sliding window per address. It applies to every route but the pieces of an answer,
+// which have their own (liveBook.allowed): opening a route removes the need for a secret, never the
+// need for a bound. A held request counts once, when it arrives.
 func (s *relay) rateOK(ip string) bool {
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dq := s.rate[ip]
+	return withinWindow(s.rate, ip, s.now(), s.cfg.rateMax, s.cfg.rateWindow)
+}
+
+// withinWindow counts one request of an address in a sliding window, or refuses it. The table
+// purges itself, so a stream of addresses cannot grow it without end. The caller holds the lock of
+// the table.
+func withinWindow(rate map[string][]float64, ip string, now float64, limit int, window float64) bool {
+	dq := rate[ip]
 	kept := dq[:0]
 	for _, t := range dq {
-		if !(now-t > s.cfg.rateWindow) {
+		if !(now-t > window) {
 			kept = append(kept, t)
 		}
 	}
-	if len(kept) >= s.cfg.rateMax {
-		s.rate[ip] = kept
+	if len(kept) >= limit {
+		rate[ip] = kept
 		return false
 	}
 	kept = append(kept, now)
-	s.rate[ip] = kept
-	if len(s.rate) > 8192 {
-		for k, v := range s.rate {
-			if len(v) == 0 || now-v[len(v)-1] > s.cfg.rateWindow {
-				delete(s.rate, k)
+	rate[ip] = kept
+	if len(rate) > 8192 {
+		for k, v := range rate {
+			if len(v) == 0 || now-v[len(v)-1] > window {
+				delete(rate, k)
 			}
-			if len(s.rate) <= 8192-4096 {
+			if len(rate) <= 8192-4096 {
 				break
 			}
 		}
@@ -847,10 +873,19 @@ func listSuffix(query string) (string, string) {
 // strictest route class, and a path it does not know answers as a route it does not serve.
 func (s *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	parts, query := routeParts(r.URL.RequestURI())
+	pieces := len(parts) == 2 && parts[0] == live.Route
 	switch r.Method {
 	case http.MethodPost:
+		if pieces {
+			s.postPiece(w, r, parts[1], query)
+			return
+		}
 		s.doPost(w, r, parts, query)
 	case http.MethodGet:
+		if pieces {
+			s.readPieces(w, r, parts[1], query)
+			return
+		}
 		s.doGet(w, r, parts, query)
 	default:
 		unsupportedMethod(w, r)
@@ -971,7 +1006,12 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 	// A kind under the token policy refuses nothing on the signature: the guard already required
 	// the token, which is that route's policy. The verification still ran and counted, so the
 	// signed path is exercised on real traffic before anything depends on it.
+	var pieces *stream
+	if parts[0] == "req" {
+		pieces = s.openPieces(parts[1], data, writer, s.carriesToken(r))
+	}
 	if err := s.put(parts[0], parts[1], data); err != nil {
+		s.live.drop(parts[1], pieces)
 		var conflict conflictErr
 		var full storeFullErr
 		if digest != nil && forgetKinds[parts[0]] && !asErr(err, &conflict) {
@@ -993,6 +1033,7 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		}
 		return
 	}
+	s.announce(parts[0], parts[1])
 	s.send(w, http.StatusOK, []byte(`{"ok":true}`))
 }
 
@@ -1009,16 +1050,7 @@ func (s *relay) doGet(w http.ResponseWriter, r *http.Request, parts []string, qu
 			s.send(w, http.StatusBadRequest, mustJSON(map[string]string{"error": errMsg}))
 			return
 		}
-		body, tag := s.listCache.answer(s.store, suffix)
-		hdrs := []string{"ETag", tag, "Cache-Control", "no-cache"}
-		if suffix != "" {
-			hdrs = append(hdrs, listSuffixHeader, suffix)
-		}
-		if etagMatches(r.Header.Get("If-None-Match"), tag) {
-			s.send(w, http.StatusNotModified, nil, hdrs...)
-			return
-		}
-		s.send(w, http.StatusOK, body, hdrs...)
+		s.answerQueue(w, r, suffix)
 		return
 	}
 	if query != "" {
@@ -1046,11 +1078,7 @@ func (s *relay) doGet(w http.ResponseWriter, r *http.Request, parts []string, qu
 	}
 	if len(parts) == 2 {
 		if _, ok := s.store.kinds[parts[0]]; ok {
-			if data := s.get(parts[0], parts[1]); data != nil {
-				s.send(w, http.StatusOK, data)
-				return
-			}
-			s.send(w, http.StatusNotFound, []byte(`{"error":"not found"}`))
+			s.answerObject(w, r, parts[0], parts[1])
 			return
 		}
 	}

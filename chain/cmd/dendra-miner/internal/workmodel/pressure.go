@@ -265,12 +265,17 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 		} else if total == 0 || r.total < total {
 			total = r.total
 		}
+		// One engine for several cards loads the work model on the card with the most free memory. A program that fills
+		// another card takes nothing from it.
 		if r.available < 0 {
 			complete = false
-		} else if available < 0 || r.available < available {
-			available = r.available
+		} else {
+			available = max(available, r.available)
 		}
 	}
+	// Every model is chosen for the smallest card, so the budget counts no more free memory than that card has. A budget with
+	// more than its total would not be read back.
+	available = min(available, total)
 	ids := cardSet(seen, "")
 	if unreadTotal {
 		if ok && (len(cards) == 0 || b.Cards == ids) && b.verified(choice, now) && fitsTotal(choice, total) {

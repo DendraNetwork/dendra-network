@@ -90,7 +90,7 @@ ACC=$("$D" query auth account "$A" -o json --node "$NODE" 2>&1)
 # points the diagnosis at the wrong culprit.
 ACCNUM=$(printf '%s' "$ACC" | tr -d ' \t' | grep -oE '"account_number":"?[0-9]+' | head -1 | grep -oE '[0-9]+$')
 if [ -z "$ACCNUM" ]; then
-  if printf '%s' "$ACC" | grep -q '"address"'; then
+  if printf '%s' "$ACC" | grep '"address"' >/dev/null; then
     # The chain answered (the account exists): it is our extraction that failed, not the account.
     echo "[vrf] WARNING: account found but 'account_number' not extracted - unexpected output format."
     echo "       This is not blocking: the transaction below will tell the truth (code + raw_log)."
@@ -156,7 +156,7 @@ if [ -n "$TXH" ]; then
   while [ $i -lt 12 ]; do
     i=$((i+1)); sleep 3
     QT=$("$D" query tx "$TXH" -o json --node "$NODE" 2>/dev/null) || continue
-    printf '%s' "$QT" | grep -q '"txhash"' || continue
+    printf '%s' "$QT" | grep '"txhash"' >/dev/null || continue
     QCODE=$(printf '%s' "$QT" | tx_code)
     if [ "${QCODE:-1}" = "0" ]; then
       echo "[vrf] Confirmed: tx executed successfully in a block (code=0)."

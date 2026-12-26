@@ -370,7 +370,8 @@ services:
     # DENDRA_PROOF_GATEWAY_ADDRESS: the public chat gateway's address, for the origin partition of the jobs
     # (the_proof.py::origin_partition): the season generator's (read from the season service's status), the
     # gateway's, every other client's. Empty, the gateway's and the other clients' counts are null and the partition
-    # says the address is not set. DENDRA_PROOF_SEASON_STATUS keeps its compiled default (the final-season service).
+    # says the address is not set. The page shows them only with DENDRA_PROOF_PUBLIC_ORIGIN=1.
+    # DENDRA_PROOF_SEASON_STATUS keeps its compiled default (the final-season service).
     # On mainnet, the active chat and workload addresses must be first in their payer histories.
     # DENDRA_PROOF_PROJECT_PAYERS is JSON with chat and workload address arrays and an integer through_height.
     # Include retired addresses and attest coverage through that height before enabling measurement.
@@ -378,7 +379,7 @@ services:
     # explorer.); the_proof.py::cors_allow echoes the one asking.
     # Deploy the services image that carries cors_allow before this list: an older image sends the whole list as the
     # header value, which every browser refuses, so neither host could read the feed.
-    environment: { <<: *svc-env, DENDRA_PROOF_HOST: "0.0.0.0", DENDRA_PROOF_PORT: "8090", DENDRA_PROOF_CORS: "${DENDRA_PROOF_CORS:-https://dendranetwork.com,https://www.dendranetwork.com,https://app.dendranetwork.com,https://explorer.dendranetwork.com}", DENDRA_PROOF_GATEWAY_ADDRESS: "${DENDRA_PROOF_GATEWAY_ADDRESS:-}", DENDRA_PROOF_WORKLOAD_ADDRESS: "${DENDRA_PROOF_WORKLOAD_ADDRESS:-}", DENDRA_PROOF_PROJECT_PAYERS: "${DENDRA_PROOF_PROJECT_PAYERS:-}", DENDRA_PROOF_REFRESH_S: "${DENDRA_PROOF_REFRESH_S:-15}", DENDRA_SUPPLY_GENESIS: "/srv/published/genesis.json" }
+    environment: { <<: *svc-env, DENDRA_PROOF_HOST: "0.0.0.0", DENDRA_PROOF_PORT: "8090", DENDRA_PROOF_CORS: "${DENDRA_PROOF_CORS:-https://dendranetwork.com,https://www.dendranetwork.com,https://app.dendranetwork.com,https://explorer.dendranetwork.com}", DENDRA_PROOF_GATEWAY_ADDRESS: "${DENDRA_PROOF_GATEWAY_ADDRESS:-}", DENDRA_PROOF_WORKLOAD_ADDRESS: "${DENDRA_PROOF_WORKLOAD_ADDRESS:-}", DENDRA_PROOF_PROJECT_PAYERS: "${DENDRA_PROOF_PROJECT_PAYERS:-}", DENDRA_PROOF_PUBLIC_ORIGIN: "${DENDRA_PROOF_PUBLIC_ORIGIN:-}", DENDRA_PROOF_REFRESH_S: "${DENDRA_PROOF_REFRESH_S:-15}", DENDRA_SUPPLY_GENESIS: "/srv/published/genesis.json" }
     # The route /supply (circulating_supply.py) takes its locked accounts from the published genesis: the file Caddy
     # serves at /genesis.json, from the folder publish_network.sh writes, mounted read-only here at the same place. It
     # holds no key, and it is the only thing this container mounts. Without the file the route answers 503 and `?`,

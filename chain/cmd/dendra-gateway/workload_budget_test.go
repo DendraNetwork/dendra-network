@@ -53,6 +53,7 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 	clock := time.Now().UTC()
 	idx := &signerIndex{height: 41, headTime: clock, balance: "20000000000"}
 	c.chainIDv = "workload-test"
+	c.stopping = t.Context() // A daily comparison ends with the test.
 	c.cfg.paidClient = signerAddress
 	c.cfg.dayBudget, c.cfg.totalBudget = workloadbudget.DailyLimit, workloadbudget.LifetimeLimit
 	key := map[string]string{"@type": "/cosmos.crypto.secp256k1.PubKey", "key": "fixture"}
@@ -175,7 +176,12 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 				rows = append(rows, json.RawMessage(row))
 			}
 			var first, last int64
-			if _, err := fmt.Sscanf(r.URL.Query().Get("query"), "coin_spent.spender='"+signerAddress+"' AND tx.height >= %d AND tx.height <= %d", &first, &last); err != nil {
+			query, signer := r.URL.Query().Get("query"), "coin_spent.spender='"+signerAddress+"' AND "
+			_, err := fmt.Sscanf(query, signer+"tx.height = %d", &first)
+			if last = first; err != nil {
+				_, err = fmt.Sscanf(query, signer+"tx.height >= %d AND tx.height <= %d", &first, &last)
+			}
+			if err != nil {
 				t.Error("unbound history query", err)
 			}
 			total, _ := strconv.Atoi(sequence)

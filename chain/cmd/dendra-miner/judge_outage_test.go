@@ -64,7 +64,7 @@ func TestPendingVoteSurvivesUnavailableRelay(t *testing.T) {
 	f.jury(false, 10, 1, 20, 30, "dm1juror")
 	w := f.worker(t.TempDir())
 	w.relay = "http://127.0.0.1:1"
-	w.audits["job1"] = &judgeAudit{vote: judgeTrue, abstainPending: true, abstainVote: sealbox.VoteAbstain}
+	w.audits["job1"] = &judgeAudit{vote: judgeTrue, abstainPending: true}
 	f.set("height", 18)
 	if err := w.pass(); err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestPendingVoteSealsDuringRetryDelay(t *testing.T) {
 	f.set("height", 18)
 	f.jury(false, 10, 1, 20, 30, "dm1juror")
 	w := f.worker(t.TempDir())
-	w.audits["job1"] = &judgeAudit{next: time.Now().Add(time.Hour), vote: judgeTrue, abstainPending: true, abstainVote: sealbox.VoteAbstain}
+	w.audits["job1"] = &judgeAudit{next: time.Now().Add(time.Hour), vote: judgeTrue, abstainPending: true}
 	reviewPasses(t, f, w, 18, 21)
 	if got := f.read("revealed-job1-audit-dm1juror"); got != "valid" {
 		t.Fatalf("vote after retry delay = %q", got)

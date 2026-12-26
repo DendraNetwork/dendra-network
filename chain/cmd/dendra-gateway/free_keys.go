@@ -25,7 +25,7 @@ const (
 )
 
 func readFreeKeySeal(path string) ([]byte, error) {
-	f, err := openFreeKeySeal(path)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return nil, err
 	}

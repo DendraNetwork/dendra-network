@@ -80,7 +80,7 @@
 # hands over to join.sh, whose node kit serves every network. The signed miner kit selects the model
 # from the cards and the judge seat from RAM. An explicit --judge, --no-judge or --miner sets the seat.
 # --owner names the wallet that receives the miner's income. --stake-max sets the optional stake cap.
-# The --owner-signs, --no-auto-stake, --no-node, --no-upnp, --no-gpu and --no-auto-update switches
+# The --owner-signs, --no-auto-stake, --no-node, --no-upnp, --no-gpu, --no-web-search and --no-auto-update switches
 # reach the signed installer. Both kits accept --gpus. Testnet options (--payout-address, --payout-lock,
 # --after-upgrade, --miner-image-file) are refused there, and --model and
 # --stake-max anywhere else, before anything changes. CONFIG_URL, when set, must be the declared network-info file:
@@ -128,8 +128,9 @@
 #   bash deploy/install.sh --yes --no-judge # decline the judge seat on a host that can judge (the seat is on by
 #                                           # default there; join.sh --no-judge records the refusal)
 #   bash deploy/install.sh --yes --no-auto-update
-#                                           # turn off the daily automatic update of the kit (join.sh writes
-#                                           # DENDRA_AUTO_UPDATE=0; on by default, see "Updating the kit")
+#                                           # accepted and without effect on the mainnet, where the daily signed
+#                                           # update is always on. On the testnet it turns the update off
+#                                           # (join.sh writes DENDRA_AUTO_UPDATE=0, see "Updating the kit")
 #   bash deploy/install.sh --yes --payout-lock --payout-address dendra1...
 #                                           # declare that address locked with its first declaration (the HiveOS
 #                                           # package passes it; a locked address cannot be corrected)
@@ -204,8 +205,8 @@
 # deploy/testnet-miner/kit_update.sh, which moves the clone to a newer release tag only when that tag verifies
 # with the clone's docker/RELEASE_SIGNERS and carries the same consensus epoch, never to a branch; it prints its
 # plan, logs under the kit, keeps the tree it leaves on kit-before-update, replays the recorded join and rolls
-# back when that fails. --no-auto-update (DENDRA_AUTO_UPDATE=0) turns it off. The first installation is never
-# automatic: this file stays downloaded, read, run.
+# back when that fails. On the testnet, --no-auto-update (DENDRA_AUTO_UPDATE=0) turns it off. The first installation
+# is never automatic: this file stays downloaded, read, run.
 # `git pull` does not work: each release republishes the repository as a new root commit, so git pull refuses
 # ("refusing to merge unrelated histories") and leaves the old tree; a clone left in that state is recognised
 # below as an earlier publication, not as local work. The same republication is why `git fetch origin` brings
@@ -248,7 +249,7 @@ REF="${DENDRA_REF:-}"; PAYOUT=""; OWNER=""; PKG_PIN_FILE=""; AFTER_UPGRADE=""
 MODEL=""; STAKE_MAX=""
 # The Go miner's switches (deploy/mainnet-miner/install.sh), relayed to it as they are: the owner signs the registration,
 # no automatic stake, no full node on this machine, no UPnP request for port 26656, no NVIDIA card for the engine.
-OWNER_SIGNS=0; NO_AUTO_STAKE=0; NO_NODE=0; NO_UPNP=0; NO_GPU=0
+OWNER_SIGNS=0; NO_AUTO_STAKE=0; NO_NODE=0; NO_UPNP=0; NO_GPU=0; NO_WEB_SEARCH=0
 # --no-judge declines the seat (the miner role, relayed as join.sh --miner --no-judge, so a re-run keeps
 # the refusal); the automatic update switch and the payout lock are relayed to join.sh as they are. The
 # environment names them too (DENDRA_AUTO_UPDATE, DENDRA_PAYOUT_LOCK: the HiveOS package passes the first).
@@ -317,6 +318,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --no-auto-stake) NO_AUTO_STAKE=1; shift;;
   --no-node)       NO_NODE=1; shift;;
   --no-upnp)       NO_UPNP=1; shift;;
+  --no-web-search) NO_WEB_SEARCH=1; shift;;
   --no-gpu)        NO_GPU=1; shift;;
   --auto-update)    AUTO_UPDATE=1; shift;;
   --no-auto-update) AUTO_UPDATE=0; shift;;
@@ -515,7 +517,8 @@ if [ "$HANDOVER" = go-miner ]; then
   if [ "$NETWORK" = mainnet ] && [ "${DENDRA_HIVEOS:-}" = 1 ] && [ "$ROLE_REQUESTED" = 0 ]; then
     GO_ARGS="$GO_ARGS --judge auto"
   fi
-  [ "$AUTO_UPDATE" != 0 ] || GO_ARGS="$GO_ARGS --no-auto-update"
+  # Every installation turns the daily update on. A HiveOS rig alone keeps the switch: its package makes the visits.
+  [ "${DENDRA_HIVEOS:-}:$AUTO_UPDATE" != 1:0 ] || GO_ARGS="$GO_ARGS --no-auto-update"
   # The owner's form is checked below (letters and digits only), with join.sh's rule, before any change.
   [ -n "$OWNER" ] && GO_ARGS="$GO_ARGS --owner $OWNER"
   [ -n "$STAKE_MAX" ] && GO_ARGS="$GO_ARGS --stake-max $STAKE_MAX"
@@ -524,9 +527,10 @@ if [ "$HANDOVER" = go-miner ]; then
   [ "$NO_AUTO_STAKE" = 1 ] && GO_ARGS="$GO_ARGS --no-auto-stake"
   [ "$NO_NODE" = 1 ] && GO_ARGS="$GO_ARGS --no-node"
   [ "$NO_UPNP" = 1 ] && GO_ARGS="$GO_ARGS --no-upnp"
+  [ "$NO_WEB_SEARCH" = 1 ] && GO_ARGS="$GO_ARGS --no-web-search"
   [ "$NO_GPU" = 1 ] && GO_ARGS="$GO_ARGS --no-gpu"
 else
-  for _opt in "--model:$MODEL" "--stake-max:$STAKE_MAX" "--owner-signs:$( [ "$OWNER_SIGNS" = 1 ] && printf 1 )" "--no-auto-stake:$( [ "$NO_AUTO_STAKE" = 1 ] && printf 1 )" "--no-node:$( [ "$NO_NODE" = 1 ] && printf 1 )" "--no-upnp:$( [ "$NO_UPNP" = 1 ] && printf 1 )" "--no-gpu:$( [ "$NO_GPU" = 1 ] && printf 1 )"; do
+  for _opt in "--model:$MODEL" "--stake-max:$STAKE_MAX" "--owner-signs:$( [ "$OWNER_SIGNS" = 1 ] && printf 1 )" "--no-auto-stake:$( [ "$NO_AUTO_STAKE" = 1 ] && printf 1 )" "--no-node:$( [ "$NO_NODE" = 1 ] && printf 1 )" "--no-upnp:$( [ "$NO_UPNP" = 1 ] && printf 1 )" "--no-gpu:$( [ "$NO_GPU" = 1 ] && printf 1 )" "--no-web-search:$( [ "$NO_WEB_SEARCH" = 1 ] && printf 1 )"; do
     [ -z "${_opt#*:}" ] || { refuse "${_opt%%:*} is an option of the Go miner (a miner of another network than the testnet): $( [ "$ROLE" = validator ] && printf 'a validator serves no model' || printf 'join.sh chooses the model of the testnet itself' ). Nothing was changed."; exit 2; }
   done
 fi
@@ -1122,10 +1126,10 @@ pin_version_notes(){
 NEED_TOOLS=""
 command -v git  >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS git"
 command -v curl >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS curl"
-if [ "$HANDOVER" = go-miner ] && [ "$AUTO_UPDATE" = 1 ]; then
+if [ "$HANDOVER" = go-miner ] && [ "${DENDRA_HIVEOS:-}:$AUTO_UPDATE" != 1:0 ]; then
   command -v python3 >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS python3"
 fi
-if [ "$HANDOVER" = go-miner ] && [ "$AUTO_UPDATE" = 1 ] && [ "$APT" = 1 ]; then
+if [ "$HANDOVER" = go-miner ] && [ "${DENDRA_HIVEOS:-}:$AUTO_UPDATE" != 1:0 ] && [ "$APT" = 1 ]; then
   command -v crontab >/dev/null 2>&1 || NEED_TOOLS="$NEED_TOOLS cron"
 fi
 if [ "$HANDOVER" = go-miner ]; then
@@ -1543,10 +1547,11 @@ if [ "$HANDOVER" = go-miner ]; then
     add "no --stake-max: the stake cap is automatic (the stake the miner's role asks for, taken from its earnings)"
   fi
   [ "$LIGHT" = 1 ] && add "--light changes nothing here: the Go miner runs a node of its own by default, and --no-node turns that off"
-  if [ "$AUTO_UPDATE" = 0 ]; then
-    add "automatic update: off (--no-auto-update)"
+  if [ "${DENDRA_HIVEOS:-}:$AUTO_UPDATE" = 1:0 ]; then
+    add "automatic update: by the Dendra package of this rig. Its log says each day whether a newer release is out"
   else
-    add "automatic update: the signed kit installer checks cron after host preparation. If needed, it enables and starts the installed cron service through systemd. Without an active scheduler, updates are not scheduled."
+    add "automatic update: always on. The signed kit installer schedules one visit a day with cron (it starts the installed cron service if needed), or with a systemd timer where no cron runs, then has it run a test visit and says whether it works. You can remove the schedule from your machine, and the next installation or update puts it back."
+    [ "$AUTO_UPDATE" != 0 ] || add "--no-auto-update no longer turns the automatic update off"
     add "manual update: bash $(inst_word "$DENDRA_DIR/deploy/mainnet-miner/kit_update.sh") --network $NETWORK --dir $(inst_word "$HOME/dendra-miner")"
   fi
 else

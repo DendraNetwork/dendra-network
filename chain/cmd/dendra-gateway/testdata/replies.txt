@@ -1,0 +1,296 @@
+== stream
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Cache-Control: no-cache<CR>
+Content-Type: text/event-stream<CR>
+Date: now<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+cb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve wo"},"finish_reason":null}]}
+
+<CR>
+118<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"rd, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A "},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word"},"finish_reason":null}]}
+
+<CR>
+118<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":", 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A na"},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"ïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, "},"finish_reason":null}]}
+
+<CR>
+119<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïv"},"finish_reason":null}]}
+
+<CR>
+118<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"e word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好"},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":". A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve "},"finish_reason":null}]}
+
+<CR>
+ea<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"word, 你好. A naïve word, 你好. "},"finish_reason":null}]}
+
+<CR>
+bd<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+<CR>
+2e0<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":32,"total_tokens":36},"dendra":{"truncated":true,"ignored_params":[],"max_tokens_clamped":false,"served_as":{"ignored_params":[],"output_ceiling":32,"stream":"replayed","truncated":true},"notice":"Output length limit reported by the client; answer returned unchanged.","job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+
+<CR>
+e<CR>
+data: [DONE]
+
+<CR>
+0<CR>
+<CR>
+
+== stream, short
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Cache-Control: no-cache<CR>
+Content-Type: text/event-stream<CR>
+Date: now<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+cb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+<CR>
+c8<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"yes"},"finish_reason":null}]}
+
+<CR>
+bb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+<CR>
+28e<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5},"dendra":{"truncated":false,"ignored_params":[],"max_tokens_clamped":false,"served_as":{"ignored_params":[],"output_ceiling":32,"stream":"replayed","truncated":false},"job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+
+<CR>
+e<CR>
+data: [DONE]
+
+<CR>
+0<CR>
+<CR>
+
+== stream, other fields
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Cache-Control: no-cache<CR>
+Content-Type: text/event-stream<CR>
+Date: now<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+cb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+<CR>
+c8<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"yes"},"finish_reason":null}]}
+
+<CR>
+bb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+<CR>
+2ca<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5},"dendra":{"truncated":false,"ignored_params":["stream_options","temperature"],"max_tokens_clamped":false,"served_as":{"ignored_params":["stream_options","temperature"],"output_ceiling":32,"stream":"replayed","truncated":false},"job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+
+<CR>
+e<CR>
+data: [DONE]
+
+<CR>
+0<CR>
+<CR>
+
+== stream, fewer tokens
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Cache-Control: no-cache<CR>
+Content-Type: text/event-stream<CR>
+Date: now<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+cb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve wo"},"finish_reason":null}]}
+
+<CR>
+118<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"rd, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A "},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word"},"finish_reason":null}]}
+
+<CR>
+118<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":", 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A na"},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"ïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, "},"finish_reason":null}]}
+
+<CR>
+119<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïv"},"finish_reason":null}]}
+
+<CR>
+118<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"e word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好"},"finish_reason":null}]}
+
+<CR>
+115<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":". A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve "},"finish_reason":null}]}
+
+<CR>
+ea<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"word, 你好. A naïve word, 你好. "},"finish_reason":null}]}
+
+<CR>
+bd<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+<CR>
+2de<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":8,"total_tokens":12},"dendra":{"truncated":true,"ignored_params":[],"max_tokens_clamped":false,"served_as":{"ignored_params":[],"output_ceiling":8,"stream":"replayed","truncated":true},"notice":"Output length limit reported by the client; answer returned unchanged.","job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":620,"escrow_udndr":620,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+
+<CR>
+e<CR>
+data: [DONE]
+
+<CR>
+0<CR>
+<CR>
+
+== stream, too many tokens
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Cache-Control: no-cache<CR>
+Content-Type: text/event-stream<CR>
+Date: now<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+cb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+
+<CR>
+c8<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{"content":"yes"},"finish_reason":null}]}
+
+<CR>
+bb<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+<CR>
+28d<CR>
+data: {"id":"chatcmpl-ID","object":"chat.completion.chunk","created":now,"model":"dendra-network","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5},"dendra":{"truncated":false,"ignored_params":[],"max_tokens_clamped":true,"served_as":{"ignored_params":[],"output_ceiling":32,"stream":"replayed","truncated":false},"job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+
+<CR>
+e<CR>
+data: [DONE]
+
+<CR>
+0<CR>
+<CR>
+
+== whole
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Content-Length: 1488<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"id":"chatcmpl-ID","object":"chat.completion","created":now,"model":"dendra-network","choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. A naïve word, 你好. "}}],"usage":{"prompt_tokens":4,"completion_tokens":32,"total_tokens":36},"dendra":{"truncated":true,"ignored_params":[],"max_tokens_clamped":false,"served_as":{"ignored_params":[],"output_ceiling":32,"stream":"none","truncated":true},"notice":"Output length limit reported by the client; answer returned unchanged.","job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+== whole, other fields
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Content-Length: 743<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"id":"chatcmpl-ID","object":"chat.completion","created":now,"model":"dendra-network","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"yes"}}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5},"dendra":{"truncated":false,"ignored_params":["temperature"],"max_tokens_clamped":false,"served_as":{"ignored_params":["temperature"],"output_ceiling":32,"stream":"none","truncated":false},"job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+== whole, with the live field
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 200 OK<CR>
+Content-Length: 747<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"id":"chatcmpl-ID","object":"chat.completion","created":now,"model":"dendra-network","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"yes"}}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5},"dendra":{"truncated":false,"ignored_params":["dendra_stream"],"max_tokens_clamped":false,"served_as":{"ignored_params":["dendra_stream"],"output_ceiling":32,"stream":"none","truncated":false},"job_id":"job","miner_id":"dm1","committee":["dm1"],"beacon":"1234567890123456","settled":null,"audit_state":"pending","cost_udndr":860,"escrow_udndr":860,"verify":{"proof_endpoint":"/proof","query":"dendrad query jobs get-job job"}}}
+== stream, refused answer
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 403 Forbidden<CR>
+Content-Length: 428<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"dendra":{"notice":"Output withheld after accounting. The gateway issues no refund. Settlement true confirms acceptance; false records an unpaid job at its latest read; null leaves payment unconfirmed. Free-tier usage stays charged.","payment":{"payer":"subsidy","refund_issued":false,"settled":null},"quota":"charged"},"error":{"code":"illegal_content","message":"content refused","param":null,"type":"invalid_request_error"}}
+== whole, refused answer
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 403 Forbidden<CR>
+Content-Length: 428<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"dendra":{"notice":"Output withheld after accounting. The gateway issues no refund. Settlement true confirms acceptance; false records an unpaid job at its latest read; null leaves payment unconfirmed. Free-tier usage stays charged.","payment":{"payer":"subsidy","refund_issued":false,"settled":null},"quota":"charged"},"error":{"code":"illegal_content","message":"content refused","param":null,"type":"invalid_request_error"}}
+== stream, no answer
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 504 Gateway Timeout<CR>
+Content-Length: 164<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"error":{"code":"no_committee_response","message":"[Dendra] no committee response within the deadline (please retry).","param":null,"type":"upstream_unavailable"}}
+== stream, relay refuses
+deposit: ["client_eph_pk" "ct" "max_out" "nonce"]
+HTTP/1.1 504 Gateway Timeout<CR>
+Content-Length: 164<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"error":{"code":"no_committee_response","message":"[Dendra] no committee response within the deadline (please retry).","param":null,"type":"upstream_unavailable"}}
+== stream, wrong tokens
+deposit: []
+HTTP/1.1 400 Bad Request<CR>
+Content-Length: 135<CR>
+Content-Type: application/json<CR>
+Date: now<CR>
+Connection: close<CR>
+<CR>
+{"error":{"code":"invalid_output_limit","message":"max_tokens must be a positive integer","param":null,"type":"invalid_request_error"}}
