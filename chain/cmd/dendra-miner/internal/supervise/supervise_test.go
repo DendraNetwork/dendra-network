@@ -6,12 +6,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 var fast = Policy{First: 10 * time.Millisecond, Max: 40 * time.Millisecond, Reset: time.Hour}
 
 func TestRestartWithDoublingPause(t *testing.T) {
+	synctest.Test(t, testRestartWithDoublingPause)
+}
+
+func testRestartWithDoublingPause(t *testing.T) {
 	var runs atomic.Int32
 	s := &Supervisor{Policy: fast, Tick: 5 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -60,6 +65,10 @@ func TestRestartWithDoublingPause(t *testing.T) {
 }
 
 func TestPauseResetsAfterLongRun(t *testing.T) {
+	synctest.Test(t, testPauseResetsAfterLongRun)
+}
+
+func testPauseResetsAfterLongRun(t *testing.T) {
 	var runs atomic.Int32
 	s := &Supervisor{Policy: Policy{First: 10 * time.Millisecond, Max: time.Second, Reset: 30 * time.Millisecond}, Tick: 5 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -106,6 +115,10 @@ func TestCoreExitStopsTheProcess(t *testing.T) {
 }
 
 func TestWatchdogStopsAStuckCore(t *testing.T) {
+	synctest.Test(t, testWatchdogStopsAStuckCore)
+}
+
+func testWatchdogStopsAStuckCore(t *testing.T) {
 	s := &Supervisor{Policy: fast, Tick: 5 * time.Millisecond}
 	release := make(chan struct{})
 	defer close(release)

@@ -37,7 +37,13 @@ func (a loopbackState) FinalizeBlock(ctx context.Context, r *abci.RequestFinaliz
 }
 
 func TestNodeLoopbackPeers(t *testing.T) {
-	address := func() string {
+	// A listener that no other process dials can bind zero itself.
+	// CometBFT reports configured addresses, so the two dialled endpoints
+	// of the leader still require a concrete port.
+	address := func(dialled bool) string {
+		if !dialled {
+			return "127.0.0.1:0"
+		}
 		l, err := net.Listen("tcp4", "127.0.0.1:0")
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 			t.Skipf("loopback ports unavailable: %v", err)
@@ -48,7 +54,7 @@ func TestNodeLoopbackPeers(t *testing.T) {
 		defer l.Close()
 		return l.Addr().String()
 	}
-	rpc := address()
+	rpc := address(true)
 	val := types.NewMockPV()
 	pub, err := val.GetPubKey()
 	if err != nil {
@@ -57,7 +63,7 @@ func TestNodeLoopbackPeers(t *testing.T) {
 	params := types.DefaultConsensusParams()
 	gen := &types.GenesisDoc{GenesisTime: time.Now().UTC().Add(-time.Minute), ChainID: niChain, InitialHeight: 1, ConsensusParams: params, Validators: []types.GenesisValidator{{PubKey: pub, Power: 10}}}
 	root := snapshotStore(t, t.TempDir(), "correct")
-	launch := func(signer types.MockPV, rpc string, delay time.Duration) *node.Node {
+	launch := func(signer types.MockPV, rpc string, leader bool, delay time.Duration) *node.Node {
 		dir := t.TempDir()
 		for _, sub := range []string{"config", "data"} {
 			if err := os.Mkdir(filepath.Join(dir, sub), 0700); err != nil {
@@ -65,7 +71,7 @@ func TestNodeLoopbackPeers(t *testing.T) {
 			}
 		}
 		c := cfg.TestConfig().SetRoot(dir)
-		c.P2P.ListenAddress = "tcp://" + address()
+		c.P2P.ListenAddress = "tcp://" + address(leader)
 		c.P2P.PexReactor = false
 		c.P2P.AddrBookStrict = false
 		c.RPC.ListenAddress = "tcp://" + rpc
@@ -97,9 +103,9 @@ func TestNodeLoopbackPeers(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
-	leader := launch(val, rpc, 0)
+	leader := launch(val, rpc, true, 0)
 	wait(leader, 10)
-	follower := launch(types.NewMockPV(), address(), 150*time.Millisecond)
+	follower := launch(types.NewMockPV(), address(false), false, 150*time.Millisecond)
 	addr, err := p2p.NewNetAddressString(string(leader.NodeInfo().ID()) + "@" + leader.Config().P2P.ListenAddress[len("tcp://"):])
 	if err != nil {
 		t.Fatal(err)

@@ -158,7 +158,7 @@ func (f *sealedFake) deadlineWorker(e *deadlineEngine, dir string) *judgeWorker 
 
 // put is set for a goroutine of the bench, which cannot stop the test.
 func (f *sealedFake) put(name string, v any) {
-	if err := os.WriteFile(filepath.Join(f.state, name), []byte(fmt.Sprint(v)), 0600); err != nil {
+	if err := f.publish(name, v); err != nil {
 		f.t.Error(err)
 	}
 }

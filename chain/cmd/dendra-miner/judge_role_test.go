@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/config"
@@ -89,6 +90,10 @@ func names(tasks []supervise.Task) []string {
 // An unread role runs no seat: nothing is opened, started, passed, watched or judged, so no declaration is made or
 // withdrawn while the role is not known.
 func TestUnreadRoleRunsNoSeat(t *testing.T) {
+	synctest.Test(t, testUnreadRoleRunsNoSeat)
+}
+
+func testUnreadRoleRunsNoSeat(t *testing.T) {
 	p := &seatProbe{}
 	gate := newRoleGate()
 	tasks := judgeTasks(p.options(gate, true))
@@ -109,6 +114,10 @@ func TestUnreadRoleRunsNoSeat(t *testing.T) {
 // off runs the seat without the role: it declares nothing and withdraws what it reads. The memory guard and the
 // judge have no work, and the seat is opened once, for the role off.
 func TestOffRoleRunsTheSeatAlone(t *testing.T) {
+	synctest.Test(t, testOffRoleRunsTheSeatAlone)
+}
+
+func testOffRoleRunsTheSeatAlone(t *testing.T) {
 	p := &seatProbe{}
 	gate := newRoleGate()
 	stop := runTasks(t, judgeTasks(p.options(gate, true)))
@@ -138,6 +147,10 @@ func TestOnRoleRunsTheSeatTheGuardAndTheJudge(t *testing.T) {
 }
 
 func TestAutomaticRoleRespondsToNewReadings(t *testing.T) {
+	synctest.Test(t, testAutomaticRoleRespondsToNewReadings)
+}
+
+func testAutomaticRoleRespondsToNewReadings(t *testing.T) {
 	var reading atomic.Value
 	reading.Store(judgerole.Off)
 	gate := newRoleGate()
@@ -216,6 +229,10 @@ func TestRoleGateDecidesOnlyOnOrOff(t *testing.T) {
 
 // An unread role reports its reason. Stable readings need only one record and publication.
 func TestRoleReadsContinueWithoutRewritingStableState(t *testing.T) {
+	synctest.Test(t, testRoleReadsContinueWithoutRewritingStableState)
+}
+
+func testRoleReadsContinueWithoutRewritingStableState(t *testing.T) {
 	var reads, records atomic.Int32
 	var mu sync.Mutex
 	var published []map[string]any
@@ -246,21 +263,24 @@ func TestRoleReadsContinueWithoutRewritingStableState(t *testing.T) {
 	// The seat's own field sits beside the block and survives each publication.
 	_ = board.SetField("judge", "judge_declaration", map[string]any{"at": 1})
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- task.run(ctx, func() {}) }()
 	eventually(t, "the role decided", func() bool { return gate.current() == judgerole.On })
 	eventually(t, "a further read after the decision", func() bool { return reads.Load() > 3 })
-	mu.Lock()
-	if len(recorded) != 1 || recorded[0] != judgerole.On || len(published) != 3 {
-		t.Fatalf("recorded %v, published %d times", recorded, len(published))
-	}
-	if published[0]["unread"] != "the RAM was not read" || published[1]["unread"] != "the disk was not read" {
-		t.Fatalf("an unread role published %v then %v: the reason must stay while nothing is read", published[0], published[1])
-	}
-	if _, still := published[2]["unread"]; still || published[2]["role"] != "on" {
-		t.Fatalf("a decided role published %v", published[2])
-	}
-	mu.Unlock()
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(recorded) != 1 || recorded[0] != judgerole.On || len(published) != 3 {
+			t.Fatalf("recorded %v, published %d times", recorded, len(published))
+		}
+		if published[0]["unread"] != "the RAM was not read" || published[1]["unread"] != "the disk was not read" {
+			t.Fatalf("an unread role published %v then %v: the reason must stay while nothing is read", published[0], published[1])
+		}
+		if _, still := published[2]["unread"]; still || published[2]["role"] != "on" {
+			t.Fatalf("a decided role published %v", published[2])
+		}
+	}()
 	d, err := board.Document(nil, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -283,6 +303,7 @@ func TestRoleReadsContinueWithoutRewritingStableState(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
 	priorReads := reads.Load()
 	again := make(chan error, 1)
 	go func() { again <- task.run(ctx2, func() {}) }()
@@ -294,6 +315,10 @@ func TestRoleReadsContinueWithoutRewritingStableState(t *testing.T) {
 // A role that cannot be recorded stays unread: the next start reads the record, and must find what this one acted
 // on. Once the record can be written, the next reading decides.
 func TestRoleThatCannotBeRecordedStaysUnread(t *testing.T) {
+	synctest.Test(t, testRoleThatCannotBeRecordedStaysUnread)
+}
+
+func testRoleThatCannotBeRecordedStaysUnread(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	var last atomic.Value
@@ -308,6 +333,7 @@ func TestRoleThatCannotBeRecordedStaysUnread(t *testing.T) {
 		},
 		publish: func(role judgerole.Role, why string) { last.Store(judgeBlock("auto", role, why)) }}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan struct{})
 	go func() { task.run(ctx, func() {}); close(done) }()
 	eventually(t, "the unread publication", func() bool { return last.Load() != nil })
@@ -329,6 +355,10 @@ func TestRoleThatCannotBeRecordedStaysUnread(t *testing.T) {
 // would keep a judge seated whose gate says no. The failure is published, the record is written again every period,
 // and once written the publication drops the failure.
 func TestOffThatCannotBeRecordedStillWithdraws(t *testing.T) {
+	synctest.Test(t, testOffThatCannotBeRecordedStillWithdraws)
+}
+
+func testOffThatCannotBeRecordedStillWithdraws(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	var tries atomic.Int32
@@ -354,6 +384,7 @@ func TestOffThatCannotBeRecordedStillWithdraws(t *testing.T) {
 			mu.Unlock()
 		}}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan struct{})
 	go func() { task.run(ctx, func() {}); close(done) }()
 	eventually(t, "off decided while its record fails", func() bool { return gate.current() == judgerole.Off })
@@ -409,10 +440,16 @@ func TestSupervisedRoleOpensTheSeatWhenRead(t *testing.T) {
 	p := &seatProbe{}
 	gate := newRoleGate()
 	var reads atomic.Int32
+	third := make(chan struct{})
+	allow := make(chan struct{})
 	task := &judgeRoleTask{gate: gate, every: 30 * time.Millisecond, log: func(string) {},
 		read: func() judgerole.Result {
 			if reads.Add(1) < 3 {
 				return judgerole.Result{Role: judgerole.Unread, Why: "not yet"}
+			}
+			if reads.Load() == 3 {
+				close(third)
+				<-allow
 			}
 			return judgerole.Result{Role: judgerole.Off, Why: "a reading says no"}
 		},
@@ -423,8 +460,17 @@ func TestSupervisedRoleOpensTheSeatWhenRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- sup.Run(ctx, tasks) }()
-	time.Sleep(40 * time.Millisecond)
-	if p.opened.Load() != 0 {
+	select {
+	case <-third:
+	case <-time.After(30 * time.Second):
+		close(allow)
+		cancel()
+		t.Fatal("no third reading")
+	}
+	opened := p.opened.Load()
+	close(allow)
+	if opened != 0 {
+		cancel()
 		t.Fatal("the seat opened before the role was read")
 	}
 	eventually(t, "the seat's pass", func() bool { return p.passes.Load() >= 1 })
@@ -494,6 +540,10 @@ func TestServedWishFollowsTheRoleRead(t *testing.T) {
 // off runs no memory guard and no judge even where the seat it opened has a memory guard: the role decides, not
 // whether judgeseat.For gave a watcher.
 func TestOffRoleRunsNoJudgeWhateverTheSeatGives(t *testing.T) {
+	synctest.Test(t, testOffRoleRunsNoJudgeWhateverTheSeatGives)
+}
+
+func testOffRoleRunsNoJudgeWhateverTheSeatGives(t *testing.T) {
 	p := &seatProbe{}
 	gate := newRoleGate()
 	o := p.options(gate, true)

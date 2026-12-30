@@ -148,7 +148,21 @@ func TestLockRefreshedWhileHeld(t *testing.T) {
 	if err := os.Chtimes(dir, old, old); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
+	// Wait for an actual renewal, before the contender can affect the directory.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.ModTime().After(old.Add(time.Hour)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the held lock was never refreshed")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if rc := contender(t, dir); rc != 1 {
 		t.Fatalf("the second updater took over a lock this process holds and refreshes: %d", rc)
 	}
@@ -170,12 +184,15 @@ func TestLockRefreshStopsAtItsCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer me.release()
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-me.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("refresh continued past its cap")
+	}
 	old := time.Now().Add(-7 * time.Hour)
 	if err := os.Chtimes(dir, old, old); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond)
 	if rc := contender(t, dir); rc != 0 {
 		t.Fatalf("the second updater did not take over a lock past the refresh's cap: %d", rc)
 	}

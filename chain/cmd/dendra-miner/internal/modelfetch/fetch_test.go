@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -419,6 +420,10 @@ func TestDefaultRegistryNeedsNoConfiguredMirror(t *testing.T) {
 }
 
 func TestSourceTimeLimitSpansTheFiles(t *testing.T) {
+	synctest.Test(t, testSourceTimeLimitSpansTheFiles)
+}
+
+func testSourceTimeLimitSpansTheFiles(t *testing.T) {
 	f := sample(t)
 	exhausted := false
 	d, _ := f.downloader(t, func(r *http.Request) (*http.Response, error) {
@@ -439,6 +444,10 @@ func TestSourceTimeLimitSpansTheFiles(t *testing.T) {
 }
 
 func TestModelStoreAllowsOnlyOneWriter(t *testing.T) {
+	synctest.Test(t, testModelStoreAllowsOnlyOneWriter)
+}
+
+func testModelStoreAllowsOnlyOneWriter(t *testing.T) {
 	f := sample(t)
 	d, _ := f.downloader(t, func(*http.Request) (*http.Response, error) {
 		t.Fatal("a second writer contacted a source")
@@ -464,6 +473,10 @@ func TestModelStoreAllowsOnlyOneWriter(t *testing.T) {
 }
 
 func TestSharedEngineInitializersWaitForTheStore(t *testing.T) {
+	synctest.Test(t, testSharedEngineInitializersWaitForTheStore)
+}
+
+func testSharedEngineInitializersWaitForTheStore(t *testing.T) {
 	f := sample(t)
 	d, _ := f.downloader(t, func(r *http.Request) (*http.Response, error) {
 		return reply(r, 200, f.body(r)), nil

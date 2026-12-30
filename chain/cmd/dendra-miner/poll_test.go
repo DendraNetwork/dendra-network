@@ -220,12 +220,38 @@ func waitFor(t *testing.T, bound time.Duration, ready func() bool) {
 func TestAnOlderRelayKeepsItsPace(t *testing.T) {
 	r := newHeldRelay(t, true)
 	pollMiner(t, r)
-	time.Sleep(6500 * time.Millisecond)
-	r.read(func() {
-		if gap := shortest(r.lists); len(r.lists) < 2 || len(r.lists) > 3 || gap < pollEvery-500*time.Millisecond {
-			t.Errorf("%d lists in 6.5 s, one every %s", len(r.lists), gap)
+	// Measure the interval between requests. Setup before the first
+	// request and descheduling the observer after the window do not count.
+	var end time.Time
+	waitFor(t, 6500*time.Millisecond, func() bool {
+		r.read(func() {
+			if len(r.lists) > 0 {
+				end = r.lists[0].Add(6500 * time.Millisecond)
+			}
+		})
+		return !end.IsZero()
+	})
+	// Stop early on a fourth request, otherwise close the observation
+	// window at its original length. Use arrival times even if we wake late.
+	for time.Now().Before(end) {
+		fourth := false
+		r.read(func() { fourth = len(r.lists) >= 4 })
+		if fourth {
+			break
 		}
-		if r.waits[0] != "" || r.waits[1] != live.Wait(pollWait) {
+		time.Sleep(min(50*time.Millisecond, time.Until(end)))
+	}
+	r.read(func() {
+		n := 0
+		for _, at := range r.lists {
+			if at.Before(end) {
+				n++
+			}
+		}
+		if n < 2 || n > 3 || shortest(r.lists) < pollEvery-500*time.Millisecond {
+			t.Errorf("%d lists in 6.5 s, got %v", n, r.lists)
+		}
+		if len(r.waits) < 2 || r.waits[0] != "" || r.waits[1] != live.Wait(pollWait) {
 			t.Errorf("preferences %q: the first list has no tag to wait with", r.waits)
 		}
 	})

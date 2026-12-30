@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -134,29 +135,31 @@ func (errorAtEOF) Close() error { return nil }
 func TestStalledSourceFallsBackWithProgress(t *testing.T) {
 	for _, item := range []string{"index", "blob"} {
 		t.Run(item, func(t *testing.T) {
-			f := sample(t)
-			fellBack := false
-			client, log := f.downloader(t, func(r *http.Request) (*http.Response, error) {
-				body := f.body(r)
-				resp := reply(r, 200, body)
-				stall := item == "index" && body == f.index || item == "blob" && strings.HasSuffix(r.URL.Path, f.pins[0])
-				if stall && r.URL.Host == "first.example" {
-					resp.Body = &stallBody{strings.NewReader(body[:2]), r.Context()}
-				} else if stall && r.URL.Host == "second.example" {
-					fellBack = true
+			synctest.Test(t, func(t *testing.T) {
+				f := sample(t)
+				fellBack := false
+				client, log := f.downloader(t, func(r *http.Request) (*http.Response, error) {
+					body := f.body(r)
+					resp := reply(r, 200, body)
+					stall := item == "index" && body == f.index || item == "blob" && strings.HasSuffix(r.URL.Path, f.pins[0])
+					if stall && r.URL.Host == "first.example" {
+						resp.Body = &stallBody{strings.NewReader(body[:2]), r.Context()}
+					} else if stall && r.URL.Host == "second.example" {
+						fellBack = true
+					}
+					return resp, nil
+				})
+				client.idle = 30 * time.Millisecond
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				if err := client.install(ctx, "sample", f.pins[0], f.indexPin(), f.pins); err != nil || !fellBack {
+					t.Fatalf("stalled %s blocked fallback: %v", item, err)
 				}
-				return resp, nil
+				if !strings.Contains(log.String(), "no response data for") ||
+					item == "blob" && !strings.Contains(log.String(), "from https://first.example: 0 of 7 bytes") {
+					t.Fatalf("missing source progress or idle error: %s", log)
+				}
 			})
-			client.idle = 30 * time.Millisecond
-			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer cancel()
-			if err := client.install(ctx, "sample", f.pins[0], f.indexPin(), f.pins); err != nil || !fellBack {
-				t.Fatalf("stalled %s blocked fallback: %v", item, err)
-			}
-			if !strings.Contains(log.String(), "no response data for") ||
-				item == "blob" && !strings.Contains(log.String(), "from https://first.example: 0 of 7 bytes") {
-				t.Fatalf("missing source progress or idle error: %s", log)
-			}
 		})
 	}
 }
@@ -178,6 +181,10 @@ func (b *stallBody) Read(p []byte) (int, error) {
 func (*stallBody) Close() error { return nil }
 
 func TestActiveSourceRenewsIdleDeadline(t *testing.T) {
+	synctest.Test(t, testActiveSourceRenewsIdleDeadline)
+}
+
+func testActiveSourceRenewsIdleDeadline(t *testing.T) {
 	f := sample(t)
 	client, log := f.downloader(t, func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host != "first.example" {
@@ -245,6 +252,10 @@ func TestVerifiedBlobClearsFormerMirrorPartials(t *testing.T) {
 }
 
 func TestModelStoreLockWaitIsNamed(t *testing.T) {
+	synctest.Test(t, testModelStoreLockWaitIsNamed)
+}
+
+func testModelStoreLockWaitIsNamed(t *testing.T) {
 	f := sample(t)
 	client, log := f.downloader(t, func(r *http.Request) (*http.Response, error) {
 		t.Fatal("opened a source while another initializer held the lock")

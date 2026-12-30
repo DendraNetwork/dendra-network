@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -300,7 +299,7 @@ func TestRelReplacementSeatPlacedDuringALongJudgement(t *testing.T) {
 			"round":         "2", "commit_end": "40", "reveal_end": "50",
 			"height": "21",
 		} {
-			if err := os.WriteFile(filepath.Join(f.state, name), []byte(v), 0600); err != nil {
+			if err := f.publish(name, v); err != nil {
 				t.Error(err)
 			}
 		}
@@ -312,7 +311,7 @@ func TestRelReplacementSeatPlacedDuringALongJudgement(t *testing.T) {
 		// late still meets 40 and 41 and fails below.
 		for h := 22; h <= 41; h++ {
 			time.Sleep(100 * time.Millisecond)
-			if err := os.WriteFile(filepath.Join(f.state, "height"), []byte(fmt.Sprint(h)), 0600); err != nil {
+			if err := f.publish("height", h); err != nil {
 				t.Error(err)
 			}
 			for deadline := time.Now().Add(20 * time.Second); h == 39 && f.read("seal-job2-audit-dm1juror") == "" && time.Now().Before(deadline); {

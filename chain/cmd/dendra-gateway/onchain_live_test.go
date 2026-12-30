@@ -92,7 +92,7 @@ func TestLiveWordsOnChain(t *testing.T) {
 			t.Errorf("the reply is %s, with %q on the screen", got, r.screen)
 		}
 		time.Sleep(4 * time.Second)
-		if state := s.state(); state != "open" || len(s.b.files()) != 0 {
+		if state := observeNode(s.b.g.jobs.(*networkJobs).chain).jobState(s.jid()); state != "open" || len(s.b.files()) != 0 {
 			t.Errorf("state %q and files %v, want an open job that nobody pays", state, s.b.files())
 		}
 	})

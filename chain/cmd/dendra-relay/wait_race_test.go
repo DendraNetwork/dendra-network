@@ -121,22 +121,39 @@ func TestAWakeUpIsNeverMadeUnderTheStoreLock(t *testing.T) {
 	r.waits.mu.Lock()
 	done := make(chan int, 1)
 	go func() { done <- depositNow(r, "req/j1__dm1a", []byte(`{}`)) }()
-	time.Sleep(300 * time.Millisecond)
-	select {
-	case code := <-done:
-		r.waits.mu.Unlock()
-		t.Fatalf("the deposit woke nobody: %d", code)
-	default:
-	}
-	free := r.store.mu.TryLock()
-	if free {
-		r.store.mu.Unlock()
-	}
-	r.waits.mu.Unlock()
-	if !free {
-		t.Error("the store is locked during a wake-up")
-	}
+	observeBeforeWake(t, r, "j1__dm1a", done, nil)
 	if code := <-done; code != http.StatusOK {
 		t.Errorf("deposit: %d", code)
+	}
+}
+
+// The caller holds waits.mu. A 500 ms start can outlast the old 300 ms
+// sample. Use the same registration guard as the held-reader tests.
+func observeBeforeWake(t *testing.T, r *relay, key string, done <-chan int, inspect func()) {
+	t.Helper()
+	defer r.waits.mu.Unlock()
+	// A free mutex before the writer starts proves nothing. Observe the
+	// committed request under that mutex while wake-up is still blocked.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		select {
+		case code := <-done:
+			t.Fatalf("the deposit woke nobody: %d", code)
+		default:
+		}
+		if r.store.mu.TryLock() {
+			_, stored := r.store.kinds["req"].get(key)
+			r.store.mu.Unlock()
+			if stored {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cannot read the deposited request while wake-up is blocked")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if inspect != nil {
+		inspect()
 	}
 }

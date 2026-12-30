@@ -153,9 +153,31 @@ func newSealedFake(t *testing.T) *sealedFake {
 	return f
 }
 
+// The CLI can read a new height while a bench goroutine advances it.
+// Publish one complete value, including when there are concurrent writers.
+func (f *sealedFake) publish(name string, v any) error {
+	return publishFixture(filepath.Join(f.state, name), v)
+}
+
+func publishFixture(path string, v any) error {
+	out, err := os.CreateTemp(filepath.Dir(path), ".publish-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	_, err = fmt.Fprint(out, v)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), path)
+}
+
 func (f *sealedFake) set(name string, v any) {
 	f.t.Helper()
-	if err := os.WriteFile(filepath.Join(f.state, name), []byte(fmt.Sprint(v)), 0600); err != nil {
+	if err := f.publish(name, v); err != nil {
 		f.t.Fatal(err)
 	}
 }

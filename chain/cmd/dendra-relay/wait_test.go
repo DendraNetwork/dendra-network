@@ -65,15 +65,19 @@ func deposit(t *testing.T, base, path, body string) {
 
 // during starts the read, makes the deposit once the read is under way, and answers how long after
 // the deposit the read came back.
-func during(t *testing.T, read func() heldAnswer, act func()) (heldAnswer, time.Duration) {
+func during(t *testing.T, r *relay, read func() heldAnswer, act func()) (heldAnswer, time.Duration) {
 	t.Helper()
 	got := make(chan heldAnswer, 1)
 	go func() { got <- read() }()
-	time.Sleep(300 * time.Millisecond)
-	select {
-	case early := <-got:
-		t.Fatalf("the request was not held: %d in %s", early.code, early.took)
-	default:
+	deadline := time.After(30 * time.Second)
+	for r.waits.size() != 1 {
+		select {
+		case early := <-got:
+			t.Fatalf("the request was not held: %d in %s", early.code, early.took)
+		case <-deadline:
+			t.Fatal("the read did not register a waiter")
+		case <-time.After(time.Millisecond):
+		}
 	}
 	act()
 	begin := time.Now()
@@ -81,12 +85,12 @@ func during(t *testing.T, read func() heldAnswer, act func()) (heldAnswer, time.
 }
 
 func TestAHeldListIsToldOfItsRequestAtOnce(t *testing.T) {
-	_, srv := waitServer(t, nil)
+	r, srv := waitServer(t, nil)
 	tag := ask(srv.URL, "list?suffix=__dm1a", nil).head.Get("ETag")
 	read := func() heldAnswer {
 		return ask(srv.URL, "list?suffix=__dm1a", map[string]string{"If-None-Match": tag, "Prefer": "wait=10"})
 	}
-	got, delay := during(t, read, func() {
+	got, delay := during(t, r, read, func() {
 		deposit(t, srv.URL, "req/j0__dm1b", `{"ct":"b"}`) // for another miner: it wakes nobody here
 		deposit(t, srv.URL, "req/j1__dm1a", `{"ct":"a"}`)
 	})
@@ -121,10 +125,10 @@ func TestAChangedListIsAnsweredAtOnceAndSaysSo(t *testing.T) {
 }
 
 func TestAHeldAnswer(t *testing.T) {
-	_, srv := waitServer(t, nil)
+	r, srv := waitServer(t, nil)
 	deposit(t, srv.URL, "req/j1__dm1a", `{"ct":"a"}`)
 	read := func() heldAnswer { return ask(srv.URL, "res/j1__dm1a", map[string]string{"Prefer": "wait=10"}) }
-	got, delay := during(t, read, func() { deposit(t, srv.URL, "res/j1__dm1a", `{"ct":"answer"}`) })
+	got, delay := during(t, r, read, func() { deposit(t, srv.URL, "res/j1__dm1a", `{"ct":"answer"}`) })
 	if got.code != http.StatusOK || got.body != `{"ct":"answer"}` || delay > 300*time.Millisecond || got.head.Get("Preference-Applied") != "wait=10" {
 		t.Fatalf("%d after %s: %s %v", got.code, delay, got.body, got.head)
 	}
@@ -213,7 +217,12 @@ func TestWaitingQuestionsLoseNoDeposit(t *testing.T) {
 			}
 		}()
 	}
-	time.Sleep(time.Second)
+	for end := time.Now().Add(30 * time.Second); r.waits.size() != 8; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			close(stop)
+			t.Fatalf("only %d of 8 readers were held", r.waits.size())
+		}
+	}
 	lost := 0
 	for k := 0; k < 20; k++ {
 		stored := false
@@ -252,13 +261,17 @@ func TestOneAddressTakesOnePlaceOfAQueue(t *testing.T) {
 	}
 	open := func(n int, ip, miner string, headers map[string]string, want int) {
 		t.Helper()
+		early := make(chan struct{}, n)
+		refused := n - (want - r.waits.size())
 		for range n {
 			readers.Add(1)
-			go func() { defer readers.Done(); hold(ip, miner, "6", headers) }()
+			go func() { defer readers.Done(); hold(ip, miner, "6", headers); early <- struct{}{} }()
 		}
-		for end := time.Now().Add(3 * time.Second); r.waits.size() != want && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		for end := time.Now().Add(30 * time.Second); r.waits.size() != want || len(early) != refused; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%d returned early, want %d, %d places taken, want %d", len(early), refused, r.waits.size(), want)
+			}
 		}
-		time.Sleep(200 * time.Millisecond) // the requests that found no place are over too
 		if got := r.waits.size(); got != want {
 			t.Fatalf("%d places taken, want %d", got, want)
 		}
@@ -279,14 +292,14 @@ func TestOneAddressTakesOnePlaceOfAQueue(t *testing.T) {
 // A miner that answers its last question changes its own list, and nobody is woken for it. The end
 // of the wait still tells it the new list.
 func TestAListTheMinerChangedItselfIsToldAtTheEndOfTheWait(t *testing.T) {
-	_, srv := waitServer(t, nil)
+	r, srv := waitServer(t, nil)
 	deposit(t, srv.URL, "req/j1__dm1a", `{"ct":"a"}`)
 	first := ask(srv.URL, "list?suffix=__dm1a", nil)
 	if !strings.Contains(first.body, "j1__dm1a") {
 		t.Fatal(first.body)
 	}
 	tag := first.head.Get("ETag")
-	got, _ := during(t, func() heldAnswer {
+	got, _ := during(t, r, func() heldAnswer {
 		return ask(srv.URL, "list?suffix=__dm1a", map[string]string{"If-None-Match": tag, "Prefer": "wait=2"})
 	}, func() { deposit(t, srv.URL, "res/j1__dm1a", `{"ct":"answer"}`) })
 	if got.code != http.StatusOK || got.took < 1900*time.Millisecond || got.head.Get("ETag") == tag || got.body == first.body ||

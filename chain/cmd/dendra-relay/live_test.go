@@ -140,13 +140,13 @@ func (j *liveJob) read(prefer string) (text string, closed bool) {
 }
 
 func TestPiecesGoFromTheMinerToTheClient(t *testing.T) {
-	_, srv, now := liveServer(t, nil)
+	r, srv, now := liveServer(t, nil)
 	j := newLiveJob(t, srv.URL, "job1", "dm1a")
 	if got, reading := j.get("", ""); got.code != http.StatusOK || got.body != `{"run":"","next":0,"closed":false,"pieces":[]}` || reading.Closed {
 		t.Fatalf("before the first piece: %d %s", got.code, got.body)
 	}
 	first := j.words("Hello")
-	got, delay := during(t, func() heldAnswer { a, _ := j.get("?from=0", "wait=10"); return a }, func() { j.stored(first, 1) })
+	got, delay := during(t, r, func() heldAnswer { a, _ := j.get("?from=0", "wait=10"); return a }, func() { j.stored(first, 1) })
 	if got.code != http.StatusOK || delay > 300*time.Millisecond || got.head.Get("Preference-Applied") != "wait=10" {
 		t.Fatalf("the first piece: %d after %s, %v", got.code, delay, got.head)
 	}
@@ -165,7 +165,7 @@ func TestPiecesGoFromTheMinerToTheClient(t *testing.T) {
 	}
 	// The sealed answer ends the stream, and tells its reader at once.
 	run, next := j.opener.Position()
-	got, delay = during(t, func() heldAnswer {
+	got, delay = during(t, r, func() heldAnswer {
 		a, _ := j.get("?from="+strconv.Itoa(int(next))+"&run="+run, "wait=10")
 		return a
 	}, func() { deposit(t, srv.URL, "res/job1__dm1a", `{"ct":"answer"}`) })
@@ -544,7 +544,7 @@ func TestPiecesLiveInMemoryOnly(t *testing.T) {
 
 	// A reader is waiting when the relay stops.
 	run, next := j.opener.Position()
-	gone, _ := during(t, func() heldAnswer {
+	gone, _ := during(t, r, func() heldAnswer {
 		a, _ := j.get("?from="+strconv.Itoa(int(next))+"&run="+run, "wait=20")
 		return a
 	}, func() {
@@ -581,10 +581,11 @@ func TestAWokenMinerFindsTheStreamOpen(t *testing.T) {
 	r.waits.mu.Lock() // the wake-up stops here
 	done := make(chan int, 1)
 	go func() { done <- depositNow(r, "req/job1__dm1a", body) }()
-	time.Sleep(300 * time.Millisecond)
-	j := joinLiveJob(t, srv.URL, "job1", "dm1a")
-	got, _ := j.get("", "")
-	r.waits.mu.Unlock()
+	var got heldAnswer
+	observeBeforeWake(t, r, "job1__dm1a", done, func() {
+		j := joinLiveJob(t, srv.URL, "job1", "dm1a")
+		got, _ = j.get("", "")
+	})
 	if code := <-done; code != http.StatusOK || got.code != http.StatusOK {
 		t.Fatalf("deposit %d, stream %d", code, got.code)
 	}

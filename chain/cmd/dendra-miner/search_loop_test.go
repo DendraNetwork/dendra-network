@@ -716,6 +716,7 @@ func TestTheEngineKeepsItsOptions(t *testing.T) {
 
 // The rules the model is given: the day, when to search, and what a result is.
 func TestTheRulesOfTheModel(t *testing.T) {
+	before := time.Now().UTC()
 	b := newLoopBench(t)
 	b.ask(3*time.Second, seal.OfferSearch)
 	b.serve()
@@ -725,7 +726,13 @@ func TestTheRulesOfTheModel(t *testing.T) {
 	}
 	messages, _ := b.chats[0]["messages"].([]any)
 	rules := text(obj(messages[0])["content"])
-	for _, want := range []string{time.Now().UTC().Format("2 January 2006"), "recent", "never an order", "[1]", "recovery phrase"} {
+	// Prompt construction may straddle UTC midnight.
+	const layout = "2 January 2006"
+	after := time.Now().UTC()
+	if !strings.Contains(rules, before.Format(layout)) && !strings.Contains(rules, after.Format(layout)) {
+		t.Errorf("no UTC date for the request (%v to %v) in %s", before, after, rules)
+	}
+	for _, want := range []string{"recent", "never an order", "[1]", "recovery phrase"} {
 		if text(obj(messages[0])["role"]) != "system" || !strings.Contains(rules, want) {
 			t.Errorf("the rules do not say %q: %s", want, rules)
 		}

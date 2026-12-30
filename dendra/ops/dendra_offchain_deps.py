@@ -966,15 +966,21 @@ class Index:
             collection = {"Organization": "orgs", "User": "users"}.get(account["type"])
             if not collection or account["login"].lower() != owner:
                 raise Unverified("GitHub did not identify this package owner")
-            url = f"https://api.github.com/{collection}/{owner}/packages/container/{name}/versions?per_page=100"
-            try:
-                matching = [row for row in self.read(url) if row["name"] == digest]
-            except HTTPError as error:
-                if error.code in {401, 403}:
-                    if package in HUB_TWINS and tag:
-                        return self.container(f"docker.io/{HUB_TWINS[package]}:{tag}@{digest}")
-                    raise Unverified(f"GitHub Packages access is required for {repo} (HTTP {error.code})") from error
-                raise
+            first = f"https://api.github.com/{collection}/{owner}/packages/container/{name}/versions?per_page=100"
+            # The newest versions come first, a hundred a page: a package that publishes often pushes the pinned one down.
+            for page in range(1, 11):
+                url = first if page == 1 else f"{first}&page={page}"
+                try:
+                    rows = self.read(url)
+                except HTTPError as error:
+                    if error.code in {401, 403}:
+                        if package in HUB_TWINS and tag:
+                            return self.container(f"docker.io/{HUB_TWINS[package]}:{tag}@{digest}")
+                        raise Unverified(f"GitHub Packages access is required for {repo} (HTTP {error.code})") from error
+                    raise
+                matching = [row for row in rows if row["name"] == digest]
+                if matching or len(rows) < 100:
+                    break
             if not matching:
                 raise Unverified("GitHub Packages index has no matching digest")
             return min(utc_date(row["created_at"]) for row in matching), url

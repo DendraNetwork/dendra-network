@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -213,21 +214,46 @@ func (o *ownChain) openPrivate(t *testing.T, id string) privateTx {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, id), 0700))
 	lockPrivateBenchJob(o.t, root, id)
 	m := &txMeter{workloadID: id, openingQuote: func() (int64, error) { return o.head() + privateOpeningBlocks, nil }}
-	require.NoError(t, chain.reserveWorkload(m, ownFee))
-	out, err := chain.txFrom("client", "open-job", []string{id, strconv.FormatInt(ownFee, 10)}, []string{"--model-id", ownModel}, m)
-	if err != nil {
-		t.Fatalf("opening %s: %v", id, err)
-	}
+	o.askAgain(t, "the reservation of "+id, func() error { return chain.reserveWorkload(m, ownFee) })
+	var out string
+	o.askAgain(t, "opening "+id, func() (err error) {
+		out, err = chain.txFrom("client", "open-job", []string{id, strconv.FormatInt(ownFee, 10)}, []string{"--model-id", ownModel}, m)
+		return err
+	})
 	return privateTx{m, "open-job", out}
+}
+
+// askAgain plays ask until it succeeds. Right after a block, a busy node refuses a read of the history now and then
+// (HTTP 500), or its index still lacks a receipt: the generator asks again at its next turn, and so does the bench.
+// That read comes before anything is saved or sent. A refusal that lasts a minute, or any other error, is final.
+func (o *ownChain) askAgain(t *testing.T, what string, ask func() error) {
+	t.Helper()
+	o.gatewayUntil(t, what, time.Minute, func() bool {
+		err := ask()
+		if err == nil {
+			return true
+		}
+		var unsent *notSentError
+		var before *beforeEscrowError
+		nothingSent := strings.HasPrefix(what, "the reservation") || errors.As(err, &unsent) || errors.As(err, &before)
+		busy := strings.Contains(err.Error(), "history query returned HTTP 5") ||
+			strings.Contains(err.Error(), "incomplete indexed workload history")
+		if !nothingSent || !busy {
+			t.Fatalf("%s: %v", what, err)
+		}
+		t.Logf("%s: %v, asked again", what, err)
+		return false
+	})
 }
 func (o *ownChain) settlePrivate(t *testing.T, m *txMeter) privateTx {
 	chain := o.read
 	t.Helper()
 	m.delivery = &privateDelivery{Answer: "42"}
-	out, err := chain.txFrom("client", "settle-semantic", settleArgs(m.workloadID), nil, m)
-	if err != nil {
-		t.Fatalf("settlement of %s: %v", m.workloadID, err)
-	}
+	var out string
+	o.askAgain(t, "settlement of "+m.workloadID, func() (err error) {
+		out, err = chain.txFrom("client", "settle-semantic", settleArgs(m.workloadID), nil, m)
+		return err
+	})
 	return privateTx{m, "settle-semantic", out}
 }
 func (o *ownChain) commitPrivate(t *testing.T, all ...privateTx) {
@@ -242,14 +268,14 @@ func (o *ownChain) commitPrivate(t *testing.T, all ...privateTx) {
 	}
 }
 
-// A block can come between two signatures: three tries, and the money is counted for each of them.
+// A block can come between two signatures, often on a busy machine: eight tries, and the money is counted for each.
 func (o *ownChain) tryBlock(t *testing.T, play func() bool) {
 	t.Helper()
-	for range 3 {
+	for range 8 {
 		o.nextBlock()
 		if play() {
 			return
 		}
 	}
-	t.Fatal("three tries, and never all of them in one block")
+	t.Fatal("eight tries, and never all of them in one block")
 }

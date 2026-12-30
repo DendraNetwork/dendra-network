@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/cardattest"
@@ -17,6 +18,10 @@ func (c *countingRenewer) RenewCard() bool { c.n.Add(1); return true }
 
 // The task renews at its start, then once per period; owner mode and a missing Registrar have no task.
 func TestCardAttestTaskRenewsEveryPeriod(t *testing.T) {
+	synctest.Test(t, testCardAttestTaskRenewsEveryPeriod)
+}
+
+func testCardAttestTaskRenewsEveryPeriod(t *testing.T) {
 	if cardAttestTasks("dendra1owner", &countingRenewer{}, time.Millisecond) != nil {
 		t.Fatal("owner mode has a card attestation task")
 	}
@@ -34,7 +39,7 @@ func TestCardAttestTaskRenewsEveryPeriod(t *testing.T) {
 	if err := tasks[0].Run(ctx, func() { beats.Add(1) }); err != nil {
 		t.Fatal(err)
 	}
-	if n := r.n.Load(); n < 2 || n > 4 || beats.Load() != n {
+	if n := r.n.Load(); n != 3 || beats.Load() != n {
 		t.Fatalf("%d renewals and %d beats in 100 ms at a 40 ms period", n, beats.Load())
 	}
 	if cardattest.Period != 6*time.Hour {

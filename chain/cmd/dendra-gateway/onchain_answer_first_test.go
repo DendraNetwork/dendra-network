@@ -258,13 +258,20 @@ func (c *firstChain) gateway(t *testing.T, home string, over map[string]string) 
 	return b
 }
 
-func (c *firstChain) height() int64 {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	h, err := c.read.latestHeight(ctx)
-	if err != nil {
-		c.t.Fatal(err)
-	}
+// height asks a busy node again: one refused read says nothing about the chain.
+func (c *firstChain) height() (h int64) {
+	c.t.Helper()
+	refused := ""
+	c.gatewayUntil(c.t, "the height of the chain", 30*time.Second, func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var err error
+		if h, err = c.read.latestHeight(ctx); err != nil && err.Error() != refused {
+			refused = err.Error()
+			c.t.Logf("the node refused its height: %s", refused)
+		}
+		return err == nil
+	})
 	return h
 }
 

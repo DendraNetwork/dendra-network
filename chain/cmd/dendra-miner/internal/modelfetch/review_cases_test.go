@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -142,6 +143,10 @@ func (*eofAfterDeadline) Close() error { return nil }
 
 // The source deadline expires after the body arrives and before the final hash.
 func TestCompleteDownloadSurvivesSourceDeadline(t *testing.T) {
+	synctest.Test(t, testCompleteDownloadSurvivesSourceDeadline)
+}
+
+func testCompleteDownloadSurvivesSourceDeadline(t *testing.T) {
 	f := sample(t)
 	weight := "sha256:" + f.pins[0]
 	var ranges []string

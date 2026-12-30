@@ -94,10 +94,11 @@ func TestUnorderedSettlementOnChain(t *testing.T) {
 				t.Log("its block came before its timeout: played again")
 				continue
 			}
-			if expired.class != txIncludedFailed || expired.fee != 0 || chain.jobState(jid) != "open" {
-				t.Fatalf("a settlement past its timeout: %+v, state %q; want a refusal that costs nothing", expired, chain.jobState(jid))
+			state := observeNode(chain).jobState(jid)
+			if expired.class != txIncludedFailed || expired.fee != 0 || state != "open" {
+				t.Fatalf("a settlement past its timeout: %+v, state %q; want a refusal that costs nothing", expired, state)
 			}
-			if debit := before.client - c.balance(t, c.client); debit != ownFee+opened.fee {
+			if debit := before.client - o.balance(t, c.client); debit != ownFee+opened.fee {
 				t.Errorf("the paying key was debited %d udndr, want the escrow and the opening, %d", debit, ownFee+opened.fee)
 			}
 			again := &txMeter{}
@@ -184,9 +185,13 @@ func (o *ownChain) checkKilledGateway(t *testing.T) {
 		}
 		jid := files[0]
 		raw, _ := os.ReadFile(filepath.Join(home, "home", "settlements", jid))
-		if state := o.read.jobState(jid); state != "open" && try < 3 {
+		state := observeNode(o.read).jobState(jid)
+		if jobPaid(state) && try < 3 {
 			t.Logf("the settlement was in its block before the kill (%s): played again", state)
 			continue
+		}
+		if state != "open" {
+			t.Fatalf("job %s at the stop: got %q, want open", jid, state)
 		}
 		t.Logf("killed with the job open and %s on disk", bytes.TrimSpace(raw))
 		var kept queuedSettlement
@@ -274,11 +279,14 @@ func (o *ownChain) checkLostSettlement(t *testing.T, full bool) {
 		o.mu.Lock()
 		jid := o.jid
 		o.mu.Unlock()
-		state := o.read.jobState(jid)
+		state := observeNode(o.read).jobState(jid)
 		b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == remaining })
-		if state != "open" && try < 3 {
+		if jobPaid(state) && try < 3 {
 			t.Logf("settlement landed before the stop (%s), retrying", state)
 			continue
+		}
+		if state != "open" {
+			t.Fatalf("job %s at the stop: got %q, want open", jid, state)
 		}
 		if full {
 			if reply != "HTTP 200, settled <nil>" {
@@ -577,13 +585,39 @@ func (o *ownChain) restUp() bool {
 
 // call reads one route of the node's RPC, false when it does not answer.
 func (o *ownChain) call(route string, query url.Values, result any) bool {
-	resp, err := http.Get(o.rpc + route + "?" + query.Encode())
+	client := &http.Client{Timeout: 48 * time.Second}
+	// Status and mempool already have an outer poll. A broadcast is a write
+	// even though Comet exposes it as an HTTP GET.
+	if route == "/tx" || route == "/tx_search" {
+		client.Transport = observationTransport{http.DefaultTransport, 2 * time.Second}
+	}
+	resp, err := client.Get(o.rpc + route + "?" + query.Encode())
 	if err != nil {
+		o.t.Logf("RPC %s: %v", route, err)
 		return false
 	}
 	defer resp.Body.Close()
-	doc := struct{ Result any }{Result: result}
-	return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&doc) == nil
+	if resp.StatusCode != http.StatusOK {
+		o.t.Logf("RPC %s: %s", route, resp.Status)
+		return false
+	}
+	var doc struct {
+		Result json.RawMessage
+		Error  json.RawMessage
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		o.t.Logf("RPC %s: %v", route, err)
+		return false
+	}
+	if len(doc.Error) > 0 && string(doc.Error) != "null" || string(doc.Result) == "null" {
+		o.t.Logf("RPC %s: refused result %s", route, doc.Error)
+		return false
+	}
+	if err := json.Unmarshal(doc.Result, result); err != nil {
+		o.t.Logf("RPC %s: %v", route, err)
+		return false
+	}
+	return true
 }
 
 func (o *ownChain) head() int64 {
@@ -602,8 +636,14 @@ func (o *ownChain) head() int64 {
 
 func (o *ownChain) nextBlock() {
 	o.t.Helper()
-	from := o.head()
-	o.gatewayUntil(o.t, "the next block", 30*time.Second, func() bool { return o.head() > from })
+	var from int64
+	o.gatewayUntil(o.t, "the next block", 30*time.Second, func() bool {
+		if from == 0 {
+			from = o.head()
+			return false
+		}
+		return o.head() > from
+	})
 }
 
 func (c *firstChain) gatewayUntil(t *testing.T, what string, limit time.Duration, ok func() bool) {
@@ -662,8 +702,8 @@ func (o *ownChain) look(t *testing.T) sightings {
 		t.Fatal("the transactions of the paying key could not be read")
 	}
 	n, err := strconv.Atoi(found.Total)
-	if err != nil {
-		t.Fatalf("the transactions of the paying key: %v", err)
+	if err != nil || n < 0 {
+		t.Fatalf("the transactions of the paying key: invalid count %q", found.Total)
 	}
 	return sightings{o.balance(t, o.client), o.balance(t, o.wallet), n}
 }
@@ -691,7 +731,7 @@ func (o *ownChain) answeredJob(t *testing.T, engine *networkJobs) (string, txRec
 // paidOnce checks one job against the records of every transaction sent for it, and answers as earnedOnce.
 func (o *ownChain) paidOnce(t *testing.T, jid string, before sightings, recs []txRecord) bool {
 	t.Helper()
-	if state := o.read.jobState(jid); !jobPaid(state) {
+	if state := observeNode(o.read).jobState(jid); !jobPaid(state) {
 		t.Fatalf("the job reads %q, want it paid", state)
 	}
 	counted, _ := questionSpend(recs, ownFee, 20000, 0)
@@ -704,7 +744,7 @@ func (o *ownChain) paidOnce(t *testing.T, jid string, before sightings, recs []t
 // paidWith checks one job by the number of transactions the paying key signed for it, and answers as earnedOnce.
 func (o *ownChain) paidWith(t *testing.T, jid string, before sightings, want int) bool {
 	t.Helper()
-	if state := o.read.jobState(jid); !jobPaid(state) {
+	if state := observeNode(o.read).jobState(jid); !jobPaid(state) {
 		t.Fatalf("the job reads %q, want it paid", state)
 	}
 	o.nextBlock()

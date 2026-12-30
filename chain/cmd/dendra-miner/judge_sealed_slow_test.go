@@ -75,7 +75,7 @@ func (e *slowEngine) release() { e.once.Do(func() { close(e.gate) }) }
 // chain's file `want`, moves the chain to `after` (the phase is over) and lets the call answer.
 func duringTheCall(t *testing.T, f *sealedFake, e *slowEngine, to, after int, want string) {
 	set := func(h int) {
-		if err := os.WriteFile(filepath.Join(f.state, "height"), []byte(fmt.Sprint(h)), 0600); err != nil {
+		if err := f.publish("height", h); err != nil {
 			t.Error(err)
 		}
 	}
@@ -213,13 +213,13 @@ func TestSealedAbstentionIsSealedDuringASlowEngineCall(t *testing.T) {
 	w.sealed.every = 10 * time.Millisecond
 	done := w.sealedPass(sealedJobs)
 	w.whileEngine(func() {
-		if err := os.WriteFile(filepath.Join(f.state, "height"), []byte("26"), 0600); err != nil {
+		if err := f.publish("height", 26); err != nil {
 			t.Error(err)
 		}
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && f.read("seal-job1-audit-dm1juror") == ""; {
 			time.Sleep(10 * time.Millisecond)
 		}
-		if err := os.WriteFile(filepath.Join(f.state, "height"), []byte("31"), 0600); err != nil {
+		if err := f.publish("height", 31); err != nil {
 			t.Error(err)
 		}
 	})
@@ -255,7 +255,7 @@ func TestSealedSeatAnchoredDuringASlowEngineCallTakesTheHeldVote(t *testing.T) {
 	w.whileEngine(func() {
 		for name, v := range map[string]string{"height": "11", "jury-0": `{"members":["dm1juror","dm1y"],"anchored_height":"10"}`,
 			"block-10.json": `{"height":10,"finalize_block_events":[{"type":"audit_requested","attributes":[{"key":"job_id","value":"job1"},{"key":"round","value":"1"},{"key":"commit_end","value":"30"},{"key":"reveal_end","value":"40"}]}]}`} {
-			if err := os.WriteFile(filepath.Join(f.state, name), []byte(v), 0600); err != nil {
+			if err := f.publish(name, v); err != nil {
 				t.Error(err)
 			}
 		}
@@ -321,7 +321,9 @@ func TestSealedRevealIsNotMissedBehindSlowRelayReads(t *testing.T) {
 		h, _ := os.ReadFile(filepath.Join(f.state, "height"))
 		var n int
 		_, _ = fmt.Sscan(strings.TrimSpace(string(h)), &n)
-		_ = os.WriteFile(filepath.Join(f.state, "height"), []byte(fmt.Sprint(n+1)), 0600)
+		if err := f.publish("height", n+1); err != nil {
+			t.Error(err)
+		}
 		mu.Unlock()
 		_, _ = rw.Write([]byte(`{}`))
 	}))

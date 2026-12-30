@@ -171,6 +171,11 @@ func TestTheFolderThatIsKept(t *testing.T) {
 }
 
 func TestTwoStartsOfOnePod(t *testing.T) {
+	// Keep the real file lock. Only the cancellation and retry clocks are virtual.
+	synctest.Test(t, testTwoStartsOfOnePod)
+}
+
+func testTwoStartsOfOnePod(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 	var first, second bytes.Buffer
 	lock, err := alone(t.Context(), path, &first)

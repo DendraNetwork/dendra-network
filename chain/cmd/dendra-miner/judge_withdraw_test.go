@@ -143,7 +143,9 @@ esac
 				b, _ := os.ReadFile(path)
 				if string(b) != token && len(b) == len(token) {
 					fresh, _ := json.Marshal(withdrawalReceipt{string(b), receipt.Miner, 201})
-					_ = os.WriteFile(path+".ack", fresh, 0600)
+					if err := publishFixture(path+".ack", string(fresh)); err != nil {
+						t.Error(err)
+					}
 					return
 				}
 			}
