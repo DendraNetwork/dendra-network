@@ -20,11 +20,12 @@
 #                         SEARCH_MACHINES=N the number of your machines behind this internet connection.
 #                       The owner address is printed below and by h-run.sh before anything starts: check it
 #                       before YES=1.
-# A key outside the allow-list is ignored, and named. A value outside its allowed set, and any value that
+# Unknown names can contain pasted secrets. Only their count is reported.
+# A value outside its allowed set, and any value that
 # carries a quote, a dollar sign, a backquote, a space or any other character outside letters, digits and
 # . _ : / @ , = ? % + ~ - is refused, never cleaned up: the refusal is written into the file, and h-run.sh
 # then starts nothing and says why.
-# The payout address is checked with the miner's own rule (final_season_address.py::payable_address, shipped
+# The payout address is checked with the rig's account check (payout.py::payable_address, shipped
 # in this package's lib/ from the release it was built from): an address one character off is refused here,
 # before anything is installed. A refused wallet is printed only when it starts with dendra1 (a checksum error
 # is worth seeing); anything else -- a recovery phrase, a private key in whatever encoding -- is refused
@@ -34,13 +35,13 @@
 # HiveOS sources this file: it returns, it never exits, and it leaves no setting of its own behind.
 
 _dendra_hive_payable(){ # <lib dir> <address> -> 0 payable | 1 refused | 3 not verifiable; the reason on stdout
-  [ -r "$1/final_season_address.py" ] || { echo "the address check is not in this package ($1)"; return 3; }
+  [ -r "$1/payout.py" ] || { echo "the address check is not in this package ($1)"; return 3; }
   command -v python3 >/dev/null 2>&1 || { echo "python3 is required to verify the address checksum, and this rig has none"; return 3; }
   python3 -I -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 try:
-    from final_season_address import payable_address
+    from payout import payable_address
 except Exception as e:
     print("the address check could not be loaded: " + type(e).__name__)
     sys.exit(3)
@@ -124,17 +125,26 @@ _dendra_hive_config(){
     esac
     # The web search is judged apart: a wrong value keeps the search off, and the cards work.
     case "$k" in SEARCH|SEARCH_MACHINES)
-      shown="$(printf '%s' "$v" | LC_ALL=C tr -cd ' -~' | cut -c1-40)"
       if [[ $seen == *" $k "* ]]; then search_refused="$k is given twice in the Extra config. Keep one line $k="
       elif [ "$k" = SEARCH ] && [[ $v =~ ^[01]$ ]]; then search="$v"
-      elif [ "$k" = SEARCH ]; then search_refused="the Extra config reads SEARCH=\"$shown\". Wanted: SEARCH=1 (on) or SEARCH=0 (off)"
+      elif [ "$k" = SEARCH ]; then search_refused="Write SEARCH=1 (on) or SEARCH=0 (off)"
       elif [[ $v =~ ^(0|[1-9][0-9]{0,6})$ ]] && [ "$v" -le 1000000 ]; then machines="$v"
-      else search_refused="SEARCH_MACHINES reads \"$shown\". Wanted: a whole number from 1 to 1000000, or 0 when it is not known. Write for example SEARCH_MACHINES=5 in the Extra config"; fi
+      else search_refused="SEARCH_MACHINES takes a whole number from 0 to 1000000. 0 means unknown"
+      fi
       seen="$seen$k "; continue ;;
     esac
     case "$k" in
+      # A saved flight sheet for another network cannot authorize mainnet mining.
+      NETWORK|DENDRA_NETWORK)
+        if [[ $v != mainnet ]]; then
+          refused="${refused}$k must be mainnet
+"
+        fi
+        continue ;;
       YES|ROLE|LIGHT|OWNER_SIGNS|MODEL|GPUS|WAN_PORT|EXTERNAL_ADDRESS) : ;;
-      *) ignored="${ignored:+$ignored,}$k"; continue ;;
+      *)
+        ignored=$((ignored + 1))
+        continue ;;
     esac
     case "$seen" in *" $k "*) refused="${refused}$k is given twice in the Extra config
 "; continue ;; esac
@@ -161,13 +171,13 @@ _dendra_hive_config(){
       MODEL=auto) refused="${refused}Remove MODEL=auto to use the card policy
 " ;;
       MODEL=*) if [[ $v =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]]; then model="$v"
-               else refused="${refused}MODEL takes one model id (letters, digits and . _ : / -), not $v
+               else refused="${refused}MODEL takes one model id (letters, digits and . _ : / -)
 "; fi ;;
-      YES=*) refused="${refused}YES takes 1 (consent) or 0, not $v
+      YES=*) refused="${refused}YES takes 1 (consent) or 0
 " ;;
-      ROLE=*) refused="${refused}ROLE takes miner or judge, not $v
+      ROLE=*) refused="${refused}ROLE takes miner or judge
 " ;;
-      LIGHT=*) refused="${refused}LIGHT takes 1 or 0, not $v
+      LIGHT=*) refused="${refused}LIGHT takes 1 or 0
 " ;;
     esac
   done <<< "${CUSTOM_USER_CONFIG:-}"
@@ -213,7 +223,7 @@ _dendra_hive_config(){
 "
     fi
   fi
-  [ -n "$ignored" ] && printf '[dendra] Extra config ignored (not in the allow-list YES, ROLE, LIGHT, OWNER_SIGNS, MODEL, GPUS, WAN_PORT, EXTERNAL_ADDRESS, SEARCH_MACHINES, SEARCH=0|1): %s\n' "$ignored"
+  [ -n "$ignored" ] && printf '[dendra] Unknown settings ignored in Extra config: %s\n' "$ignored"
   [ -n "$search_refused" ] && printf '[dendra] The web search will not start: %s. The miner is not concerned.\n' "$search_refused"
   # The file is built in memory, written once, and read back before it is reported as written. A write that
   # fails -- a full disk, a read-only directory -- leaves no usable configuration behind: never the previous
@@ -245,7 +255,7 @@ _dendra_hive_config(){
   if [ -n "$refused" ]; then
     printf '%s' "$refused" | while IFS= read -r line; do [ -n "$line" ] && printf '[dendra] refused: %s\n' "$line"; done
   else
-    printf '[dendra] configuration written: role %s, light %s, consent %s, model %s, owner address %s\n' "$role" "$light" "$yes" "$model" "$wallet"
+    printf '[dendra] configuration written: role %s, light %s, consent %s, model %s, owner address %s\n' "$role" "$light" "$yes" "$(kit_card_names "$model")" "$wallet"
     if [ "$owner_signs" = 1 ]; then
       printf '[dendra] the wallet %s signs offline, holds the stake and receives the pay. Check the address before YES=1.\n' "$wallet"
     else

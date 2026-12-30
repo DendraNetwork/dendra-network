@@ -12,8 +12,7 @@ import (
 )
 
 // answerHashVector is one case of testdata/answer_hash_vectors.json, the public vectors the miner's test
-// (cmd/dendra-miner/answer_hash_test.go) and an independent Python implementation
-// (services/tests/test_answer_hash_vectors.py) recompute too.
+// (cmd/dendra-miner/answer_hash_test.go) and an independent Python implementation also recompute.
 type answerHashVector struct {
 	Name        string `json:"name"`
 	JobID       string `json:"job_id"`

@@ -16,9 +16,7 @@ const (
 	enginesASearch = 2               // requests to the web engines for one search, our harmless query included
 	engineLeast    = 5 * time.Second // what must be left of a search to ask one: less would make a slow engine look silent
 
-	// What the search tool may send in one lease, all its connections together. A search sends 3 KB. The longest query, sent again
-	// because the engine closed the line, takes 10.5 KB in all (dendra/onchain-staging/dendra_searcher_test.sh). The door only cuts a
-	// connection at 8 KB: a tool that keeps two just under that is doing something else.
+	// Apply one traffic limit across all connections in a search.
 	leaseUp = 12 << 10
 )
 
@@ -29,8 +27,7 @@ const (
 	harmlessNews = "news"      // three stories
 )
 
-// openEnough is how many results of the open sources make the web engines useless for a kind of question. For facts, those
-// beside the question do not count.
+// Stop before querying web engines when public sources already provide enough results.
 func openEnough(k websearch.Kind) int {
 	switch k {
 	case websearch.KindWeather:
@@ -41,10 +38,7 @@ func openEnough(k websearch.Kind) int {
 	return math.MaxInt // the engines are asked at once, beside the open sources
 }
 
-// askWeb asks one web engine through the search tool. A second one is asked only when the first gave too little, or when the
-// first request was our harmless query. It is never asked after a refusal: the same words could make it refuse too.
-// Of what an engine says of a page of Wikipedia, a request for the words of a wallet is dropped like any other: the encyclopedia
-// may explain them, and this text is not known to be its own.
+// Never try another engine after a refusal. The same query could trigger another refusal.
 func (s *Searcher) askWeb(ctx context.Context, q question, turn *webTurn) (a webAnswer) {
 	for n := range enginesASearch { // the pace leaves 10 s between two requests to one engine: it is never the same
 		name := nextEngine(turn.choices(), n > 0, q.kind)

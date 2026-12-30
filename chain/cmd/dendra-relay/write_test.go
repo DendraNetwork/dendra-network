@@ -1,13 +1,7 @@
 package main
 
-// Translated from test_relay_write.py: what none of the part-suites can test alone, the order of
-// the checks. (1) the nominal path; (2) an invalid signature never reaches the replay guard; (3)
-// a foreign key does not reach it either; (4) silent registry and unknown miner are two answers;
-// (5) a stale registry still writes; (6) replay end to end; (7) shapes refused before any
-// cryptography; (8) one changed body byte breaks everything; (9) the height handed to the replay
-// guard is re-read from the signed bytes; (10) what gets persisted; (11) the count per mode;
-// (12) a req is attributed to the paying client; (13) truncation proven by next_key and the
-// lookup by id; (14) the kit floor.
+// Reject invalid signatures and foreign keys before updating replay state. Read the height from
+// the signed bytes. Check payer attribution and distinguish an unknown miner from a silent registry.
 
 import (
 	"encoding/json"
@@ -25,9 +19,7 @@ var writeBase = struct {
 	height    uint64
 }{"reveal", "job7__m1", []byte("payload"), "m1", 1000}
 
-// writeCall drives one verdict the way the Python bench does, with real keys and real modules. The
-// guard is passed so the bench can count the calls with a spy, exactly as the Python suite
-// injects its own.
+// writeCall exercises the write policy with an injected guard so the test can count calls.
 func writeCall(t *testing.T, r *relay, guard replayGuard, reg MinerRegistry, jobs JobRegistry,
 	kind, key string, body []byte, miner string, height uint64, k testKey,
 	sigOverride []byte, head *uint64, kitFloor int64, requireFee bool) writeResult {
@@ -41,7 +33,6 @@ func writeCall(t *testing.T, r *relay, guard replayGuard, reg MinerRegistry, job
 }
 
 func TestWriteNominalPath(t *testing.T) {
-	// test_relay_write.py (1).
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -77,7 +68,7 @@ func persistHas(res writeResult, key string) bool {
 }
 
 func TestWriteInvalidSignatureNeverReachesReplay(t *testing.T) {
-	// test_relay_write.py (2): the oracle and the poisoning.
+	// The oracle and the poisoning.
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -93,7 +84,6 @@ func TestWriteInvalidSignatureNeverReachesReplay(t *testing.T) {
 }
 
 func TestWriteForeignKeyRefusedAtAttribution(t *testing.T) {
-	// test_relay_write.py (3).
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	stranger := newTestKey(t)
@@ -113,7 +103,7 @@ func TestWriteForeignKeyRefusedAtAttribution(t *testing.T) {
 }
 
 func TestWriteRegistryAbsences(t *testing.T) {
-	// test_relay_write.py (4): silent registry and unknown miner are not conflated.
+	// Silent registry and unknown miner are not conflated.
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	spy := newAntireplaySpy(r.now)
@@ -134,7 +124,7 @@ func TestWriteRegistryAbsences(t *testing.T) {
 }
 
 func TestWriteStaleRegistryStillWrites(t *testing.T) {
-	// test_relay_write.py (5): a stale registry is accepted, and the regime says so; strictness is a choice.
+	// A stale registry is accepted, and the regime says so; strictness is a choice.
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -156,7 +146,6 @@ func TestWriteStaleRegistryStillWrites(t *testing.T) {
 }
 
 func TestWriteReplayEndToEnd(t *testing.T) {
-	// test_relay_write.py (6).
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -182,7 +171,6 @@ func TestWriteReplayEndToEnd(t *testing.T) {
 }
 
 func TestWriteShapesBeforeCryptography(t *testing.T) {
-	// test_relay_write.py (7).
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -204,7 +192,7 @@ func TestWriteShapesBeforeCryptography(t *testing.T) {
 }
 
 func TestWriteOneBodyByteBreaksEverything(t *testing.T) {
-	// test_relay_write.py (8): the signature is bound to the exact body.
+	// The signature is bound to the exact body.
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -224,9 +212,7 @@ func TestWriteOneBodyByteBreaksEverything(t *testing.T) {
 }
 
 func TestWriteHeightIsRereadFromSignedBytes(t *testing.T) {
-	// test_relay_write.py (9): the high-water anchors on the height the signature covers. In this
-	// port the sealing is not injectable, so the lying-canon case is unreachable by construction:
-	// the height read back is always the one in the message. What is measured is the value.
+	// The replay guard must receive the height from the signed bytes.
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -243,7 +229,7 @@ func TestWriteHeightIsRereadFromSignedBytes(t *testing.T) {
 }
 
 func TestWritePersistedRegime(t *testing.T) {
-	// test_relay_write.py (10): {mode, height} per entry, and null is not degraded.
+	// {mode, height} per entry, and null is not degraded.
 	r := newTestRelay(t, nil)
 	victim := newTestKey(t)
 	reg := newFakeRegistry(map[string]string{"m1": victim.address})
@@ -281,7 +267,7 @@ func TestWritePersistedRegime(t *testing.T) {
 }
 
 func TestWriteReqBelongsToPayingClient(t *testing.T) {
-	// test_relay_write.py (12): the property of the binding is that a legitimate operator cannot
+	// The property of the binding is that a legitimate operator cannot
 	// write a req, whatever it can write elsewhere.
 	r := newTestRelay(t, nil)
 	client := newTestKey(t)
@@ -346,7 +332,7 @@ func TestWriteReqBelongsToPayingClient(t *testing.T) {
 }
 
 func TestWriteTruncationAndLookupByID(t *testing.T) {
-	// test_relay_write.py (13): the truncation is proven by next_key, and a lookup by id bypasses it.
+	// The truncation is proven by next_key, and a lookup by id bypasses it.
 	r := newTestRelay(t, nil)
 	client := newTestKey(t)
 	operator := newTestKey(t)
@@ -401,7 +387,7 @@ func (b *byIDJobs) client(jobID string) (string, RegState) {
 func (b *byIDJobs) listTruncated() bool { return b.inner.listTruncated() }
 
 func TestWriteKitFloor(t *testing.T) {
-	// test_relay_write.py (14): the floor reads the signed body, after the signature and the
+	// The floor reads the signed body, after the signature and the
 	// attribution, before the replay guard; dormant with no floor; the client's req is not held
 	// to it; a body that declares nothing is refused by name once armed.
 	r := newTestRelay(t, nil)

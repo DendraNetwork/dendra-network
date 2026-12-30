@@ -95,6 +95,15 @@ func TestComposeMinRuleOnFabricatedFiles(t *testing.T) {
 	if ok, who := installersRequireNewer(all("#!/bin/bash\n" + composeMinMarker + "\n")); !ok {
 		t.Fatalf("the marker in every installer is not seen: %s", who)
 	}
+	withoutJoin := func(f string) (string, error) {
+		if f == "deploy/join.sh" {
+			return "", nil
+		}
+		return composeMinMarker + "\n", nil
+	}
+	if ok, who := installersRequireNewer(withoutJoin); ok || who != "deploy/join.sh" {
+		t.Fatalf("the validator installer lacks the marker: %v %s", ok, who)
+	}
 	one := func(f string) (string, error) {
 		if f == composeInstallers[0] {
 			return composeMinMarker + "\n", nil

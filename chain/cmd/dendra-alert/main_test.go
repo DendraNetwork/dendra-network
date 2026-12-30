@@ -32,7 +32,6 @@ type fixture struct {
 	clock    time.Time
 	rpc      func() (int, string)
 	capacity func() (int, string)
-	status   func() (int, string)
 	proof    func() (int, string)
 	block    func(height string) (int, string)
 	hookCode int
@@ -42,7 +41,11 @@ type fixture struct {
 }
 
 func rpcJSON(height, ts string, catching bool) string {
-	return fmt.Sprintf(`{"result":{"sync_info":{"latest_block_height":%q,"latest_block_time":%q,"catching_up":%v}}}`, height, ts, catching)
+	return statusFor("dendra", height, ts, catching)
+}
+
+func statusFor(id, height, ts string, catching bool) string {
+	return fmt.Sprintf(`{"result":{"node_info":{"network":%q},"sync_info":{"latest_block_height":%q,"latest_block_time":%q,"catching_up":%v}}}`, id, height, ts, catching)
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -52,8 +55,9 @@ func newFixture(t *testing.T) *fixture {
 	f.dir = filepath.Join(f.home, ".dendra-alert")
 	f.clock = time.Date(2026, 10, 24, 6, 0, 0, 0, time.UTC)
 	f.rpc = func() (int, string) { return 200, rpcJSON("100", f.clock.Format(time.RFC3339Nano), false) }
-	f.capacity = func() (int, string) { return 200, `{"verified":{"live_nodes":4,"kit_versions":{"3":4}}}` }
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[]}` }
+	f.capacity = func() (int, string) {
+		return 200, fmt.Sprintf(`{"generated_at":%d,"onchain":{"measured":true,"present":4},"verified":{"live_nodes":4,"kit_versions":{"3":4}}}`, f.clock.Unix())
+	}
 	// The snapshot is always built twenty seconds before the clock of the fixture, so that a test that moves the
 	// clock does not turn the feed old. A test of the proof check sets its own feed.
 	f.block = func(string) (int, string) { return 404, "{}" } // a test of the interval check serves its blocks
@@ -67,12 +71,14 @@ func newFixture(t *testing.T) *fixture {
 		var code int
 		var body string
 		switch r.URL.Path {
+		case "/dendra/emission/v1/params":
+			code, body = 200, `{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"1000000000"}}`
+		case "/dendra/jobs/v1/params":
+			code, body = 200, `{"params":{"min_kit_version":"0"}}`
 		case "/rpc/status":
 			code, body = f.rpc()
 		case "/capacity":
 			code, body = f.capacity()
-		case "/programme/status":
-			code, body = f.status()
 		case "/proof":
 			code, body = f.proof()
 		case "/rpc/block":
@@ -105,14 +111,12 @@ func newFixture(t *testing.T) *fixture {
 	}))
 	t.Cleanup(f.hook.Close)
 	env := map[string]string{
-		"HOME":       f.home,
-		setDiskPath:  f.home,
-		setRPC:       f.srv.URL + "/rpc",
-		setCapacity:  f.srv.URL + "/capacity",
-		setProgramme: f.srv.URL + "/programme",
-		setProof:     f.srv.URL + "/proof",
-		setPayoutDir: filepath.Join(f.home, "payout"),
-		setEnvFile:   filepath.Join(f.home, "env"),
+		"HOME":      f.home,
+		setDiskPath: f.home,
+		setRPC:      f.srv.URL + "/rpc",
+		setRESTURL:  f.srv.URL, setCapacity: f.srv.URL + "/capacity",
+		setProof:   f.srv.URL + "/proof",
+		setEnvFile: filepath.Join(f.home, "env"),
 		// The board tests feed the proof feed snapshots dated by constants, whatever the clock says: the
 		// proof check is off in the fixture, and the tests of that check turn it on with proofOn.
 		setSkip:                  "proof,interval",
@@ -142,6 +146,8 @@ func newFixture(t *testing.T) *fixture {
 
 func (f *fixture) runDocker(_ context.Context, name string, args ...string) ([]byte, error) {
 	key := name + " " + strings.Join(args, " ")
+	/*
+	*/
 	for prefix, out := range f.docker {
 		if strings.HasPrefix(key, prefix) {
 			if strings.HasPrefix(out, "ERR:") {
@@ -165,8 +171,7 @@ func (f *fixture) runDocker(_ context.Context, name string, args ...string) ([]b
 func (f *fixture) setConfig(m map[string]string) {
 	f.t.Helper()
 	env := map[string]string{
-		"HOME": f.home, setRPC: f.srv.URL + "/rpc", setCapacity: f.srv.URL + "/capacity",
-		setProgramme: f.srv.URL + "/programme", setPayoutDir: filepath.Join(f.home, "payout"),
+		"HOME": f.home, setRPC: f.srv.URL + "/rpc", setRESTURL: f.srv.URL, setCapacity: f.srv.URL + "/capacity",
 		setEnvFile: filepath.Join(f.home, "env"), setProof: f.srv.URL + "/proof", setSkip: "proof,interval",
 	}
 	for k, v := range m {
@@ -234,13 +239,13 @@ func TestConfigDefaultsAndPrecedence(t *testing.T) {
 		t.Errorf("defaults are not the documented ones: %+v", c)
 	}
 	os.MkdirAll(c.dir, 0o700)
-	os.WriteFile(filepath.Join(c.dir, "settings"), []byte("# comment\nDENDRA_ALERT_STALL_S=120\nDENDRA_ALERT_ACCEPTED_UNGRADED_DAYS=\"0, 1 6\"\nDENDRA_ALERT_SKIP_CHECKS=payout\nDENDRA_ALERT_CHAIN_MEM_PERCENT=88\n"), 0o600)
+	os.WriteFile(filepath.Join(c.dir, "settings"), []byte("# comment\nDENDRA_ALERT_STALL_S=120\nDENDRA_ALERT_SKIP_CHECKS=payout\nDENDRA_ALERT_CHAIN_MEM_PERCENT=88\n"), 0o600)
 	env[setMemPercent] = "95"
 	c, err = loadConfig(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.stallS != 120 || c.memPercent != 95 || !c.accepted[6] || !c.accepted[0] || !c.skip["payout"] {
+	if c.stallS != 120 || c.memPercent != 95 || !c.skip["payout"] {
 		t.Errorf("file and environment were not read in order: %+v", c)
 	}
 }
@@ -248,7 +253,7 @@ func TestConfigDefaultsAndPrecedence(t *testing.T) {
 func TestConfigRefusals(t *testing.T) {
 	bad := []struct{ name, val string }{
 		{setStallS, "0"}, {setStallS, "ten"}, {setMemPercent, "-5"}, {setRepeatH, "0"}, {setUnknownN, "0"},
-		{setKitBelowMax, "-1"}, {setAccepted, "3,x"}, {setSkip, "nothing"}, {setRPC, "ftp://x"}, {setEnvFile, "relative/.env"},
+		{setKitBelowMax, "-1"}, {setSkip, "nothing"}, {setRPC, "ftp://x"}, {setEnvFile, "relative/.env"},
 	}
 	for _, b := range bad {
 		env := map[string]string{"HOME": t.TempDir(), b.name: b.val}
@@ -502,6 +507,7 @@ func newMemoryFixture(t *testing.T, settings map[string]string) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.memoryTargets = nil // Exercise the standalone container reader, without a cgroup target.
 	for _, name := range checkNames {
 		cfg.skip[name] = name != "memory"
 	}
@@ -705,29 +711,29 @@ func TestKit(t *testing.T) {
 	if r := f.app.checkKit(ctx); r.Err == nil {
 		t.Errorf("a missing .env must be unreadable: %+v", r)
 	}
-	f.writeEnv("OTHER=1\nDENDRA_KIT_MIN=\n")
+	f.writeEnv("OTHER=1\nKIT_MIN=\n")
 	if r := f.app.checkKit(ctx); r.Err != nil || len(r.Findings) != 0 || !strings.HasPrefix(r.Note, "dormant") {
 		t.Errorf("both unset is dormant: %+v", r)
 	}
-	f.writeEnv("DENDRA_KIT_MIN=3\n")
+	f.writeEnv("KIT_MIN=3\n")
 	if r := f.app.checkKit(ctx); len(r.Findings) != 1 || r.Findings[0].Key != "kit-config" {
 		t.Errorf("one without the other must fire kit-config: %+v", r)
 	}
-	f.writeEnv("DENDRA_KIT_MIN=0\nDENDRA_KIT_DEADLINE=2026-10-25T00:00:00Z\n")
+	f.writeEnv("KIT_MIN=0\nKIT_DEADLINE=2026-10-25T00:00:00Z\n")
 	if r := f.app.checkKit(ctx); len(r.Findings) != 1 || r.Findings[0].Key != "kit-config" {
 		t.Errorf("a floor of 0 must fire kit-config: %+v", r)
 	}
-	f.writeEnv("DENDRA_KIT_MIN=3\nDENDRA_KIT_DEADLINE=tomorrow\n")
+	f.writeEnv("KIT_MIN=3\nKIT_DEADLINE=tomorrow\n")
 	if r := f.app.checkKit(ctx); len(r.Findings) != 1 || r.Findings[0].Key != "kit-config" {
 		t.Errorf("a bad deadline must fire kit-config: %+v", r)
 	}
 	// Outside the lead window the capacity registry is not read.
 	f.capacity = func() (int, string) { t.Error("capacity read outside the window"); return 500, "" }
-	f.writeEnv("DENDRA_KIT_MIN=3\nDENDRA_KIT_DEADLINE=2026-10-28T06:00:00Z\n")
+	f.writeEnv("KIT_MIN=3\nKIT_DEADLINE=2026-10-28T06:00:00Z\n")
 	if r := f.app.checkKit(ctx); r.Err != nil || len(r.Findings) != 0 {
 		t.Errorf("four days out: %+v", r)
 	}
-	f.writeEnv("DENDRA_KIT_MIN=3\nDENDRA_KIT_DEADLINE=2026-10-23T06:00:00Z\n")
+	f.writeEnv("KIT_MIN=3\nKIT_DEADLINE=2026-10-23T06:00:00Z\n")
 	if r := f.app.checkKit(ctx); r.Err != nil || len(r.Findings) != 0 || !strings.Contains(r.Note, "has passed") {
 		t.Errorf("a passed deadline: %+v", r)
 	}
@@ -735,31 +741,31 @@ func TestKit(t *testing.T) {
 	f.capacity = func() (int, string) {
 		return 200, `{"verified":{"live_nodes":9,"kit_versions":{"0":1,"2":1,"3":5,"4":2}}}`
 	}
-	f.writeEnv("export DENDRA_KIT_MIN=\"3\"  # floor\nDENDRA_KIT_DEADLINE=2026-10-27T06:00:00Z\n")
+	f.writeEnv("export KIT_MIN=\"3\"  # floor\nKIT_DEADLINE=2026-10-27T06:00:00Z\n")
 	r := f.app.checkKit(ctx)
 	if len(r.Findings) != 1 || r.Findings[0].Key != "kit-adoption" || r.Findings[0].Fingerprint != "below=2" {
 		t.Fatalf("kits 0 and 2 are below 3: want below=2: %+v", r)
 	}
-	contains(t, "text", r.Findings[0].Text, "2 of 9 proven live nodes")
+	contains(t, "text", r.Findings[0].Text, "2 of 9 miner identities")
 	f.setConfig(map[string]string{setKitBelowMax: "2"})
 	if r := f.app.checkKit(ctx); len(r.Findings) != 0 {
 		t.Errorf("two below with two tolerated: %+v", r)
 	}
 	f.setConfig(nil)
-	f.writeEnv("DENDRA_KIT_MIN=2\nDENDRA_KIT_DEADLINE=2026-10-27T06:00:00Z\n")
+	f.writeEnv("KIT_MIN=2\nKIT_DEADLINE=2026-10-27T06:00:00Z\n")
 	if r := f.app.checkKit(ctx); len(r.Findings) != 1 || r.Findings[0].Fingerprint != "below=1" {
 		t.Errorf("only kit 0 is below 2: %+v", r)
 	}
-	f.writeEnv("DENDRA_KIT_MIN=1\nDENDRA_KIT_DEADLINE=2026-10-27T06:00:00Z\n")
+	f.writeEnv("KIT_MIN=1\nKIT_DEADLINE=2026-10-27T06:00:00Z\n")
 	if r := f.app.checkKit(ctx); len(r.Findings) != 1 || r.Findings[0].Fingerprint != "below=1" {
 		t.Errorf("a signed report with no kit field counts as below 1: %+v", r)
 	}
 	for name, body := range map[string]string{
-		"no verified":     `{}`,
-		"no kit_versions": `{"verified":{"live_nodes":1}}`,
-		"no live_nodes":   `{"verified":{"kit_versions":{}}}`,
-		"non-numeric key": `{"verified":{"live_nodes":1,"kit_versions":{"x":1}}}`,
-		"negative count":  `{"verified":{"live_nodes":1,"kit_versions":{"3":-1}}}`,
+		"no verified":       `{}`,
+		"no kit_versions":   `{"verified":{"live_nodes":1}}`,
+		"null kit_versions": `{"verified":{"kit_versions":null}}`,
+		"non-numeric key":   `{"verified":{"live_nodes":1,"kit_versions":{"x":1}}}`,
+		"negative count":    `{"verified":{"live_nodes":1,"kit_versions":{"3":-1}}}`,
 	} {
 		body := body
 		f.capacity = func() (int, string) { return 200, body }
@@ -773,168 +779,25 @@ func TestKit(t *testing.T) {
 	}
 }
 
-func TestGrading(t *testing.T) {
-	f := newFixture(t)
-	ctx := context.Background()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[7,0,1,6]}` }
-	f.setConfig(map[string]string{setAccepted: "0,1,6"})
-	r := f.app.checkGrading(ctx)
-	if len(r.Findings) != 1 || r.Findings[0].Fingerprint != "days=7" {
-		t.Fatalf("day 7 is the only one not accepted: %+v", r)
-	}
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[0,1,6]}` }
-	if r := f.app.checkGrading(ctx); r.Err != nil || len(r.Findings) != 0 {
-		t.Errorf("only accepted days: %+v", r)
-	}
-	f.status = func() (int, string) { return 200, `{"day":14}` }
-	if r := f.app.checkGrading(ctx); r.Err == nil || len(r.Findings) != 0 {
-		t.Errorf("a status without the field is unreadable, not empty: %+v", r)
-	}
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":["x"]}` }
-	if r := f.app.checkGrading(ctx); r.Err == nil {
-		t.Errorf("a non-integer day is unreadable: %+v", r)
-	}
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[]}` }
-	f.setConfig(nil)
-	if r := f.app.checkGrading(ctx); r.Err != nil || len(r.Findings) != 0 {
-		t.Errorf("an empty list is fine: %+v", r)
-	}
-}
-
-// TestBaseline: the list install stores is what the public status holds, sorted and without repeats; a status
-// that cannot be read, or that lacks the field, gives no list (an absent list is not an empty one).
-func TestBaseline(t *testing.T) {
-	f := newFixture(t)
-	var out bytes.Buffer
-	f.app.out = &out
-	cases := []struct {
-		name string
-		code int
-		body string
-		want string
-	}{
-		{"old days in any order, with a repeat", 200, `{"ungraded_ranked_days":[6,0,1,6]}`, "ungraded_ranked_days=0,1,6\n"},
-		{"one day", 200, `{"ungraded_ranked_days":[6]}`, "ungraded_ranked_days=6\n"},
-		{"no day", 200, `{"ungraded_ranked_days":[]}`, "ungraded_ranked_days=\n"},
-		{"field absent", 200, `{"day":14}`, ""},
-		{"field null", 200, `{"ungraded_ranked_days":null}`, ""},
-		{"day is a string", 200, `{"ungraded_ranked_days":["x"]}`, ""},
-		{"negative day", 200, `{"ungraded_ranked_days":[0,-1]}`, ""},
-		{"not JSON", 200, `<html>`, ""},
-		{"HTTP error", 503, `{"ungraded_ranked_days":[0]}`, ""},
-	}
-	for _, c := range cases {
-		c := c
-		f.status = func() (int, string) { return c.code, c.body }
-		out.Reset()
-		code := f.app.cmdBaseline()
-		if c.want == "" {
-			if code == 0 || out.Len() != 0 {
-				t.Errorf("%s: want a refusal with no list, got code %d and %q", c.name, code, out.String())
-			}
-			continue
-		}
-		if code != 0 || out.String() != c.want {
-			t.Errorf("%s: want %q, got code %d and %q", c.name, c.want, code, out.String())
-		}
-	}
-}
-
-// TestBaselineSilencesOnlyKnownDays: the list read at install, written as the accepted days, keeps the first
-// pass quiet, and a day that appears afterwards raises the alert.
-func TestBaselineSilencesOnlyKnownDays(t *testing.T) {
-	f := newFixture(t)
-	ctx := context.Background()
-	var out bytes.Buffer
-	f.app.out = &out
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[1,0,6]}` }
-	if f.app.cmdBaseline() != 0 {
-		t.Fatal("the baseline was not read")
-	}
-	line := strings.TrimSpace(out.String())
-	list := strings.TrimPrefix(line, "ungraded_ranked_days=")
-	settings := "# written by install\n" + setAccepted + "=" + list + "\n"
-	if err := os.WriteFile(filepath.Join(f.dir, "settings"), []byte(settings), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f.setConfig(nil)
-	if r := f.app.checkGrading(ctx); r.Err != nil || len(r.Findings) != 0 {
-		t.Errorf("the days of the baseline must stay quiet: %+v", r)
-	}
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[0,1,6,7]}` }
-	r := f.app.checkGrading(ctx)
-	if len(r.Findings) != 1 || r.Findings[0].Fingerprint != "days=7" {
-		t.Errorf("a day outside the baseline must alert alone: %+v", r)
-	}
-	// An empty baseline is a written zero days: every day alerts.
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[]}` }
-	out.Reset()
-	f.app.cmdBaseline()
-	if strings.TrimSpace(out.String()) != "ungraded_ranked_days=" {
-		t.Fatalf("an empty list is printed as an empty value: %q", out.String())
-	}
-	os.WriteFile(filepath.Join(f.dir, "settings"), []byte(setAccepted+"=\n"), 0o600)
-	f.setConfig(nil)
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[2]}` }
-	if r := f.app.checkGrading(ctx); len(r.Findings) != 1 {
-		t.Errorf("with an empty baseline day 2 must alert: %+v", r)
-	}
-}
-
-// TestStatusShowsBaseline: the status command prints the accepted days in effect.
-func TestStatusShowsBaseline(t *testing.T) {
-	f := newFixture(t)
-	var out bytes.Buffer
-	f.app.out = &out
-	f.setConfig(map[string]string{setAccepted: "6,0 1"})
-	f.app.cmdStatus()
-	contains(t, "status with a baseline", out.String(), "baseline  accepted ranked days with no grade: 0,1,6\n")
-	out.Reset()
-	f.setConfig(nil)
-	f.app.cmdStatus()
-	contains(t, "status without a baseline", out.String(), "baseline  accepted ranked days with no grade: none")
-}
-
-func TestPayout(t *testing.T) {
-	f := newFixture(t)
-	dir := filepath.Join(f.home, "payout")
-	os.MkdirAll(dir, 0o700)
-	logp := filepath.Join(dir, "season-payout.log")
-	alertp := filepath.Join(dir, "season-payout.alert")
-	if r := f.app.checkPayout(); len(r.Findings) != 1 || r.Findings[0].Key != "payout-silent" || r.Findings[0].Fingerprint != "no log" {
-		t.Errorf("no log at all: %+v", r)
-	}
-	os.WriteFile(logp, []byte("x\n"), 0o600)
-	os.Chtimes(logp, f.clock.Add(-6*time.Hour), f.clock.Add(-6*time.Hour))
-	if r := f.app.checkPayout(); r.Err != nil || len(r.Findings) != 0 {
-		t.Errorf("a log 6 h old is fine (limit 7 h): %+v", r)
-	}
-	os.Chtimes(logp, f.clock.Add(-7*time.Hour), f.clock.Add(-7*time.Hour))
-	if r := f.app.checkPayout(); len(r.Findings) != 1 || r.Findings[0].Key != "payout-silent" {
-		t.Errorf("a log 7 h old is silent: %+v", r)
-	}
-	os.Chtimes(logp, f.clock, f.clock)
-	os.WriteFile(alertp, []byte("2026-10-24T03:00:05Z season payout: exit 3: run finished: the payout exited 3, the lines above say why\nlog: x\n"), 0o600)
-	r := f.app.checkPayout()
-	if len(r.Findings) != 1 || r.Findings[0].Key != "payout-alert" {
-		t.Fatalf("the alert file must fire: %+v", r)
-	}
-	if strings.Contains(r.Findings[0].Fingerprint, "2026-10-24") {
-		t.Errorf("the fingerprint carries the timestamp, so every new alert line would count as a change: %q", r.Findings[0].Fingerprint)
-	}
-	contains(t, "text", r.Findings[0].Text, "exit 3")
-	contains(t, "read", r.Findings[0].Read, "dendra_season_payout_cron.sh status")
-	os.WriteFile(alertp, []byte("free text without the shape\n"), 0o600)
-	if r := f.app.checkPayout(); len(r.Findings) != 1 || r.Findings[0].Fingerprint != "unparsed" {
-		t.Errorf("an unparsed alert still fires: %+v", r)
-	}
-}
-
 // ---- passes
 
 func (f *fixture) run() int {
 	f.t.Helper()
+	/*
+	*/
 	return f.app.cmdRun()
+}
+
+// Exercise delivery, reminders and recovery with a kit deadline in the lead window.
+func (f *fixture) adoption(below int) {
+	f.t.Helper()
+	f.writeEnv("KIT_MIN=3\nKIT_DEADLINE=2026-10-27T06:00:00Z\n")
+	f.capacity = func() (int, string) {
+		if below < 0 {
+			return 503, ""
+		}
+		return 200, fmt.Sprintf(`{"verified":{"kit_versions":{"2":%d,"3":4}}}`, below)
+	}
 }
 
 func (f *fixture) healthy() {
@@ -946,14 +809,10 @@ func (f *fixture) healthy() {
 	writeProc(f.t, f.app.procRoot, 4242, "VmRSS:\t 1024000 kB\nVmSwap:\t 0 kB\n")
 	writeProcCgroup(f.t, f.app.procRoot, 4242, "node")
 	writeMemoryCgroup(f.t, f, "node", 1000<<20, 2048<<20, 0)
-	f.writeEnv("DENDRA_KIT_MIN=\nDENDRA_KIT_DEADLINE=\n")
+	f.writeEnv("KIT_MIN=\nKIT_DEADLINE=\n")
 	f.rpc = func() (int, string) {
 		return 200, rpcJSON(fmt.Sprint(100+f.clock.Unix()/5), f.clock.Format(time.RFC3339Nano), false)
 	}
-	dir := filepath.Join(f.home, "payout")
-	os.MkdirAll(dir, 0o700)
-	os.WriteFile(filepath.Join(dir, "season-payout.log"), []byte("ok\n"), 0o600)
-	os.Chtimes(filepath.Join(dir, "season-payout.log"), f.clock, f.clock)
 }
 
 func TestRunQuietWhenHealthy(t *testing.T) {
@@ -967,7 +826,6 @@ func TestRunQuietWhenHealthy(t *testing.T) {
 		f.rpc = func() (int, string) {
 			return 200, rpcJSON(fmt.Sprint(100+f.clock.Unix()%1000), f.clock.Format(time.RFC3339Nano), false)
 		}
-		os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock)
 	}
 	if m := f.messages(); len(m) != 0 {
 		t.Errorf("a healthy host posted: %q", m)
@@ -984,54 +842,51 @@ func TestRunAlertLifecycle(t *testing.T) {
 	}
 	moving()
 	f.run()
-	// A grading alert starts.
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	// A kit adoption alert starts.
+	f.adoption(1)
 	f.advance(5 * time.Minute)
 	moving()
 	f.run()
 	m := f.messages()
-	if len(m) != 1 || !strings.Contains(m[0], "firing grading-ungraded") || !strings.Contains(m[0], "Read: curl -s") {
+	if len(m) != 1 || !strings.Contains(m[0], "firing kit-adoption") || !strings.Contains(m[0], "Read: curl -s") {
 		t.Fatalf("one firing message with its read command: %q", m)
 	}
 	// Same condition on the next passes: nothing new.
 	for i := 0; i < 5; i++ {
 		f.advance(5 * time.Minute)
 		moving()
-		os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock)
 		f.run()
 	}
 	if len(f.messages()) != 1 {
 		t.Fatalf("an alert repeated on every pass: %q", f.messages())
 	}
-	// The content changes: a new day.
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3,4]}` }
+	// A second miner reports an older kit.
+	f.adoption(2)
 	f.advance(5 * time.Minute)
 	moving()
 	f.run()
-	if m := f.messages(); len(m) != 2 || !strings.Contains(m[1], "changed grading-ungraded") || !strings.Contains(m[1], "3,4") {
+	if m := f.messages(); len(m) != 2 || !strings.Contains(m[1], "changed kit-adoption") || !strings.Contains(m[1], "2 of 6") {
 		t.Fatalf("a changed fingerprint must post changed: %q", m)
 	}
 	// 12 h of reminders.
 	f.advance(11*time.Hour + 50*time.Minute)
 	moving()
-	os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock)
 	f.run()
 	if len(f.messages()) != 2 {
 		t.Fatalf("under the reminder delay: %q", f.messages())
 	}
 	f.advance(10 * time.Minute)
 	moving()
-	os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock)
 	f.run()
 	if m := f.messages(); len(m) != 3 || !strings.Contains(m[2], "still firing") {
 		t.Fatalf("the reminder: %q", m)
 	}
 	// It ends.
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[]}` }
+	f.adoption(0)
 	f.advance(5 * time.Minute)
 	moving()
 	f.run()
-	if m := f.messages(); len(m) != 4 || !strings.Contains(m[3], "resolved grading-ungraded") {
+	if m := f.messages(); len(m) != 4 || !strings.Contains(m[3], "resolved kit-adoption") {
 		t.Fatalf("resolved: %q", m)
 	}
 	f.advance(5 * time.Minute)
@@ -1048,8 +903,8 @@ func TestRunBlocksAndMemoryTogether(t *testing.T) {
 	f.rpc = func() (int, string) { return 200, rpcJSON("1", f.clock.Format(time.RFC3339Nano), false) }
 	f.run()
 	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 3000000 kB\nVmSwap:\t 0 kB\n")
+	writeMemoryCgroup(t, f, "node", 1950<<20, 2048<<20, 0)
 	f.advance(16 * time.Minute) // the height never moved
-	os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock)
 	f.run()
 	m := strings.Join(f.messages(), "\n")
 	contains(t, "messages", m, "firing blocks-stalled")
@@ -1412,12 +1267,12 @@ func TestMainnetMemoryMissingCaddyIsNotMeasured(t *testing.T) {
 func TestUnreadableNeedsSeveralPassesAndKeepsOldAlerts(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	f.run()
 	if len(f.messages()) != 1 {
 		t.Fatalf("setup: %q", f.messages())
 	}
-	f.status = func() (int, string) { return 500, "" }
+	f.adoption(-1)
 	for i := 1; i <= 2; i++ {
 		f.advance(5 * time.Minute)
 		f.run()
@@ -1428,15 +1283,15 @@ func TestUnreadableNeedsSeveralPassesAndKeepsOldAlerts(t *testing.T) {
 	f.advance(5 * time.Minute)
 	f.run()
 	m := f.messages()
-	if len(m) != 2 || !strings.Contains(m[1], "firing grading-unreadable") {
+	if len(m) != 2 || !strings.Contains(m[1], "firing kit-unreadable") {
 		t.Fatalf("the third failed pass raises the unreadable alert: %q", m)
 	}
-	// The source answers again: the unreadable alert ends, and the day-3 alert is still there.
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	// The source answers again: the unreadable alert ends, and the adoption alert is still there.
+	f.adoption(1)
 	f.advance(5 * time.Minute)
 	f.run()
 	m = f.messages()
-	if len(m) != 3 || !strings.Contains(m[2], "resolved grading-unreadable") {
+	if len(m) != 3 || !strings.Contains(m[2], "resolved kit-unreadable") {
 		t.Fatalf("recovery: %q", m)
 	}
 }
@@ -1444,7 +1299,7 @@ func TestUnreadableNeedsSeveralPassesAndKeepsOldAlerts(t *testing.T) {
 func TestFailedDeliveryIsRetried(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	f.hookCode = 500
 	if c := f.run(); c != 1 {
 		t.Fatalf("a failed delivery must exit 1, got %d", c)
@@ -1454,7 +1309,7 @@ func TestFailedDeliveryIsRetried(t *testing.T) {
 	if c := f.run(); c != 0 {
 		t.Fatalf("exit %d", c)
 	}
-	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing grading-ungraded") {
+	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing kit-adoption") {
 		t.Fatalf("the message must go out on the next pass: %q", m)
 	}
 }
@@ -1462,9 +1317,9 @@ func TestFailedDeliveryIsRetried(t *testing.T) {
 func TestSkippedCheckDropsItsRecordsQuietly(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	f.run()
-	f.setConfig(map[string]string{setSkip: "grading"})
+	f.setConfig(map[string]string{setSkip: "kit"})
 	f.advance(5 * time.Minute)
 	f.run()
 	if len(f.messages()) != 1 {
@@ -1479,7 +1334,7 @@ func TestSkippedCheckDropsItsRecordsQuietly(t *testing.T) {
 func TestStatusPostsNothingAndWritesNothing(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	var out bytes.Buffer
 	f.app.out = &out
 	if c := f.app.cmdStatus(); c != 1 {

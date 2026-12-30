@@ -13,10 +13,6 @@
     {"user": "10008:10008", "mounts": ["bind /data/home rw", "bind /data/search-counts rw", "bind /proof-rpc ro", "secret /run/secrets/workload_api_key ro", "secret /run/secrets/relay_token ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp", "DENDRA_HOME": "/data/home"}},
     {"user": "10006:10006", "mounts": ["bind /data/home rw", "bind /data/quota rw", "bind /data/search-counts ro", "secret /run/secrets/api_key ro", "secret /run/secrets/relay_token ro", "secret /run/secrets/quota_salt ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp", "DENDRA_HOME": "/data/home"}}
   ],
-  "miner": [
-    {"user": "10009:10009", "mounts": ["bind /data rw"], "ro": true, "tmpfs": ["/tmp:size=16m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp"}},
-    {"user": "", "mounts": ["volume /data/keys rw", "bind /run/dendra-secrets ro"], "ro": false, "tmpfs": [], "drop": [], "security": [], "env": {"DENDRA_KEYRING_DIR": "/data/keys/cosmos"}}
-  ],
   "miner-go": [
     {"user": "65532:65532", "mounts": ["bind /keys ro", "bind /state rw"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "p2p-witness"},
     {"user": "65532:65532", "mounts": ["bind /state ro", "bind /counts ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}, "runs": "dendra-exporter"},
@@ -47,6 +43,9 @@
     {"user": "", "mounts": ["volume /data/hw ro", "volume /run/dendra-observations rw", "volume /root/.dendra rw"], "ro": false, "tmpfs": [], "drop": [], "security": [], "env": {}},
     {"user": "10001:10001", "mounts": ["volume /run/dendra-observations rw", "bind /data rw", "bind /data/config/vrf_key ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp"}},
     {"user": "10003:10003", "mounts": ["volume /run/dendra-observations rw", "bind /data rw", "bind /data/config/vrf_key ro"], "ro": true, "tmpfs": ["/tmp:size=64m,mode=1777"], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {"HOME": "/tmp"}}
+  ],
+  "proof": [
+    {"user": "10010:10010", "mounts": ["bind /published/genesis.json ro", "bind /proof-rpc ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}}
   ],
   "relay-go": [
     {"user": "10005:10005", "mounts": ["bind /data/relay-store rw", "secret /run/secrets/relay_token ro"], "ro": true, "tmpfs": [], "drop": ["ALL"], "security": ["no-new-privileges:true"], "env": {}}

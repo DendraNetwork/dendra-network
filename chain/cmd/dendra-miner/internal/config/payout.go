@@ -9,12 +9,7 @@ import (
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
-// PayoutAddressWhy is "" when addr is a payout address the chain records, else why not. It is the chain's rule
-// (x/jobs/keeper/msg_server_miner.go::payoutAccount and ::payeeAccount): an address of this chain in its canonical
-// spelling, whose checksum holds, of the 20 bytes of a key or the 32 of a derived account, and no module account
-// (x/jobs/types/payee.go::ModuleAccountAt). The checksum is what makes an address one character off a refusal
-// instead of pay sent to an account nobody holds. deploy/mainnet-miner/install.sh::payout_check applies the same
-// rule before anything is written; config/payout_test.go::TestInstallerAndMinerAgreeOnTheWallet compares the two.
+// PayoutAddressWhy checks a payout address against the chain's acceptance rules.
 func PayoutAddressWhy(addr string) string {
 	hrp, raw, err := bech32.DecodeAndConvert(addr)
 	if err != nil || hrp != "dendra" {
@@ -33,9 +28,7 @@ func PayoutAddressWhy(addr string) string {
 	return ""
 }
 
-// OwnerAddressWhy is "" when addr can own a miner, else why not: an address the chain records (PayoutAddressWhy)
-// that is the 20 bytes of a key, since the owner signs the registration and a derived account of 32 bytes holds no
-// key. deploy/mainnet-miner/install.sh applies the same rule to --owner (payout_check, then the length).
+// OwnerAddressWhy requires a key address because the owner must sign registration.
 func OwnerAddressWhy(addr string) string {
 	if why := PayoutAddressWhy(addr); why != "" {
 		return why
@@ -49,10 +42,7 @@ func OwnerAddressWhy(addr string) string {
 // addressShaped is the spelling of a dendra1 address: the prefix and characters of the bech32 alphabet only.
 var addressShaped = regexp.MustCompile(`^dendra1[02-9ac-hj-np-z]{1,100}$`)
 
-// ShownWallet is how a refused wallet value is printed: itself when it is written like an address, so that the
-// operator sees which address was refused, else a mention that it is not printed. A recovery phrase or a private key
-// pasted in the wrong field is never written like an address, so a refusal never prints one
-// (deploy/mainnet-miner/install.sh applies the same rule to --wallet).
+// ShownWallet hides malformed addresses because the operator may have pasted a secret.
 func ShownWallet(v string) string {
 	if addressShaped.MatchString(v) {
 		return v

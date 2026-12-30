@@ -372,13 +372,7 @@ func (s *relaySigner) accountNumberAndSequence(address string) (string, string, 
 		}
 		return "", "", err
 	}
-	// Numbers stay json.Number: a module account's number is a bare JSON number, and a float holds 53 bits.
-	var doc map[string]any
-	dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(out)))
-	dec.UseNumber()
-	if dec.Decode(&doc) != nil {
-		return "", "", fmt.Errorf("the account answer is not JSON")
-	}
+	doc := readObject([]byte(out))
 	account := doc
 	if v, ok := doc["account"].(map[string]any); ok {
 		account = v
@@ -387,6 +381,9 @@ func (s *relaySigner) accountNumberAndSequence(address string) (string, string, 
 		if v, ok := account[key].(map[string]any); ok {
 			account = v
 		}
+	}
+	if address == "" || account["address"] != address {
+		return "", "", fmt.Errorf("account address does not match the signing key")
 	}
 	raw, has := account["account_number"]
 	if !has || raw == nil {

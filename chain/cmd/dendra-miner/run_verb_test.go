@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig/netsigtest"
 )
 
@@ -204,5 +206,26 @@ func TestCPUJudgeSettings(t *testing.T) {
 		if registrationRole(s) != identity.RoleJudge || len(wish.Work) != 0 || !wish.Judge || wish.Embedder == "" {
 			t.Fatalf("CPU judge registration role %s, declaration %+v", registrationRole(s), wish)
 		}
+	}
+}
+
+func TestStatusModelNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	board := status.NewBoard()
+	e := workmodel.Lookup("text-12gb")
+	if err := board.Set("models", object{"wanted": []string{e.ID}, "loaded": e.Tag}); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := board.Document([]supervise.State{{Name: "daemon", Core: true, Running: true}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = status.Write(path, doc); err != nil {
+		t.Fatal(err)
+	}
+	human := captureMinerStdout(t, statusCLI, []string{"--file", path})
+	raw := captureMinerStdout(t, statusCLI, []string{"--file", path, "--json"})
+	if !json.Valid([]byte(raw)) || !strings.Contains(raw, e.ID) || !strings.Contains(raw, e.Tag) || strings.Contains(human, e.ID) || strings.Contains(human, e.Tag) || strings.Count(human, e.Name) < 2 {
+		t.Fatal("status must translate both the tag and the id only in the human report")
 	}
 }

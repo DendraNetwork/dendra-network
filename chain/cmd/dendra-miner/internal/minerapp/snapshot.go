@@ -92,10 +92,7 @@ func MonitorStake(doc map[string]any, status []byte, role string) {
 	}
 }
 
-// SampleIncome uses one node for the installed identities and their wallets.
-// Each argument is a name, then a colon and the last block already counted
-// for it. sampleBudget leaves time for the reading in progress when it ends:
-// the app waits for the answer during sampleLimit.
+// SampleIncome shares one node across wallets and reserves time to return the current reading.
 func SampleIncome(status []byte, args []string) map[string]any {
 	until := time.Now().Add(sampleBudget)
 	read, _ := nodeFor(status, 3*time.Second)

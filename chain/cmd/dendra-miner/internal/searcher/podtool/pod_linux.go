@@ -87,7 +87,6 @@ func alone(ctx context.Context, path string, say io.Writer) (*os.File, error) {
 	}
 }
 
-// programs makes the pod ready for the search, and says how its two programs of dendra-miner are started.
 func (o podOptions) programs() (door, searcher program, err error) {
 	self, err := os.Executable()
 	if err != nil {

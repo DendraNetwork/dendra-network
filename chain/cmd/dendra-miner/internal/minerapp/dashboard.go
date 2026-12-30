@@ -7,9 +7,7 @@ import (
 	"time"
 )
 
-// The dashboard of the status page: one card per subject, one sentence each, the level written as a word as well as
-// coloured. A card says what was read. A value the page did not read is "Not read", never a pass: a card is green only
-// for a reading that was made and is fine.
+// Each dashboard card summarizes one part of miner health.
 
 const (
 	levelOK     = "ok"
@@ -26,7 +24,6 @@ func newCard(title, level, text string) card {
 	return card{Title: title, Level: level, Word: levelWords[level], Text: text}
 }
 
-// dashInput is what the cards read: strings and numbers already taken from the miner's own documents.
 type dashInput struct {
 	Now          time.Time
 	Container    string // docker state of the miner container; "" when the miner could not be verified
@@ -135,25 +132,33 @@ func dashboardCards(in dashInput) []card {
 		cards = append(cards, newCard("Other cards", levelWarn, more+", because a miner locks a stake. The free memory and disk decide how many start. The Updates page says how much each one locks and gives the command."))
 	}
 
-	switch in.Update {
-	case "overdue", "stuck":
-		cards = append(cards, newCard("Kit updates", levelBad, updateWarning(in.Update)))
-	case "waiting":
-		cards = append(cards, newCard("Kit updates", levelBad, updateWarning("failed")))
+	return append(cards, updateCard(in.Update))
+}
+
+func updateCard(result string) card {
+	const title = "Kit updates"
+	switch result {
+	case "overdue":
+		return newCard(title, levelBad, "No update visit has come for two days. Open Updates to check the schedule.")
+	case "stuck":
+		return newCard(title, levelBad, "The update visits come, but something on this machine stops them. Check kit-update.log.")
+	case "waiting", "failed":
+		return newCard(title, levelBad, "The last update did not install. Check the miner status and kit-update.log before retrying.")
+	case "app":
+		return newCard(title, levelBad, "The app did not return after the update. Check port 47860 and the app service.")
 	case "available":
-		cards = append(cards, newCard("Kit updates", levelWarn, "A newer release is out. Select it in the flight sheet of this rig."))
-	case "current", "updated", "checked":
-		cards = append(cards, newCard("Kit updates", levelOK, "Up to date or updated; see the Updates page."))
-	case "none":
-		cards = append(cards, newCard("Kit updates", levelOK, "No update has been recorded yet."))
+		return newCard(title, levelWarn, "A newer release is out. Select it in the flight sheet of this rig.")
+	case "current", "updated":
+		return newCard(title, levelOK, "Up to date at the last completed check.")
 	case "skipped":
-		cards = append(cards, newCard("Kit updates", levelWarn, "The last update was skipped."))
-	case "failed", "refused":
-		cards = append(cards, newCard("Kit updates", levelBad, "The last update did not install. See the Updates page."))
-	case "unmeasured":
-		cards = append(cards, newCard("Kit updates", levelWarn, "The update check was incomplete."))
+		return newCard(title, levelWarn, "The last update was skipped.")
+	case "unmeasured", "refused", "checked":
+		return newCard(title, levelWarn, "The update check was incomplete. Check kit-update.log.")
+	case "none":
+		return newCard(title, levelWarn, "No update has been recorded yet.")
+	case "legacy":
+		return newCard(title, levelWarn, "The automatic update schedule is unknown. Check the Updates page.")
 	default:
-		cards = append(cards, newCard("Kit updates", levelUnread, "No update result was read."))
+		return newCard(title, levelUnread, "No update result was read.")
 	}
-	return cards
 }

@@ -23,9 +23,7 @@ const (
 	setDir         = "DENDRA_ALERT_DIR"
 	setRPC         = "DENDRA_ALERT_RPC_URL"
 	setCapacity    = "DENDRA_ALERT_CAPACITY_URL"
-	setProgramme   = "DENDRA_ALERT_PROGRAMME_URL"
 	setEnvFile     = "DENDRA_ALERT_ENV_FILE"
-	setPayoutDir   = "DENDRA_ALERT_PAYOUT_DIR"
 	setProject     = "DENDRA_ALERT_COMPOSE_PROJECT"
 	setService     = "DENDRA_ALERT_CHAIN_SERVICE"
 	setExtraMemory = "DENDRA_ALERT_EXTRA_MEMORY_TARGETS"
@@ -33,8 +31,6 @@ const (
 	setMemPercent  = "DENDRA_ALERT_CHAIN_MEM_PERCENT"
 	setKitLeadH    = "DENDRA_ALERT_KIT_LEAD_H"
 	setKitBelowMax = "DENDRA_ALERT_KIT_BELOW_MAX"
-	setSilentH     = "DENDRA_ALERT_PAYOUT_SILENT_H"
-	setAccepted    = "DENDRA_ALERT_ACCEPTED_UNGRADED_DAYS"
 	setUnknownN    = "DENDRA_ALERT_UNKNOWN_PASSES"
 	setRepeatH     = "DENDRA_ALERT_REPEAT_H"
 	setSkip        = "DENDRA_ALERT_SKIP_CHECKS"
@@ -60,7 +56,7 @@ const maxSlashWindowH = 48
 var systemMemoryUnit = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service$`)
 
 var settingDefs = []setting{
-	{setNetwork, "testnet", "host monitoring profile: testnet or mainnet"},
+	{setNetwork, netMainnet, "host monitoring network"},
 	{setExpectedServices, "", "expected Compose project/service pairs separated by spaces"},
 	{setUpgradeInfo, "", "local upgrade-info.json written when the node reaches an upgrade halt"},
 	{setReceiptFile, "", "private file where a successful host pass leaves its Unix timestamp"},
@@ -69,23 +65,17 @@ var settingDefs = []setting{
 	{setDir, "{home}/.dendra-alert", "state directory: webhook, board-webhook, settings, state.json, alert.log, run.lock"},
 	{setRPC, "http://127.0.0.1:26657", "RPC of the chain node on this host"},
 	{setCapacity, "http://127.0.0.1:8092/capacity", "capacity registry on this host (verified.kit_versions)"},
-	{setProgramme, "https://testnet-api.dendranetwork.com/final-season/v1",
-		"season programme API, as the grading cron reads it (status.ungraded_ranked_days)"},
-	{setEnvFile, "{home}/dendra/.env", "compose .env that carries DENDRA_KIT_MIN and DENDRA_KIT_DEADLINE"},
-	{setPayoutDir, "{home}/.dendra-season-payout", "directory of the season payout cron (season-payout.alert, season-payout.log)"},
+	{setEnvFile, "{home}/dendra/.env", "compose .env that carries KIT_MIN and KIT_DEADLINE"},
 	{setProject, "dendra", "compose project name of the chain host"},
 	{setService, "chain", "compose service name of the node"},
 	{setExtraMemory, "", "extra memory targets separated by spaces: Compose project/service pairs or systemd services in system.slice"},
 	{setStallS, "900", "seconds the block height may stay still before the blocks alert fires"},
-	// checks.go::checkMemoryTarget applies this percentage to the cgroup cap, and checks.go::checkMemory applies it to the testnet container cap.
-	{setMemPercent, "90", "memory cap percentage for alerts (50 to 99): anonymous memory on cgroup targets, node resident memory plus swap on testnet without extra targets"},
-	{setKitLeadH, "72", "hours before DENDRA_KIT_DEADLINE from which the adoption check runs"},
-	{setKitBelowMax, "0", "verified live nodes below DENDRA_KIT_MIN tolerated before the adoption alert fires"},
-	{setSilentH, "7", "hours without a line in season-payout.log before the payout cron counts as silent"},
-	{setAccepted, "", "ranked days with no grade that the owner accepted (install writes the days the public status lists then), separated by commas or spaces"},
+	{setMemPercent, "90", "anonymous memory as a percentage of the cgroup cap for alerts (50 to 99)"},
+	{setKitLeadH, "72", "hours before KIT_DEADLINE from which the adoption check runs"},
+	{setKitBelowMax, "0", "verified live nodes below KIT_MIN tolerated before the adoption alert fires"},
 	{setUnknownN, "3", "consecutive passes a check may fail to read before an unreadable alert fires"},
 	{setRepeatH, "12", "hours between two reminders of an alert that stays firing"},
-	{setSkip, "", "checks to leave out, separated by commas: blocks, memory, kit, grading, payout, bot, proof, interval, balance, disk, front"},
+	{setSkip, "", "checks to leave out, separated by commas: blocks, memory, kit, payout, bot, proof, interval, balance, disk, front"},
 	{setReadS, "20", "seconds a read of the node, a service or docker may take"},
 	{setProof, "http://127.0.0.1:8090/proof", "proof feed on this host (jobs, audits, held funds, slashes), read by the proof check and for the board"},
 	{setBoardEvery, "4", "hours between two board summaries; the periods start at 00:00 UTC (every 4: 00, 04, 08, 12, 16, 20)"},
@@ -107,6 +97,7 @@ var settingDefs = []setting{
 	{setDiskPath, nodeDiskRoot, "additional disk path and optional root of node homes, alongside the node homes and data directories discovered under /srv/dendra"},
 	{setDiskMaxPct, "75", "percent of that file system used from which the disk alert fires (early: the same limit as check_disk of dendra_host.sh)"},
 	{setDiskMinGiB, "10", "GiB free under which the disk alert fires as urgent (the same floor as check_disk of dendra_host.sh)"},
+	{setCheckpoint, "", "absolute path of the verified mainnet checkpoint receipt, empty leaves the check off"},
 	{setFrontURL, "", "absolute https:// URL of the public front that the front check reads (a CometBFT /status, in practice https://api.dendranetwork.com/rpc/status); empty leaves the check off"},
 }
 
@@ -116,12 +107,11 @@ var retiredSettings = map[string]string{
 	"DENDRA_ALERT_CHAIN_MEM_MIB":        "is ignored. The memory alert threshold comes from the container's limit.",
 }
 
-var checkNames = []string{"blocks", "memory", "kit", "grading", "payout", "bot", "proof", "interval", "balance", "disk", "front"}
+var checkNames = []string{"blocks", "memory", "kit", "payout", "bot", "proof", "interval", "balance", "disk", "front"}
 
 type config struct {
 	upgradeInfo              string
 	services                 []string
-	mainnet                  bool
 	receiptFile, witnessFile string
 	tolerancePct             int
 
@@ -129,9 +119,7 @@ type config struct {
 	dir            string
 	rpcURL         string
 	capacity       string
-	programme      string
 	envFile        string
-	payoutDir      string
 	project        string
 	service        string
 	memoryTargets  []string
@@ -149,8 +137,6 @@ type config struct {
 	memPercent     int
 	kitLeadH       int
 	kitBelow       int
-	silentH        int
-	accepted       map[int]bool
 	unknownN       int
 	repeatH        int
 	skip           map[string]bool
@@ -162,6 +148,7 @@ type config struct {
 	diskPath       string
 	diskMaxPct     uint64
 	diskMinGiB     uint64
+	checkpoint     string
 	frontURL       string // empty: the front check is off
 	fromFile       map[string]string
 	notes          []string // retired settings found in the environment or the settings file
@@ -214,6 +201,46 @@ func parseSettingsFile(text string) (map[string]string, error) {
 }
 
 func loadConfigFromEnv(lookupEnv func(string) (string, bool)) (config, error) {
+	c, err := readAlertSettings(lookupEnv)
+	if err != nil {
+		return c, err
+	}
+	get := func(name string) string {
+		if v, present := lookupEnv(name); v != "" || (present && name == setMemPercent) {
+			return v
+		}
+		if v, ok := c.fromFile[name]; ok {
+			return v
+		}
+		for _, s := range settingDefs {
+			if s.name == name {
+				return strings.ReplaceAll(s.def, "{home}", c.home)
+			}
+		}
+		return ""
+	}
+	if err := loadWatchTargets(get, &c); err != nil {
+		return c, err
+	}
+	if err := loadThresholds(get, &c); err != nil {
+		return c, err
+	}
+	if err := loadCheckLists(get, &c); err != nil {
+		return c, err
+	}
+	if err := loadBalanceConfig(get, &c); err != nil {
+		return c, err
+	}
+	if err := loadDiskConfig(get, &c); err != nil {
+		return c, err
+	}
+	if err := loadFrontConfig(get, &c); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+func readAlertSettings(lookupEnv func(string) (string, bool)) (config, error) {
 	var c config
 	home, err := resolveHome(func(name string) string {
 		value, _ := lookupEnv(name)
@@ -255,178 +282,144 @@ func loadConfigFromEnv(lookupEnv func(string) (string, bool)) (config, error) {
 				old, retiredSettings[old]))
 		}
 	}
-	get := func(name string) string {
-		if v, present := lookupEnv(name); v != "" || (present && name == setMemPercent) {
-			return v
-		}
-		if v, ok := c.fromFile[name]; ok {
-			return v
-		}
-		for _, s := range settingDefs {
-			if s.name == name {
-				return strings.ReplaceAll(s.def, "{home}", home)
-			}
-		}
-		return ""
+	return c, nil
+}
+
+func settingAtLeast(get func(string) string, name string, min int) (int, error) {
+	raw := get(name)
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < min {
+		return 0, fmt.Errorf("%s must be a whole number of at least %d (read %q)", name, min, raw)
 	}
-	atLeast := func(name string, min int) (int, error) {
-		raw := get(name)
-		v, err := strconv.Atoi(raw)
-		if err != nil || v < min {
-			return 0, fmt.Errorf("%s must be a whole number of at least %d (read %q)", name, min, raw)
-		}
-		return v, nil
-	}
-	switch get(setNetwork) {
-	case "mainnet":
-		c.mainnet = true
-	case "testnet":
-	default:
-		return c, fmt.Errorf("%s must be mainnet or testnet", setNetwork)
+	return v, nil
+}
+
+func loadWatchTargets(get func(string) string, c *config) error {
+	var err error
+	if get(setNetwork) != netMainnet {
+		return fmt.Errorf("%s must be mainnet", setNetwork)
 	}
 	c.services = strings.Fields(get(setExpectedServices))
 	for _, service := range c.services {
 		if !composeService.MatchString(service) {
-			return c, fmt.Errorf("%s expects Compose project/service pairs", setExpectedServices)
+			return fmt.Errorf("%s expects Compose project/service pairs", setExpectedServices)
 		}
 	}
 	c.upgradeInfo = get(setUpgradeInfo)
 	c.planName = get(setPlanName)
 	c.receiptFile, c.witnessFile = get(setReceiptFile), get(setWitnessFile)
 	if c.receiptFile != "" && c.witnessFile != "" {
-		return c, fmt.Errorf("set only one of %s and %s", setReceiptFile, setWitnessFile)
+		return fmt.Errorf("set only one of %s and %s", setReceiptFile, setWitnessFile)
 	}
 	for _, path := range []string{c.receiptFile, c.witnessFile, c.upgradeInfo} {
 		if path != "" && !filepath.IsAbs(path) {
-			return c, fmt.Errorf("watch receipts and upgrade info require absolute paths")
+			return fmt.Errorf("watch receipts and upgrade info require absolute paths")
 		}
 	}
-	if c.tolerancePct, err = atLeast(setTolerance, 0); err != nil {
-		return c, err
+	if c.tolerancePct, err = settingAtLeast(get, setTolerance, 0); err != nil {
+		return err
 	}
 	c.rpcURL = strings.TrimRight(get(setRPC), "/")
 	c.capacity = get(setCapacity)
-	c.programme = strings.TrimRight(get(setProgramme), "/")
 	c.envFile = get(setEnvFile)
-	c.payoutDir = get(setPayoutDir)
 	c.project = get(setProject)
 	c.service = get(setService)
 	c.botProject = get(setBotProject)
 	c.botService = get(setBotService)
 	c.proof = get(setProof)
-	for _, p := range []struct{ n, v string }{{setRPC, c.rpcURL}, {setCapacity, c.capacity}, {setProgramme, c.programme}, {setProof, c.proof}} {
+	for _, p := range []struct{ n, v string }{{setRPC, c.rpcURL}, {setCapacity, c.capacity}, {setProof, c.proof}} {
 		if !strings.HasPrefix(p.v, "http://") && !strings.HasPrefix(p.v, "https://") {
-			return c, fmt.Errorf("%s must be an http or https URL (read %q)", p.n, p.v)
+			return fmt.Errorf("%s must be an http or https URL (read %q)", p.n, p.v)
 		}
 	}
-	for _, p := range []struct{ n, v string }{{setEnvFile, c.envFile}, {setPayoutDir, c.payoutDir}} {
-		if !filepath.IsAbs(p.v) {
-			return c, fmt.Errorf("%s must be an absolute path (read %q)", p.n, p.v)
-		}
+	if !filepath.IsAbs(c.envFile) {
+		return fmt.Errorf("%s must be an absolute path (read %q)", setEnvFile, c.envFile)
 	}
 	if c.project == "" || c.service == "" {
-		return c, fmt.Errorf("%s and %s must not be empty", setProject, setService)
+		return fmt.Errorf("%s and %s must not be empty", setProject, setService)
 	}
 	extraMemory := strings.Fields(get(setExtraMemory))
-	if c.mainnet || len(extraMemory) > 0 {
-		primary := c.project + "/" + c.service
-		c.memoryTargets = []string{primary}
-		seen := map[string]bool{primary: true}
-		for _, target := range extraMemory {
-			if seen[target] || (!composeService.MatchString(target) && !systemMemoryUnit.MatchString(target)) {
-				return c, fmt.Errorf("%s expects distinct Compose project/service pairs or systemd services (read %q)", setExtraMemory, target)
-			}
-			seen[target] = true
-			c.memoryTargets = append(c.memoryTargets, target)
+	primary := c.project + "/" + c.service
+	c.memoryTargets = []string{primary}
+	seen := map[string]bool{primary: true}
+	for _, target := range extraMemory {
+		if seen[target] || (!composeService.MatchString(target) && !systemMemoryUnit.MatchString(target)) {
+			return fmt.Errorf("%s expects distinct Compose project/service pairs or systemd services (read %q)", setExtraMemory, target)
 		}
+		seen[target] = true
+		c.memoryTargets = append(c.memoryTargets, target)
 	}
 	if c.botProject == "" || c.botService == "" {
-		return c, fmt.Errorf("%s and %s must not be empty", setBotProject, setBotService)
+		return fmt.Errorf("%s and %s must not be empty", setBotProject, setBotService)
 	}
-	if c.stallS, err = atLeast(setStallS, 1); err != nil {
-		return c, err
+	return nil
+}
+
+func loadThresholds(get func(string) string, c *config) error {
+	var err error
+	if c.stallS, err = settingAtLeast(get, setStallS, 1); err != nil {
+		return err
 	}
-	if c.memPercent, err = atLeast(setMemPercent, 50); err != nil || c.memPercent > 99 {
-		return c, fmt.Errorf("%s must be a whole number from 50 to 99 (read %q)", setMemPercent, get(setMemPercent))
+	if c.memPercent, err = settingAtLeast(get, setMemPercent, 50); err != nil || c.memPercent > 99 {
+		return fmt.Errorf("%s must be a whole number from 50 to 99 (read %q)", setMemPercent, get(setMemPercent))
 	}
-	if c.kitLeadH, err = atLeast(setKitLeadH, 1); err != nil {
-		return c, err
+	for _, limit := range []struct {
+		name  string
+		min   int
+		value *int
+	}{
+		{setKitLeadH, 1, &c.kitLeadH},
+		{setKitBelowMax, 0, &c.kitBelow},
+		{setUnknownN, 1, &c.unknownN},
+		{setRepeatH, 1, &c.repeatH},
+		{setReadS, 1, &c.readS},
+		{setPlanGraceH, 1, &c.planGraceH},
+		{setProofMaxAgeS, 1, &c.proofMaxS},
+		{setSlashEvents, 1, &c.slashN},
+	} {
+		if *limit.value, err = settingAtLeast(get, limit.name, limit.min); err != nil {
+			return err
+		}
 	}
-	if c.kitBelow, err = atLeast(setKitBelowMax, 0); err != nil {
-		return c, err
+	if c.slashWinH, err = settingAtLeast(get, setSlashWindowH, 1); err != nil || c.slashWinH > maxSlashWindowH {
+		return fmt.Errorf("%s must be a whole number from 1 to %d (read %q)", setSlashWindowH, maxSlashWindowH, get(setSlashWindowH))
 	}
-	if c.silentH, err = atLeast(setSilentH, 1); err != nil {
-		return c, err
-	}
-	if c.unknownN, err = atLeast(setUnknownN, 1); err != nil {
-		return c, err
-	}
-	if c.repeatH, err = atLeast(setRepeatH, 1); err != nil {
-		return c, err
-	}
-	if c.readS, err = atLeast(setReadS, 1); err != nil {
-		return c, err
-	}
-	if c.planGraceH, err = atLeast(setPlanGraceH, 1); err != nil {
-		return c, err
-	}
-	if c.proofMaxS, err = atLeast(setProofMaxAgeS, 1); err != nil {
-		return c, err
-	}
-	if c.slashN, err = atLeast(setSlashEvents, 1); err != nil {
-		return c, err
-	}
-	if c.slashWinH, err = atLeast(setSlashWindowH, 1); err != nil || c.slashWinH > maxSlashWindowH {
-		return c, fmt.Errorf("%s must be a whole number from 1 to %d (read %q)", setSlashWindowH, maxSlashWindowH, get(setSlashWindowH))
-	}
-	if c.intervalBlocks, err = atLeast(setIntervalBlocks, 1); err != nil {
-		return c, err
+	if c.intervalBlocks, err = settingAtLeast(get, setIntervalBlocks, 1); err != nil {
+		return err
 	}
 	switch raw := get(setBotExpected); raw {
 	case "0":
 	case "1":
 		c.botExpected = true
 	default:
-		return c, fmt.Errorf("%s must be 0 or 1 (read %q)", setBotExpected, raw)
+		return fmt.Errorf("%s must be 0 or 1 (read %q)", setBotExpected, raw)
 	}
 	rawPlan := get(setPlanHeight)
 	if c.planHeight, err = strconv.ParseInt(rawPlan, 10, 64); err != nil || c.planHeight < 0 || strconv.FormatInt(c.planHeight, 10) != rawPlan {
-		return c, fmt.Errorf("%s must be 0 or a height written plainly, as a whole number (read %q)", setPlanHeight, rawPlan)
+		return fmt.Errorf("%s must be 0 or a height written plainly, as a whole number (read %q)", setPlanHeight, rawPlan)
 	}
 	// A divisor of 24 keeps the periods of the summary on the same hours every UTC day.
-	if c.everyH, err = atLeast(setBoardEvery, 1); err != nil || 24%c.everyH != 0 {
-		return c, fmt.Errorf("%s must be one of 1, 2, 3, 4, 6, 8, 12 or 24, the whole numbers that divide 24 (read %q)",
+	if c.everyH, err = settingAtLeast(get, setBoardEvery, 1); err != nil || 24%c.everyH != 0 {
+		return fmt.Errorf("%s must be one of 1, 2, 3, 4, 6, 8, 12 or 24, the whole numbers that divide 24 (read %q)",
 			setBoardEvery, get(setBoardEvery))
 	}
-	c.accepted = map[int]bool{}
-	for _, f := range strings.FieldsFunc(get(setAccepted), func(r rune) bool { return r == ',' || r == ' ' }) {
-		d, err := strconv.Atoi(f)
-		if err != nil || d < 0 {
-			return c, fmt.Errorf("%s holds %q, which is not a day number", setAccepted, f)
-		}
-		c.accepted[d] = true
-	}
+	return nil
+}
+
+func loadCheckLists(get func(string) string, c *config) error {
+	split := func(r rune) bool { return r == ',' || r == ' ' }
 	c.skip = map[string]bool{}
 	valid := map[string]bool{}
 	for _, n := range checkNames {
 		valid[n] = true
 	}
-	for _, f := range strings.FieldsFunc(get(setSkip), func(r rune) bool { return r == ',' || r == ' ' }) {
+	for _, f := range strings.FieldsFunc(get(setSkip), split) {
 		if !valid[f] {
-			return c, fmt.Errorf("%s names %q, which is not a check (%s)", setSkip, f, strings.Join(checkNames, ", "))
+			return fmt.Errorf("%s names %q, which is not a check (%s)", setSkip, f, strings.Join(checkNames, ", "))
 		}
 		c.skip[f] = true
 	}
-	if err := loadBalanceConfig(get, &c); err != nil {
-		return c, err
-	}
-	if err := loadDiskConfig(get, &c); err != nil {
-		return c, err
-	}
-	if err := loadFrontConfig(get, &c); err != nil {
-		return c, err
-	}
-	return c, nil
+	return nil
 }
 
 // settingsHelp lists every parameter with its default, in the order of settingDefs.

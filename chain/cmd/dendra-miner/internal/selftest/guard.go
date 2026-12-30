@@ -9,7 +9,6 @@ import (
 	"math"
 	"math/big"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,33 +17,22 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The serve guard: no mining model on the CPU, measured where the model runs (serve_guard.py). It loads the
-// served model (an empty prompt loads a model without generating anything) and reads /api/ps, where
-// `size_vram` is the part of the loaded model that a GPU holds. Three answers, never two:
-//
-//	GuardOK          the served model is on a GPU (size_vram > 0, a partial share included), or this is the
-//	                 judge role on the CPU (decided without asking the engine anything);
-//	GuardRefused     the served model runs on the CPU (size_vram 0) outside the judge role;
-//	GuardUnmeasured  the engine did not load the model, or /api/ps could not be read, within the bound.
-//
-// The codes are serve_guard.py's (OK, `REFUSED`, `UNMEASURED`) and run_verb.go's exitStopped, exitRefused, exitUnproven.
+// Check placement on the running engine. An unreadable load cannot establish that the model is on the CPU.
 const (
 	GuardOK         = 0
 	GuardRefused    = 2
 	GuardUnmeasured = 3
 )
 
-// GuardWait is the bound on reading the engine before the miner starts (serve_guard.py::WAIT_S_DEFAULT): a
+// GuardWait is the bound on reading the engine before the miner starts: a
 // first load of a model from a slow disk fits in it.
 const GuardWait = 900 * time.Second
 
-// guardStep is the pause between two readings (serve_guard.py::placement, step_s).
 const guardStep = 5 * time.Second
 
 const guardTag = "[serve-guard]"
 
-// Guard is what the serve guard reads. `run` fills it from its settings; GuardFromEnv from the environment
-// serve_guard.py reads.
+// Guard holds settings supplied by run or read from the environment by GuardFromEnv.
 type Guard struct {
 	Backend    string
 	Endpoint   string
@@ -52,34 +40,14 @@ type Guard struct {
 	JudgeOn    bool
 	JudgeModel string
 	Wait       time.Duration
+	NumCtx     int
 }
 
-var pyFloatForm = regexp.MustCompile(`^[+-]?(?:(?:(?:[0-9](?:_?[0-9])*)\.(?:[0-9](?:_?[0-9])*)?|\.[0-9](?:_?[0-9])*|[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?|(?i:inf|infinity|nan))$`)
-
-// pyFloat is Python's float() of a string, on ASCII digits.
-func pyFloat(s string) (float64, bool) {
-	s = strings.TrimFunc(s, pySpace)
-	if !pyFloatForm.MatchString(s) {
-		return 0, false
-	}
-	f, err := strconv.ParseFloat(strings.ReplaceAll(s, "_", ""), 64)
-	if err != nil && !math.IsInf(f, 0) {
-		return 0, false
-	}
-	return f, true
-}
-
-// GuardWaitFromEnv is serve_guard.py::wait_s: DENDRA_SERVE_GUARD_WAIT_S in seconds; unset, empty, not a
-// number, not finite or below 0 is GuardWait. A wait longer than a time.Duration holds (about 292 years) is the
-// longest one it holds, MaxDuration: the Python's socket timeout overflows there, so it never answers (a named
-// difference).
+// GuardWaitFromEnv bounds how long startup can wait for placement.
 func GuardWaitFromEnv(env Env) time.Duration {
-	raw := env["DENDRA_SERVE_GUARD_WAIT_S"]
-	if raw == "" {
-		return GuardWait
-	}
-	v, ok := pyFloat(raw)
-	if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+	raw := strings.TrimSpace(env["DENDRA_SERVE_GUARD_WAIT_S"])
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || strings.ContainsAny(raw, "xX") || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return GuardWait
 	}
 	return Seconds(v)
@@ -98,7 +66,6 @@ func Seconds(v float64) time.Duration {
 	return time.Duration(ns)
 }
 
-// GuardFromEnv reads the guard as serve_guard.py::decide does.
 func GuardFromEnv(env Env) Guard {
 	backend := env.Or("BACKEND", "ollama")
 	return Guard{Backend: backend, Endpoint: env.Get("OLLAMA_ENDPOINT", "http://localhost:11434"),
@@ -106,9 +73,9 @@ func GuardFromEnv(env Env) Guard {
 		JudgeModel: env.Get("DENDRA_JUDGE_MODEL_ID", ""), Wait: GuardWaitFromEnv(env)}
 }
 
-// Norm is the name Ollama reports for a model (serve_guard.py::norm): a tag without `:<version>` is `:latest`.
+// Norm is the name Ollama reports for a model: a tag without `:<version>` is `:latest`.
 func Norm(model string) string {
-	m := strings.TrimFunc(model, pySpace)
+	m := strings.TrimSpace(model)
 	if m == "" {
 		return ""
 	}
@@ -122,14 +89,17 @@ func Norm(model string) string {
 // Measure reads where the model runs: (size, size_vram) once loaded, or nil and why.
 type Measure func(endpoint, model string, wait time.Duration) (*big.Int, *big.Int, string)
 
-// pyBigInt is a JSON integer literal of any size, never a float literal, a string or a boolean.
-func pyBigInt(v any) (*big.Int, bool) {
-	n, ok := v.(json.Number)
-	if !ok || strings.ContainsAny(string(n), ".eE") {
+// modelBytes reads an integer byte count. The engine can omit zero bytes of GPU memory.
+func modelBytes(model wire.Object, key string) (*big.Int, bool) {
+	raw, present := model[key]
+	if !present && key == "size_vram" {
+		return new(big.Int), true
+	}
+	n, ok := raw.(json.Number)
+	if !ok {
 		return nil, false
 	}
-	b, ok := new(big.Int).SetString(string(n), 10)
-	return b, ok
+	return new(big.Int).SetString(n.String(), 10)
 }
 
 func guardPost(url string, body []byte, timeout time.Duration) error {
@@ -188,14 +158,16 @@ func guardGet(url string) (any, error) {
 	return decodeText(b)
 }
 
-// Placement is serve_guard.py::placement: it asks the engine to load model, then reads /api/ps, every
-// guardStep until wait has passed.
-func Placement(endpoint, model string, wait time.Duration) (*big.Int, *big.Int, string) {
+func (g Guard) placement(endpoint, model string, wait time.Duration) (*big.Int, *big.Int, string) {
 	base := strings.TrimRight(endpoint, "/")
 	want := Norm(model)
 	deadline := time.Now().Add(wait)
 	why := "nothing was asked yet"
-	body, _ := json.Marshal(map[string]any{"model": model, "prompt": "", "stream": false})
+	request := map[string]any{"model": model, "prompt": "", "stream": false}
+	if g.NumCtx > 0 {
+		request["options"] = map[string]int{"num_ctx": g.NumCtx}
+	}
+	body, _ := json.Marshal(request)
 	for {
 		size, vram, w, done := placementOnce(base, want, body, max(5*time.Second, time.Until(deadline)))
 		if done {
@@ -219,7 +191,7 @@ func placementOnce(base, want string, body []byte, timeout time.Duration) (*big.
 	}
 	ps, ok := v.(map[string]any)
 	if !ok {
-		return nil, nil, "the engine could not be read (AttributeError)", false
+		return nil, nil, "/api/ps did not return an object", false
 	}
 	models, ok := ps["models"].([]any)
 	if !ok {
@@ -230,46 +202,20 @@ func placementOnce(base, want string, body []byte, timeout time.Duration) (*big.
 		if !ok {
 			continue
 		}
-		if want != Norm(pyText(e, "name")) && want != Norm(pyText(e, "model")) {
+		if want == "" || want != Norm(wire.Text(e["name"])) && want != Norm(wire.Text(e["model"])) {
 			continue
 		}
-		size, ok := pyBigInt(orZero(e, "size"))
+		size, ok := modelBytes(e, "size")
 		if !ok || size.Sign() <= 0 {
 			return nil, nil, "/api/ps lists " + want + " without a positive size", true
 		}
-		vram, ok := pyBigInt(orZero(e, "size_vram"))
+		vram, ok := modelBytes(e, "size_vram")
 		if !ok || vram.Sign() < 0 {
 			return nil, nil, "/api/ps lists " + want + " with a size_vram that is not a count of bytes", true
 		}
 		return size, vram, "", true
 	}
 	return nil, nil, want + " is not among the models /api/ps lists as loaded", false
-}
-
-// orZero is e.get(key, 0): a field the entry omits reads as the zero of its type (a Go JSON encoder may omit
-// a zero size_vram, and that zero is the CPU).
-func orZero(e map[string]any, key string) any {
-	if v, ok := e[key]; ok {
-		return v
-	}
-	return json.Number("0")
-}
-
-// pyText is str(e.get(key, "")).
-func pyText(e map[string]any, key string) string {
-	v, ok := e[key]
-	if !ok {
-		return ""
-	}
-	switch x := v.(type) {
-	case string:
-		return x
-	case nil:
-		return "None"
-	case bool:
-		return map[bool]string{true: "True", false: "False"}[x]
-	}
-	return fmt.Sprint(v)
 }
 
 func guardFailure(err error) string {
@@ -279,14 +225,14 @@ func guardFailure(err error) string {
 	return fmt.Sprintf("the engine could not be read (%T)", err)
 }
 
-// Decide is serve_guard.py::decide: GuardOK, GuardRefused or GuardUnmeasured, each said on out.
+// Decide returns GuardOK, GuardRefused or GuardUnmeasured, each said on out.
 func (g Guard) Decide(out io.Writer, measure Measure) int {
 	say := func(format string, a ...any) { fmt.Fprintf(out, guardTag+" "+format+"\n", a...) }
 	if g.Backend != "ollama" {
 		say("backend %q: not an inference engine this guard reads; the daemon's backend choice decides it.", g.Backend)
 		return GuardOK
 	}
-	if g.Model == "" {
+	if Norm(g.Model) == "" {
 		say("Not measured: the served model is empty, so no served model can be placed. The miner does not start.")
 		return GuardUnmeasured
 	}
@@ -297,7 +243,7 @@ func (g Guard) Decide(out io.Writer, measure Measure) int {
 		return GuardOK
 	}
 	if measure == nil {
-		measure = Placement
+		measure = g.placement
 	}
 	size, vram, why := measure(g.Endpoint, g.Model, g.Wait)
 	if size == nil {

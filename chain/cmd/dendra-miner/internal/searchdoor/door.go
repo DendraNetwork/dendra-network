@@ -30,7 +30,6 @@ type Paths struct {
 	Engines string // the search tool reaches that engine here
 }
 
-// Door holds what every connection shares.
 type Door struct {
 	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 	dial   func(ctx context.Context, to netip.AddrPort) (net.Conn, error)

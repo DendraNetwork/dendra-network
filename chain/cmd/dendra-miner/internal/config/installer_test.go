@@ -86,13 +86,32 @@ func newInstallerTree(t *testing.T, declaration string) *installerTree {
 			t.Fatal(err)
 		}
 	}
-	// The same declaration under both names, each signed as the release key signs a filled declaration (G102):
-	// what the cases compare is the form. The --yes cases run on the testnet with --image, which skips the release
-	// verification of G33 (dendra/onchain-staging/dendra_mainnet_installer_test.sh plays that one).
-	for _, n := range []string{"mainnet", "testnet"} {
-		write(filepath.Join(tr.networks, n+".conf"), declaration)
-		netsigtest.Sign(t, tr.networks, n)
+	// The node checks its disk reserve against the same source as the miner.
+	reserve := filepath.Join("chain", "cmd", "dendra-miner", "internal", "modelfetch", "blob.go")
+	data, err := os.ReadFile(filepath.Join(repo, reserve))
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(tr.root, reserve)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(tr.root, reserve), string(data))
+	// The app and the release verifier have separate integration tests. Give the
+	// settings writer a fixed release in this temporary tree, as the real verifier would.
+	kit := filepath.Join(tr.root, "deploy", "mainnet-miner")
+	write(filepath.Join(kit, "app-service.sh"), "install_miner_app(){ :; }\n")
+	path := filepath.Join(kit, "install.sh")
+	script, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const call = "if [ \"$IMAGE_FROM\" = release ] && [ -z \"$IMAGE\" ]; then\n  verify_release\nfi\n"
+	if strings.Count(string(script), call) != 1 {
+		t.Fatal("cannot locate the release verifier")
+	}
+	write(path, strings.Replace(string(script), call, "IMAGE="+installerImage+installerDigest+"; IMAGE_FROM=fixture", 1))
+	write(filepath.Join(tr.networks, "mainnet.conf"), declaration)
+	netsigtest.Sign(t, tr.networks, "mainnet")
 	tr.bin = filepath.Join(t.TempDir(), "bin")
 	tr.home = t.TempDir()
 	tr.calls = filepath.Join(t.TempDir(), "calls.log")
@@ -103,13 +122,15 @@ func newInstallerTree(t *testing.T, declaration string) *installerTree {
 	// hands it over (exit 0). Without a card, an install that runs no judge serves nothing and is refused; the card
 	// itself is played by dendra_mainnet_gpu_test.sh.
 	fakes := map[string]string{
-		"docker": "#!/bin/sh\nexit 0\n",
+		"docker": fakeWalletDocker,
+		"df":     "#!/bin/sh\necho Available\necho 500000000000\n",
 		"sudo":   "#!/bin/sh\nexec \"$@\"\n",
 		"chown":  "#!/bin/sh\nprintf 'chown %s\\n' \"$*\" >> \"$CALLS\"\nexit 0\n",
 		"id":     "#!/bin/sh\n[ \"${1:-}\" = -u ] && { echo 1000; exit 0; }\nexec /usr/bin/id \"$@\"\n",
 		"nvidia-smi": `#!/bin/sh
 case "$1" in
   -L) echo 'GPU 0: Fixture Card (UUID: GPU-0)' ;;
+  --query-gpu=uuid,memory.total,memory.free) echo 'GPU-0, 12043, 11700' ;;
   --query-gpu=uuid,memory.total) echo 'GPU-0, 12043' ;;
   *) exit 2 ;;
 esac
@@ -120,9 +141,7 @@ esac
 			t.Fatal(err)
 		}
 	}
-	// The machine of these cases has 64 GiB of system memory, whatever machine runs the test: install.sh reads
-	// MemTotal for the judge's gate and the node (DENDRA_MEMINFO), and a 16 GB release runner refused --judge on
-	// (1 December). The gate itself is played by dendra_mainnet_installer_test.sh.
+	// Give the judge and node a fixed memory budget independent of the release runner.
 	tr.meminfo = filepath.Join(t.TempDir(), "meminfo")
 	if err := os.WriteFile(tr.meminfo, []byte("MemTotal:       67108864 kB\nMemAvailable:   50331648 kB\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -175,8 +194,8 @@ func TestInstallerWritesWhatTheMinerAccepts(t *testing.T) {
 	installerNeedBash(t)
 	tr := newInstallerTree(t, validDeclaration("dendra-guard-test"))
 	dir := filepath.Join(t.TempDir(), "inst")
-	image := "registry.example.invalid/dendra/miner-go@sha256:" + installerDigest
-	rc, stderr := tr.run(t, "--network", "testnet", "--image", image, "--model", "testmodel:1b", "--judge", "on", "--owner", installerValidOwner,
+
+	rc, stderr := tr.run(t, "--network", "mainnet", "--model", "testmodel:1b", "--judge", "on", "--owner", installerValidOwner,
 		"--stake-max", "123", "--node", "https://own.example.invalid", "--dir", dir, "--yes")
 	if rc != 0 {
 		t.Fatalf("install.sh exit %d: %s", rc, stderr)
@@ -186,7 +205,7 @@ func TestInstallerWritesWhatTheMinerAccepts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the miner refuses the settings file the installer wrote: %v", err)
 	}
-	if s.Network != "testnet" || s.Judge != "on" || len(s.Models) != 1 || s.Models[0] != "testmodel:1b" ||
+	if s.Network != "mainnet" || s.Judge != "on" || len(s.Models) != 1 || s.Models[0] != "text-12gb" ||
 		s.Wallet != installerValidOwner || s.Owner != "" || s.StakeMax != 123 || s.Node != "https://own.example.invalid" {
 		t.Fatalf("settings read back differ from the options given: %+v", s)
 	}
@@ -201,7 +220,7 @@ func TestInstallerWritesWhatTheMinerAccepts(t *testing.T) {
 	// The same with judge off and nothing optional but the wallet (R257): the lines that are not given are the miner's
 	// defaults, the wallet is paid, and no owner line is written (this machine's key registers the miner, R273).
 	dir2 := filepath.Join(t.TempDir(), "inst2")
-	if rc, stderr := tr.run(t, "--network", "testnet", "--image", image, "--model", "testmodel:1b", "--judge", "off", "--dir", dir2, "--yes", "--wallet", installerWallet(t)); rc != 0 {
+	if rc, stderr := tr.run(t, "--network", "mainnet", "--model", "testmodel:1b", "--judge", "off", "--dir", dir2, "--yes", "--wallet", installerWallet(t)); rc != 0 {
 		t.Fatalf("install.sh exit %d: %s", rc, stderr)
 	}
 	s2, err := Load(filepath.Join(dir2, "dendra-guard-test", "dendra-miner.conf"))
@@ -234,29 +253,9 @@ func installerDefaultStake(t *testing.T) uint64 {
 	return n
 }
 
-// The shipped declarations are read as shipped, by the miner's reader and by the installer. The testnet's is refused by
-// both, naming relay. The mainnet's is judged in the state the tree ships it (shippedMainnetFault): undeclared, declared
-// without its signature, or declared and signed; each state has its own strict answer, and none is skipped.
 func TestInstallerShippedDeclarationsAreRefusedByBoth(t *testing.T) {
 	installerNeedBash(t)
 	repo := installerRoot(t)
-	decl, err := os.ReadFile(filepath.Join(repo, "deploy", "networks", "testnet.conf"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, lerr := LoadNetwork(filepath.Join(repo, "deploy", "networks"), "testnet")
-	var e *Error
-	if !errors.As(lerr, &e) || e.Key == "" {
-		t.Fatalf("testnet: the miner accepts the shipped declaration or does not name a key: %v", lerr)
-	}
-	tr := newInstallerTree(t, string(decl))
-	if err := os.WriteFile(filepath.Join(tr.networks, "testnet.conf"), decl, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	rc, stderr := tr.run(t, "--network", "testnet", "--model", "testmodel:1b", "--judge", "off", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x"))
-	if rc != 2 || !strings.Contains(stderr, "relay is empty") {
-		t.Fatalf("testnet: installer exit %d, stderr %q, want a refusal naming relay", rc, stderr)
-	}
 	state, err := shippedMainnetFault(t, repo)
 	if err != nil {
 		t.Fatalf("deploy/networks/mainnet.conf as shipped (%s): %v", state, err)
@@ -545,7 +544,7 @@ func TestInstallerAndMinerAgreeOnTheSettings(t *testing.T) {
 	if rc, _ := tr.run(t, "--network", "mainnet", "--model", "auto", "--judge", "off", "--owner", installerValidOwner, "--dir", filepath.Join(t.TempDir(), "x")); rc != 2 {
 		t.Fatalf("installer accepted --model auto (exit %d)", rc)
 	}
-	// judge=auto parses; the installer decides on or off from the machine (dendra_mainnet_installer_test.sh).
+	// The installer resolves judge=auto from the machine's resources.
 	if _, err := Parse("probe.conf", []byte("judge=auto\n")); err != nil {
 		t.Fatalf("judge=auto no longer parses: %v", err)
 	}
@@ -560,7 +559,7 @@ func TestInstallerAndMinerAgreeOnTheSettings(t *testing.T) {
 func TestReinstallKeepsIdentityAndStakeCap(t *testing.T) {
 	tr := newInstallerTree(t, validDeclaration("dendra-fixture"))
 	dir := t.TempDir()
-	args := []string{"--network", "testnet", "--image", "fixture.invalid/miner@sha256:" + installerDigest,
+	args := []string{"--network", "mainnet",
 		"--model", "testmodel:1b", "--judge", "on", "--owner", installerValidOwner, "--dir", dir, "--yes"}
 	install := func(extra ...string) {
 		t.Helper()

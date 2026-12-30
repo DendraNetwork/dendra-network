@@ -10,9 +10,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The environment names through which the readers that still read the environment take the network:
-// chaincli.PinChainID reads ChainIDEnv, the chain readers NodeEnv, the self-test RelayEnv and the capacity
-// sender CapacityURLEnv, the hardware sender HWReportURLEnv (internal/hwsend/hwsend.go::ReportURLEnv). Each port step that moves a reader to the settings removes its name here.
+// These variables carry the verified declaration to commands that read their network from the environment.
 const (
 	ChainIDEnv     = "DENDRA_CHAIN_ID"
 	NodeEnv        = "DENDRA_NODE"
@@ -21,24 +19,6 @@ const (
 	ConfigURLEnv   = "DENDRA_CONFIG_URL"
 	HWReportURLEnv = "DENDRA_HW_REPORT_URL"
 )
-
-// NetworkEnv is the network of a verb started on its own (a host reader's `docker exec dendra-miner keys`,
-// `selftest`, `judge`), read from the settings file at settingsPath and the declaration of the network it
-// names under networkDir, so that no verb signs for a chain id taken from the environment alone (G3).
-//
-// Three answers:
-//   - no settings file at settingsPath: nil and no error. Nothing is declared on this machine, and the
-//     environment stays what it was: the benches drive the miner so, and chaincli.PinChainID still refuses a
-//     chain id that nothing names;
-//   - a settings file that does not parse, or a declaration that does not (an undeclared network, such as a
-//     mainnet whose chain id is not filled in yet): the refusal, naming the file and the key;
-//   - otherwise the values to set. A chain id already in the environment must be the declared one, or the
-//     answer is a refusal: the declaration pins it, nothing else overrides it. Report destinations come from the declaration. The node and relay may be overridden,
-//     with a loopback node treated as a local candidate alongside the public RPC.
-func NetworkEnv(settingsPath, networkDir string, getenv func(string) string) (map[string]string, error) {
-	r, err := ResolveVerbNetwork(settingsPath, networkDir, getenv)
-	return r.Env, err
-}
 
 type VerbNetwork struct {
 	Env           map[string]string
@@ -101,8 +81,7 @@ func ResolveVerbNetwork(settingsPath, networkDir string, getenv func(string) str
 			out[kv.name] = kv.value
 		}
 	}
-	// The values the verb will read, the environment's included, are held to the transport rule (G76): the
-	// declaration's are already, and a value the environment kept (a bench's double, an override) is held here.
+	// Apply the same transport checks to overrides as to the signed endpoints.
 	for _, name := range []string{NodeEnv, RelayEnv, CapacityURLEnv, HWReportURLEnv} {
 		v, ok := out[name]
 		if !ok {

@@ -56,7 +56,7 @@ func (f *netFake) runWith(env func(string) string) (string, int) {
 }
 
 func (f *netFake) setBlockAge(age time.Duration) {
-	f.body("/rpc/status", rpcJSON("480000", netNow.Add(-age).Format(time.RFC3339Nano), false))
+	f.body("/rpc/status", statusFor(f.chain, "480000", netNow.Add(-age).Format(time.RFC3339Nano), false))
 }
 
 func (f *netFake) called(prefix string) bool {
@@ -70,15 +70,7 @@ func (f *netFake) called(prefix string) bool {
 
 // ------------------------------------------------------------------------------- the network setting
 
-func TestNetworkSettingDefaultsPerNetwork(t *testing.T) {
-	test, err := loadNetConfig(func(k string) string { return map[string]string{setNetwork: "testnet"}[k] })
-	if err != nil {
-		t.Fatal(err)
-	}
-	unset, err := loadNetConfig(func(string) string { return "" })
-	if err != nil || unset != test {
-		t.Errorf("an unset network must read as the testnet:\n got %+v %v\nwant %+v", unset, err, test)
-	}
+func TestExplicitMainnetSettings(t *testing.T) {
 	main, err := loadNetConfig(func(k string) string { return map[string]string{setNetwork: "mainnet"}[k] })
 	if err != nil {
 		t.Fatal(err)
@@ -94,24 +86,21 @@ func TestNetworkSettingDefaultsPerNetwork(t *testing.T) {
 }
 
 func TestNetworkSettingRefusesUnknownNetwork(t *testing.T) {
-	for _, v := range []string{"Mainnet", "main", "devnet", "testnet ", "mainnet\n"} {
+	for _, v := range []string{"Mainnet", "main", "devnet", "mainnet ", "mainnet\n"} {
 		_, err := loadNetConfig(func(k string) string { return map[string]string{setNetwork: v}[k] })
-		if err == nil || !strings.Contains(err.Error(), setNetwork) || !strings.Contains(err.Error(), "testnet or mainnet") {
-			t.Errorf("%s=%q: error %v, want a message naming the setting and the two networks", setNetwork, v, err)
+		if err == nil || !strings.Contains(err.Error(), setNetwork) || !strings.Contains(err.Error(), "mainnet") {
+			t.Errorf("%s=%q: error %v, want a message naming the setting and mainnet", setNetwork, v, err)
 		}
 	}
 }
 
-// An address the environment gives wins on the mainnet as on the testnet, and the testnet keeps its own
-// capacity and programme addresses when the environment gives none.
 func TestNetworkExplicitAddressWinsOnMainnet(t *testing.T) {
-	env := map[string]string{setNetwork: "mainnet", setNetRPC: "http://127.0.0.1:26657/", setNetCapacity: "http://127.0.0.1:8092/capacity",
-		setProgramme: "http://127.0.0.1:9/final-season/v1/"}
+	env := map[string]string{setNetwork: "mainnet", setNetRPC: "http://127.0.0.1:26657/", setNetCapacity: "http://127.0.0.1:8092/capacity"}
 	nc, err := loadNetConfig(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nc.rpc != "http://127.0.0.1:26657" || nc.capacity != "http://127.0.0.1:8092/capacity" || nc.programme != "http://127.0.0.1:9/final-season/v1" {
+	if nc.rpc != "http://127.0.0.1:26657" || nc.capacity != "http://127.0.0.1:8092/capacity" {
 		t.Errorf("explicit addresses lost on the mainnet: %+v", nc)
 	}
 	if nc.rest != "https://api.dendranetwork.com/rest" {
@@ -124,13 +113,10 @@ func TestNetworkExplicitAddressWinsOnMainnet(t *testing.T) {
 }
 
 func TestNetworkMainnetReadsCapacityWithoutProgramme(t *testing.T) {
-	f := newNetFake(t)
+	f := newChainFake(t, "dendra")
 	out, code := f.runWith(f.mainnetEnv(nil))
 	if code != 0 {
 		t.Errorf("a mainnet read in full must exit 0, got %d:\n%s", code, out)
-	}
-	for _, name := range []string{"season     ", "ungraded   "} {
-		contains(t, name, out, name+" not applicable on this network\n")
 	}
 	if strings.Contains(out, "?") || strings.Contains(out, "unreadable") || strings.Contains(out, "defect") {
 		t.Errorf("a line that does not apply must show no question mark, no unreadable line and no defect:\n%s", out)
@@ -144,30 +130,18 @@ func TestNetworkMainnetReadsCapacityWithoutProgramme(t *testing.T) {
 	contains(t, "seed", out, "seed        decentralized, latest seed")
 }
 
-// The same fake read as the testnet reads the capacity and the programme, with their lines.
-func TestNetworkTestnetStillReadsCapacityAndProgramme(t *testing.T) {
-	f := newNetFake(t)
-	out, _ := f.run(map[string]string{setNetwork: "testnet"})
-	contains(t, "capacity", out, "nodes       72 live, 68 proven\n")
-	contains(t, "season", out, "season      day 27")
-	if strings.Contains(out, "not applicable") {
-		t.Errorf("the testnet has both sources:\n%s", out)
-	}
-}
-
 func TestNetworkExplicitCapacityIsReadOnMainnet(t *testing.T) {
-	f := newNetFake(t)
+	f := newChainFake(t, "dendra")
 	out, code := f.runWith(f.mainnetEnv(map[string]string{setNetCapacity: f.srv.URL + "/capacity"}))
 	if code != 0 {
 		t.Errorf("exit %d:\n%s", code, out)
 	}
 	contains(t, "capacity", out, "nodes       72 live, 68 proven\n")
-	contains(t, "season", out, "season      not applicable on this network\n")
 }
 
 // A source the mainnet has that cannot be read still shows "?" and exits 1.
 func TestNetworkMainnetUnreadableSourceStillFails(t *testing.T) {
-	f := newNetFake(t)
+	f := newChainFake(t, "dendra")
 	f.fail("/rpc/status", 503)
 	out, code := f.runWith(f.mainnetEnv(nil))
 	if code != 1 {
@@ -185,17 +159,16 @@ func TestNetworkSeedAbsentIsADefect(t *testing.T) {
 	f.body(seedPath, `{"committee_seed_source":"1","committee_min_vrf_contributors":"3","latest_seed_height":"0",`+
 		`"latest_contributors":"0","has_recent_seed":false,"current_height":"480000","contributor_power_bps":"0",`+
 		`"committee_min_vrf_power_bps":"6667"}`)
-	for name, env := range map[string]func(string) string{"testnet": f.env(nil), "mainnet": f.mainnetEnv(nil)} {
-		out, code := f.runWith(env)
-		if code != 1 {
-			t.Errorf("%s: a missing seed must exit 1, got %d", name, code)
-		}
-		contains(t, name, out, "seed        decentralized seed absent at height 480,000, 0 contributors (floor 3), 0.00 % of the power (bar 66.67 %), latest seed at height 0\n")
-		contains(t, name, out, "defect      seed: ")
-		contains(t, name, out, "VRF key")
-		if strings.Contains(out, "unreadable") || strings.Contains(out, "?") {
-			t.Errorf("%s: a seed that was read is a defect, not an unreadable source:\n%s", name, out)
-		}
+	name, env := "mainnet", f.mainnetEnv(nil)
+	out, code := f.runWith(env)
+	if code != 1 {
+		t.Errorf("%s: a missing seed must exit 1, got %d", name, code)
+	}
+	contains(t, name, out, "seed        decentralized seed absent at height 480,000, 0 contributors (floor 3), 0.00 % of the power (bar 66.67 %), latest seed at height 0\n")
+	contains(t, name, out, "defect      seed: ")
+	contains(t, name, out, "VRF key")
+	if strings.Contains(out, "unreadable") || strings.Contains(out, "?") {
+		t.Errorf("%s: a seed that was read is a defect, not an unreadable source:\n%s", name, out)
 	}
 }
 
@@ -382,8 +355,6 @@ func TestNetworkStallLimitMakesTheHeightLineADefect(t *testing.T) {
 		env    map[string]string
 		defect bool
 	}{
-		{"testnet default holds at 120 s", 120 * time.Second, nil, false},
-		{"testnet default fails past 120 s", 121 * time.Second, nil, true},
 		{"limit given, age at the limit", 30 * time.Second, map[string]string{setNetStallS: "30"}, false},
 		{"limit given, one second over", 31 * time.Second, map[string]string{setNetStallS: "30"}, true},
 		{"a block ahead of the clock is not old", -300 * time.Second, map[string]string{setNetStallS: "30"}, false},
@@ -407,7 +378,7 @@ func TestNetworkStallLimitMakesTheHeightLineADefect(t *testing.T) {
 }
 
 func TestNetworkMainnetStallDefaultIs60Seconds(t *testing.T) {
-	f := newNetFake(t)
+	f := newChainFake(t, "dendra")
 	f.setBlockAge(60 * time.Second)
 	if out, code := f.runWith(f.mainnetEnv(nil)); code != 0 {
 		t.Errorf("a block of 60 s is within the mainnet limit: exit %d:\n%s", code, out)
@@ -435,7 +406,7 @@ func TestNetworkStallSettingRefusals(t *testing.T) {
 // ----------------------------------------------------------------------------------- the dashboard
 
 func TestDashboardShowsDefectsAndMainnetNotApplicable(t *testing.T) {
-	f := newNetFake(t)
+	f := newChainFake(t, "dendra")
 	f.setBlockAge(300 * time.Second)
 	f.body(seedPath, `{"committee_seed_source":"1","committee_min_vrf_contributors":"3","has_recent_seed":false,"current_height":"480000"}`)
 	f.vrfBody(vrfTestOperator, vrfOtherPubKey, true)
@@ -471,7 +442,7 @@ func TestDashboardShowsDefectsAndMainnetNotApplicable(t *testing.T) {
 		}
 	}
 	// A healthy mainnet is complete without a season programme.
-	f2 := newNetFake(t)
+	f2 := newChainFake(t, "dendra")
 	nc2, _ := loadNetConfig(f2.mainnetEnv(nil))
 	a2 := newApp(nc2.appConfig(), &bytes.Buffer{})
 	a2.now = func() time.Time { return netNow }
@@ -494,5 +465,41 @@ func TestNetworkNewRequestsAreReads(t *testing.T) {
 	}
 	if !seen["GET "+seedPath] || !seen["GET "+vrfPath] {
 		t.Errorf("the seed and key requests are missing: %v", f.calls)
+	}
+}
+
+func TestNetworkRPCIdentity(t *testing.T) {
+	f := newNetFake(t)
+	a := &app{cfg: config{rpcURL: f.srv.URL + "/rpc", frontURL: f.srv.URL + "/rpc/status"}, client: f.srv.Client(), now: time.Now}
+	for _, chain := range []string{"dendra", "dendra-testnet", "other", ""} {
+		f.body("/rpc/status", `{"result":{"node_info":{"network":"`+chain+`"},"sync_info":{"latest_block_height":"12","latest_block_time":"2026-10-24T06:00:00Z","catching_up":false}}}`)
+		f.body("/rpc/block", `{"result":{"block":{"header":{"chain_id":"`+chain+`","height":"11","time":"2026-10-24T05:59:55Z"}}}}`)
+		var st alertState
+		blocks := a.checkBlocks(t.Context(), &st)
+		_, err := a.readBlockTime(t.Context(), 11)
+		front := a.checkFront(t.Context())
+		valid := chain == "dendra"
+		if (blocks.Err == nil) != valid || st.Blocks.Seen != valid || (err == nil) != valid || (front.Err == nil) != valid {
+			t.Errorf("chain %q: status %v, saved %t, block %v, front %v", chain, blocks.Err, st.Blocks.Seen, err, front.Err)
+		}
+	}
+}
+
+func TestUnanchoredOperatorIdentity(t *testing.T) {
+	f := newNetFake(t)
+	f.vrfBody("dendra1other", "", false)
+	out, code := f.run(vrfEnv)
+	if code != 1 || !strings.Contains(out, "unreadable  vrf-key: ") || strings.Contains(out, "no key anchored for") {
+		t.Errorf("used absence for a different operator: %d\n%s", code, out)
+	}
+}
+
+func TestNetworkInfoIdentity(t *testing.T) {
+	f := newNetFake(t)
+	f.body("/network-info.txt", "CHAIN_ID=dendra-testnet\nCONSENSUS_EPOCH=16\nKIT_VERSION=12\n")
+	a := &app{cfg: config{}, client: f.srv.Client()}
+	info := a.readInfo(t.Context(), f.srv.URL+"/network-info.txt")
+	if len(info.Errs) == 0 || info.Epoch.ok || info.KitVersion.ok {
+		t.Errorf("used the settings of another chain: %+v", info)
 	}
 }

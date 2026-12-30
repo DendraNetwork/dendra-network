@@ -145,3 +145,10 @@ func TestTheWordFilterIsQuick(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchChecksTheFloorBeforeFoldingLetters(t *testing.T) {
+	// A combining mark ends the word for the gateway. Folding it into the letter first hides that boundary.
+	if _, err := Query("sarin\u0338test", nil); err != ErrQueryRefused {
+		t.Fatalf("search left the machine with error %v, want a refusal", err)
+	}
+}

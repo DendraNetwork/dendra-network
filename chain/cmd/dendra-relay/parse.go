@@ -10,7 +10,7 @@ import (
 
 var decimalHeader = regexp.MustCompile(`^[+-]?[0-9]+(_[0-9]+)*$`)
 
-// Python reads an integer before the canonical message imposes the U64 bound.
+// Distinguish invalid integer syntax from a height outside the unsigned 64-bit range.
 func parseHeaderHeight(raw string) (uint64, string, error) {
 	raw = strings.TrimSpace(raw)
 	if !decimalHeader.MatchString(raw) {

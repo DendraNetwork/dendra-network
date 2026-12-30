@@ -1,4 +1,4 @@
-# Standalone node image (dendrad binary) to join a public Dendra testnet and sync the chain.
+# Standalone node image (dendrad binary) to join the Dendra mainnet and sync the chain.
 # Multi-stage: builds dendrad from chain, then a slim debian runtime. Build context = repository root.
 # A release builds it natively for linux/amd64 and linux/arm64 (.github/workflows/release.yml, job
 # node-image-build), and publishes it only once the dendrad of each platform equals the released binary

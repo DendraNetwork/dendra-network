@@ -1,5 +1,5 @@
 {
- "about": "What the wallet page signs, and the bytes of it. Written from the protobuf wire format and from the .proto files, by neither side that reads it: chain/app/wallet_bytes_test.go recomputes each line in Go and wallet/tests/wallet.test.mjs with the library of the page. If one differs, find which one is wrong; never copy the answer of a side here. All the numbers are made up, and the signer is the account of the public BIP-39 test words.",
+ "about": "Handwritten protocol vectors for the chain and the wallet. All amounts and accounts are examples.",
  "chain_id": "dendra",
  "signer": "dendra19rl4cm2hmr8afy4kldpxz3fka4jguq0ax8k3fr",
  "public_key": "024f4e2ad99c34d60b9ba6283c9431a8418af8673212961f97a77b6377fcd05b62",

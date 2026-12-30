@@ -20,15 +20,9 @@ var safeKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 func env(name, fallback string) string { return config.Env(name, fallback) }
 
-// verbs holds the verbs a later step registers from its own file (func init), so that two steps written in
-// parallel never edit the same lines of main.go.
 var verbs = map[string]func([]string) int{}
 
-// verbsWithoutNetwork are the verbs that read no declared network: `run` and `exit` resolve their own from their flags
-// (run_verb.go::runCLI), `status` and `reading` read the state document and the judge state only, and
-// `probe` runs in the hw-reader container, which has neither a settings file nor a network; `fit` reads the
-// cards and the model registry (through --node or DENDRA_NODE, never the declared network), or a catalog file the
-// operator names; `tune` reads the cards and the local engine, never the network, and signs nothing.
+// These commands handle their own network selection or run before a network is available.
 var verbsWithoutNetwork = map[string]bool{"run": true, "exit": true, "status": true, "reading": true, "inventory": true, "node-disk-usage": true, "probe": true, "fit": true, "tune": true, "observe-node": true}
 
 // The settings file and the network declarations a verb started on its own reads; variables so that a test
@@ -39,10 +33,13 @@ var verbSettings *config.Settings
 var verbNodes *chaincli.NodeChoice
 var verbDeclaration *config.Network
 
-// applyNetwork sets, for every other verb, the environment its readers take the network from, out of the
-// declaration the settings file names (config.NetworkEnv): a `docker exec` of `keys` or `selftest` in the
-// image then signs for, and checks, the declared chain, never one the environment alone names.
+// Resolve the configured network before a standalone command can sign anything.
 func applyNetwork(verb string) error {
+	// Recovery verifies its own network and gives backup instructions even when the settings are damaged.
+	// The installer also checks the local stake policy before the new settings exist.
+	if len(os.Args) > 2 && ((verb == "wallet" && os.Args[2] == "recover") || (verb == "stake" && os.Args[2] == "check-policy")) {
+		return nil
+	}
 	if verbsWithoutNetwork[verb] {
 		return nil
 	}
@@ -112,7 +109,7 @@ func main() {
 			}
 			os.Exit(code)
 		}
-		switch verb := os.Args[1]; verb {
+		switch verb {
 		case "judge":
 			os.Exit(judgeCLI(os.Args[2:]))
 		case "run":
@@ -121,14 +118,9 @@ func main() {
 			os.Exit(statusCLI(os.Args[2:]))
 		case "reveal":
 			os.Exit(revealCLI(os.Args[2:]))
-		default:
-			if step, later := laterVerbs[verb]; later {
-				fmt.Fprintf(os.Stderr, "%s is not in this version yet: %s\n", verb, step)
-				os.Exit(exitUnproven)
-			}
 		}
 	}
-	// Without a verb, the flags of port steps 1 and 2: the equivalence benches drive the daemon so.
+	// Without a verb, keep accepting the original daemon flags.
 	id := flag.String("id", "", "registered miner identifier")
 	relay := flag.String("relay", "", "relay URL")
 	dir := flag.String("keydir", "", "existing miner keys directory")

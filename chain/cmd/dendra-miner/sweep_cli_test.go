@@ -141,8 +141,11 @@ func TestSendBalanceIsTheSweepsOnly(t *testing.T) {
 			send = append(send, filepath.ToSlash(p))
 		}
 		balanceQueries := strings.Count(s, `"query", "bank", "balances"`)
-		if filepath.ToSlash(p) == "internal/minerapp/earnings.go" {
+		switch filepath.ToSlash(p) {
+		case "internal/minerapp/earnings.go":
 			balanceQueries += strings.Count(s, `q("bank", "balance", a, "udndr")`)
+		case "internal/identity/registry.go":
+			balanceQueries += strings.Count(s, `query("query", "bank", "balance", addr, "udndr")`)
 		}
 		if strings.Count(s, `"bank"`) > balanceQueries || strings.Contains(s, "bank send") ||
 			strings.Contains(s, "multi-send") || strings.Contains(s, `"authz"`) {

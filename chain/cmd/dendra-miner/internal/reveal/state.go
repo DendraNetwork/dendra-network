@@ -13,13 +13,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The reveal state (G127): what the worker must remember across a restart to finish a reveal it began, and
-// nothing it could reveal. It holds job and juror identifiers, heights and flags; the question, the answer,
-// the prompt salt and the key never enter it. Everything a reveal seals is read again from the relay with the
-// key on disk, as on the first attempt, so a restart costs a read and never a secret written down.
-//
-// The file lives in the miner's data volume beside the state document (internal/status::DefaultPath), mode
-// 0600, written through a synced temporary file and a rename (wire.PrivateWrite).
+// Persist delivery progress across restarts. Fetch secrets again instead of saving them in the state file.
 
 // stateSchema is the version of the file; another version is set aside, never read as this one.
 const stateSchema = 1
@@ -44,7 +38,6 @@ func (r *jobRecord) deliver(ids ...string) {
 	r.Delivered = uniqueSorted(append(r.Delivered, ids...))
 }
 
-// stateDoc is the file.
 type stateDoc struct {
 	Schema int                   `json:"schema"`
 	Miner  string                `json:"miner"`
@@ -57,9 +50,7 @@ func newState(miner string) *stateDoc {
 	return &stateDoc{Schema: stateSchema, Miner: miner, Jobs: map[string]*jobRecord{}, Markers: map[string][]string{}}
 }
 
-// loadState reads the state at path. An absent file is an empty state. A file that cannot be read as this
-// miner's state is set aside under a new name, never erased, and the worker starts empty: the alert says so.
-// When it cannot even be set aside, the state is kept in memory only for this run, so that nothing overwrites it.
+// Preserve invalid state under a separate name before starting with an empty record.
 func loadState(path, miner string, now time.Time) (st *stateDoc, persist bool, alert string) {
 	st = newState(miner)
 	if path == "" {

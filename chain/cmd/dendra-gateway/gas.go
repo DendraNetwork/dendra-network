@@ -18,7 +18,7 @@ import (
 // CheckTx. The gateway reads the price from the same variable with the same grammar as the
 // kit (chaincli/chain.go::GasPrice).
 // The kit's package is internal and is not imported; gas_test.go reads the kit's source and
-// checks its pattern, its testnet id and its decimal bound against these.
+// checks its pattern and its decimal bound against these.
 
 const gasPriceEnv = "DENDRA_MIN_GAS_PRICES"
 
@@ -62,8 +62,8 @@ func gasPrice(chainID, raw string) (string, error) {
 const (
 	publicGasAdjustment = "1.6"
 	// At four million gas, this allows 64 changes to the live and held job scans at the
-	// observed 7000 gas per change, with 32000 gas left for other changes. The private
-	// quote expires in one block. Chain activity can exceed this operating envelope.
+	// observed 7000 gas per change, with 32000 gas left for other changes. Chain activity
+	// during the private quote window can exceed this operating envelope.
 	privateOpenGasAdjustment = "1.12"
 	// The usual optimistic settlement reads the anchored committee and one commit.
 	// At 119250 gas, this leaves 11925 gas; a settlement that runs out pays its fee for nothing.

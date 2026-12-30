@@ -22,11 +22,8 @@ func init() { verbs["capacity"] = capacityCLI }
 
 var addressPattern = regexp.MustCompile(`^dendra1[0-9a-z]+$`)
 
-// capacityDeps are the readings and the signer of one identity's capacity report, over the chain CLI.
-// selftest is the executable that answers --judge-role and --judge-memory; "" asks this binary's own
-// `selftest` verb, which arrives with step 3 of G73 (until then the role and the memory read "unknown").
-// postTo, when set, delivers every report to that loopback address instead, for the equivalence bench.
-func capacityDeps(keydir, selftest, postTo string) (capacity.Deps, error) {
+// capacityDeps reads the signing account afresh for each report.
+func capacityDeps(keydir, selftest string) (capacity.Deps, error) {
 	runner, err := chaincli.NewRunner()
 	if err != nil {
 		return capacity.Deps{}, err
@@ -112,12 +109,6 @@ func capacityDeps(keydir, selftest, postTo string) (capacity.Deps, error) {
 		return s.Sign(capacity.Kind, ident, body)
 	}
 	d.Post = capacity.Post(nil)
-	if postTo != "" {
-		post := capacity.Post(nil)
-		d.Post = func(url string, body []byte, headers map[string]string) (int, string, string) {
-			return post(postTo, body, headers)
-		}
-	}
 	return d, nil
 }
 
@@ -131,7 +122,7 @@ func environment() map[string]string {
 	return m
 }
 
-// capacityCLI is capacity_sender.py::main: one round with --once (exit 0 sent, 2 not registered or for another
+// capacityCLI runs one round with --once (exit 0 sent, 2 not registered or for another
 // operator, 3 registration not read, 1 anything else), else rounds until stopped.
 func capacityCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner capacity", flag.ContinueOnError)
@@ -140,7 +131,6 @@ func capacityCLI(args []string) int {
 	once := flags.Bool("once", false, "one round, then exit")
 	statusPath := flags.String("status", "", "status file (default: DENDRA_CAPACITY_STATUS_FILE, else "+capacity.StatusFileDefault+")")
 	selftest := flags.String("selftest", "", "executable answering --judge-role and --judge-memory")
-	postTo := flags.String("post-to", "", "deliver to this address instead (bench only, needs DENDRA_ALLOW_MOCK=1)")
 	if err := flags.Parse(args); err != nil {
 		return exitRefused
 	}
@@ -148,18 +138,14 @@ func capacityCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "invalid capacity arguments")
 		return exitRefused
 	}
-	if verbSettings == nil && *postTo == "" {
+	if verbSettings == nil {
 		fmt.Fprintln(os.Stderr, "the report requires a signed network declaration")
-		return exitRefused
-	}
-	if *postTo != "" && (os.Getenv("DENDRA_ALLOW_MOCK") != "1" || !capacity.BenchTarget(*postTo)) {
-		fmt.Fprintln(os.Stderr, "--post-to is a bench option: a loopback address, with DENDRA_ALLOW_MOCK=1")
 		return exitRefused
 	}
 	if *statusPath == "" {
 		*statusPath = env(capacity.StatusFileEnv, capacity.StatusFileDefault)
 	}
-	d, err := capacityDeps(*keydir, *selftest, *postTo)
+	d, err := capacityDeps(*keydir, *selftest)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "capacity startup:", err)
 		return exitRefused

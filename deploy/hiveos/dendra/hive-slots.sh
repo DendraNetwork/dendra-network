@@ -31,6 +31,7 @@ hive_slot_projects(){
   for ((slot = 0; slot < count; slot++)); do
     project=dendra-miner-mainnet; dir="$root"
     if [ "$slot" != 0 ]; then project+="-g$slot"; dir+="/gpu/$slot"; fi
+    if [ "${2:-}" = active ] && [ -n "$root" ] && [ -e "$root/app/stopped-$slot" ]; then continue; fi
     if [ "${2:-}" = active ] && [ -n "$root" ] && [ -e "$dir/.card-slot-paused" ]; then
       [ -n "${uuids[slot]:-}" ] && [ ! -L "$dir/.card-slot-paused" ] && [ -f "$dir/.card-slot-paused" ] &&
         [ "$(cat "$dir/.card-slot-paused")" = "${uuids[slot]}" ] || return 1

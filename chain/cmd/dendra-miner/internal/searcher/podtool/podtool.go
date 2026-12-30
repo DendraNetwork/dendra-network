@@ -1,7 +1,4 @@
-// Package podtool runs the web search in a rented pod: a container that can start no other, with the miner in it and the miner's
-// secrets in its environment. Each program of the search gets a user number that is nobody else's, an environment of its own and,
-// but for the door, no socket beside the Unix ones. The search tool, SearXNG, also takes the folder with the files of its image for
-// its root. This program stays beside them: it stops one that takes too much, and starts it again.
+// Package podtool runs the search tool inside a rented pod.
 package podtool
 
 import (
@@ -66,8 +63,7 @@ func Run(ctx context.Context, args []string, say io.Writer) error {
 	return keepTool(ctx, *root, say)
 }
 
-// passes tells the errors that a pod gets over: a disk that is full for now, and a folder that somebody removed, which the next start
-// makes again.
+// Retry recoverable pod failures such as a full disk or missing work directory.
 func passes(err error) bool {
 	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) || errors.Is(err, fs.ErrNotExist)
 }

@@ -15,13 +15,13 @@ import (
 	"github.com/cosmos/cosmos-sdk/types/bech32"
 )
 
-// The conversion list of the Final Testnet Season (one point is one DNDR, credited at genesis), read for the
-// mainnet genesis. The season service writes it (services/final_season_payout.py::season_list) and
-// publishes it with its SHA-256; the genesis credits each address exactly its paid_udndr, with no claim and no
-// later transfer. The reader refuses rather than repairs: a list it cannot take as published is a decision for a
-// person, never something to round, merge or skip.
+// The final season conversion list assigns one DNDR per point at mainnet genesis.
+// Check the published SHA-256 before crediting each address exactly its paid_udndr.
+// There is no claim step or later transfer. Reject any list that cannot be used as published.
+// A person must resolve discrepancies before building genesis. The reader must never round
+// amounts, merge entries or skip addresses.
 
-// conversionListSchema is the schema the season service writes (final_season_payout.py::season_list).
+// conversionListSchema identifies the published payout format.
 const conversionListSchema = 2
 
 // conversionListKeys is every top-level key of a schema 2 list. A key outside it is refused: the reader does not

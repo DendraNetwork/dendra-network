@@ -554,7 +554,7 @@ func TestLowBalanceSendsNothing(t *testing.T) {
 func TestNodeNotUsableSendsNothing(t *testing.T) {
 	for name, set := range map[string]func(*fakeChain){
 		"catching up":   func(f *fakeChain) { f.catching = true },
-		"another chain": func(f *fakeChain) { f.chainID = "dendra-testnet-1" },
+		"another chain": func(f *fakeChain) { f.chainID = "dendra-other" },
 		"status error":  func(f *fakeChain) { f.statusErr = errors.New("refused") },
 		"account error": func(f *fakeChain) { f.existsErr = errors.New("timeout") },
 		"balance error": func(f *fakeChain) { f.balErr = errors.New("timeout") },
@@ -645,7 +645,7 @@ func TestBootRefusals(t *testing.T) {
 			f.keyErr = errors.New(`the service key "accounts" is not in /run/keyring`)
 		}, exitKey},
 		"balance low":    {func(f *fakeChain, c *config) { f.bal = c.minBalance - 1 }, exitLowBalance},
-		"another chain":  {func(f *fakeChain, _ *config) { f.chainID = "dendra-testnet-1" }, exitChain},
+		"another chain":  {func(f *fakeChain, _ *config) { f.chainID = "dendra-other" }, exitChain},
 		"node down":      {func(f *fakeChain, _ *config) { f.statusErr = errors.New("connection refused") }, exitChain},
 		"balance unread": {func(f *fakeChain, _ *config) { f.balErr = errors.New("timeout") }, exitChain},
 	}

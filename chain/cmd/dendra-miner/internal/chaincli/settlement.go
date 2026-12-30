@@ -17,9 +17,7 @@ import (
 // mainnet host expects (dendra/ops/hote/mainnet-host/dendra_host.sh::gas_prices_mainnet).
 const SettlementFeeCap = 2500
 
-// settlementGasAdjustment is the margin over the simulated gas, and the gas the broadcast then pays in full. The
-// gateway settles the same message at the same margin, from a measured 108 000 units of gas
-// (cmd/dendra-gateway/gas.go::privateSettleGasAdjustment); 1.6 would pay about 45 % more on every settlement.
+// Allow the same gas margin as the gateway. The sender pays for the full allowance.
 const settlementGasAdjustment = "1.10"
 
 // ErrRefusedUnsent allows another attempt after a transient refusal that could not take a fee.
@@ -43,8 +41,7 @@ func settlementPriceAdvice(price, reason string) string {
 
 var settlementGasEstimate = regexp.MustCompile(`(?m)^gas estimate: ([0-9]{1,18})$`)
 
-// Only a failure to establish the connection proves the request did not reach the node.
-// A timeout waiting for the reply, a reset or an unreadable response leaves admission unknown.
+// Only a connection failure before sending proves the node never received the request.
 var settlementDialFailure = regexp.MustCompile(`^(Error: )?post failed: Post "[^"[:space:]]+": dial tcp( \S+: (connect: (connection refused|connection timed out|network is unreachable|no route to host)|i/o timeout)|: lookup \S+( on \S+)?: (no such host|[Tt]emporary failure in name resolution|server misbehaving|(read udp \S+: )?i/o timeout))$`)
 
 // The SDK may print several passphrase prompts before its final keyring error.
@@ -79,10 +76,7 @@ func refusedUnsent(answer wire.Object, code uint64) error {
 	return ErrSettlementRejected
 }
 
-// SettleAnswer simulates a settlement, then reserves a single paid broadcast before signing it. from is the
-// bech32 address of the key c.ID: the SDK takes only an address under --dry-run (client/context.go::GetFromFields).
-// approve is told the fee in udndr that the simulation implies and may refuse it; the caller checks the job and owns
-// the durable reservation (claim). A hash is returned only after admission.
+// SettleAnswer gets fee approval after simulation and reserves the paid broadcast before sending.
 func (c *Chain) SettleAnswer(job, from string, approve func(fee uint64) error, claim func() error) (attempted bool, hash string, err error) {
 	if c.ChainID != "dendra" || !strings.HasPrefix(from, "dendra1") {
 		return false, "", ErrMessageRefused

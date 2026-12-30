@@ -19,11 +19,8 @@ import (
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
-// Bench of what a link that proves an answer relies on (sites/app/share-link.js): the prompt that the gateway makes of the
-// messages, as the miner opens it, and the form of the two names that find its commit. The page computes the same prompt
-// from the messages of the link and compares it with prompt_commit. This test writes the cases that the page's bench reads
-// (dendra/onchain-staging/dendra_share_link_test.mjs), and dendra-miner/link_prompts_test.go reads them on the miner's side.
-
+// The chat suite and the miner read the same examples of the prompt that
+// the gateway seals. A shared link has to identify both the job and its miner.
 const linkPrompts = "testdata/link_prompts.json"
 
 // The forms that share-link.js accepts. A name of another form would make every link damaged.

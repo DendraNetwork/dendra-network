@@ -60,6 +60,7 @@ func TestACutAnswerIsTakenUpAgain(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			back := make(chan bool)
+			ready := make(chan *wordsBench, 1)
 			b := newWordsBench(t, nil, func(s *scribe) {
 				s.status(live.StatusReasoning)
 				time.Sleep(100 * time.Millisecond)
@@ -71,8 +72,10 @@ func TestACutAnswerIsTakenUpAgain(t *testing.T) {
 				time.Sleep(600 * time.Millisecond)
 				s.end()
 				s.beside(s.proof(benchSalt))
+				(<-ready).commits(s, "The quick brown fox jumps")
 				s.answer("The quick brown fox jumps")
 			})
+			ready <- b
 			r := b.question(askWords)
 			value := r.resumeValue()
 			r.until(cut)

@@ -5,7 +5,7 @@
 // A network file is signed by a detached SSH signature, <name>.conf.sig, made under the namespace
 // dendra-network by a key of docker/RELEASE_SIGNERS whose line allows that namespace. The text signed is not the
 // file alone: it is Payload(name, content), which names the network, so that the signature of one network's file
-// is never read as the signature of another's (a testnet file and its signature copied over mainnet.conf are
+// is never read as the signature of another's (a different file and its signature copied over mainnet.conf are
 // refused). A signer signs it with ssh-keygen:
 //
 //	dendra-updater network payload <name>.conf | ssh-keygen -Y sign -n dendra-network -f <key> > <name>.conf.sig
@@ -70,7 +70,7 @@ var (
 // Payload is the text a signer signs for the network file of name: a header that names the framing, the
 // network's name on a line of its own, then the file's bytes as they are.
 func Payload(name string, content []byte) ([]byte, error) {
-	if !networkName.MatchString(name) {
+	if !networkName.MatchString(name) && !networkName.MatchString(strings.TrimSuffix(name, "-checkpoint")) {
 		return nil, fmt.Errorf("%q is not a network name", name)
 	}
 	out := make([]byte, 0, len(payloadHeader)+len(name)+6+len(content))

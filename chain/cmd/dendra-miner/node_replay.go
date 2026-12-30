@@ -18,11 +18,15 @@ var registeredPlanName = regexp.MustCompile(`^epoch-([1-9][0-9]*)(-[a-z0-9]+)+$`
 // The signed image contains the plan names from the tree that built dendrad.
 // A new home on an upgraded binary needs a trust point after its last migration.
 func imageReplayFloor(node string) (uint64, error) {
-	b, err := os.ReadFile("/app/built-for/upgrade-plans")
+	return replayFloorAt(node, "/app/built-for")
+}
+
+func replayFloorAt(node, dir string) (uint64, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "upgrade-plans"))
 	if err != nil {
 		return 0, err
 	}
-	epoch := kit.Version("/app/built-for/CONSENSUS_EPOCH")
+	epoch := kit.Version(filepath.Join(dir, "CONSENSUS_EPOCH"))
 	if epoch == nil || *epoch == 0 {
 		return 0, fmt.Errorf("unreadable image epoch")
 	}

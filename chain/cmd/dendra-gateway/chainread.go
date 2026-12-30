@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -217,13 +218,19 @@ func (c *chainClient) httpBody(base, target string, timeoutS int) ([]byte, readi
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		// An unindexed private transaction is expected during inclusion polling.
+		if resp.StatusCode == http.StatusNotFound {
+			var refusal struct{ Code int }
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			if err == nil && len(raw) <= 4096 && json.Unmarshal(raw, &refusal) == nil && refusal.Code == 5 {
+				hash, poll := strings.CutPrefix(target, "/cosmos/tx/v1beta1/txs/")
+				if !c.cfg.workloadGate || !poll || !reTxHash.MatchString(hash) {
+					c.note(fmt.Sprintf("%s%.80s: HTTP 404", u.Host, clip(target, 80)))
+				}
+				return nil, readAbsent
+			}
+		}
 		c.note(fmt.Sprintf("%s%.80s: HTTP %d", u.Host, clip(target, 80), resp.StatusCode))
-		var refusal struct {
-			Code int `json:"code"`
-		}
-		if resp.StatusCode == http.StatusNotFound && json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&refusal) == nil && refusal.Code == 5 {
-			return nil, readAbsent
-		}
 		return nil, readFailed
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBody+1))
@@ -252,16 +259,35 @@ func (c *chainClient) readJSON(base, target string, timeoutS int) (map[string]an
 		return nil, got
 	}
 	u, _ := url.Parse(base)
-	var doc map[string]any
-	if err := json.Unmarshal(body, &doc); err != nil {
-		c.note(fmt.Sprintf("%s%.80s: the answer is not JSON", u.Host, clip(target, 80)))
-		return nil, readFailed
-	}
+	doc := readObject(body)
 	if doc == nil {
-		c.note(fmt.Sprintf("%s%.80s: the answer is JSON but not an object", u.Host, clip(target, 80)))
+		c.note(fmt.Sprintf("%s%.80s: expected a JSON object", u.Host, clip(target, 80)))
 		return nil, readFailed
 	}
 	return doc, readThere
+}
+
+// Keep integer fields exact, including balances above the precision of a float.
+func readObject(raw []byte) map[string]any {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if dec.Decode(&doc) != nil || len(bytes.TrimSpace(raw[dec.InputOffset():])) != 0 {
+		return nil
+	}
+	return doc
+}
+
+// Without registry enforcement the chain chooses the model.
+func matchesModel(row map[string]any, model string) bool {
+	return model == "" || model == modelID || matchesID(row, "model_id", "modelId", model)
+}
+
+// Both field spellings must agree when a response contains both.
+func matchesID(row map[string]any, snake, camel, want string) bool {
+	a, hasA := row[snake]
+	b, hasB := row[camel]
+	return want != "" && (hasA || hasB) && (!hasA || a == want) && (!hasB || b == want)
 }
 
 // queryJSON is readJSON for what one `dendrad query` printed: its "not found" is a gRPC error.
@@ -269,8 +295,8 @@ func queryJSON(text string, err error) (map[string]any, reading) {
 	if err != nil && strings.Contains(text, "rpc error: code = NotFound") {
 		return nil, readAbsent
 	}
-	var doc map[string]any
-	if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+	doc := readObject([]byte(text))
+	if err != nil || doc == nil {
 		return nil, readFailed
 	}
 	return doc, readThere
@@ -318,13 +344,11 @@ func (c *chainClient) jobsParams() (map[string]any, bool) {
 	if c.useREST() {
 		doc = c.restJSON(jobsPath+"params", 60)
 	} else {
-		// The CLI path reads the combined streams whatever the exit code was, exactly as the
-		// prototype's `run` does; only an unreadable answer is a failed read.
 		argv := dendradArgv([]string{"dendrad", "query", "jobs"}, "params", nil,
 			append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
 		text, err := runCommand(argv, 60)
 		if err == nil && strings.TrimSpace(text) != "" {
-			json.Unmarshal([]byte(strings.TrimSpace(text)), &doc)
+			doc = readObject([]byte(text))
 		}
 	}
 	p := doc
@@ -342,11 +366,7 @@ func (c *chainClient) jobsParams() (map[string]any, bool) {
 	c.params = p
 	c.paramsAt = time.Now()
 	c.mu.Unlock()
-	out := map[string]any{}
-	for k, v := range p {
-		out[k] = v
-	}
-	return out, true
+	return p, true
 }
 
 // verificationMode returns -1 for an unread mode so submission can fail before escrow.
@@ -359,18 +379,11 @@ func (c *chainClient) verificationMode() int64 {
 	if !present {
 		return 0
 	}
-	switch v := value.(type) {
-	case string:
-		if v == "0" {
-			return 0
-		}
-		if v == "1" {
-			return 1
-		}
-	case float64:
-		if v == 0 || v == 1 {
-			return int64(v)
-		}
+	switch value {
+	case "0", json.Number("0"), float64(0):
+		return 0
+	case "1", json.Number("1"), float64(1):
+		return 1
 	}
 	return -1
 }
@@ -441,7 +454,7 @@ func (c *chainClient) listMinersPages() ([]any, bool) {
 			if err != nil || strings.TrimSpace(text) == "" {
 				return nil, false
 			}
-			if json.Unmarshal([]byte(strings.TrimSpace(text)), &doc) != nil {
+			if doc = readObject([]byte(text)); doc == nil {
 				return nil, false
 			}
 		}
@@ -515,8 +528,8 @@ func (c *chainClient) registeredMiners() ([]minerRow, bool) {
 		mid, _ := midAny.(string)
 		op, _ := opAny.(string)
 		pub, _ := pubAny.(string)
-		if (hasMid && !isText(midAny)) || (hasOp && !isText(opAny)) || (hasPub && !isText(pubAny)) {
-			c.logf("list-miner: an id, operator or key is not text -> not measured")
+		if (hasMid && !matchesID(m, "miner_id", "minerId", mid)) || (hasOp && !isText(opAny)) || (hasPub && !isText(pubAny)) {
+			c.logf("list-miner: invalid miner identity, operator or key")
 			return nil, false
 		}
 		stakeAny, _ := gField(m, "stake", "Stake")
@@ -552,17 +565,15 @@ func (c *chainClient) anchoredEncPubkey(mid string) (string, bool) {
 		if err != nil {
 			return "", false
 		}
-		json.Unmarshal([]byte(strings.TrimSpace(text)), &doc)
+		doc = readObject([]byte(text))
 	}
 	rec, _ := doc["miner"].(map[string]any)
 	if rec == nil {
 		return "", false
 	}
-	ridAny, _ := gField(rec, "minerId", "miner_id")
-	rid, _ := ridAny.(string)
 	pubAny, _ := gField(rec, "encPubkey", "enc_pubkey")
 	pub, _ := pubAny.(string)
-	if rid != mid {
+	if !matchesID(rec, "miner_id", "minerId", mid) {
 		return "", false
 	}
 	return pub, true
@@ -585,7 +596,7 @@ func (c *chainClient) balanceUdndr(addr string) (int64, error) {
 		argv := dendradArgv([]string{"dendrad", "query", "bank"}, "balance", []string{addr, "udndr"},
 			append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
 		text, err := runCommand(argv, 20)
-		if err != nil || json.Unmarshal([]byte(strings.TrimSpace(text)), &doc) != nil {
+		if doc = readObject([]byte(text)); err != nil || doc == nil {
 			return 0, errors.New("the balance could not be read")
 		}
 	}

@@ -16,6 +16,7 @@
 <main data-view="{{.View}}" data-slot="{{.Slot}}" data-name="{{.Name}}" data-cid="{{.CID}}">
 {{define "tile"}}
   <div class="tile-head"><strong>g{{.Slot}}{{with .GPU.Name}} · {{.}}{{end}}</strong><span class="word">{{.State}}</span></div>
+  {{with .Memory}}<p>{{.}}</p>{{end}}
   <p>{{.Name}}{{with .Model}} · {{.}}{{end}}{{if eq .Judge "on"}} · Judge{{end}}</p>
   <dl class="metrics">
     {{if or .GPU.Watts .GPU.Limit}}<div><dt>Draw / limit</dt><dd>{{unit (watts .GPU.Watts) " W"}} / {{unit (watts .GPU.Limit) " W"}}</dd></div>{{end}}
@@ -240,7 +241,7 @@
     </div>
     <ul>
       <li>Add stake: up to {{if .Stake.AddText}}<span class="quantity">{{.Stake.AddText}}</span>{{else}}nothing now{{end}}, the balance of this machine's key less the fees it keeps.</li>
-      <li>Withdraw stake: up to {{if .Stake.WithdrawText}}<span class="quantity">{{.Stake.WithdrawText}}</span>{{else}}nothing now{{end}}. The stake drops at once; the chain pays the amount back to this machine's key after the withdrawal delay, and it stays at risk until then.</li>
+      <li>Withdraw stake: up to {{if .Stake.WithdrawText}}<span class="quantity">{{.Stake.WithdrawText}}</span>{{else}}nothing now{{end}}. The stake drops at once. The chain sets the delay and can extend it while a job is open. The amount stays at risk until the chain pays this machine's key.</li>
       <li>The miner shows its plan first and sends nothing until you type the amount back.</li>
     </ul>
     <p id="message" role="status" aria-live="polite"></p>
@@ -251,11 +252,12 @@
   {{if .Stake.AutoMode}}
   <section id="auto-stake-controls">
     <h2>Automatic staking</h2>
+    <p>Every hour, the kit can stake the machine key’s balance, including transfers, minus a fee reserve, up to the requirement 48 hours ahead (from ramp start if later) or a higher target.</p>
     <form id="auto-stake">
-      <label for="auto-stake-mode">Stake earnings</label>
+      <label for="auto-stake-mode">Automatic staking mode</label>
       <select id="auto-stake-mode" disabled>
         <option value="minimum"{{if eq .Stake.AutoMode "minimum"}} selected{{end}}>Up to the chain minimum</option>
-        <option value="target"{{if eq .Stake.AutoMode "target"}} selected{{end}}>Up to a chosen amount</option>
+        <option value="target"{{if eq .Stake.AutoMode "target"}} selected{{end}}>Chain minimum or a higher target</option>
         <option value="off"{{if eq .Stake.AutoMode "off"}} selected{{end}}>Off</option>
       </select>
       <label for="auto-stake-target">Target in DNDR</label>

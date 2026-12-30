@@ -1,11 +1,7 @@
 package main
 
-// Translated from test_relay_canon.py: the injectivity of the canonical message is demonstrated,
-// never argued. (1) the decoder returns the exact input over adversarial cases; (2) no collision
-// over inputs built to be confusable, including the pair a separator-based encoding would merge;
-// (3) every field enters the digest; (4) the domain separation; (5) named refusals; (6) the
-// decoder refuses a truncated or extended message; (7) end to end: sign, verify, and bind to an
-// operator address.
+// The decoder must recover every field exactly, even for inputs a separator could conflate.
+// Each field contributes to the digest. Reject malformed lengths before checking signatures.
 
 import (
 	"bytes"
@@ -36,7 +32,7 @@ func roundTripCanon(t *testing.T, kind, key string, body []byte, mid string, h u
 }
 
 func TestRoundTripAdversarialInputs(t *testing.T) {
-	// test_relay_canon.py (1): every case is one a weaker encoding would break. The unicode case
+	// Every case is one a weaker encoding would break. The unicode case
 	// counts bytes, so a length prefix computed on characters would desynchronise here and nowhere
 	// else.
 	cases := []struct {
@@ -60,7 +56,7 @@ func TestRoundTripAdversarialInputs(t *testing.T) {
 }
 
 func TestNoCollisionOverConfusableTriples(t *testing.T) {
-	// test_relay_canon.py (2): every neighbouring triple digests differently.
+	// Every neighbouring triple digests differently.
 	pieces := []string{"", "a", "b", "|", "a|", "|a", "a|b", "__", "a__b", "\x00", "0", "00"}
 	seen := map[string]string{}
 	for _, kind := range pieces {
@@ -94,7 +90,7 @@ func TestNoCollisionOverConfusableTriples(t *testing.T) {
 }
 
 func TestEveryFieldEntersTheDigest(t *testing.T) {
-	// test_relay_canon.py (3): a single change changes the digest.
+	// A single change changes the digest.
 	kind, key, body, mid, h := "req", "job7__miner3", []byte("charge"), "miner3", uint64(96437)
 	base, _, _ := messageDigest(kind, key, body, mid, h)
 	variants := []struct {
@@ -121,7 +117,7 @@ func TestEveryFieldEntersTheDigest(t *testing.T) {
 }
 
 func TestDomainSeparation(t *testing.T) {
-	// test_relay_canon.py (4): the domain comes first, prefixed by its length, and carries a
+	// The domain comes first, prefixed by its length, and carries a
 	// version; the decoder returns it, it does not assume it.
 	kind, key, mid, h := "req", "job7__miner3", "miner3", uint64(96437)
 	message, err := canonicalMessage(kind, key, []byte("charge"), mid, h)
@@ -143,7 +139,7 @@ func TestDomainSeparation(t *testing.T) {
 }
 
 func TestCanonNamedRefusals(t *testing.T) {
-	// test_relay_canon.py (5): malformed inputs are refused with a message, never accepted. A
+	// Malformed inputs are refused with a message, never accepted. A
 	// height beyond U64 and a negative height cannot be typed in Go, so the U64 guard lives in the
 	// function signature; the field ceiling is the refusal this test can reach.
 	if _, err := canonicalMessage(strings.Repeat("k", maxField+1), "a", nil, "m", 1); err == nil {
@@ -156,7 +152,7 @@ func TestCanonNamedRefusals(t *testing.T) {
 }
 
 func TestCanonDecoderRefusesBrokenMessages(t *testing.T) {
-	// test_relay_canon.py (6): truncated, extended, empty and lying-length messages.
+	// Truncated, extended, empty and lying-length messages.
 	kind, key, mid, h := "req", "job7__miner3", "miner3", uint64(96437)
 	m, err := canonicalMessage(kind, key, []byte("charge"), mid, h)
 	if err != nil {
@@ -175,7 +171,7 @@ func TestCanonDecoderRefusesBrokenMessages(t *testing.T) {
 }
 
 func TestCanonEndToEndSignatureAndBinding(t *testing.T) {
-	// test_relay_canon.py (7): a real key signs the canonical message, the chain's verifier takes
+	// A real key signs the canonical message, the chain's verifier takes
 	// it, the address binds, one changed body byte breaks the signature, and a foreign key stays a
 	// foreign key.
 	kind, key, mid, h := "req", "job7__miner3", "miner3", uint64(96437)

@@ -11,8 +11,7 @@ import (
 
 // The order assertion also checks the ordering step, since map iteration may
 // happen to be sorted even when that step is missing.
-func requireFiringKeysSorted(t *testing.T) {
-	t.Helper()
+func TestFiringKeysSorted(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate the ordering source")

@@ -24,26 +24,11 @@ var (
 type Excluded struct {
 	ID  string
 	Why string
-	// Notable is true for a record that should have been a candidate and is not usable as it stands: a record
-	// this kit cannot read, with no min_mem_mb, or whose compute configuration is invalid. The operator is
-	// told of these. A judge, an embedder, a revoked or not yet active model left out is the normal case.
+	// Report excluded candidates separately from expected exclusions such as judges and embedders.
 	Notable bool
 }
 
-// RegistryCatalog is the catalog of the chain's model registry (G8): the text models a miner can be set to now.
-// Chain is the one the rest of the kit reads the registry through (models.ReadRegistry). Entries reads the
-// registry each time it is called.
-//
-// A record is a candidate when it is a text model whose record this kit reads whole, active at the height of
-// the reading, never revoked, not within models.SunsetMargin blocks of its sunset (the chain's declarable
-// models, x/modelregistry/types/model.go::DeclarableAt, that are in force already), with a min_mem_mb above
-// zero and, when it carries a compute configuration, one the chain accepts and the engine of this kit can run.
-// A record without a min_mem_mb is left out with a reason and never read as a model that needs no memory.
-//
-// A record with no compute configuration follows the kit's serve gate: while the chain enforces its registry
-// (models.ReadArmed, which reads an unreadable parameter as enforced) the gate has no config_hash to send for
-// it and the kit would not serve it, so it is left out; while the chain does not enforce it, the record is a
-// candidate that starts from the safe fallback.
+// RegistryCatalog lists eligible text models. Missing compute settings exclude a model under enforcement.
 type RegistryCatalog struct {
 	Chain models.Chain
 	left  []Excluded
@@ -65,11 +50,9 @@ func (c *RegistryCatalog) Entries() ([]Entry, error) {
 	return entries, nil
 }
 
-// Left is what the last Entries call left out, sorted by id.
 func (c *RegistryCatalog) Left() []Excluded { return slices.Clone(c.left) }
 
-// FromRegistry is the catalog of a registry already read, armed saying whether the chain enforces its model
-// registry: its candidates and the records it leaves out, both sorted by id.
+// FromRegistry lists candidates from an existing registry reading.
 func FromRegistry(reg models.Registry, armed bool) ([]Entry, []Excluded) {
 	var entries []Entry
 	var left []Excluded
@@ -128,9 +111,7 @@ func candidate(reg models.Registry, m models.Model, armed bool) (Entry, *Exclude
 	return e, nil
 }
 
-// payloadMB is the size of the files the engine loads for the record (its weights and adapter artifacts), in MB
-// and rounded up; 0 when the record names none or a size is missing, which leaves the entry to its min_mem_mb.
-// A sum that would wrap is no size: 0.
+// Count the files the engine must load for this model.
 func payloadMB(f models.Fiche) uint64 {
 	var total uint64
 	for _, a := range f.Payload() {

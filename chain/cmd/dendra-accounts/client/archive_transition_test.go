@@ -111,6 +111,12 @@ func TestAuditFallbackSettlement(t *testing.T) {
 	if after, err := os.ReadFile(archive); err != nil || !bytes.Equal(raw, after) {
 		t.Fatal("fallback reply changed", err)
 	}
+	checkAmbiguousArchive(t, dir, archive, line, raw, reserved)
+}
+
+func checkAmbiguousArchive(t *testing.T, dir, archive string, line answerLine, raw, reserved []byte) {
+	t.Helper()
+	path := filepath.Join(dir, "state.json")
 	if err := os.WriteFile(path, reserved, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +142,6 @@ func TestAuditFallbackSettlement(t *testing.T) {
 	if _, err := loadState(path); err == nil {
 		t.Fatal("orphaned reservation occurrence accepted as an idle budget")
 	}
-
 }
 
 func TestAuditOriginalOnLegacyVolume(t *testing.T) {

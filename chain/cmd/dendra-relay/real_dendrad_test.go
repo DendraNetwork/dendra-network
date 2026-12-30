@@ -202,134 +202,139 @@ func TestRealDendradWritesThroughTheRelay(t *testing.T) {
 		}
 	}
 
-	t.Run("res", func(t *testing.T) {
-		r := newTestRelay(t, func(c *config) { c.signMode = "enforce" })
-		r.registry = newFakeRegistry(map[string]string{"dm1real": operator.address})
-		srv := testServer(t, r)
-		cases := []struct {
-			key, body         string
-			height, acct, seq uint64
-		}{
-			{"jobR1__dm1real", `{"ct":"00","nonce":"11"}`, 0, 7, 3},
-			{"jobR2__dm1real", `{"answer":"<b>&amp;</b> \"quoted\" \u00fc"}`, 1, 4294967296, 99},
-			{"jobR3__dm1real", `{"ct":"aa","in_tok":3,"out_tok":9,"kit_version":17}`, 123456, 7, 3},
-			{"jobR4__dm1real", `{"ct":"bb"}`, 18446744073709551615, 0, 0},
-		}
-		accepted := 0
-		for _, c := range cases {
-			body := []byte(c.body)
-			h := operator.sign(t, "res", c.key, body, "dm1real", c.height, c.acct, c.seq)
-			// The counter-cases first: a refused deposit records no digest, so the honest one still passes.
-			// A signed field changed, the key or the miner changed together with the header that names it: the
-			// signature no longer verifies. The key or the header changed alone: the write no longer names the
-			// signer's miner, refused before any signature is read. Each by its reason.
-			job := strings.SplitN(c.key, "__", 2)[0]
-			for _, cc := range []struct {
-				name, key, why string
-				body           []byte
-				headers        map[string]string
-			}{
-				{"another sequence", c.key, reasonInvalidSignature, body, withHeader(h, "X-Dendra-Seq", strconv.FormatUint(c.seq+1, 10))},
-				{"another account", c.key, reasonInvalidSignature, body, withHeader(h, "X-Dendra-Acct", strconv.FormatUint(c.acct+1, 10))},
-				{"another height", c.key, reasonInvalidSignature, body, withHeader(h, "X-Dendra-Height", otherHeight(c.height))},
-				{"another body", c.key, reasonInvalidSignature, append([]byte(c.body[:len(c.body)-1]), ' ', '}'), h},
-				{"another key, same miner", job + "x__dm1real", reasonInvalidSignature, body, h},
-				{"another miner in the key and the header", job + "__dm1other", reasonInvalidSignature, body, withHeader(h, "X-Dendra-Miner", "dm1other")},
-				{"another miner in the key only", c.key + "x", "KEY_MISMATCH", body, h},
-				{"another miner in the header only", c.key, "KEY_MISMATCH", body, withHeader(h, "X-Dendra-Miner", "dm1other")},
-			} {
-				if code, data, _ := postBody(t, srv.URL, "res/"+cc.key, cc.body, cc.headers); code != http.StatusUnauthorized || whyOf(t, data) != cc.why {
-					t.Errorf("%s at height %d: %d %s, want 401 %s", cc.name, c.height, code, data, cc.why)
-				}
-			}
-			code, data, _ := postBody(t, srv.URL, "res/"+c.key, body, h)
-			if code != http.StatusOK {
-				t.Errorf("the deposit signed by dendrad at height %d: %d %s", c.height, code, data)
-				continue
-			}
-			accepted++
-			if code, got, _ := getBody(t, srv.URL, "res/"+c.key, nil); code != http.StatusOK || string(got) != c.body {
-				t.Errorf("the stored deposit reads back %d %q, want %q", code, got, c.body)
-			}
-			if code, data, _ := postBody(t, srv.URL, "res/"+c.key, body, h); code != http.StatusOK || !strings.Contains(string(data), `"held":true`) {
-				t.Errorf("the exact replay at height %d: %d %s, want 200 and held", c.height, code, data)
-			}
-		}
-		// signed_ok counts the signatures that verified: each honest deposit and its exact replay, which the
-		// anti-replay stage sees only after the signature passed.
-		if st := signatureStatsOf(t, r); st["signed_ok"] != float64(2*accepted) || accepted != len(cases) {
-			t.Errorf("signed_ok=%v accepted=%d, want %d and %d", st["signed_ok"], accepted, 2*len(cases), len(cases))
-		}
-		// The same operator, writing for a miner the registry does not know, is refused although its signature
-		// verifies. The height is the high-water already reached, so no regression stands in for the reason.
-		body := []byte(`{"ct":"cc"}`)
-		h := operator.sign(t, "res", "jobR5__dm1foreign", body, "dm1foreign", 18446744073709551615, 7, 3)
-		if code, data, _ := postBody(t, srv.URL, "res/jobR5__dm1foreign", body, h); code != http.StatusUnauthorized || whyOf(t, data) != reasonUnknownMiner {
-			t.Errorf("a miner the registry does not know: %d %s, want 401 %s", code, data, reasonUnknownMiner)
-		}
-		// Another key, its own signature valid, writing for a miner the registry gives to the operator.
-		h = payer.sign(t, "res", "jobR6__dm1real", body, "dm1real", 5, 12, 0)
-		if code, data, _ := postBody(t, srv.URL, "res/jobR6__dm1real", body, h); code != http.StatusUnauthorized || whyOf(t, data) != reasonForeignKey {
-			t.Errorf("a key that is not the miner's operator: %d %s, want 401 %s", code, data, reasonForeignKey)
-		}
-	})
+	t.Run("res", func(t *testing.T) { checkOperatorWrites(t, operator, payer) })
+	t.Run("req", func(t *testing.T) { checkPayerWrites(t, operator, payer) })
+}
 
-	t.Run("req", func(t *testing.T) {
-		// C37: the payer's signature alone, or the token alone, and nothing else.
-		c37 := newC37Tables([]string{"dm1honest", "dm1third"})
-		reg := newFakeRegistry(map[string]string{"dm1honest": operator.address})
-		jobsTable := map[string]string{}
-		for jid := range c37.feeds {
-			jobsTable[jid] = payer.address
-		}
-		token := strings.Repeat("t", 32)
-		_, srv := accessRelay(t, "enforce", reg, token, func(r *relay) {
-			r.cfg.requestPrice = 1000
-			r.jobs = newFakeJobs(jobsTable)
-			r.jobDocReader = c37.readJob
-			r.committeeReader = c37.readCommittee
-		})
-		body := []byte(`{"client_eph_pk":"aa","nonce":"bb","ct":"p"}`)
-		hp := payer.sign(t, "req", "jobPaid1__dm1honest", body, "dm1honest", 10, 12, 0)
-		for _, c := range []struct {
-			name, path string
-			headers    map[string]string
-			token      bool
-			code       int
-			why        string
+func checkOperatorWrites(t *testing.T, operator, payer *realSigner) {
+	t.Helper()
+	r := newTestRelay(t, func(c *config) { c.signMode = "enforce" })
+	r.registry = newFakeRegistry(map[string]string{"dm1real": operator.address})
+	srv := testServer(t, r)
+	cases := []struct {
+		key, body         string
+		height, acct, seq uint64
+	}{
+		{"jobR1__dm1real", `{"ct":"00","nonce":"11"}`, 0, 7, 3},
+		{"jobR2__dm1real", `{"answer":"<b>&amp;</b> \"quoted\" \u00fc"}`, 1, 4294967296, 99},
+		{"jobR3__dm1real", `{"ct":"aa","in_tok":3,"out_tok":9,"kit_version":17}`, 123456, 7, 3},
+		{"jobR4__dm1real", `{"ct":"bb"}`, 18446744073709551615, 0, 0},
+	}
+	accepted := 0
+	for _, c := range cases {
+		body := []byte(c.body)
+		h := operator.sign(t, "res", c.key, body, "dm1real", c.height, c.acct, c.seq)
+		// The counter-cases first: a refused deposit records no digest, so the honest one still passes.
+		// A signed field changed, the key or the miner changed together with the header that names it: the
+		// signature no longer verifies. The key or the header changed alone: the write no longer names the
+		// signer's miner, refused before any signature is read. Each by its reason.
+		job := strings.SplitN(c.key, "__", 2)[0]
+		for _, cc := range []struct {
+			name, key, why string
+			body           []byte
+			headers        map[string]string
 		}{
-			{"payer, another sequence", "req/jobPaid1__dm1honest", withHeader(hp, "X-Dendra-Seq", "1"), false, http.StatusUnauthorized, reasonInvalidSignature},
-			{"payer, another account", "req/jobPaid1__dm1honest", withHeader(hp, "X-Dendra-Acct", "13"), false, http.StatusUnauthorized, reasonInvalidSignature},
-			{"payer, another height", "req/jobPaid1__dm1honest", withHeader(hp, "X-Dendra-Height", "11"), false, http.StatusUnauthorized, reasonInvalidSignature},
-			{"payer, another kind", "res/jobPaid1__dm1honest", hp, false, http.StatusUnauthorized, reasonInvalidSignature},
-			{"signed by the payer", "req/jobPaid1__dm1honest", hp, false, http.StatusOK, ""},
-			{"payer, the exact replay", "req/jobPaid1__dm1honest", hp, false, http.StatusUnauthorized, "REPLAY"},
-			{"token alone", "req/jobPaid2__dm1honest", nil, true, http.StatusOK, ""},
-			{"neither", "req/jobPaid3__dm1honest", nil, false, http.StatusUnauthorized, "unsigned"},
-			{"signed by the operator", "req/jobPaid3__dm1honest", operator.sign(t, "req", "jobPaid3__dm1honest", body, "dm1honest", 11, 7, 3), false, http.StatusUnauthorized, "FOREIGN_CLIENT"},
-			{"underpaid", "req/jobLow__dm1honest", payer.sign(t, "req", "jobLow__dm1honest", body, "dm1honest", 12, 12, 0), false, http.StatusUnauthorized, "UNDERPAID"},
-			{"settled job", "req/jobSettled__dm1honest", payer.sign(t, "req", "jobSettled__dm1honest", body, "dm1honest", 13, 12, 0), false, http.StatusUnauthorized, "JOB_NOT_OPEN"},
-			{"unassigned miner", "req/jobPaid4__dm1invented", payer.sign(t, "req", "jobPaid4__dm1invented", body, "dm1invented", 14, 12, 0), false, http.StatusUnauthorized, "UNASSIGNED_MINER"},
-			// An unknown route takes the token policy: refused before any signature is read, whatever it carries.
-			{"unknown route, signed", "req", payer.sign(t, "req", "jobPaid5__dm1honest", body, "dm1honest", 15, 12, 0), false, http.StatusUnauthorized, "token"},
+			{"another sequence", c.key, reasonInvalidSignature, body, withHeader(h, "X-Dendra-Seq", strconv.FormatUint(c.seq+1, 10))},
+			{"another account", c.key, reasonInvalidSignature, body, withHeader(h, "X-Dendra-Acct", strconv.FormatUint(c.acct+1, 10))},
+			{"another height", c.key, reasonInvalidSignature, body, withHeader(h, "X-Dendra-Height", otherHeight(c.height))},
+			{"another body", c.key, reasonInvalidSignature, append([]byte(c.body[:len(c.body)-1]), ' ', '}'), h},
+			{"another key, same miner", job + "x__dm1real", reasonInvalidSignature, body, h},
+			{"another miner in the key and the header", job + "__dm1other", reasonInvalidSignature, body, withHeader(h, "X-Dendra-Miner", "dm1other")},
+			{"another miner in the key only", c.key + "x", "KEY_MISMATCH", body, h},
+			{"another miner in the header only", c.key, "KEY_MISMATCH", body, withHeader(h, "X-Dendra-Miner", "dm1other")},
 		} {
-			h := copyHeaders(c.headers)
-			if c.token {
-				h["X-Dendra-Token"] = token
-			}
-			code, data, _ := postBody(t, srv.URL, c.path, body, h)
-			bad := code != c.code
-			switch {
-			case c.why == "token":
-				bad = bad || !strings.Contains(string(data), "unauthorized (X-Dendra-Token)")
-			case c.why != "":
-				bad = bad || whyOf(t, data) != c.why
-			}
-			if bad {
-				t.Errorf("%s: %d %s, want %d %s", c.name, code, data, c.code, c.why)
+			if code, data, _ := postBody(t, srv.URL, "res/"+cc.key, cc.body, cc.headers); code != http.StatusUnauthorized || whyOf(t, data) != cc.why {
+				t.Errorf("%s at height %d: %d %s, want 401 %s", cc.name, c.height, code, data, cc.why)
 			}
 		}
+		code, data, _ := postBody(t, srv.URL, "res/"+c.key, body, h)
+		if code != http.StatusOK {
+			t.Errorf("the deposit signed by dendrad at height %d: %d %s", c.height, code, data)
+			continue
+		}
+		accepted++
+		if code, got, _ := getBody(t, srv.URL, "res/"+c.key, nil); code != http.StatusOK || string(got) != c.body {
+			t.Errorf("the stored deposit reads back %d %q, want %q", code, got, c.body)
+		}
+		if code, data, _ := postBody(t, srv.URL, "res/"+c.key, body, h); code != http.StatusOK || !strings.Contains(string(data), `"held":true`) {
+			t.Errorf("the exact replay at height %d: %d %s, want 200 and held", c.height, code, data)
+		}
+	}
+	// signed_ok counts the signatures that verified: each honest deposit and its exact replay, which the
+	// anti-replay stage sees only after the signature passed.
+	if st := signatureStatsOf(t, r); st["signed_ok"] != float64(2*accepted) || accepted != len(cases) {
+		t.Errorf("signed_ok=%v accepted=%d, want %d and %d", st["signed_ok"], accepted, 2*len(cases), len(cases))
+	}
+	// The same operator, writing for a miner the registry does not know, is refused although its signature
+	// verifies. The height is the high-water already reached, so no regression stands in for the reason.
+	body := []byte(`{"ct":"cc"}`)
+	h := operator.sign(t, "res", "jobR5__dm1foreign", body, "dm1foreign", 18446744073709551615, 7, 3)
+	if code, data, _ := postBody(t, srv.URL, "res/jobR5__dm1foreign", body, h); code != http.StatusUnauthorized || whyOf(t, data) != reasonUnknownMiner {
+		t.Errorf("a miner the registry does not know: %d %s, want 401 %s", code, data, reasonUnknownMiner)
+	}
+	// Another key, its own signature valid, writing for a miner the registry gives to the operator.
+	h = payer.sign(t, "res", "jobR6__dm1real", body, "dm1real", 5, 12, 0)
+	if code, data, _ := postBody(t, srv.URL, "res/jobR6__dm1real", body, h); code != http.StatusUnauthorized || whyOf(t, data) != reasonForeignKey {
+		t.Errorf("a key that is not the miner's operator: %d %s, want 401 %s", code, data, reasonForeignKey)
+	}
+}
+
+func checkPayerWrites(t *testing.T, operator, payer *realSigner) {
+	t.Helper()
+	// C37: the payer's signature alone, or the token alone, and nothing else.
+	c37 := newC37Tables([]string{"dm1honest", "dm1third"})
+	reg := newFakeRegistry(map[string]string{"dm1honest": operator.address})
+	jobsTable := map[string]string{}
+	for jid := range c37.feeds {
+		jobsTable[jid] = payer.address
+	}
+	token := strings.Repeat("t", 32)
+	_, srv := accessRelay(t, "enforce", reg, token, func(r *relay) {
+		r.cfg.requestPrice = 1000
+		r.jobs = newFakeJobs(jobsTable)
+		r.jobDocReader = c37.readJob
+		r.committeeReader = c37.readCommittee
 	})
+	body := []byte(`{"client_eph_pk":"aa","nonce":"bb","ct":"p"}`)
+	hp := payer.sign(t, "req", "jobPaid1__dm1honest", body, "dm1honest", 10, 12, 0)
+	for _, c := range []struct {
+		name, path string
+		headers    map[string]string
+		token      bool
+		code       int
+		why        string
+	}{
+		{"payer, another sequence", "req/jobPaid1__dm1honest", withHeader(hp, "X-Dendra-Seq", "1"), false, http.StatusUnauthorized, reasonInvalidSignature},
+		{"payer, another account", "req/jobPaid1__dm1honest", withHeader(hp, "X-Dendra-Acct", "13"), false, http.StatusUnauthorized, reasonInvalidSignature},
+		{"payer, another height", "req/jobPaid1__dm1honest", withHeader(hp, "X-Dendra-Height", "11"), false, http.StatusUnauthorized, reasonInvalidSignature},
+		{"payer, another kind", "res/jobPaid1__dm1honest", hp, false, http.StatusUnauthorized, reasonInvalidSignature},
+		{"signed by the payer", "req/jobPaid1__dm1honest", hp, false, http.StatusOK, ""},
+		{"payer, the exact replay", "req/jobPaid1__dm1honest", hp, false, http.StatusUnauthorized, "REPLAY"},
+		{"token alone", "req/jobPaid2__dm1honest", nil, true, http.StatusOK, ""},
+		{"neither", "req/jobPaid3__dm1honest", nil, false, http.StatusUnauthorized, "unsigned"},
+		{"signed by the operator", "req/jobPaid3__dm1honest", operator.sign(t, "req", "jobPaid3__dm1honest", body, "dm1honest", 11, 7, 3), false, http.StatusUnauthorized, "FOREIGN_CLIENT"},
+		{"underpaid", "req/jobLow__dm1honest", payer.sign(t, "req", "jobLow__dm1honest", body, "dm1honest", 12, 12, 0), false, http.StatusUnauthorized, "UNDERPAID"},
+		{"settled job", "req/jobSettled__dm1honest", payer.sign(t, "req", "jobSettled__dm1honest", body, "dm1honest", 13, 12, 0), false, http.StatusUnauthorized, "JOB_NOT_OPEN"},
+		{"unassigned miner", "req/jobPaid4__dm1invented", payer.sign(t, "req", "jobPaid4__dm1invented", body, "dm1invented", 14, 12, 0), false, http.StatusUnauthorized, "UNASSIGNED_MINER"},
+		// An unknown route takes the token policy: refused before any signature is read, whatever it carries.
+		{"unknown route, signed", "req", payer.sign(t, "req", "jobPaid5__dm1honest", body, "dm1honest", 15, 12, 0), false, http.StatusUnauthorized, "token"},
+	} {
+		h := copyHeaders(c.headers)
+		if c.token {
+			h["X-Dendra-Token"] = token
+		}
+		code, data, _ := postBody(t, srv.URL, c.path, body, h)
+		bad := code != c.code
+		switch {
+		case c.why == "token":
+			bad = bad || !strings.Contains(string(data), "unauthorized (X-Dendra-Token)")
+		case c.why != "":
+			bad = bad || whyOf(t, data) != c.why
+		}
+		if bad {
+			t.Errorf("%s: %d %s, want %d %s", c.name, code, data, c.code, c.why)
+		}
+	}
 }
 
 // TestCarrierRefusesASignatureOverTheRawMessage: the only signed form is the amino document that commits to the

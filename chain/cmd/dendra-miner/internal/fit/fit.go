@@ -1,15 +1,4 @@
-// Package fit sets the kit to the machine it runs on (G128, minimal): it reads the cards, the memory each has
-// and the memory other uses already hold, picks by default the largest model of the registry whose
-// min_mem_mb fits, and starts from the one setting that serves without a memory error.
-//
-// It chooses among models; it never tunes one. What changes an answer (the weights, the quantisation, the
-// engine, the compute configuration) is pinned by the registry (G8) and is no setting here: Settings holds
-// only what the registry does not pin, and a test lists its fields. Short benches of speed on the machine
-// and a setting measured and redone belong to G140, not to this package.
-//
-// The registry is behind Catalog: RegistryCatalog reads the chain's records (min_mem_mb and the compute
-// configuration per model); a Table, read from a file, serves the benches that run off the chain. The choice
-// does not know which one it reads.
+// Package fit selects the largest registered model that fits the free memory of a card.
 package fit
 
 import (
@@ -22,26 +11,14 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hw"
 )
 
-// The probe and this package answer two questions. The probe judges the class of a card, on its total, so
-// that a machine that will run headless is not downgraded because the probe ran from a desktop; its answer
-// does not move with what the card holds at that moment. This package picks for the moment: it reads the
-// memory the driver reports free and takes the largest model whose own budget (NeedMB, budget.go) fits it, so
-// the two agree on a card nothing else uses and part ways, on purpose, on a card that is in use. A test pins
-// both, and another holds the probe's per-model figures (deploy/hw_probe.sh::MODEL_BUDGET) to BudgetMB.
+// Card class uses total memory. A model must also fit the free memory after other workloads.
 
-// ContextTokens is the context length of the safe setting: fixed, so that it is the same on every machine,
-// and small enough that its KV cache is a small part of the budget of any model (BudgetMB). The
-// registry pins the value a model is served with (G8, compute.context_tokens), and a pick of a model whose
-// record pins one starts from it; the value here is the kit's fallback for an entry that pins none.
+// Keep the safe context length fixed across machines.
 const ContextTokens = 4096
 
-// kvCeilingBytesPerToken is an upper bound on the KV cache of one token, f16, for the largest model of the
-// registry (a dense 27B model: 64 layers, 8 KV heads, 128 wide, K and V, 2 bytes). It is an assumption
-// written down, not a reading of a model; the budget of a model (BudgetMB) uses it, and the registry's own
-// figure replaces it when the record carries one.
+// The fallback covers two f16 values per head dimension across 64 layers, 8 heads and 128 dimensions.
 const kvCeilingBytesPerToken = 2 * 64 * 8 * 128 * 2
 
-// maxCardMB bounds a reading that can be a card: above it the figure is a misread, not a card.
 const maxCardMB = 1 << 24
 
 // Entry is what the choice reads of one registered model.
@@ -50,9 +27,7 @@ type Entry struct {
 	// MinMemMB is the registry's min_mem_mb: the card memory the model needs at its pinned configuration,
 	// with one request in flight.
 	MinMemMB uint64
-	// WeightsMB is the size of the model's weights, in MB and rounded up: the registry's weights artifact
-	// (size_bytes). With it the entry's need is its own budget (NeedMB); 0 when the record carries none, and the
-	// need is then MinMemMB.
+	// WeightsMB is the size of the weights rounded up to whole MiB.
 	WeightsMB uint64
 	// KVCacheType is the cache type the record pins (compute.kv_cache_type); "" when it pins none, read as f16.
 	KVCacheType string
@@ -61,30 +36,14 @@ type Entry struct {
 	Settings *Settings
 }
 
-// Catalog is the models a miner may be set to. RegistryCatalog fills it from the chain's registry; it lists the
-// models a miner can serve now, never a judge or an embedder, and never a revoked model.
-type Catalog interface {
-	Entries() ([]Entry, error)
-}
-
-// Table is a fixed catalog: a catalog read from a file (ReadTable), for the benches that run off the chain. Its
-// entries pin no settings.
-type Table []Entry
-
-// Entries is the table.
-func (t Table) Entries() ([]Entry, error) { return slices.Clone(t), nil }
-
 // Card is one card as the choice reads it, in MB.
 type Card struct {
 	Fingerprint string
 	Name        string
 	TotalMB     uint64
-	// FreeMB is the memory the driver reports free (memory.free). It is not TotalMB - UsedMB: the driver
-	// keeps a share for itself that no reading of the memory in use shows.
+	// Use the free reading directly. Total minus used includes memory reserved by the driver.
 	FreeMB uint64
-	// UsedMB is the memory in use now: a desktop session, other programs, and the miner's own engine if it
-	// holds its model. It decides nothing by itself (FreeMB does); it says how much of the card is taken, and
-	// gives the card as it would be empty (Empty).
+	// UsedMB includes memory held by other workloads.
 	UsedMB uint64
 }
 
@@ -102,10 +61,7 @@ type Unread struct {
 	Why         string
 }
 
-// FromHW turns the cards of the hardware reading into the cards the choice reads; free holds the memory the
-// driver reports free by card fingerprint (ReadFree). A card whose total, memory in use or free memory is
-// unread is left out, never read as zero in use: these figures keep the pick from an out-of-memory failure,
-// and an unread figure decides nothing.
+// FromHW matches free memory to the card fingerprint and reports incomplete readings.
 func FromHW(cards []hw.Card, free map[string]uint64) ([]Card, []Unread) {
 	var out []Card
 	var left []Unread
@@ -157,9 +113,7 @@ func megabytes(v, limit int64) (uint64, bool) {
 	return uint64(v), true
 }
 
-// ReadFree reads the memory the driver reports free on each card, by card fingerprint: one nvidia-smi query
-// of memory.free. A card, or the whole query, that cannot be read is absent from the answer, and FromHW then
-// leaves the card out.
+// ReadFree uses the driver's free reading because total minus used can include reserved memory.
 func ReadFree(run hw.Run) (map[string]uint64, error) {
 	rc, out, errText, err := run([]string{"nvidia-smi", "--query-gpu=uuid,memory.free", "--format=csv,noheader,nounits"}, hw.SMITimeout)
 	if err != nil {
@@ -183,10 +137,7 @@ func ReadFree(run hw.Run) (map[string]uint64, error) {
 	return free, nil
 }
 
-// ReadDisplay reads, by card fingerprint, whether the card drives a display (nvidia-smi display_active). A
-// display holds part of the card's memory as long as it is on, so an 8 GB card that drives the screen serves
-// no model (R227). Only "Enabled" and "Disabled" are read; a card with any other answer, or every card when
-// the query fails, is absent: unknown, never "no display".
+// ReadDisplay distinguishes an unknown display state from a card with no active display.
 func ReadDisplay(run hw.Run) map[string]bool {
 	display := map[string]bool{}
 	rc, out, _, err := run([]string{"nvidia-smi", "--query-gpu=uuid,display_active", "--format=csv,noheader,nounits"}, hw.SMITimeout)
@@ -208,10 +159,7 @@ func ReadDisplay(run hw.Run) map[string]bool {
 	return display
 }
 
-// Usable is the memory a model may take on the card now: what the driver reports free. The headroom a model
-// needs (the embedder, the engine's load overhead, its KV cache, a surplus) is in its own budget (NeedMB), so
-// none is kept off here and a model fits when its need is within it. A reading that is no card's (a total of 0 or
-// above any card, a free memory above the card) offers nothing.
+// Usable checks the driver's free memory. The model budget already includes overhead.
 func Usable(c Card) uint64 {
 	if c.TotalMB == 0 || c.TotalMB > maxCardMB || c.FreeMB > c.TotalMB {
 		return 0
@@ -224,25 +172,13 @@ type Settings struct {
 	// NumParallel is the requests the engine serves at once; each holds its own KV cache, so more than one
 	// takes memory the entry's minimum does not count.
 	NumParallel uint
-	// ContextTokens is the context length the engine opens the model with. Left to the engine it follows the
-	// card (the engine's default grows with the memory), so the cache would be the card's choice and not the
-	// kit's.
+	// ContextTokens sets the context the engine opens for this model.
 	ContextTokens uint
 }
 
-// Safe is the setting that serves without a memory error: one request at a time, the case min_mem_mb counts,
-// and a context whose KV cache is a small part of the budget of any model. It is the fallback of an entry whose
-// record pins no compute configuration (Entry.Settings nil); a model the registry configures starts from its
-// own (Choice.Pinned).
+// Safe supplies a single slot and bounded context when the registry leaves compute settings open.
 func Safe() Settings { return Settings{NumParallel: 1, ContextTokens: ContextTokens} }
 
-// KVCeilingMB is the KV cache, in MB, the setting can ask at most of any model of the registry (see
-// kvCeilingBytesPerToken), at f16; the budget of a model (BudgetMB) holds it.
-func (s Settings) KVCeilingMB() uint64 {
-	return KVMB(s.ContextTokens, s.NumParallel, "f16")
-}
-
-// Env is the settings as the engine reads them.
 func (s Settings) Env() []string {
 	return []string{fmt.Sprintf("OLLAMA_NUM_PARALLEL=%d", s.NumParallel), fmt.Sprintf("OLLAMA_CONTEXT_LENGTH=%d", s.ContextTokens)}
 }
@@ -262,11 +198,8 @@ var (
 type NothingFitsError struct {
 	// SmallestMB is the smallest need among the entries (NeedMB), UsableMB the most any card offers now.
 	SmallestMB, UsableMB uint64
-	// IfEmpty is the largest entry the best card would hold with nothing else on it, nil when the card is
-	// too small for every entry even then. Set, the verdict is not about the card: something else holds
-	// its memory, and may be the miner's own engine.
-	IfEmpty *Entry
-	// IfEmptyCard is the card IfEmpty would fit, set with it.
+	// IfEmpty helps distinguish a busy card from one that cannot serve a registered model.
+	IfEmpty     *Entry
 	IfEmptyCard Card
 }
 
@@ -286,7 +219,6 @@ type CardFit struct {
 	EmptyEntry *Entry
 }
 
-// Choice is the model, the card and the settings the kit starts from.
 type Choice struct {
 	Entry    Entry
 	Card     Card
@@ -326,9 +258,7 @@ func largest(es []Entry, c Card) *Entry {
 	return best
 }
 
-// usableEntries drops the entries a pick cannot trust: no id, no memory figure, which would fit every card, or
-// settings that name no context or no slot, which the engine would read as its own default. A repeated id is a
-// catalog that is not one, and so is one with no usable entry.
+// Exclude incomplete records and reject duplicate identifiers before choosing a model.
 func usableEntries(entries []Entry) ([]Entry, []Skip, error) {
 	var out []Entry
 	var skipped []Skip
@@ -367,10 +297,7 @@ func settingsOf(e Entry) (Settings, bool) {
 	return Safe(), false
 }
 
-// Pick chooses what the kit serves. With want empty it takes, among all the cards, the largest entry whose
-// min_mem_mb fits what the card may use (Usable); on a tie of entries the card with more to spare, then the
-// first card. One engine loads one model on one card, so cards are never added together. With want set it
-// takes that entry, wherever it fits, and reports whether it does.
+// Pick honors the requested model or chooses the largest eligible model that fits.
 func Pick(cards []Card, entries []Entry, want string) (Choice, error) {
 	if len(cards) == 0 {
 		return Choice{}, ErrNoCard
@@ -445,8 +372,7 @@ func Pick(cards []Card, entries []Entry, want string) (Choice, error) {
 	return ch, nil
 }
 
-// PickFrom reads the catalog and picks from it.
-func PickFrom(cards []Card, cat Catalog, want string) (Choice, error) {
+func PickFrom(cards []Card, cat *RegistryCatalog, want string) (Choice, error) {
 	entries, err := cat.Entries()
 	if err != nil {
 		return Choice{}, fmt.Errorf("%w: %w", ErrBadCatalog, err)

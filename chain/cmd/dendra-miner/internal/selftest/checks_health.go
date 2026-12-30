@@ -4,38 +4,39 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// dendradCallBound is modea/heartbeat.py::DENDRAD_CALL_BOUND_S, the bound the staleness rule assumes for one
-// `dendrad` call.
+// dendradCallBound accounts for one chain call in the staleness check.
 const dendradCallBound = 600
 
-// MaxAgeS is modea/heartbeat.py::max_age_s: how old the daemon's beat may be before the loop is called stuck,
-// two of the longest single step it takes (one generation, OLLAMA_TIMEOUT, or one `dendrad` call). An
-// OLLAMA_TIMEOUT that is not an integer is an error, as int() raises in the Python.
+// MaxAgeS is the maximum age of the daemon heartbeat.
 func MaxAgeS(env Env) (int64, error) {
 	raw := env.Get("OLLAMA_TIMEOUT", "600")
-	t, ok := pyIntText(raw)
-	if !ok {
-		return 0, fmt.Errorf("invalid literal for int() with base 10: %q", raw)
+	t, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || t < 0 || t > math.MaxInt64/2 {
+		return 0, fmt.Errorf("invalid OLLAMA_TIMEOUT=%q", raw)
 	}
 	return 2 * max(dendradCallBound, t), nil
 }
 
-// processMaxAge is MaxAgeS of the process environment: modea/heartbeat.py::max_age_s reads os.environ, not
-// the run's environment.
 func processMaxAge() int64 {
-	b, err := MaxAgeS(Env(envMap()))
+	env := Env{}
+	if timeout, set := os.LookupEnv("OLLAMA_TIMEOUT"); set {
+		env["OLLAMA_TIMEOUT"] = timeout
+	}
+	b, err := MaxAgeS(env)
 	if err != nil {
-		panic(crash{"ValueError: " + err.Error()})
+		panic(crash{err.Error()})
 	}
 	return b
 }
@@ -56,19 +57,13 @@ func block(doc *status.Document, name string) wire.Object {
 	return wire.Obj(v)
 }
 
-// The keys the daemon writes into the state document for the self-test, the names of the Python heartbeat:
-// blocks.jobs carries journal_error, commits_anchored and commits_refused; blocks.judge carries judge_memory
-// and judge_declaration.
 const (
 	JudgeMemoryKey      = "judge_memory"
 	JudgeDeclarationKey = "judge_declaration"
 	JournalErrorKey     = "journal_error"
 )
 
-// c9Processes is miner_selftest.py::c9_processes on the state document: the processes are the supervisor's
-// tasks, and the daemon's heartbeat is the daemon task's own beat. The tasks expected follow the switches
-// of docker/entrypoint-services.sh, as the Python's do, and the capacity sender, which has no switch, is
-// expected in every case (run_verb.go starts its task beside the daemon's).
+// c9Processes checks supervised tasks against the service switches. Capacity always runs.
 func c9Processes(_ context.Context, c *Ctx) Result {
 	id, name := "C9", Names["C9"]
 	doc, why := c.heartbeat()
@@ -125,12 +120,9 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 			slotCompose()+"logs --tail 80 miner, then "+slotCompose()+"restart miner")
 	}
 	jobs := block(doc, "jobs")
-	if je := wire.Obj(jobs[JournalErrorKey]); je != nil && truthy(je["path"]) {
-		path := pyStr(je["path"])
-		jwhy := "no reason given"
-		if truthy(je["why"]) {
-			jwhy = pyStr(je["why"])
-		}
+	je := wire.Obj(jobs[JournalErrorKey])
+	if path := wire.Text(je["path"]); path != "" {
+		jwhy := orText(wire.Text(je["why"]), "no reason given")
 		if je["kind"] == "write" {
 			return result(id, name, KO, fmt.Sprintf("%s, but the commitment journal %s cannot be written (%s): no job is served", running, path, jwhy),
 				"the daemon journals each commitment before it deposits the answer, and deposits nothing it could not journal",
@@ -152,8 +144,7 @@ func c9Processes(_ context.Context, c *Ctx) Result {
 		strings.Join(append([]string{""}, notes...), "; "), "", "")
 }
 
-// judgeMemoryBlock is miner_selftest.py::judge_memory_block on the state document's judge block:
-// "read", "absent", "stale" (the block returned) or "unreadable".
+// judgeMemoryBlock distinguishes a current reading, a missing block, stale data and an unreadable document.
 func judgeMemoryBlock(doc *status.Document, now time.Time) (string, wire.Object, string) {
 	if doc == nil {
 		return "unreadable", nil, "the daemon's heartbeat was not read"
@@ -178,19 +169,7 @@ func judgeMemoryBlock(doc *status.Document, now time.Time) (string, wire.Object,
 	return "read", jm, ""
 }
 
-// envMap is the process environment.
-func envMap() map[string]string {
-	m := map[string]string{}
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			m[k] = v
-		}
-	}
-	return m
-}
-
-// seatBlock is miner_selftest.py::judge_seat_block: "declared" (with its counts), "not_declared", "unread"
-// or "stale".
+// seatBlock reads the declaration and any available draw counts.
 func seatBlock(doc *status.Document, now time.Time) (string, map[string]*int64, string) {
 	if doc == nil {
 		return "unread", nil, "the daemon's heartbeat was not read"
@@ -232,15 +211,12 @@ func seatBlock(doc *status.Document, now time.Time) (string, map[string]*int64, 
 	return "declared", fields, ""
 }
 
-// The compiled limits of a declared judge, for a chain that posts none (miner_selftest.py:
-// JUDGE_MISSED_DRAWS_MAX_COMPILED, JUROR_FRESHNESS_BLOCKS_COMPILED). The freshness is three days at the
-// 5 s target interval of x/chaintime (keeper/miner_vitality.go::jurorFreshnessBlocks).
 const (
 	judgeMissedDrawsMaxCompiled  = 3
 	jurorFreshnessBlocksCompiled = 51840
 )
 
-// judgeLimits is miner_selftest.py::_judge_limits: (missed_max, window), nil when the params were not read.
+// judgeLimits returns (missed_max, window), nil when the params were not read.
 func (c *Ctx) judgeLimits() (*int64, *int64, string) {
 	p, why := c.Params()
 	if p == nil {
@@ -266,7 +242,7 @@ func (c *Ctx) judgeLimits() (*int64, *int64, string) {
 	return &missed, &window, ""
 }
 
-// chainHeight is miner_selftest.py::_chain_height: C1's reading, or one more read of /status.
+// chainHeight returns C1's reading, or one more read of /status.
 func (c *Ctx) chainHeight(ctx context.Context) *int64 {
 	if _, h := c.readStatus(); h != nil {
 		return h
@@ -282,21 +258,7 @@ func (c *Ctx) chainHeight(ctx context.Context) *int64 {
 	return h
 }
 
-// containerLimitMB is miner_selftest.py::_container_limit_mb.
-func containerLimitMB(env Env) *int64 {
-	v := strings.TrimFunc(env["DENDRA_JUDGE_MEM_LIMIT_MB"], pySpace)
-	if v == "" || strings.Trim(v, "0123456789") != "" {
-		return nil
-	}
-	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n <= 0 {
-		return nil
-	}
-	return &n
-}
-
-// BaselineEnv names the file of the counters the last full run kept; the default is in the data volume,
-// where the Python keeps it in the container's /tmp (miner_selftest.py::JUDGE_MEMORY_BASELINE_DEFAULT).
+// BaselineEnv selects the file that preserves counters between full runs in the data volume.
 const (
 	BaselineEnv     = "DENDRA_SELFTEST_JUDGE_MEMORY_BASELINE"
 	BaselineDefault = "/data/state/selftest-judge-memory.json"
@@ -307,7 +269,6 @@ type baseline struct {
 	gateClosed   any
 }
 
-// baselineRead is miner_selftest.py::_baseline_read.
 func baselineRead(path string) *baseline {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -326,7 +287,7 @@ func baselineRead(path string) *baseline {
 	return &baseline{u, o, d["gate_closed_height"]}
 }
 
-// since is miner_selftest.py::_since: a counter below its baseline belongs to a daemon that restarted.
+// since treats a counter below its baseline as evidence of a daemon restart.
 func since(cur int64, base *int64) int64 {
 	if base == nil || cur < *base {
 		return cur
@@ -345,7 +306,7 @@ func baselineWrite(path string, unloads, oom int64, gateClosed *int64, now time.
 
 func mb(v any) string {
 	if n, ok := count(v); ok {
-		return fmt.Sprintf("%d MB", n)
+		return fmt.Sprintf("%d MiB", n)
 	}
 	return "?"
 }
@@ -354,7 +315,7 @@ func countText(v any) string {
 	if n, ok := count(v); ok {
 		return strconv.FormatInt(n, 10)
 	}
-	return "None"
+	return "?"
 }
 
 func modeWord(jm wire.Object) string {
@@ -381,7 +342,6 @@ func number(v any) (float64, bool) {
 	return f, err == nil
 }
 
-// judgeMemoryLine is miner_selftest.py::_judge_memory_line: what the block says, every field a reading or `?`.
 func judgeMemoryLine(jm wire.Object) string {
 	ceiling := "not set"
 	if s, ok := jm["ceiling"].(string); ok && s != "" {
@@ -426,7 +386,7 @@ func seatLine(state string, fields map[string]*int64, missedMax *int64) string {
 		}
 		opt := func(p *int64) string {
 			if p == nil {
-				return "None"
+				return "?"
 			}
 			return strconv.FormatInt(*p, 10)
 		}
@@ -442,7 +402,7 @@ const drawnUntil = "the chain draws it until its missed draws reach judge_missed
 
 type fault struct{ measured, reason, fix string }
 
-// c12JudgeMemory is miner_selftest.py::c12_judge_memory on the state document's judge block.
+// c12JudgeMemory reads the judge block of the state document.
 func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	id, name := "C12", Names["C12"]
 	doc, hbWhy := c.heartbeat()
@@ -453,7 +413,8 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	case state == "unreadable" && doc == nil:
 		return result(id, name, Unmeasured, "the daemon's heartbeat was not read", hbWhy, "")
 	case state == "unreadable":
-		return result(id, name, Unmeasured, why, "the memory watch writes judge_memory into every heartbeat once the judge role is on", restart)
+		return result(id, name, Unmeasured, why, "the memory watch writes judge_memory into every heartbeat once the "+
+			"judge role is on", restart)
 	case state == "absent":
 		return result(id, name, Unmeasured, "the judge role is requested and the heartbeat carries no judge_memory",
 			"a daemon older than the memory watch, or one that has not written it yet", restart)
@@ -477,47 +438,20 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	var faults []fault
 	var notes []string
 	var closedSince *int64
-	if s, ok := jm["settings_error"].(string); ok && strings.TrimFunc(s, pySpace) != "" {
-		faults = append(faults, fault{fmt.Sprintf("the judge's memory settings are written wrong (%s): no judge model is loaded until they are fixed", clip(oneLine(s), 160)),
+	if s, ok := jm["settings_error"].(string); ok && strings.TrimSpace(s) != "" {
+		faults = append(faults, fault{fmt.Sprintf("the judge's memory settings are written wrong (%s): no judge model "+
+			"is loaded until they are fixed", clip(oneLine(s), 160)),
 			"the juror abstains on every audit it is seated on, and " + drawnUntil,
 			"correct the named setting and recreate the miner with the corrected configuration"})
 	}
 	if gateClosed {
-		fp, fpOK := count(jm["footprint_mb"])
-		limit := containerLimitMB(c.Env)
-		if fpOK && limit != nil && fp > *limit {
-			faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model (%d MB) is larger than the judge container's memory limit (%d MB)", fp, *limit),
-				"no amount of free memory changes this; the judge answers no audit and " + drawnUntil,
-				"give the machine more memory or review the memory settings with " + hostcmd.Reinstall("")})
-		} else if jm["footprint_source"] == "file" && fpOK {
-			faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model's footprint is known only as a lower bound (its file, %d MB), since the engine gives no context-cache metadata for it and no figure is declared for it", fp),
-				"the gate never lets a load through on a lower bound, so no load can measure the model; the judge answers no audit and " + drawnUntil,
-				"check the judge's memory gate with " + hostcmd.Miner("selftest --judge-memory") + " and verify the configured judge model"})
+		gateFaults, gateNotes, sinceHeight, err := c.closedGate(ctx, jm, base)
+		if err != nil {
+			return result(id, name, KO, err.Error(), "the judge container limit cannot be verified", hostcmd.Reinstall(""))
 		}
-		height := c.chainHeight(ctx)
-		var prev any
-		if base != nil {
-			prev = base.gateClosed
-		}
-		prevN, prevOK := count(prev)
-		if prevOK {
-			closedSince = &prevN
-		} else {
-			closedSince = height
-		}
-		switch {
-		case height == nil:
-			notes = append(notes, "the chain's height was not read, so how long the gate has been closed is not judged")
-		case prevOK:
-			_, window, lwhy := c.judgeLimits()
-			if window == nil {
-				notes = append(notes, "how long the gate has been closed is not judged: the chain's params were not read ("+lwhy+")")
-			} else if *height-prevN > *window {
-				faults = append(faults, fault{fmt.Sprintf("the gate has been closed for %d blocks, beyond judge_verdict_window_blocks (%d blocks, the longest time the chain draws a judge that does not answer)", *height-prevN, *window),
-					"the room the model needs has not come back in that time",
-					"give the judge enough memory to answer audits, then check its declaration in " + hostcmd.Miner("status --json")})
-			}
-		}
+		closedSince = sinceHeight
+		faults = append(faults, gateFaults...)
+		notes = append(notes, gateNotes...)
 	}
 	seatState, seat, _ := seatBlock(doc, now)
 	var missedMax *int64
@@ -527,26 +461,25 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 		missedMax, _, lwhy = c.judgeLimits()
 		missed := *seat["missed_draws"]
 		if missedMax == nil && missed > 0 {
-			unknown = fmt.Sprintf("the chain's params were not read (%s), so whether %d missed draw(s) exclude this judge is not known", lwhy, missed)
+			unknown = fmt.Sprintf("the chain's params were not read (%s), so whether %d missed draw(s) exclude this "+
+				"judge is not known", lwhy, missed)
 		}
 		if missedMax != nil && missed >= *missedMax {
-			faults = append(faults, fault{fmt.Sprintf("the chain no longer draws this judge: it was seated on %d concluded audit(s) without an answer (judge_missed_draws_max %d)", missed, *missedMax),
+			faults = append(faults, fault{fmt.Sprintf("the chain no longer draws this judge: it was seated on %d "+
+				"concluded audit(s) without an answer (judge_missed_draws_max %d)", missed, *missedMax),
 				"it comes back when it answers an audit it is still seated on, or when it is declared again",
-				"resolve the fault that keeps the judge from answering. Restart the miner and check the declaration in " + hostcmd.Miner("status --json")})
+				"resolve the fault that keeps the judge from answering. Restart the miner and check the declaration in " +
+					hostcmd.Miner("status --json")})
 		}
 	}
 	if jm["footprint_source"] == "declared" {
-		notes = append(notes, "the model's footprint is the figure declared for the judge model (its file and context cache as the engine bench measured them), since the engine gives no context-cache metadata for it: an estimate until a load measures it")
+		notes = append(notes, "the model's footprint is the figure declared for the judge model (its file and context "+
+			"cache as the engine bench measured them), since the engine gives no context-cache metadata for it: an "+
+			"estimate until a load measures it")
 	}
 	note := ""
-	if !c.Opts.Quick {
-		var keep *int64
-		if gateClosed {
-			keep = closedSince
-		}
-		if !baselineWrite(path, unloads, oom, keep, now) {
-			note = " The counters of this run could not be kept in " + path + ": the next run counts from the daemon's start."
-		}
+	if !c.Opts.Quick && !baselineWrite(path, unloads, oom, closedSince, now) {
+		note = " The counters of this run could not be kept in " + path + ": the next run counts from the daemon's start."
 	}
 	sinceText := "since the daemon started (no earlier full self-test in this container)"
 	if base != nil {
@@ -554,49 +487,99 @@ func c12JudgeMemory(ctx context.Context, c *Ctx) Result {
 	}
 	line := judgeMemoryLine(jm) + "; " + seatLine(seatState, seat, missedMax)
 	if dUnloads != 0 || dOOM != 0 {
-		faults = append([]fault{{fmt.Sprintf("%d emergency unload(s) and %d out-of-memory error(s) %s", dUnloads, dOOM, sinceText),
-			"the memory watch took the judge's model out of memory because the machine ran short, or the engine was killed loading it: the guard worked, and the machine is still short of room for the judge",
-			"check the guard counters with " + hostcmd.Miner("selftest --judge-memory") + " and give the judge more memory"}}, faults...)
+		faults = append([]fault{{fmt.Sprintf("%d emergency unload(s) and %d out-of-memory error(s) %s", dUnloads, dOOM,
+			sinceText),
+			"the memory watch took the judge's model out of memory because the machine ran short, or the engine was " +
+				"killed loading it: the guard worked, and the machine is still short of room for the judge",
+			"check the guard counters with " + hostcmd.Miner("selftest --judge-memory") +
+				" and give the judge more memory"}}, faults...)
 	}
 	if len(faults) > 0 {
-		var ms, rs, fs []string
-		seen := map[string]bool{}
-		for _, f := range faults {
-			ms = append(ms, f.measured)
-			if strings.HasSuffix(f.reason, ".") {
-				rs = append(rs, f.reason)
-			} else {
-				rs = append(rs, f.reason+".")
-			}
-			if !seen[f.fix] {
-				seen[f.fix] = true
-				fs = append(fs, f.fix)
-			}
-		}
-		reason := strings.Join(rs, " ")
-		if len(notes) > 0 {
-			reason += " " + strings.Join(notes, "; ")
-		}
-		return result(id, name, KO, strings.Join(ms, "; ")+"; "+line, reason+note, strings.Join(fs, "; "))
+		return memoryFailure(line, faults, notes, note)
 	}
 	if unknown != "" {
 		return result(id, name, Unmeasured, line+"; no emergency unload or out-of-memory error "+sinceText, unknown+note,
 			"check the judge declaration in "+hostcmd.Miner("status --json"))
 	}
-	reason := ""
-	if gateClosed {
-		reason = "the gate is closed: the guard holds the judge's model out until room returns, and an audit it cannot judge meanwhile is an abstention for memory, not a fault"
-	}
 	if _, ok := number(jm["psi_some_avg10"]); !ok {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += "this kernel gives no memory pressure reading, so two of the unload triggers are off"
+		notes = append([]string{"this kernel gives no memory pressure reading, so two of the unload triggers are off"},
+			notes...)
 	}
-	if reason != "" {
-		reason = strings.Join(append([]string{reason}, notes...), "; ")
-	} else {
-		reason = strings.Join(notes, "; ")
+	if gateClosed {
+		notes = append([]string{"the gate is closed: the guard holds the judge's model out until room returns, and an " +
+			"audit it cannot judge meanwhile is an abstention for memory, not a fault"}, notes...)
 	}
+	reason := strings.Join(notes, "; ")
 	return result(id, name, OK, line+"; no emergency unload or out-of-memory error "+sinceText, reason+note, "")
+}
+
+func (c *Ctx) closedGate(ctx context.Context, jm wire.Object, base *baseline) ([]fault, []string, *int64, error) {
+	var faults []fault
+	var notes []string
+	var closedSince *int64
+	fp, fpOK := count(jm["footprint_mb"])
+	limit, err := judgerole.ContainerLimitMB(func(name string) string { return c.Env[name] })
+	if err != nil && c.Env["DENDRA_JUDGE_MEMORY"] != "" {
+		return nil, nil, nil, err
+	}
+	if fpOK && limit != nil && fp > *limit {
+		faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model (%d MiB) "+
+			"is larger than the judge container's memory limit (%d MiB)", fp, *limit),
+			"no amount of free memory changes this; the judge answers no audit and " + drawnUntil,
+			"give the machine more memory or review the memory settings with " + hostcmd.Reinstall("")})
+	} else if jm["footprint_source"] == "file" && fpOK {
+		faults = append(faults, fault{fmt.Sprintf("the gate is closed and cannot open by itself: the model's "+
+			"footprint is known only as a lower bound (its file, %d MiB), since the engine gives no context-cache "+
+			"metadata for it and no figure is declared for it", fp),
+			"the gate never lets a load through on a lower bound, so no load can measure the model; the judge answers no " +
+				"audit and " + drawnUntil,
+			"check the judge's memory gate with " + hostcmd.Miner("selftest --judge-memory") +
+				" and verify the configured judge model"})
+	}
+	height := c.chainHeight(ctx)
+	var prev any
+	if base != nil {
+		prev = base.gateClosed
+	}
+	prevN, prevOK := count(prev)
+	if prevOK {
+		closedSince = &prevN
+	} else {
+		closedSince = height
+	}
+	switch {
+	case height == nil:
+		notes = append(notes, "the chain's height was not read, so how long the gate has been closed is not judged")
+	case prevOK:
+		_, window, lwhy := c.judgeLimits()
+		if window == nil {
+			notes = append(notes, "how long the gate has been closed is not judged: the chain's params were not read ("+lwhy+")")
+		} else if *height-prevN > *window {
+			faults = append(faults, fault{fmt.Sprintf("the gate has been closed for %d blocks, beyond "+
+				"judge_verdict_window_blocks (%d blocks, the longest time the chain draws a judge that does not answer)",
+				*height-prevN, *window),
+				"the room the model needs has not come back in that time",
+				"give the judge enough memory to answer audits, then check its declaration in " + hostcmd.Miner("status --json")})
+		}
+	}
+	return faults, notes, closedSince, nil
+}
+
+func memoryFailure(line string, faults []fault, notes []string, note string) Result {
+	id, name := "C12", Names["C12"]
+	var ms, rs, fs []string
+	seen := map[string]bool{}
+	for _, f := range faults {
+		ms = append(ms, f.measured)
+		rs = append(rs, strings.TrimSuffix(f.reason, ".")+".")
+		if !seen[f.fix] {
+			seen[f.fix] = true
+			fs = append(fs, f.fix)
+		}
+	}
+	reason := strings.Join(rs, " ")
+	if len(notes) > 0 {
+		reason += " " + strings.Join(notes, "; ")
+	}
+	return result(id, name, KO, strings.Join(ms, "; ")+"; "+line, reason+note, strings.Join(fs, "; "))
 }

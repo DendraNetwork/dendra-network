@@ -21,11 +21,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// The chat-completions API and its errors. Routes, status codes, bodies and the order of the
-// checks follow the prototype's handler: a failed job is an error status, decided before the
-// streaming branch sends its headers, because a failure returned as a successful completion
-// would make no client raise or retry.
-
 type chatMessage struct {
 	role       *string
 	rawContent json.RawMessage
@@ -91,7 +86,7 @@ func (m *chatMessage) capLen() int {
 	return pythonReprLen(value)
 }
 
-// The Python prompt guard counts str(content), including structured segment notation.
+// Count structured segment notation too, since it contributes to the prompt length.
 func pythonReprLen(value any) int {
 	switch item := value.(type) {
 	case nil:
@@ -272,6 +267,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	guardBody(w, r)
 	defer bodyDone(w)
+	if g.cfg.sealedMode == "disposable" && strings.HasPrefix(p, "/v1/chat/sealed/") {
+		g.handleSealedChat(w, r, strings.TrimPrefix(p, "/v1/chat/sealed/"))
+		return
+	}
 	if g.cfg.freeBudget && (p == "/v1/chat/completions" || p == "/chat/completions") &&
 		r.Method != "POST" && r.Method != "OPTIONS" {
 		w.Header().Set("Allow", "POST, OPTIONS")
@@ -318,10 +317,10 @@ func (g *gateway) handleGet(w http.ResponseWriter, r *http.Request, p string) {
 	if isModels {
 		// Registry not enforced: the gateway's own alias. Enforced: the work models in force, the
 		// only ids the chain takes; a list that cannot be read is a 503, never an invented one.
-		ids := []string{modelID}
-		listed := false // the ids are the registry's: its fields can be read with them
-		if lister, ok := g.jobs.(modelLister); ok {
-			read, enforced, err := lister.advertisedModels()
+		models := []modelInfo{{id: modelID}}
+		listed := false
+		if engine, ok := g.jobs.(modelLister); ok {
+			rows, enforced, err := listedModels(engine)
 			if err != nil {
 				g.writeJSON(w, 503, map[string]any{"error": map[string]any{
 					"message": "[Dendra] the models of this chain could not be read (please retry).",
@@ -332,29 +331,25 @@ func (g *gateway) handleGet(w http.ResponseWriter, r *http.Request, p string) {
 				return
 			}
 			if enforced {
-				ids = read
-				listed = true
+				models, listed = rows, true
 			}
 		}
-		entries := make([]modelEntry, 0, len(ids))
-		infos := map[string]modelInfo{}
-		if listed {
-			infos = g.modelInfos(ids)
-		}
+		entries := make([]modelEntry, 0, len(models))
 		searches := g.cfg.freeBudget && g.share != nil
 		if jobs, ok := g.jobs.(*networkJobs); searches && ok && jobs.chain.verificationMode() != 1 {
 			searches = false // runFreeSearch would refuse each of them
 		}
-		for _, id := range ids {
+		for _, info := range models {
+			id := info.id
 			entry := modelEntry{
 				ID: id, Object: "model", Created: 0, OwnedBy: "dendra",
 				MaxPromptChars: g.cfg.maxPromptChars, MaxMessages: g.cfg.maxMessages,
-				MaxOutputTokens: g.outputLimit(),
+				MaxOutputTokens: g.cfg.outputLimit(),
 			}
-			if info, ok := infos[id]; ok {
+			if listed {
 				g.priceEntry(&entry, info)
 			}
-			if _, priced := infos[id]; searches && (priced || !listed) && g.searchFits(listed, infos[id]) {
+			if searches && g.share.permits(id, info.replaces != "") && g.searchFits(listed, info) {
 				entry.WebSearch, entry.WebSearchEngines = g.share.announced(id)
 			}
 			entries = append(entries, entry)
@@ -376,12 +371,14 @@ type modelEntry struct {
 	OwnedBy         string `json:"owned_by"`
 
 	// What the registry says of the model (pricing.go::modelInfo), when the chain enforces it.
-	Kind                 string `json:"kind,omitempty"`
-	ParamCount           int64  `json:"param_count,omitempty"`
-	License              string `json:"license,omitempty"`
-	MinJobFeeUdndr       *int64 `json:"min_job_fee_udndr,omitempty"`
-	PriceInPerMtokUdndr  *int64 `json:"price_in_per_mtok_udndr,omitempty"`
-	PriceOutPerMtokUdndr *int64 `json:"price_out_per_mtok_udndr,omitempty"`
+	Name                 string    `json:"name,omitempty"`
+	Aliases              *[]string `json:"aliases,omitempty"`
+	Kind                 string    `json:"kind,omitempty"`
+	ParamCount           int64     `json:"param_count,omitempty"`
+	License              string    `json:"license,omitempty"`
+	MinJobFeeUdndr       *int64    `json:"min_job_fee_udndr,omitempty"`
+	PriceInPerMtokUdndr  *int64    `json:"price_in_per_mtok_udndr,omitempty"`
+	PriceOutPerMtokUdndr *int64    `json:"price_out_per_mtok_udndr,omitempty"`
 	// With the free budget: whether a free question may run on it, and the escrow of a full one.
 	Free                 *bool  `json:"free,omitempty"`
 	FreeQuestionMaxUdndr *int64 `json:"free_question_max_udndr,omitempty"`
@@ -390,27 +387,13 @@ type modelEntry struct {
 	WebSearchEngines []string `json:"web_search_engines,omitempty"`
 }
 
-// modelInfos is what the registry says of the listed models, read with the list (same cache);
-// empty when the engine cannot say.
-func (g *gateway) modelInfos(ids []string) map[string]modelInfo {
-	out := map[string]modelInfo{}
-	engine, ok := g.jobs.(pricedRunner)
-	if !ok {
-		return out
-	}
-	infos, err := engine.workModelInfo()
-	if err != nil {
-		return out
-	}
-	for _, info := range infos {
-		out[info.id] = info
-	}
-	return out
-}
-
 // priceEntry adds the registry's fields to one entry, and, with the free budget, whether a full
 // free question on it fits the cap of one question.
 func (g *gateway) priceEntry(e *modelEntry, info modelInfo) {
+	e.Name = info.name
+	if !info.retiredUnread {
+		e.Aliases = &info.aliases
+	}
 	e.Kind, e.ParamCount, e.License = info.kind, info.paramCount, info.license
 	if info.priced {
 		minFee, in, out := info.minFee, info.priceIn, info.priceOut
@@ -428,7 +411,7 @@ func (g *gateway) priceEntry(e *modelEntry, info modelInfo) {
 }
 
 func (g *gateway) freeModelMaxFee(info modelInfo) (int64, bool) {
-	return questionFee(max64(1, int64(g.cfg.maxPromptChars)/4), g.cfg.outAllow, info)
+	return questionFee(max(1, int64(g.cfg.maxPromptChars)/4), g.cfg.outAllow, info)
 }
 
 type modelsResponse struct {
@@ -456,6 +439,14 @@ func (g *gateway) chatError(w http.ResponseWriter, status int, code, message str
 	g.writeJSON(w, status, map[string]any{"error": message})
 }
 
+type chatReply struct {
+	answer  string
+	out     outcome
+	private *workloadReceipt
+	words   *liveReply
+	search  *searchAsk
+}
+
 func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 	if (g.cfg.workloadGate && p != workloadPath) || (!g.cfg.workloadGate && p != "/v1/chat/completions" && p != "/chat/completions") {
 		g.writeJSON(w, 404, map[string]any{"error": "not found"})
@@ -481,171 +472,17 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		g.writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 		return
 	}
-	// Checked before the body is read: the media type is the one thing that forces a browser
-	// preflight, so this is the second bound after the proxy's own origin check.
-	if !isJSONBody(r.Header.Get("Content-Type")) {
-		g.chatError(w, 415, "unsupported_media_type", "unsupported media type: send Content-Type: application/json")
+	req := g.readChat(w, r, credential)
+	if req == nil {
 		return
 	}
-	n := r.ContentLength
-	if !g.cfg.freeBudget {
-		n = 0
-		if cl := r.Header.Get("Content-Length"); cl != "" {
-			if v, err := strconv.Atoi(cl); err == nil {
-				n = int64(v)
-			}
-		}
-	}
-	// net/http removes Content-Length on chunked requests and sets ContentLength to -1.
-	unknownLength := g.cfg.freeBudget && n == -1
-	if (n < 0 && !unknownLength) || n > g.cfg.maxBody {
-		g.chatError(w, 413, "payload_too_large", "payload too large")
+	limit, clamped, ok := g.chatOptions(w, req)
+	if !ok {
 		return
 	}
-	// The body grows with what arrives, never allocated from Content-Length, and has its own
-	// deadline: a client that sends all but its last byte holds neither the memory nor the
-	// request (security review S3). The long answer that follows is not under it.
-	var body []byte
-	if n > 0 || unknownLength {
-		// The slots are held per address bucket, per /48 and per token: a token is not tied to an
-		// address, so one token from many buckets held every slot (security review R1).
-		var slotKeys []string
-		var slotCaps []int
-		if credential != "" {
-			slotKeys, slotCaps = g.bodyKeys(r)
-			slotKeys, slotCaps = append(slotKeys, credential), append(slotCaps, g.cfg.freeMaxInflightIP)
-			if !g.bodies.take(slotKeys, slotCaps, 4*g.cfg.freeMaxInflight) {
-				g.freeError(w, 503, "free_busy", "[Free tier] too many questions are being sent from here now (please retry).")
-				return
-			}
-		}
-		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
-		reader := io.LimitReader(r.Body, n)
-		if g.cfg.freeBudget {
-			reader = http.MaxBytesReader(w, r.Body, g.cfg.maxBody)
-		}
-		got, err := io.ReadAll(reader)
-		if credential != "" {
-			g.bodies.give(slotKeys) // held for the read alone
-		}
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			g.chatError(w, 413, "payload_too_large", "payload too large")
-			return
-		}
-		if err != nil {
-			// Cut by the deadline or by the client: the deadline and Connection: close stay
-			// (guardBody), so the 400 is sent and the connection closed.
-			g.chatError(w, 400, "invalid_json", "invalid json")
-			return
-		}
-		bodyRead(w)
-		body = got
-	}
-	if len(body) == 0 {
-		body = []byte("{}")
-	}
-	var req map[string]json.RawMessage
-	if !json.Valid(body) {
-		g.chatError(w, 400, "invalid_json", "invalid json")
+	msgs, ok := g.chatMessages(w, r, req["messages"])
+	if !ok {
 		return
-	}
-	if err := json.Unmarshal(body, &req); err != nil || req == nil {
-		g.chatError(w, 400, "invalid_json", "request must be a JSON object")
-		return
-	}
-	refused := []string{}
-	for _, key := range []string{"response_format", "tool_choice", "tools"} {
-		if raw, ok := req[key]; ok && (!g.cfg.freeBudget || !freeNoOp(key, raw, req["tools"])) {
-			refused = append(refused, key)
-		}
-	}
-	if len(refused) > 0 {
-		message := "unsupported parameters: " + strings.Join(refused, ", ")
-		if raw := req[searchParam]; raw != nil && !jsonNull(raw) && slices.Contains(refused, "tools") {
-			message += ". " + searchParam + " cannot be used with tools"
-		}
-		g.chatError(w, 400, "unsupported_parameters", message)
-		return
-	}
-	if raw := req[searchParam]; raw != nil && !jsonNull(raw) && !g.cfg.workloadGate {
-		if _, ok := searchOptions(raw); !ok {
-			g.chatError(w, 400, "invalid_web_search_options", searchParam+" must be an object. {} asks for a web search")
-			return
-		}
-	}
-	limit := g.outputLimit()
-	clamped := false
-	limitParam := "max_tokens"
-	if g.cfg.freeBudget {
-		for _, name := range []string{"max_tokens", "max_completion_tokens"} {
-			if jsonNull(req[name]) {
-				delete(req, name)
-			}
-		}
-		if req["max_tokens"] == nil && req["max_completion_tokens"] != nil {
-			limitParam = "max_completion_tokens"
-			req["max_tokens"] = req[limitParam]
-			delete(req, limitParam)
-		}
-	}
-	if raw, present := req["max_tokens"]; present {
-		// Keep JSON integer syntax distinct from bool, decimal and exponent forms.
-		var number json.Number
-		if json.Unmarshal(raw, &number) != nil || !reDigits.MatchString(string(raw)) || string(raw) == "0" {
-			g.chatError(w, 400, "invalid_output_limit", limitParam+" must be a positive integer")
-			return
-		}
-		requested, err := strconv.ParseInt(string(raw), 10, 64)
-		if err != nil || requested > limit {
-			clamped = true
-		} else {
-			limit = requested
-		}
-	}
-	msgs, msgsOK := parseMessages(req["messages"])
-	if g.cfg.freeBudget && (!msgsOK || len(msgs) == 0) {
-		g.chatError(w, 400, "invalid_messages", "messages must be a non-empty array of message objects")
-		return
-	}
-	if !msgsOK || len(msgs) > g.cfg.maxMessages {
-		g.chatError(w, 400, "invalid_messages", "too many messages")
-		return
-	}
-	total, hasText := 0, false
-	for _, m := range msgs {
-		if g.cfg.freeBudget && !validFreeMessage(m) {
-			g.chatError(w, 400, "invalid_messages", "each message must be an object and its content may contain only text")
-			return
-		}
-		total += m.capLen()
-		hasText = hasText || strings.TrimSpace(m.contentText()) != ""
-	}
-	if g.cfg.freeBudget && !hasText {
-		g.chatError(w, 400, "invalid_messages", "at least one message must have text")
-		return
-	}
-	if total > g.cfg.maxPromptChars { // a giant prompt means an inflated escrow
-		g.chatError(w, 413, "prompt_too_long", "prompt too long")
-		return
-	}
-	for _, m := range msgs {
-		if !m.isObject {
-			panic(http.ErrAbortHandler)
-		}
-	}
-	if g.filter != nil { // the illegal-content floor, before any escrow, on the cleartext
-		flat := messagesToPrompt(msgs)
-		v := g.filter.screen(flat)
-		if v.blocked {
-			g.filter.logRefusal(g.acct(r), v, flat) // the hash of the text, never the text
-			if g.cfg.freeBudget {
-				g.freeError(w, 403, "illegal_content", "content refused")
-			} else {
-				g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content"})
-			}
-			return
-		}
 	}
 	var streamValue any
 	json.Unmarshal(req["stream"], &streamValue)
@@ -664,68 +501,255 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		model = ""
 	}
-	var answer string
-	var out outcome
-	var private *workloadReceipt
-	var words *liveReply  // nil: the answer is shown when it is there
-	var search *searchAsk // nil: no web search was asked for
+	var reply chatReply
 	if g.cfg.workloadGate {
 		if buf, ok := w.(*replyBuffer); ok {
 			buf.ran = true
 		}
 		var receipt workloadReceipt
-		answer, out, receipt = g.runWorkload(r, msgs, model, limit)
-		private = &receipt
+		reply.answer, reply.out, receipt = g.runWorkload(r, msgs, model, limit)
+		reply.private = &receipt
 	} else if g.cfg.freeBudget {
 		bucket, _ := addressBucket(g.clientIP(r))
+		bucket = g.quota.privateKey(bucket)
 		if stream {
-			words = g.liveReplyFor(w, r, req[liveParam], limit)
-			defer words.close()
+			reply.words = g.liveReplyFor(w, r, req[liveParam], limit)
+			defer reply.words.close()
 		}
-		search = g.readSearch(req[searchParam], g.quota.privateKey(bucket), credential)
-		if words != nil {
-			words.search = search
+		reply.search = g.readSearch(req[searchParam], bucket, credential)
+		if reply.words != nil {
+			reply.words.search = reply.search
 		}
-		answer, out = search.with(words.with(g)).runFree(msgs, model, g.quota.privateKey(bucket), credential, limit)
-	} else if _, present := req["max_tokens"]; present {
-		copyGateway := *g
-		copyConfig := *g.cfg
-		copyConfig.outAllow, copyConfig.paidOutAllow = limit, limit
-		copyGateway.cfg = &copyConfig
-		if jobs, ok := g.jobs.(*networkJobs); ok {
-			copyJobs := *jobs
-			copyJobs.cfg = &copyConfig
-			copyGateway.jobs = &copyJobs
-		}
-		answer, out = copyGateway.runDendra(msgs, model, g.clientIP(r), g.acct(r))
+		reply.answer, reply.out = reply.search.with(reply.words.with(g)).runFree(msgs, model, bucket, credential, limit)
 	} else {
-		answer, out = g.run(msgs, model, g.clientIP(r), g.acct(r))
+		if _, present := req["max_tokens"]; present {
+			copyGateway := *g
+			copyConfig := *g.cfg
+			copyConfig.outAllow, copyConfig.paidOutAllow = limit, limit
+			copyGateway.cfg = &copyConfig
+			if jobs, ok := g.jobs.(*networkJobs); ok {
+				copyJobs := *jobs
+				copyJobs.cfg = &copyConfig
+				copyGateway.jobs = &copyJobs
+			}
+			reply.answer, reply.out = copyGateway.runDendra(msgs, model, g.clientIP(r), g.acct(r))
+		} else {
+			reply.answer, reply.out = g.run(msgs, model, g.clientIP(r), g.acct(r))
+		}
+		reply.search = g.readSearch(req[searchParam], "", "")
 	}
-	if !g.cfg.freeBudget && !g.cfg.workloadGate {
-		search = g.readSearch(req[searchParam], "", "")
+	if g.chatFailed(w, r, reply) {
+		return
 	}
-	if g.filter != nil && out.fail == nil && (out.res == nil || !out.res.screened) { // the output screen: an illegal answer despite a benign prompt
-		ov := g.filter.screenOutput(answer)
-		if ov.blocked {
-			g.filter.logRefusal(g.acct(r), ov, answer)
-			meta := map[string]any{"error": "content refused", "code": "illegal_content", "dendra": g.outputRefusalMeta(out.res)}
-			if g.cfg.freeBudget {
-				meta["error"] = freeErrorDetails(403, "illegal_content", "content refused")
-				delete(meta, "code")
+	g.writeCompletion(w, req, model, reply, stream, limit, clamped)
+}
+
+func (g *gateway) readChat(w http.ResponseWriter, r *http.Request, credential string) map[string]json.RawMessage {
+	if !isJSONBody(r.Header.Get("Content-Type")) {
+		g.chatError(w, 415, "unsupported_media_type", "unsupported media type: send Content-Type: application/json")
+		return nil
+	}
+	n := r.ContentLength
+	if !g.cfg.freeBudget {
+		n = 0
+		if cl := r.Header.Get("Content-Length"); cl != "" {
+			if v, err := strconv.Atoi(cl); err == nil {
+				n = int64(v)
 			}
-			if private != nil {
-				meta["workload"] = private
-			}
-			if words.isBegun() {
-				words.fail(meta, answer)
-				return
-			}
-			g.writeJSON(w, 403, meta)
-			return
 		}
 	}
-	// The failure status is decided here, the last point where a status can be chosen: the
-	// streaming branch below sends its 200 with its headers. The check covers both branches.
+	// net/http removes Content-Length on chunked requests and sets ContentLength to -1.
+	unknownLength := g.cfg.freeBudget && n == -1
+	if (n < 0 && !unknownLength) || n > g.cfg.maxBody {
+		g.chatError(w, 413, "payload_too_large", "payload too large")
+		return nil
+	}
+	if n == 0 {
+		return map[string]json.RawMessage{}
+	}
+	body := g.readChatBody(w, r, credential, n)
+	if body == nil {
+		return nil
+	}
+	if len(body) == 0 {
+		body = []byte("{}")
+	}
+	var req map[string]json.RawMessage
+	if !json.Valid(body) {
+		g.chatError(w, 400, "invalid_json", "invalid json")
+		return nil
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req == nil {
+		g.chatError(w, 400, "invalid_json", "request must be a JSON object")
+		return nil
+	}
+	return req
+}
+
+func (g *gateway) readChatBody(w http.ResponseWriter, r *http.Request, credential string, n int64) []byte {
+	// A token can span many address buckets.
+	var slotKeys []string
+	if credential != "" {
+		var slotCaps []int
+		slotKeys, slotCaps = g.bodyKeys(r)
+		slotKeys, slotCaps = append(slotKeys, credential), append(slotCaps, g.cfg.freeMaxInflightIP)
+		if !g.bodies.take(slotKeys, slotCaps, 4*g.cfg.freeMaxInflight) {
+			g.freeError(w, 503, "free_busy", "[Free tier] too many questions are being sent from here now (please retry).")
+			return nil
+		}
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	reader := io.LimitReader(r.Body, n)
+	if g.cfg.freeBudget {
+		reader = http.MaxBytesReader(w, r.Body, g.cfg.maxBody)
+	}
+	body, err := io.ReadAll(reader)
+	if credential != "" {
+		g.bodies.give(slotKeys)
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		g.chatError(w, 413, "payload_too_large", "payload too large")
+		return nil
+	}
+	if err != nil {
+		// Cut by the deadline or by the client: the deadline and Connection: close stay
+		// (guardBody), so the 400 is sent and the connection closed.
+		g.chatError(w, 400, "invalid_json", "invalid json")
+		return nil
+	}
+	bodyRead(w)
+	return body
+}
+
+func (g *gateway) chatOptions(w http.ResponseWriter, req map[string]json.RawMessage) (limit int64, clamped, ok bool) {
+	refused := []string{}
+	for _, key := range []string{"response_format", "tool_choice", "tools"} {
+		if raw, ok := req[key]; ok && (!g.cfg.freeBudget || !freeNoOp(key, raw, req["tools"])) {
+			refused = append(refused, key)
+		}
+	}
+	if len(refused) > 0 {
+		message := "unsupported parameters: " + strings.Join(refused, ", ")
+		if raw := req[searchParam]; raw != nil && !jsonNull(raw) && slices.Contains(refused, "tools") {
+			message += ". " + searchParam + " cannot be used with tools"
+		}
+		g.chatError(w, 400, "unsupported_parameters", message)
+		return 0, false, false
+	}
+	if raw := req[searchParam]; raw != nil && !jsonNull(raw) && !g.cfg.workloadGate {
+		if _, ok := searchOptions(raw); !ok {
+			g.chatError(w, 400, "invalid_web_search_options", searchParam+" must be an object. {} asks for a web search")
+			return 0, false, false
+		}
+	}
+	limit = g.cfg.outputLimit()
+	limitParam := "max_tokens"
+	if g.cfg.freeBudget {
+		for _, name := range []string{"max_tokens", "max_completion_tokens"} {
+			if jsonNull(req[name]) {
+				delete(req, name)
+			}
+		}
+		if req["max_tokens"] == nil && req["max_completion_tokens"] != nil {
+			limitParam = "max_completion_tokens"
+			req["max_tokens"] = req[limitParam]
+			delete(req, limitParam)
+		}
+	}
+	if raw, present := req["max_tokens"]; present {
+		// Keep JSON integer syntax distinct from bool, decimal and exponent forms.
+		if !reDigits.Match(raw) || string(raw) == "0" {
+			g.chatError(w, 400, "invalid_output_limit", limitParam+" must be a positive integer")
+			return 0, false, false
+		}
+		requested, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil || requested > limit {
+			clamped = true
+		} else {
+			limit = requested
+		}
+	}
+	return limit, clamped, true
+}
+
+func (g *gateway) chatMessages(w http.ResponseWriter, r *http.Request, raw json.RawMessage) ([]chatMessage, bool) {
+	msgs, msgsOK := parseMessages(raw)
+	if g.cfg.freeBudget && (!msgsOK || len(msgs) == 0) {
+		g.chatError(w, 400, "invalid_messages", "messages must be a non-empty array of message objects")
+		return nil, false
+	}
+	if !msgsOK || len(msgs) > g.cfg.maxMessages {
+		g.chatError(w, 400, "invalid_messages", "too many messages")
+		return nil, false
+	}
+	total, hasText := 0, false
+	for _, m := range msgs {
+		if g.cfg.freeBudget && !validFreeMessage(m) {
+			g.chatError(w, 400, "invalid_messages", "each message must be an object and its content may contain only text")
+			return nil, false
+		}
+		total += m.capLen()
+		hasText = hasText || strings.TrimSpace(m.contentText()) != ""
+	}
+	if g.cfg.freeBudget && !hasText {
+		g.chatError(w, 400, "invalid_messages", "at least one message must have text")
+		return nil, false
+	}
+	if total > g.cfg.maxPromptChars { // a giant prompt means an inflated escrow
+		g.chatError(w, 413, "prompt_too_long", "prompt too long")
+		return nil, false
+	}
+	for _, m := range msgs {
+		if !m.isObject {
+			panic(http.ErrAbortHandler)
+		}
+	}
+	if g.filter != nil { // the illegal-content floor, before any escrow, on the cleartext
+		flat := messagesToPrompt(msgs)
+		v := g.filter.screen(flat)
+		if v.blocked {
+			g.filter.logRefusal(g.acct(r), v, flat) // the hash of the text, never the text
+			if g.cfg.freeBudget {
+				g.freeError(w, 403, "illegal_content", "content refused")
+			} else {
+				g.writeJSON(w, 403, map[string]any{"error": "content refused", "code": "illegal_content"})
+			}
+			return nil, false
+		}
+	}
+	return msgs, true
+}
+
+func (g *gateway) chatFailed(w http.ResponseWriter, r *http.Request, reply chatReply) bool {
+	answer, out := reply.answer, reply.out
+	private, words, search := reply.private, reply.words, reply.search
+	withheld := out.refused
+	if withheld {
+		g.logf("job %s: the content check of the miner kept the answer", out.res.JID)
+	} else if g.filter != nil && out.fail == nil && (out.res == nil || !out.res.screened) {
+		if ov := g.filter.screenOutput(answer); ov.blocked {
+			g.filter.logRefusal(g.acct(r), ov, answer)
+			withheld = true
+		}
+	}
+	if withheld {
+		meta := map[string]any{"error": "content refused", "code": "illegal_content", "dendra": g.outputRefusalMeta(out.res)}
+		if g.cfg.freeBudget {
+			meta["error"] = freeErrorDetails(403, "illegal_content", "content refused")
+			delete(meta, "code")
+		}
+		if private != nil {
+			meta["workload"] = private
+		}
+		if words.isBegun() {
+			words.fail(meta, true, answer)
+			return true
+		}
+		g.writeJSON(w, 403, meta)
+		return true
+	}
+	// Decide the status before starting a stream.
 	if out.fail != nil {
 		typ := "upstream_unavailable"
 		switch out.fail.http {
@@ -736,7 +760,7 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		if private != nil {
 			g.writeJSON(w, out.fail.http, map[string]any{"workload": private, "error": map[string]string{"code": out.fail.code, "message": answer}})
-			return
+			return true
 		}
 		failure := map[string]any{"error": map[string]any{
 			"message": answer,
@@ -748,24 +772,30 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 			failure["dendra"] = map[string]any{"search": search.meta(g, "")}
 		}
 		if words.isBegun() {
-			words.fail(failure, "")
-			return
+			words.fail(failure, false, "")
+			return true
 		}
 		g.writeJSON(w, out.fail.http, failure)
-		return
+		return true
 	}
 
+	return false
+}
+
+func (g *gateway) writeCompletion(w http.ResponseWriter, req map[string]json.RawMessage, model string, reply chatReply, stream bool, limit int64, clamped bool) {
+	answer, result := reply.answer, reply.out.res
+	private, words, search := reply.private, reply.words, reply.search
 	cid := "chatcmpl-" + randHex(12)
 	created := time.Now().Unix()
 	var inTok, outTok int64
-	if out.res != nil {
-		inTok, outTok = out.res.InTok, out.res.OutTok
+	if result != nil {
+		inTok, outTok = result.InTok, result.OutTok
 	}
 	served := modelID
 	if private != nil {
 		served = private.Model
-	} else if out.res != nil && out.res.ServedModel != "" {
-		served = out.res.ServedModel
+	} else if result != nil && result.ServedModel != "" {
+		served = result.ServedModel
 	}
 	if words.isBegun() {
 		delete(req, liveParam) // not an ignored one
@@ -777,43 +807,46 @@ func (g *gateway) handlePost(w http.ResponseWriter, r *http.Request, p string) {
 			req[searchParam+"."+name] = nil
 		}
 	}
-	dmeta := g.contractMeta(req, out.res, stream, limit, clamped, served)
+	dmeta := g.contractMeta(req, result, stream, limit, clamped, served)
+	if model != "" && model != served && served != modelID {
+		dmeta.RequestedModel = model
+	}
 	dmeta.Search = search.meta(g, answer)
-	dmeta.Proof = g.proofMeta(out.res, answer)
+	dmeta.Proof = g.proofMeta(result, answer)
 	if private == nil && !search.offered() && websearch.IsEnvelope([]byte(answer)) {
 		dmeta.Notice = strings.TrimSpace(unaskedNotice + " " + dmeta.Notice)
 	}
 	finish := "stop"
-	if out.res != nil && out.res.Truncated {
+	if result != nil && result.Truncated {
 		finish = "length"
 	}
+	tokens := usage{PromptTokens: inTok, CompletionTokens: outTok, TotalTokens: inTok + outTok}
 	if words.isBegun() {
-		words.finish(answer, finish, usage{PromptTokens: inTok, CompletionTokens: outTok, TotalTokens: inTok + outTok}, dmeta)
+		words.finish(answer, finish, tokens, dmeta)
 		return
 	}
-	if !stream {
-		resp := completionResp{
-			ID: cid, Object: "chat.completion", Created: created, Model: served,
-			Choices: []completionChoice{{
-				Index: 0, FinishReason: finish,
-				Message: choiceMessage{Role: "assistant", Content: answer},
-			}},
-			Usage: usage{PromptTokens: inTok, CompletionTokens: outTok, TotalTokens: inTok + outTok},
-		}
-		if dmeta != nil {
-			resp.Dendra = dmeta
-		}
-		if private != nil {
-			g.writeJSON(w, 200, struct {
-				completionResp
-				Workload *workloadReceipt `json:"workload"`
-			}{resp, private})
-			return
-		}
-		g.writeJSON(w, 200, resp)
+	if stream {
+		g.streamAnswer(w, cid, created, served, answer, inTok, outTok, dmeta)
 		return
 	}
-	g.streamAnswer(w, cid, created, served, answer, inTok, outTok, dmeta)
+	resp := completionResp{
+		ID: cid, Object: "chat.completion", Created: created, Model: served,
+		Choices: []completionChoice{{
+			Index: 0, FinishReason: finish,
+			Message: choiceMessage{Role: "assistant", Content: answer},
+		}},
+		Usage: tokens, Dendra: dmeta,
+	}
+
+	if private != nil {
+		g.writeJSON(w, 200, struct {
+			completionResp
+			Workload *workloadReceipt `json:"workload"`
+		}{resp, private})
+		return
+	}
+	g.writeJSON(w, 200, resp)
+
 }
 
 func jsonNull(raw json.RawMessage) bool {
@@ -930,6 +963,7 @@ type verifyInfo struct {
 // documented constant: the sampled audit lands after settlement; follow it on the Proof feed
 // with the job id. settled is null while the payment is still to come (settle_queue.go) or unknown.
 type dendraMeta struct {
+	RequestedModel   string         `json:"requested_model,omitempty"`
 	ContractOnly     bool           `json:"-"`
 	Truncated        bool           `json:"truncated"`
 	IgnoredParams    []string       `json:"ignored_params"`
@@ -1089,13 +1123,6 @@ func pythonTruthy(v any) bool {
 	return true
 }
 
-func (g *gateway) outputLimit() int64 {
-	if g.cfg.freeTier {
-		return g.cfg.outAllow
-	}
-	return g.cfg.paidOutAllow
-}
-
 func (g *gateway) contractMeta(req map[string]json.RawMessage, result *jobResult, stream bool, limit int64, clamped bool, served string) *dendraMeta {
 	meta := g.dendraMeta(result)
 	if meta == nil {
@@ -1131,6 +1158,9 @@ func (m dendraMeta) MarshalJSON() ([]byte, error) {
 	}
 	doc := map[string]any{"truncated": m.Truncated, "ignored_params": m.IgnoredParams,
 		"max_tokens_clamped": m.MaxTokensClamped, "served_as": m.ServedAs}
+	if m.RequestedModel != "" {
+		doc["requested_model"] = m.RequestedModel
+	}
 	if m.Notice != "" {
 		doc["notice"] = m.Notice
 	}

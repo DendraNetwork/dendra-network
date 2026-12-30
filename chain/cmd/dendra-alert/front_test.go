@@ -17,7 +17,7 @@ import (
 // loopback, and the app trusts its certificate through the transport of its client, so the real client policy
 // (timeout, no redirect) is the one under test.
 
-const frontGoodBody = `{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":"dendra-1"},"sync_info":{"latest_block_height":"1234567","catching_up":false}}}`
+const frontGoodBody = `{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"network":"dendra"},"sync_info":{"latest_block_height":"1234567","catching_up":false}}}`
 
 // frontApp builds an app whose front URL is url and whose client trusts srv, when there is one.
 func frontApp(t *testing.T, url string, srv *httptest.Server, extra map[string]string) *app {
@@ -53,7 +53,7 @@ func TestFrontAnswers(t *testing.T) {
 		wantErr string // empty: the read must be OK
 	}{
 		{"ok", 200, frontGoodBody, ""},
-		{"ok with a height of one digit", 200, `{"result":{"sync_info":{"latest_block_height":"1"}}}`, ""},
+		{"ok with a height of one digit", 200, `{"result":{"node_info":{"network":"dendra"},"sync_info":{"latest_block_height":"1"}}}`, ""},
 		{"HTTP 500", 500, frontGoodBody, "HTTP 500 instead of 200"},
 		{"HTTP 403 from the gate", 403, `{"error":"forbidden"}`, "HTTP 403 instead of 200"},
 		{"HTTP 404", 404, "not found", "HTTP 404 instead of 200"},

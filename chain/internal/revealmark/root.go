@@ -17,7 +17,7 @@ func hashOf(parts ...[]byte) []byte {
 	return h.Sum(nil)
 }
 
-// Leaf is H(0x00 || domain || job id) (reveal_marker.py::leaf).
+// Leaf is H(0x00 || domain || job id).
 func Leaf(job string) []byte { return hashOf([]byte{0}, []byte(Domain), []byte(job)) }
 
 // UniqueSorted returns the sorted set of job IDs in a marker.
@@ -35,7 +35,7 @@ func UniqueSorted(jobs []string) []string {
 }
 
 // MerkleRoot is the hex root over the deduplicated, sorted jobs, the last node duplicated on an odd count,
-// or "" for no job (reveal_marker.py::merkle_root).
+// or "" for no job.
 func MerkleRoot(jobs []string) string {
 	jobs = UniqueSorted(jobs)
 	if len(jobs) == 0 {

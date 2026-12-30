@@ -1,6 +1,6 @@
 package main
 
-// Translated from tests/test_relay_hardening.py: token authentication, per-IP rate limiting, the
+// Token authentication, per-IP rate limiting, the
 // public-exposure verdict, the attestation verdict, the counted previous token, the silent access
 // log, and observability without the paths. Every HTTP case runs a real relay over an ephemeral
 // loopback port.
@@ -23,7 +23,6 @@ func hardeningServer(t *testing.T, mutate func(*config)) (*relay, *httptest.Serv
 }
 
 func TestHardeningTokenAuthRequiredWhenConfigured(t *testing.T) {
-	// tests/test_relay_hardening.py::test_token_auth_required_when_configured.
 	r, srv := hardeningServer(t, func(c *config) { c.token = "s3cret" })
 	_ = r
 	code, _, _ := postBody(t, srv.URL, "pub/m1", []byte(`{"pub":"ab"}`), nil)
@@ -54,7 +53,6 @@ func TestHardeningTokenAuthRequiredWhenConfigured(t *testing.T) {
 }
 
 func TestHardeningNoTokenBackwardCompatible(t *testing.T) {
-	// tests/test_relay_hardening.py::test_no_token_backward_compatible.
 	_, srv := hardeningServer(t, func(c *config) { c.token = "" })
 	code, _, _ := getBody(t, srv.URL, "list", nil)
 	if code != http.StatusOK {
@@ -63,7 +61,6 @@ func TestHardeningNoTokenBackwardCompatible(t *testing.T) {
 }
 
 func TestHardeningRateLimitBlocksFlood(t *testing.T) {
-	// tests/test_relay_hardening.py::test_rate_limit_blocks_flood.
 	_, srv := hardeningServer(t, func(c *config) { c.token = ""; c.rateMax = 5; c.rateWindow = 100 })
 	var codes []int
 	for i := 0; i < 12; i++ {
@@ -87,7 +84,6 @@ func TestHardeningRateLimitBlocksFlood(t *testing.T) {
 }
 
 func TestVerdictExposureCases(t *testing.T) {
-	// tests/test_relay_hardening.py::test_public_without_a_token_refuses_startup,
 	// test_public_token_too_short_refuses, test_public_previous_token_too_short_refuses,
 	// test_an_empty_previous_token_stays_inert, test_public_with_two_strong_tokens_starts,
 	// test_an_open_bind_without_a_token_refuses_even_without_public,
@@ -132,7 +128,6 @@ func TestVerdictExposureCases(t *testing.T) {
 }
 
 func TestThePublicTriggerVocabulary(t *testing.T) {
-	// tests/test_relay_hardening.py::test_the_public_trigger_is_tested_too.
 	for _, armed := range []string{"1", " 1 ", "true", "TRUE", "yes", "Yes", "on"} {
 		if pub, err := publicEnabled(armed); !pub || err != "" {
 			t.Fatalf("%q must arm public exposure", armed)
@@ -146,8 +141,7 @@ func TestThePublicTriggerVocabulary(t *testing.T) {
 }
 
 func TestAnUnexpectedPublicFlagRefuses(t *testing.T) {
-	// tests/test_relay_hardening.py::test_an_unexpected_flag_value_REFUSES_instead_of_falling_
-	// back_to_permissive, and test_an_unexpected_flag_value_is_HELD_for_refusal_at_startup.
+	// Reject a misspelled flag at startup so it cannot silently enable permissive access.
 	for _, absurd := range []string{"2", "enabled", "ture", "true!", "-1"} {
 		pub, err := publicEnabled(absurd)
 		if pub || err == "" {
@@ -164,10 +158,7 @@ func TestAnUnexpectedPublicFlagRefuses(t *testing.T) {
 }
 
 func TestVerdictAttestationCases(t *testing.T) {
-	// tests/test_relay_hardening.py::test_requiring_without_an_allow_list_refuses_startup,
-	// test_requiring_without_an_allow_list_refuses_even_outside_public,
-	// test_requiring_with_an_allow_list_starts, test_public_without_the_requirement_starts_but_
-	// says_so, test_a_closed_stack_with_nothing_stays_silent.
+	// Requiring attestation always requires an allow-list, even on a private relay.
 	v := verdictAttestation(true, true, map[string]bool{})
 	if v.outcome != "REFUSE" || !strings.Contains(v.message, "DENDRA_ATTEST_ALLOW") {
 		t.Fatalf("required without an allow-list: %+v", v)
@@ -191,9 +182,7 @@ func TestVerdictAttestationCases(t *testing.T) {
 }
 
 func TestPublicAloneDoesNotArmAttestation(t *testing.T) {
-	// tests/test_relay_hardening.py::test_public_alone_does_NOT_arm_attestation and
-	// test_the_variable_arms_the_gate_wherever_we_are and
-	// test_a_closed_stack_leaves_the_gate_to_the_operator.
+	// The requirement flag controls attestation independently of public access.
 	cfg := loadConfig(mapGetter{"DENDRA_PUBLIC": "1"}.Get, ".")
 	if !cfg.public || cfg.publicErr != "" || cfg.attestRequire {
 		t.Fatalf("DENDRA_PUBLIC=1 alone must not arm the gate: %+v", cfg)
@@ -213,8 +202,7 @@ func TestPublicAloneDoesNotArmAttestation(t *testing.T) {
 }
 
 func TestThePreviousTokenIsAcceptedAndCounted(t *testing.T) {
-	// tests/test_relay_hardening.py::test_the_previous_token_is_really_accepted_and_counted,
-	// measured on the real server: the short previous token opens /stats and the counter rises.
+	// The previous token must open /stats and increment the counter.
 	r, srv := hardeningServer(t, func(c *config) {
 		c.token = hardeningStrong
 		c.tokenPrev = "a"
@@ -236,7 +224,6 @@ func TestThePreviousTokenIsAcceptedAndCounted(t *testing.T) {
 }
 
 func TestTheAccessLogIsSilent(t *testing.T) {
-	// tests/test_relay_hardening.py::test_the_access_log_is_SILENT_and_that_is_a_guard.
 	// The property: the relay writes nothing per request, whatever the request carried. A path
 	// carrying identifiers goes through the handler, and nothing reaches stdout but the store
 	// alarms, which name categories and never keys.
@@ -255,8 +242,7 @@ func TestTheAccessLogIsSilent(t *testing.T) {
 }
 
 func TestCountersRiseByCode(t *testing.T) {
-	// tests/test_relay_hardening.py::test_the_counters_rise_by_CODE_without_being_set_branch_by_
-	// branch: the counting lives in send, so a code nobody planned for is counted too.
+	// Counting in send covers even an unexpected response code.
 	r, srv := hardeningServer(t, func(c *config) { c.token = hardeningStrong })
 	getBody(t, srv.URL, "stats", nil)                                                              // 401
 	getBody(t, srv.URL, "list", map[string]string{"X-Dendra-Token": hardeningStrong})              // 200
@@ -278,7 +264,6 @@ func TestCountersRiseByCode(t *testing.T) {
 }
 
 func TestStatsExposesTheSignal(t *testing.T) {
-	// tests/test_relay_hardening.py::test_stats_exposes_the_F1_signal_occupancy_and_cap and
 	// test_stats_is_GUARDED_by_the_token.
 	r, srv := hardeningServer(t, func(c *config) { c.token = hardeningStrong })
 	code, body, _ := getBody(t, srv.URL, "stats", map[string]string{"X-Dendra-Token": hardeningStrong})
@@ -311,7 +296,7 @@ func TestStatsExposesTheSignal(t *testing.T) {
 }
 
 func TestNoIdentifierLeaksThroughTheCountersHTTP(t *testing.T) {
-	// tests/test_relay_hardening.py::test_NO_identifier_leaks_through_the_counters, over HTTP: a
+	// Deposit a
 	// key carrying identifiers is deposited, then no fragment of it may appear in /stats, and the
 	// deposit must have been counted for the witness to mean anything.
 	_, srv := hardeningServer(t, func(c *config) { c.token = hardeningStrong })

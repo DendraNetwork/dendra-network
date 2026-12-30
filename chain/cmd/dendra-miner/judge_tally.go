@@ -16,14 +16,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
-// judgeTally counts how this judge's audits end, by outcome and by stage, for the private telemetry
-// (telemetry.JudgeStages). Nothing reads a count back to judge: what happens to an audit is noted once it is known,
-// under a lock held for a few map writes, and the file is written on a goroutine of its own (keep).
-//
-// An audit is counted once, when the chain has resolved its job, from the vote this judge's seat holds: the counts
-// never run ahead of a sealed vote. Until then its note stays in the file, so a judge that restarts goes on from it.
-// The notes name their jobs, as the sealed votes beside them do (internal/sealbox), and never leave this machine: only
-// counts are sent (snapshot).
+// judgeTally keeps job identifiers locally across restarts and sends only counts.
 type judgeTally struct {
 	path, network string
 	mu            sync.Mutex
@@ -243,17 +236,13 @@ func (t *judgeTally) refused(id, stage string) {
 	}
 }
 
-// judgeVoteRefused reads the fate of a vote's transaction for the counts. The chain refuses most votes at the
-// simulation of `--gas auto`, before any broadcast: what comes back is the module's error and no transaction, which
-// the judge handles as unconfirmed and tries again. A vote the chain already holds is not a refusal.
+// Use the transaction result to distinguish a refused vote from an uncertain one.
 func judgeVoteRefused(status, detail string) bool {
 	return status == "refused" || (status == "unconfirmed" && strings.Contains(detail, "failed to execute message") &&
 		!strings.Contains(detail, "index already set"))
 }
 
-// close counts the audits of the jobs listed as resolved. A list may leave out a job whose dispute is open, on a node
-// that is catching up (judge_sealed.go::sealedDuties), and JudgeSeats leaves out the resolved ones: a job missing from
-// the list is counted only once the chain says it is resolved. close returns one such job to ask about, or "".
+// Count an audit once its job is known to have resolved.
 func (t *judgeTally) close(jobs []judgeJob, now time.Time) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()

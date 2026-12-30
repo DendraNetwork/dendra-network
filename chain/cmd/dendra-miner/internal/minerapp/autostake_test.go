@@ -53,3 +53,22 @@ func TestAutoStakePageSave(t *testing.T) {
 		t.Fatalf("policy commands = %q, want %q", got, want)
 	}
 }
+
+func TestStakeFundingAndFirstDueDate(t *testing.T) {
+	s := rig(t)
+	doc := fmt.Sprintf(stakeDoc, operator, operator, true, "99980000", "500000000")
+	doc = `{"auto_stake":{"mode":"minimum"},` + doc[1:]
+	for _, sec := range []string{"10800", "0"} {
+		put(t, slotDir(s), "stake-read", strings.Replace(doc, "1209600", sec, 1))
+		page := exchange(s, "GET", "/?slot=1&view=stake", "", "", "", nil).Body.String()
+		_, controls, _ := strings.Cut(page, `id="auto-stake-controls"`)
+		for _, word := range []string{"hour", "transfers", "fee", "48 hours", "ramp"} {
+			if !strings.Contains(controls, word) {
+				t.Errorf("funding notice lacks %q", word)
+			}
+		}
+		if strings.Contains(page, "3 hours") != (sec == "10800") || strings.Contains(page, "14 days") || !strings.Contains(page, "open job") || !strings.Contains(page, "first due date") {
+			t.Errorf("delay %s must come from the chain and allow deferral", sec)
+		}
+	}
+}

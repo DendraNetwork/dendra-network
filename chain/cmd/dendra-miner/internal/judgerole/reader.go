@@ -1,23 +1,18 @@
 package judgerole
 
-// ModelsDirEnv names the judge's model volume as the container sees it (the compose file mounts the volume of the
-// judge engine there): the disk the judge model lands on is read under it.
+// ModelsDirEnv identifies the volume holding the judge model.
 const ModelsDirEnv = "DENDRA_JUDGE_MODELS_DIR"
 
 // Result is one reading of the role.
 type Result struct {
-	Role Role
-	Why  string
-	// Gate is the gate's answer, with the reading behind it.
+	Role    Role
+	Why     string
 	Gate    Gate
 	GateWhy string
 }
 
-// Reader reads the judge role of this machine for judge=auto.
 type Reader struct {
-	// Root holds the proc of the machine ("/" outside benches).
-	Root string
-	// Getenv reads the options (os.Getenv outside benches).
+	Root   string
 	Getenv func(string) string
 	// RecordPath is the record of the last decided role (RecordPath).
 	RecordPath string
@@ -35,6 +30,9 @@ func (r *Reader) Read() Result {
 	getenv := r.Getenv
 	if getenv == nil {
 		getenv = func(string) string { return "" }
+	}
+	if err := CheckRAMFloor(getenv); err != nil {
+		return Result{Role: Unread, Why: err.Error(), Gate: GateUnknown, GateWhy: err.Error()}
 	}
 	gate, gateWhy := ReadGate(MemTotalMB(root), getenv)
 	rec, recWhy := ReadRecord(r.RecordPath)

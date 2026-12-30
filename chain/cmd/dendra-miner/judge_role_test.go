@@ -182,7 +182,9 @@ func TestExplicitRolesKeepTheirTasks(t *testing.T) {
 			t.Errorf("judge=%s: tasks %v", role, names(tasks))
 		}
 		stop := runTasks(t, tasks)
-		eventually(t, "the seat", func() bool { return p.passes.Load() >= 1 })
+		eventually(t, "the tasks of this role", func() bool {
+			return p.passes.Load() >= 1 && (role != judgerole.On || p.judges.Load() == 1)
+		})
 		stop()
 		if (p.judges.Load() == 1) != (role == judgerole.On) {
 			t.Errorf("judge=%s ran the judge %d times", role, p.judges.Load())

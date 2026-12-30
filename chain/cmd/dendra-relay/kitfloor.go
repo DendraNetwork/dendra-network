@@ -39,8 +39,7 @@ func stripEnvText(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
-// parseKitMin returns the floor a raw string names: 0 when unset (the caller treats 0 as "no
-// floor", the same None the reference uses), or an error for anything past the kit-number form.
+// parseKitMin returns zero for an unset floor and rejects malformed kit numbers.
 func parseKitMin(raw string) (int64, error) {
 	s := stripEnvText(raw)
 	if s == "" {

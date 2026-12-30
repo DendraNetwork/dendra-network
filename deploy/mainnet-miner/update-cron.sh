@@ -39,6 +39,7 @@ historical_kit_cron(){
     [ "$#" -ge 2 ] || return 2
     case "$1" in
       --network)
+        # A previous installation can still own this unmarked cron entry.
         [[ -z $net && $2 =~ ^(mainnet|testnet)$ ]] || return 2
         net="$2" ;;
       --dir)
@@ -58,11 +59,12 @@ historical_kit_cron(){
 }
 
 # The installer passes the scheduler state. Uninstall calls without arguments to remove all managed jobs.
-# Return 2 when an ambiguous historical job prevents scheduling.
+# "stop" keeps every job except this kit's daily and late visits.
 install_kit_update_cron(){
   local schedule_update="${1:-$AUTO_UPDATE}" script="$KITDIR/kit_update.sh" tmp mark seed hour minute line cron_dir old_net old_dir old_mark before_state after_state legacy_state
   local install_memory=$#
   local jobs_written=0 ambiguous='' line_number=0 cron_home="$HOME"
+  # Match earlier scheduled entries exactly when replacing a kit job.
   local entry_re="^[0-9]+ [0-9]+ [*] [*] [*] bash -lc 'bash /[A-Za-z0-9/._-]+/kit_update[.]sh --cron --network (mainnet|testnet) --dir (/[A-Za-z0-9/._-]*)' # dendra-kit-update:(mainnet|testnet):([0-9a-f]{32})$"
   local home_re='^[[:blank:]]*HOME[[:blank:]]*=[[:blank:]]*(.*[^[:blank:]])?[[:blank:]]*$'
   if ! command -v crontab >/dev/null 2>&1; then
@@ -85,12 +87,14 @@ install_kit_update_cron(){
     seed="$( { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo machine; } | sha256sum | cut -c1-8)"
     [[ $seed =~ ^[0-9a-f]{8}$ ]] || return 1
     hour=$((16#${seed:0:4} % 24)); minute=$((16#${seed:4:4} % 60))
-    # Keep the managed jobs under the environment of the entry they replace.
+    # Keep the managed jobs under the environment of the entry they replace. An update-schedule.sh that knows no --log (an
+    # older release that came back) reads nothing: cat keeps the node watch from a broken pipe.
     write_jobs(){
+      [ "$schedule_update" != stop ] || return 0
       [ "$jobs_written" = 0 ] || return 0
       if [ "$install_memory" != 0 ] && [ -r "$KITDIR/memtest_run.py" ]; then
-        printf '%s * * * * umask 077 && python3 -EsB %s/memtest_run.py --due %s >>%s/dendra-miner.conf.hardware/memtest.log 2>&1 # dendra-memory:%s:%s\n' \
-          "$(((minute + 17) % 60))" "$KITDIR" "$CHAINDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
+        printf '%s * * * * umask 077 && python3 -EsB %s/memtest_run.py --due %s 2>&1 | { bash %s/update-schedule.sh --log %s/dendra-miner.conf.hardware/memtest.log; cat >/dev/null; } # dendra-memory:%s:%s\n' \
+          "$(((minute + 17) % 60))" "$KITDIR" "$CHAINDIR" "$KITDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
       fi
       if [ "$schedule_update" = 1 ]; then
         local entry="$minute $hour * * * bash -lc 'bash $script --cron --network $NETWORK --dir $cron_dir' $mark"
@@ -100,25 +104,32 @@ install_kit_update_cron(){
         # Earlier kits remove a line with the last mark, so none of them runs it after an update was undone.
         printf "* * * * * cd %s && { test -e .kit-update.probe || ! test -s .kit-update.next || test -n \"\$(find .kit-update.next '(' -mmin +0 -o -newermt '+8 days' ')' 2>/dev/null)\"; } && bash -lc 'bash %s --due --network %s --dir %s' >/dev/null 2>&1 # dendra-kit-update, late visits # dendra-node-watch:%s:%s\n" \
           "$CHAINDIR" "$script" "$NETWORK" "$cron_dir" "$NETWORK" "${mark##*:}" || return 1
-        if [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ]; then
+      fi
+      if [ "$install_memory" != 0 ] && [ "$NETWORK" = mainnet ] && [ "$NODE_MODE" = on ] &&
+         { [ "$schedule_update" = 1 ] || grep -Fxqs DENDRA_NODE_MODE=on "$CHAINDIR/.env"; }; then
           [ -r "$KITDIR/control.sh" ] || return 1
-          printf "* * * * * bash -lc 'bash %s/control.sh --dir %s watch >> %s/node-watch.log 2>&1' # dendra-node-watch:%s:%s\n" \
-            "$KITDIR" "$cron_dir" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
+          printf "* * * * * bash -lc 'bash %s/control.sh --dir %s watch 2>&1 | { bash %s/update-schedule.sh --log %s/node-watch.log; cat >/dev/null; }' # dendra-node-watch:%s:%s\n" \
+            "$KITDIR" "$cron_dir" "$KITDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
           local checked="$CHAINDIR/app/network-checked" socket="$CHAINDIR/app/network-socket"
           local pid_changed="test -e /run/docker.pid && { test /run/docker.pid -nt $checked || test /run/docker.pid -ot $checked; }"
           local socket_changed="test -e /run/docker.sock && { test /run/docker.sock -nt $socket || test /run/docker.sock -ot $socket; }"
           local changed="{ $pid_changed || { $socket_changed; }; }"
-          # DENDRA_AUTO_UPDATE=0 stops this recovery alone. The updates do not read it.
-          printf "* * * * * %s && grep -Fxqs DENDRA_AUTO_UPDATE=1 %s/.env && bash -lc 'timeout -k 2 15 bash %s/network-boot.sh %s /run/docker.pid /run/docker.sock' >/dev/null 2>&1 # dendra-node-watch:%s:%s\n" \
-            "$changed" "$CHAINDIR" "$KITDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
-        fi
+          local guard=DENDRA_NODE_MODE=on
+          # Keep the older opt-in only for an installation that never recorded a node mode.
+          if ! grep -q '^DENDRA_NODE_MODE=' "$CHAINDIR/.env"; then guard=DENDRA_AUTO_UPDATE=1; fi
+          printf "* * * * * %s && grep -Fxqs %s %s/.env && bash -lc 'timeout -k 2 15 bash %s/network-boot.sh %s /run/docker.pid /run/docker.sock' >/dev/null 2>&1 # dendra-node-watch:%s:%s\n" \
+            "$changed" "$guard" "$CHAINDIR" "$KITDIR" "$CHAINDIR" "$NETWORK" "${mark##*:}" || return 1
       fi
       jobs_written=1
     }
     while IFS= read -r line || [ -n "$line" ]; do
       line_number=$((line_number + 1))
-      if [[ $line == *" # dendra-memory:$NETWORK:${mark##*:}" ]]; then continue; fi
-      if [[ $line == *" # dendra-node-watch:$NETWORK:${mark##*:}" ]]; then continue; fi
+      if [[ $line == *" # dendra-memory:$NETWORK:${mark##*:}" || $line == *" # dendra-node-watch:$NETWORK:${mark##*:}" ]]; then
+        if [[ $schedule_update == stop && $line != *" # dendra-kit-update, late visits # dendra-node-watch:"* ]]; then
+          printf '%s\n' "$line" || return 1
+        fi
+        continue
+      fi
       if [[ $line =~ $home_re ]]; then
         cron_home="${BASH_REMATCH[1]}"
         case "$cron_home" in
@@ -149,6 +160,7 @@ install_kit_update_cron(){
     fi
     write_jobs >> "$tmp/after" || return 1
     if ! cmp -s "$tmp/before" "$tmp/after"; then
+      [ "$schedule_update" != stop ] || [ -s "$tmp/after" ] || printf '# Dendra update visits removed.\n' > "$tmp/after" || return 1
       after_state=0
       read_kit_crontab "$tmp/current" "$tmp/error" || after_state=$?
       [ "$after_state" != 1 ] || return 1

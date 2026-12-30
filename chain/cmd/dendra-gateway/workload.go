@@ -19,12 +19,14 @@ import (
 // The private driver supplies its durable job ID and the maximum amounts it reserved.
 // The gateway independently reads the floor. A different gateway version has no such route.
 const workloadPath = "/internal/workload/chat/completions"
+const privateOpeningBlocks = 2 // Leave one inclusion block if signing crosses a block boundary.
 
 var workloadID = regexp.MustCompile("^w[0-9a-f]{32}$")
 
 type workloadReceipt struct {
 	Reopenings []workloadobs.SettlementReopening `json:"settlement_reopenings,omitempty"`
 
+	RequestedModel   string   `json:"requested_model,omitempty"`
 	Model            string   `json:"model,omitempty"`
 	DebitUntil       int64    `json:"debit_until_height,omitempty"`
 	OpenUntil        int64    `json:"open_until_height,omitempty"`
@@ -73,16 +75,30 @@ func (g *gateway) runWorkload(r *http.Request, msgs []chatMessage, model string,
 	}
 	prompt := messagesToPrompt(msgs)
 	// The driver may pay a miner more than the quote; the escrow ceiling above bounds it.
+	requested := model
 	quote := func() (int64, error) {
 		models, err := engine.workModelInfo()
 		if err != nil {
 			return 0, errors.New("the registry floor is unavailable")
 		}
 		for _, m := range models {
-			quoted, priced := questionFee(promptTokens(prompt), limit, m)
-			if m.id == model && priced && quoted <= fee && m.quoteHeight > 0 && m.quoteHeight < math.MaxInt64 {
-				return m.quoteHeight + 1, nil
+			if !m.accepts(requested) {
+				continue
 			}
+			quoted, priced := questionFee(promptTokens(prompt), limit, m)
+			if receipt.Model != "" && receipt.Model != m.id {
+				return 0, fmt.Errorf("the registry now selects %q instead of the quoted %q, request a fresh quote", m.id, receipt.Model)
+			}
+			if priced && quoted > fee {
+				return 0, fmt.Errorf("reserved %d udndr for %q, the quote is %d udndr, request a fresh reservation", fee, m.id, quoted)
+			}
+			if priced && m.quoteHeight > 0 && m.quoteHeight <= math.MaxInt64-privateOpeningBlocks {
+				model = m.id
+				return m.quoteHeight + privateOpeningBlocks, nil
+			}
+		}
+		if retiredUnread(models) && !slices.ContainsFunc(models, func(m modelInfo) bool { return m.accepts(requested) }) {
+			return 0, errors.New(retiredUnreadMsg(requested, models))
 		}
 		return 0, errors.New("the reserved escrow is below the active text model quote")
 	}
@@ -90,7 +106,10 @@ func (g *gateway) runWorkload(r *http.Request, msgs []chatMessage, model string,
 		return refuse(err.Error())
 	}
 	receipt.Model = model
-	meter := &txMeter{workloadID: id, openingQuote: quote}
+	if model != requested {
+		receipt.RequestedModel = requested
+	}
+	meter := &txMeter{workloadID: id, openingQuote: quote, requestedModel: receipt.RequestedModel}
 	meter.screen = g.workloadScreen(r)
 	if err := g.payer.reserveWorkload(meter, fee); err != nil {
 		return refuse(err.Error())
@@ -126,6 +145,9 @@ func (g *gateway) runWorkload(r *http.Request, msgs []chatMessage, model string,
 }
 
 func (meter *txMeter) updateReceipt(receipt *workloadReceipt) {
+	if meter.requestedModel != "" {
+		receipt.RequestedModel = meter.requestedModel
+	}
 	receipt.OpenUntil = meter.openUntil
 	receipt.DebitUntil = meter.debitUntil
 	receipt.FirstTokenAt, receipt.InputTokens, receipt.OutputTokens = meter.firstTokenAt, meter.inputTokens, meter.outputTokens
@@ -191,10 +213,10 @@ func (c *chainClient) privateSigningDeadline(op string, m *txMeter) (head, deadl
 		if err != nil {
 			return 0, 0, err
 		}
-		if quote <= 1 {
-			return 0, 0, errors.New("invalid private opening height")
+		if quote <= privateOpeningBlocks {
+			return 0, 0, fmt.Errorf("opening deadline %d must be above %d; refresh the registry quote", quote, privateOpeningBlocks)
 		}
-		return quote - 1, quote, nil
+		return quote - privateOpeningBlocks, quote, nil
 	case "settle-semantic":
 		if m.openUntil <= 1 || m.legacy == nil && (m.delivery == nil || m.delivery.Answer == "") {
 			return 0, 0, errors.New("missing private settlement reservation")

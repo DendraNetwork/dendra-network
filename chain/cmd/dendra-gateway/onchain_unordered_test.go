@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cosmos/cosmos-sdk/types/bech32"
+	"github.com/stretchr/testify/require"
 )
 
 // TestUnorderedSettlementOnChain: the money of the unordered settlement (unordered.go) on a chain of
@@ -61,13 +62,9 @@ func TestUnorderedSettlementOnChain(t *testing.T) {
 			}()
 			time.Sleep(50 * time.Millisecond) // the settlement has the key first: the opening is the one that would wait
 			start := time.Now()
-			if err := chain.openJobMetered(fmt.Sprintf("beside%d", try), ownFee, "client", modelID, opening); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, chain.openJobMetered(fmt.Sprintf("beside%d", try), ownFee, "client", modelID, opening))
 			took := time.Since(start).Round(time.Millisecond)
-			if err := <-settled; err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, <-settled)
 			o, s := onlyRecord(t, opening), onlyRecord(t, settlement)
 			t.Logf("opening in block %d after %s, settlement in block %d", o.height, took, s.height)
 			if o.class != txIncludedOK || s.class != txIncludedOK {
@@ -81,58 +78,7 @@ func TestUnorderedSettlementOnChain(t *testing.T) {
 			}
 		}
 	})
-
-	t.Run("sent twice and replayed: one pay", func(t *testing.T) {
-		chain.settleLife = 30 * time.Second // short enough to see the same bytes refused after their timeout too
-		defer func() { chain.settleLife = 0 }()
-		for {
-			jid, opened, before := o.answeredJob(t, engine)
-			o.nextBlock()
-			var recs []txRecord
-			var sent []string
-			for range 2 {
-				out, err := chain.txFrom("client", "settle-semantic", settleArgs(jid), nil, &txMeter{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				sent = append(sent, out)
-			}
-			timedOut := time.Now().Add(chain.lifetime())
-			for _, out := range sent {
-				rec, why := chain.txVerdict(out, 24)
-				rec.sub = "settle-semantic"
-				t.Logf("settlement in block %d, fee %d: %s", rec.height, rec.fee, why)
-				recs = append(recs, rec)
-			}
-			if recs[0].class != txIncludedOK || recs[1].class != txIncludedFailed {
-				t.Errorf("two settlements of one job: %+v, want one accepted and one refused in its block", recs)
-			}
-			// Anyone can read these bytes in the block and send them again.
-			raw := o.bytesOf(t, recs[0].hash)
-			if code, why := o.broadcast(t, raw); code == 0 || !strings.Contains(why, "already used timeout") {
-				t.Errorf("the same bytes sent again: code %d, %q; want a refusal of the used timeout", code, why)
-			} else {
-				t.Logf("the same bytes sent again: code %d, %s", code, clip(why, 160))
-			}
-			if !o.paidOnce(t, jid, before, append([]txRecord{opened}, recs...)) {
-				continue
-			}
-			earned, debit := c.balance(t, c.wallet), c.balance(t, c.client)
-			c.gatewayUntil(t, "the timeout to pass on chain", time.Minute, func() bool { return chain.passed(timedOut) })
-			o.nextBlock() // a block can be read just before the application commits it
-			if code, why := o.broadcast(t, raw); code != txTimeoutCode {
-				t.Errorf("the same bytes after their timeout: code %d, %q; want %d", code, why, txTimeoutCode)
-			} else {
-				t.Logf("the same bytes after their timeout: code %d, %s", code, clip(why, 160))
-			}
-			o.nextBlock()
-			if e, d := c.balance(t, c.wallet), c.balance(t, c.client); e != earned || d != debit {
-				t.Errorf("the replays moved the miner's wallet by %d and the paying key by %d", e-earned, d-debit)
-			}
-			return
-		}
-	})
-
+	t.Run("sent twice and replayed: one pay", func(t *testing.T) { o.checkReplay(t, engine) })
 	t.Run("expired in a block: no fee, then one pay", func(t *testing.T) {
 		for try := 1; ; try++ {
 			jid, opened, before := o.answeredJob(t, engine)
@@ -140,9 +86,7 @@ func TestUnorderedSettlementOnChain(t *testing.T) {
 			chain.settleLife = time.Second
 			out, err := chain.txFrom("client", "settle-semantic", settleArgs(jid), nil, &txMeter{})
 			chain.settleLife = 0
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			expired, why := chain.txVerdict(out, 24)
 			expired.sub = "settle-semantic"
 			t.Logf("settlement in block %d, fee %d: %s", expired.height, expired.fee, why)
@@ -165,155 +109,206 @@ func TestUnorderedSettlementOnChain(t *testing.T) {
 			}
 		}
 	})
+	t.Run("a gateway killed with its settlement on the way", o.checkKilledGateway)
+	t.Run("a settlement the node lost", func(t *testing.T) { o.checkLostSettlement(t, false) })
+	t.Run("paid before the answer, and lost", func(t *testing.T) { o.checkLostSettlement(t, true) })
+	t.Run("a gateway whose clock is wrong", func(t *testing.T) { o.checkClockSkew(t, engine) })
+}
 
-	t.Run("a gateway killed with its settlement on the way", func(t *testing.T) {
-		for try := 1; ; try++ {
-			home := t.TempDir()
-			before := o.lookBefore(t)
-			cmd, lines := settleBenchChild(t, "TestUnorderedSettlementOnChain", home)
-			waitLine(t, lines, "ANSWERED")
-			c.gatewayUntil(t, "a settlement in the mempool", time.Minute, func() bool { return o.pending("MsgSettleSemantic") })
-			if err := cmd.Process.Kill(); err != nil { // SIGKILL
-				t.Fatal(err)
-			}
-			_ = cmd.Wait()
-			b := c.gateway(t, home, nil)
-			files := b.files()
-			if len(files) != 1 {
-				t.Fatalf("after the kill: files %v, want one\n%s", files, b.log.String())
-			}
-			jid := files[0]
-			raw, _ := os.ReadFile(filepath.Join(home, "home", "settlements", jid))
-			if state := chain.jobState(jid); state != "open" && try < 3 {
-				t.Logf("the settlement was in its block before the kill (%s): played again", state)
-				continue
-			}
-			t.Logf("killed with the job open and %s on disk", bytes.TrimSpace(raw))
-			var kept queuedSettlement
-			if err := json.Unmarshal(raw, &kept); err != nil || kept.Sent != 1 || kept.Until <= time.Now().Unix() {
-				t.Errorf("the file does not say that a settlement is out, nor until when: %v", err)
-			}
-			b.g.settlements.resume()
-			b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == 0 })
-			if len(b.files()) != 0 {
-				t.Errorf("files %v after the payment", b.files())
-			}
-			b.money("the reservation counted whole, once", c.reservation(b), 0)
-			if o.paidWith(t, jid, before, 2) {
-				return
-			}
+func (o *ownChain) checkReplay(t *testing.T, engine *networkJobs) {
+	o.read.settleLife = 30 * time.Second // short enough to see the same bytes refused after their timeout too
+	defer func() { o.read.settleLife = 0 }()
+	for {
+		jid, opened, before := o.answeredJob(t, engine)
+		o.nextBlock()
+		var recs []txRecord
+		var sent []string
+		for range 2 {
+			out, err := o.read.txFrom("client", "settle-semantic", settleArgs(jid), nil, &txMeter{})
+			require.NoError(t, err)
+			sent = append(sent, out)
 		}
-	})
-
-	t.Run("a settlement the node lost", func(t *testing.T) {
-		for try := 1; ; try++ {
-			before := o.lookBefore(t)
-			b := c.gateway(t, t.TempDir(), nil)
-			c.askAnswered(t, b)
-			c.gatewayUntil(t, "a settlement in the mempool", time.Minute, func() bool { return o.pending("MsgSettleSemantic") })
-			sent := time.Now()
-			o.kill() // what waits in the mempool of a node dies with it
-			o.start()
-			c.mu.Lock()
-			jid := c.jid
-			c.mu.Unlock()
-			if state := chain.jobState(jid); state != "open" && try < 3 {
-				t.Logf("the settlement was in its block before the stop (%s): played again", state)
-				b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == 0 })
-				continue
-			}
-			b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == 0 })
-			took := time.Since(sent)
-			t.Logf("paid %s after the settlement that was lost", took.Round(time.Second))
-			if took < settleLifetime {
-				t.Errorf("a second settlement within %s, while the first could still enter a block", took)
-			}
-			b.money("a settlement of unknown fee counts the reservation whole", c.reservation(b), 0)
-			if o.paidWith(t, jid, before, 2) {
-				return
-			}
+		timedOut := time.Now().Add(o.read.lifetime())
+		for _, out := range sent {
+			rec, why := o.read.txVerdict(out, 24)
+			rec.sub = "settle-semantic"
+			t.Logf("settlement in block %d, fee %d: %s", rec.height, rec.fee, why)
+			recs = append(recs, rec)
 		}
-	})
+		if recs[0].class != txIncludedOK || recs[1].class != txIncludedFailed {
+			t.Errorf("two settlements of one job: %+v, want one accepted and one refused in its block", recs)
+		}
+		// Anyone can read these bytes in the block and send them again.
+		raw := o.bytesOf(recs[0].hash)
+		require.NotEmpty(t, raw)
+		if code, why := o.broadcast(raw); code < 1 || !strings.Contains(why, "already used timeout") {
+			t.Errorf("the same bytes sent again: code %d, %q; want a refusal of the used timeout", code, why)
+		} else {
+			t.Logf("the same bytes sent again: code %d, %s", code, clip(why, 160))
+		}
+		if !o.paidOnce(t, jid, before, append([]txRecord{opened}, recs...)) {
+			continue
+		}
+		earned, debit := o.balance(t, o.wallet), o.balance(t, o.client)
+		o.gatewayUntil(t, "the timeout to pass on chain", time.Minute, func() bool { return o.read.passed(timedOut) })
+		o.nextBlock() // a block can be read just before the application commits it
+		if code, why := o.broadcast(raw); code != txTimeoutCode {
+			t.Errorf("the same bytes after their timeout: code %d, %q; want %d", code, why, txTimeoutCode)
+		} else {
+			t.Logf("the same bytes after their timeout: code %d, %s", code, clip(why, 160))
+		}
+		o.nextBlock()
+		if e, d := o.balance(t, o.wallet), o.balance(t, o.client); e != earned || d != debit {
+			t.Errorf("the replays moved the miner's wallet by %d and the paying key by %d", e-earned, d-debit)
+		}
+		return
+	}
+}
 
-	// The queue is full, so the payment is made before the reply; the node dies with it, and is still down
-	// when the reply leaves. Nobody waits any more, and the job must be paid all the same, once.
-	t.Run("paid before the answer, and lost", func(t *testing.T) {
-		for try := 1; ; try++ {
-			before := o.lookBefore(t)
-			b := c.gateway(t, t.TempDir(), nil)
+func (o *ownChain) checkKilledGateway(t *testing.T) {
+	for try := 1; ; try++ {
+		day := time.Now().UTC().Format(time.DateOnly)
+		home := t.TempDir()
+		before := o.lookBefore(t)
+		cmd, lines := settleBenchChild(t, "TestUnorderedSettlementOnChain", home)
+		waitLine(t, lines, "ANSWERED")
+		o.gatewayUntil(t, "a settlement in the mempool", time.Minute, func() bool { return o.pending("MsgSettleSemantic") })
+		if err := cmd.Process.Kill(); err != nil { // SIGKILL
+			t.Fatal(err)
+		}
+		_ = cmd.Wait()
+		b := o.gateway(t, home, nil)
+		files := b.files()
+		if len(files) != 1 {
+			t.Fatalf("after the kill: files %v, want one\n%s", files, b.log.String())
+		}
+		jid := files[0]
+		raw, _ := os.ReadFile(filepath.Join(home, "home", "settlements", jid))
+		if state := o.read.jobState(jid); state != "open" && try < 3 {
+			t.Logf("the settlement was in its block before the kill (%s): played again", state)
+			continue
+		}
+		t.Logf("killed with the job open and %s on disk", bytes.TrimSpace(raw))
+		var kept queuedSettlement
+		if err := json.Unmarshal(raw, &kept); err != nil || kept.Sent != 1 || kept.Until <= time.Now().Unix() {
+			t.Errorf("the file does not say that a settlement is out, nor until when: %v", err)
+		}
+		b.g.settlements.resume()
+		b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == 0 })
+		if len(b.files()) != 0 {
+			t.Errorf("files %v after the payment", b.files())
+		}
+		if crossedMidnight(t, day) {
+			continue
+		}
+		b.money("the reservation counted whole, once", o.reservation(b), 0)
+		if o.paidWith(t, jid, before, 2) {
+			return
+		}
+	}
+}
+
+func (o *ownChain) checkClockSkew(t *testing.T, engine *networkJobs) {
+	for {
+		jid, opened, before := o.answeredJob(t, engine)
+		debit := o.balance(t, o.client)
+		// Ten minutes ahead, the dry run is refused and nothing is sent.
+		restore := o.dateTimeouts(t, "11m")
+		meter := &txMeter{}
+		out, err := o.read.settleMetered(jid, 1, "client", settleThreshBps, meter)
+		restore()
+		require.NoError(t, err)
+		t.Logf("ten minutes ahead: %s", clip(out.Reason, 200))
+		if rec := onlyRecord(t, meter); out.Settled || out.Unknown || rec.class != txNotSent || !strings.Contains(out.Reason, "ttl exceeds") {
+			t.Errorf("ten minutes ahead: %+v, %+v; want a refusal of the dry run that names the timeout", out, rec)
+		}
+		// 70 s behind, the timeout is ten seconds old when it leaves. No flag of dendrad says that, so
+		// the transaction is written by hand and the chain judges it.
+		if code, why := o.broadcast(o.settlementDated(t, jid, time.Now().Add(-10*time.Second))); code != txTimeoutCode {
+			t.Errorf("70 s behind: code %d, %q; want %d", code, why, txTimeoutCode)
+		} else {
+			t.Logf("70 s behind: code %d, %s", code, clip(why, 200))
+		}
+		o.nextBlock()
+		if now := o.balance(t, o.client); now != debit {
+			t.Errorf("the refusals cost %d udndr", debit-now)
+		}
+		again := &txMeter{}
+		if s, err := o.read.settleMetered(jid, 1, "client", settleThreshBps, again); err != nil || !s.Settled {
+			t.Fatalf("the settlement with the right clock: %+v, %v", s, err)
+		}
+		if o.paidOnce(t, jid, before, []txRecord{opened, onlyRecord(t, again)}) {
+			return
+		}
+	}
+}
+
+// A lost settlement must be followed even when the queue was full at dispatch.
+func (o *ownChain) checkLostSettlement(t *testing.T, full bool) {
+	for try := 1; ; try++ {
+		day := time.Now().UTC().Format(time.DateOnly)
+		before := o.lookBefore(t)
+		b := o.gateway(t, t.TempDir(), nil)
+		remaining := 0
+		replied := make(chan string, 1)
+		if full {
+			remaining = settleQueueMax
 			b.fillQueue()
-			b.g.settlements.firstPause = 30 * time.Second // the job is read below before the queue looks at it
-			replied := make(chan any, 1)
+			b.g.settlements.firstPause = 30 * time.Second
 			go func() {
-				code, doc, _ := c.ask(b)
+				code, doc, _ := o.ask(b)
 				meta, _ := doc["dendra"].(map[string]any)
 				replied <- fmt.Sprintf("HTTP %d, settled %v", code, meta["settled"])
 			}()
-			c.gatewayUntil(t, "a settlement in the mempool", time.Minute, func() bool { return o.pending("MsgSettleSemantic") })
-			o.kill()
-			reply := <-replied
-			o.start()
-			c.mu.Lock()
-			jid := c.jid
-			c.mu.Unlock()
-			state := chain.jobState(jid)
-			b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == settleQueueMax })
-			if state != "open" && try < 3 {
-				t.Logf("the settlement was in its block before the stop (%s): played again", state)
-				continue
-			}
-			t.Logf("reply with the node down: %v; the job is still %q when it starts again", reply, state)
+		} else {
+			o.askAnswered(t, b)
+		}
+		o.gatewayUntil(t, "a settlement in the mempool", time.Minute, func() bool { return o.pending("MsgSettleSemantic") })
+		sent := time.Now()
+		o.kill()
+		var reply string
+		if full {
+			reply = <-replied
+		}
+		o.start()
+		o.mu.Lock()
+		jid := o.jid
+		o.mu.Unlock()
+		state := o.read.jobState(jid)
+		b.until("the payment", 5*time.Minute, func() bool { return b.g.settlements.running() == remaining })
+		if state != "open" && try < 3 {
+			t.Logf("settlement landed before the stop (%s), retrying", state)
+			continue
+		}
+		if full {
 			if reply != "HTTP 200, settled <nil>" {
-				t.Errorf("the reply is %v, want an answer that says nothing of its payment", reply)
+				t.Errorf("unexpected reply while the node was down: %s", reply)
 			}
 			if len(b.files()) != 0 {
-				t.Errorf("files %v after the payment", b.files())
+				t.Errorf("remaining payment files %v", b.files())
 			}
-			b.money("a settlement of unknown fee counts the reservation whole", c.reservation(b), 0)
-			if o.paidWith(t, jid, before, 2) {
-				return
-			}
+		} else if took := time.Since(sent); took < settleLifetime {
+			t.Errorf("payment retried after %s while the first transaction was still valid", took)
 		}
-	})
+		if crossedMidnight(t, day) {
+			continue
+		}
+		b.money("a settlement of unknown fee counts the reservation whole", o.reservation(b), 0)
+		if o.paidWith(t, jid, before, 2) {
+			return
+		}
+	}
+}
 
-	// The timeout is dated by the machine of the gateway, and the chain refuses one outside its own clock:
-	// nothing is spent, and the job is paid once the clock is right.
-	t.Run("a gateway whose clock is wrong", func(t *testing.T) {
-		for {
-			jid, opened, before := o.answeredJob(t, engine)
-			debit := c.balance(t, c.client)
-			// Ten minutes ahead, the dry run is refused and nothing is sent.
-			restore := o.dateTimeouts(t, "11m")
-			meter := &txMeter{}
-			out, err := chain.settleMetered(jid, 1, "client", settleThreshBps, meter)
-			restore()
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("ten minutes ahead: %s", clip(out.Reason, 200))
-			if rec := onlyRecord(t, meter); out.Settled || out.Unknown || rec.class != txNotSent || !strings.Contains(out.Reason, "ttl exceeds") {
-				t.Errorf("ten minutes ahead: %+v, %+v; want a refusal of the dry run that names the timeout", out, rec)
-			}
-			// 70 s behind, the timeout is ten seconds old when it leaves. No flag of dendrad says that, so
-			// the transaction is written by hand and the chain judges it.
-			if code, why := o.broadcast(t, o.settlementDated(t, jid, time.Now().Add(-10*time.Second))); code != txTimeoutCode {
-				t.Errorf("70 s behind: code %d, %q; want %d", code, why, txTimeoutCode)
-			} else {
-				t.Logf("70 s behind: code %d, %s", code, clip(why, 200))
-			}
-			o.nextBlock()
-			if now := c.balance(t, c.client); now != debit {
-				t.Errorf("the refusals cost %d udndr", debit-now)
-			}
-			again := &txMeter{}
-			if s, err := chain.settleMetered(jid, 1, "client", settleThreshBps, again); err != nil || !s.Settled {
-				t.Fatalf("the settlement with the right clock: %+v, %v", s, err)
-			}
-			if o.paidOnce(t, jid, before, []txRecord{opened, onlyRecord(t, again)}) {
-				return
-			}
-		}
-	})
+// crossedMidnight: the ledger counts by UTC day and starts again from zero, so a case that began the
+// day before cannot read its own amounts there. It is played again.
+func crossedMidnight(t *testing.T, day string) bool {
+	t.Helper()
+	if time.Now().UTC().Format(time.DateOnly) == day {
+		return false
+	}
+	t.Log("midnight UTC passed during this case: played again")
+	return true
 }
 
 // settlementDated is a signed settlement with this timeout.
@@ -328,20 +323,15 @@ func (o *ownChain) settlementDated(t *testing.T, jid string, timeout time.Time) 
 		t.Fatalf("no timeout in %s", clip(draft, 400))
 	}
 	write := func(text string) {
-		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(file, []byte(text), 0600))
 	}
 	write(dated)
-	number := "0"
-	if m := regexp.MustCompile(`"account_number":"?(\d+)`).FindStringSubmatch(o.run("query", "auth", "account", o.client, "--node", o.node, "--output", "json")); m != nil {
-		number = m[1]
-	}
+	signer := relaySigner{node: o.node}
+	number, _, err := signer.accountNumberAndSequence(o.client)
+	require.NoError(t, err)
 	write(o.run(append([]string{"tx", "sign", file, "--offline", "--account-number", number, "--sequence", "0"}, client...)...))
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(o.run("tx", "encode", file)))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return raw
 }
 
@@ -350,23 +340,20 @@ func (o *ownChain) settlementDated(t *testing.T, jid string, timeout time.Time) 
 func (o *ownChain) dateTimeouts(t *testing.T, duration string) (restore func()) {
 	t.Helper()
 	real, err := exec.LookPath("dendrad")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	bin := t.TempDir()
 	script := "#!/bin/sh\nlast=\nfor a in \"$@\"; do\n  shift\n  [ \"$last\" != --timeout-duration ] || a=" + duration +
 		"\n  last=$a\n  set -- \"$@\" \"$a\"\ndone\nexec " + real + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "dendrad"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "dendrad"), []byte(script), 0700))
 	path := os.Getenv("PATH")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
 	return func() { t.Setenv("PATH", path) }
 }
 
 const (
-	ownFee      = int64(860)        // the escrow of a question of the bench
-	ownBlockGas = int64(10_000_000) // what one block of the bench holds
+	benchNetwork = "dendra-bench-unordered"
+	ownFee       = int64(860)        // the escrow of a question of the bench
+	ownBlockGas  = int64(10_000_000) // what one block of the bench holds
 )
 
 func settleArgs(jid string) []string {
@@ -385,13 +372,9 @@ func onlyRecord(t *testing.T, m *txMeter) txRecord {
 // playKilledGateway asks one question of a gateway of its own process and lives until it is killed.
 func playKilledGateway(t *testing.T, home string) {
 	raw, err := hex.DecodeString(os.Getenv("DENDRA_BENCH_SEALING"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	key, err := ecdh.X25519().NewPrivateKey(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	env := func(name string) string { return os.Getenv("DENDRA_ANSWER_FIRST_" + name) }
 	c := &firstChain{t: t, node: env("NODE"), rest: env("REST"), id: env("CHAIN_ID"), keys: env("KEYRING_DIR"),
 		price: env("PRICE"), miner: env("MINER"), wallet: env("WALLET"), sealing: key, commits: map[string]bool{}}
@@ -414,23 +397,19 @@ type ownChain struct {
 	fillers   int
 }
 
-func newOwnChain(t *testing.T, dendrad string) *ownChain {
+func newOwnChain(t *testing.T, dendrad string, more ...func(state map[string]any)) *ownChain {
 	t.Helper()
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
 	for _, d := range []string{bin, filepath.Join(dir, "user")} {
-		if err := os.MkdirAll(d, 0700); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.MkdirAll(d, 0700))
 	}
-	if err := os.Symlink(dendrad, filepath.Join(bin, "dendrad")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Symlink(dendrad, filepath.Join(bin, "dendrad")))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", filepath.Join(dir, "user"))
 	keys := filepath.Join(dir, "keys")
 	o := &ownChain{t: t, home: filepath.Join(dir, "chain"), keyring: []string{"--keyring-backend", "test", "--keyring-dir", keys}}
-	const id, price = "dendra-bench-unordered", "0.01udndr"
+	const id, price = benchNetwork, "0.01udndr"
 
 	o.run("init", "bench", "--chain-id", id, "--default-denom", "udndr", "--home", o.home)
 	addr := map[string]string{}
@@ -444,7 +423,7 @@ func newOwnChain(t *testing.T, dendrad string) *ownChain {
 	for _, name := range []string{"val", "client", "miner"} {
 		o.run("genesis", "add-genesis-account", addr[name], "100000000000udndr", "--home", o.home)
 	}
-	o.patchGenesis(addr["val"])
+	o.patchGenesis(addr["val"], more...)
 	o.run(append([]string{"genesis", "gentx", "val", "1000000000udndr", "--chain-id", id, "--home", o.home}, o.keyring...)...)
 	o.run("genesis", "collect-gentxs", "--home", o.home)
 	o.run("genesis", "validate", "--home", o.home)
@@ -486,8 +465,9 @@ func (o *ownChain) run(args ...string) string {
 	return string(out)
 }
 
-// patchGenesis is the genesis of dendra_answer_first_disposable_test.sh, with the gas of a block bounded.
-func (o *ownChain) patchGenesis(team string) {
+// patchGenesis is the genesis of dendra_answer_first_disposable_test.sh, with the gas of a block bounded, then what the
+// test adds to the state.
+func (o *ownChain) patchGenesis(team string, more ...func(state map[string]any)) {
 	o.t.Helper()
 	file := filepath.Join(o.home, "config", "genesis.json")
 	raw, err := os.ReadFile(file)
@@ -521,6 +501,9 @@ func (o *ownChain) patchGenesis(team string) {
 	params["sealed_verdicts"] = false
 	at("app_state", "staking", "params")["bond_denom"] = "udndr"
 	at("consensus", "params", "block")["max_gas"] = strconv.FormatInt(ownBlockGas, 10)
+	for _, change := range more {
+		change(at("app_state"))
+	}
 	if raw, err = json.Marshal(genesis); err == nil {
 		err = os.WriteFile(file, raw, 0600)
 	}
@@ -600,19 +583,20 @@ func (o *ownChain) call(route string, query url.Values, result any) bool {
 	}
 	defer resp.Body.Close()
 	doc := struct{ Result any }{Result: result}
-	return json.NewDecoder(resp.Body).Decode(&doc) == nil
+	return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&doc) == nil
 }
 
 func (o *ownChain) head() int64 {
 	var status struct {
+		Node     struct{ Network string } `json:"node_info"`
 		SyncInfo struct {
 			Height string `json:"latest_block_height"`
 		} `json:"sync_info"`
 	}
-	if !o.call("/status", nil, &status) {
+	if !o.call("/status", nil, &status) || status.Node.Network != benchNetwork {
 		return 0
 	}
-	h, _ := strconv.ParseInt(status.SyncInfo.Height, 10, 64)
+	h, _ := uintField(status.SyncInfo.Height)
 	return h
 }
 
@@ -639,27 +623,26 @@ func (o *ownChain) pending(kind string) bool {
 	return false
 }
 
-func (o *ownChain) bytesOf(t *testing.T, hash string) []byte {
-	t.Helper()
+func (o *ownChain) bytesOf(hash string) []byte {
 	var tx struct{ Tx string }
-	raw := []byte(nil)
-	if o.call("/tx", url.Values{"hash": {"0x" + hash}}, &tx) {
-		raw, _ = base64.StdEncoding.DecodeString(tx.Tx)
+	if !o.call("/tx", url.Values{"hash": {"0x" + hash}}, &tx) {
+		return nil
 	}
-	if len(raw) == 0 {
-		t.Fatalf("the bytes of %s could not be read", hash)
+	raw, err := base64.StdEncoding.DecodeString(tx.Tx)
+	if err != nil || !strings.EqualFold(hash, fmt.Sprintf("%x", sha256.Sum256(raw))) {
+		return nil
 	}
 	return raw
 }
 
-func (o *ownChain) broadcast(t *testing.T, raw []byte) (int64, string) {
-	t.Helper()
-	answer := struct {
-		Code *int64
-		Log  string
-	}{}
-	if !o.call("/broadcast_tx_sync", url.Values{"tx": {"0x" + hex.EncodeToString(raw)}}, &answer) || answer.Code == nil {
-		t.Fatal("the node did not judge the bytes")
+func (o *ownChain) broadcast(raw []byte) (int64, string) {
+	var answer struct {
+		Code      *int64
+		Log, Hash string
+	}
+	if !o.call("/broadcast_tx_sync", url.Values{"tx": {"0x" + hex.EncodeToString(raw)}}, &answer) ||
+		answer.Code == nil || !strings.EqualFold(answer.Hash, fmt.Sprintf("%x", sha256.Sum256(raw))) {
+		return -1, "no verdict for these bytes"
 	}
 	return *answer.Code, answer.Log
 }
@@ -700,9 +683,7 @@ func (o *ownChain) answeredJob(t *testing.T, engine *networkJobs) (string, txRec
 	t.Helper()
 	before, opening := o.lookBefore(t), &txMeter{}
 	sub, err := engine.submitJob("hi", ownFee, "client", modelID, 1, 32, opening)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	o.gatewayUntil(t, "the commit", time.Minute, func() bool { return engine.chain.commitsAnchored(sub.jid, sub.committee, nil) > 0 })
 	return sub.jid, onlyRecord(t, opening), before
 }
@@ -770,14 +751,10 @@ func (o *ownChain) fillNextBlock(t *testing.T) {
 func ownMinerID(t *testing.T, operator string) string {
 	t.Helper()
 	_, raw, err := bech32.DecodeAndConvert(operator)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	sum := sha256.Sum256(append([]byte("dendra/miner-id/v1"), raw...))
 	id, err := bech32.ConvertAndEncode("dm", sum[:10])
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return id
 }
 
@@ -786,9 +763,7 @@ func freePorts(t *testing.T, n int) []string {
 	var ports []string
 	for range n {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		defer l.Close()
 		_, port, _ := net.SplitHostPort(l.Addr().String())
 		ports = append(ports, port)

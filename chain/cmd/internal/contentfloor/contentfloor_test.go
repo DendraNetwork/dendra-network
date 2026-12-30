@@ -17,3 +17,19 @@ func TestThePatternsChangeOnPurpose(t *testing.T) {
 		t.Errorf("the patterns have changed: their sum is %s", got)
 	}
 }
+
+func TestUnicodeWordBoundaries(t *testing.T) {
+	for _, input := range []string{"sarİn", "sarın!", "[SARIN]"} {
+		if got := Category(input); got != "S9_indiscriminate_weapons" {
+			t.Errorf("category for %q = %s", input, got)
+		}
+	}
+	for _, input := range []string{"_sarin", "sarin²", "öSARIN", "sarin猫"} {
+		if Category(input) != "" {
+			t.Errorf("matched part of %q", input)
+		}
+	}
+	if WholeWords("猫ö_²") != 3 {
+		t.Fatal("split an unfinished word")
+	}
+}

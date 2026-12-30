@@ -112,8 +112,6 @@ func alertRead(check, local string) string {
 	switch check {
 	case "blocks":
 		return `curl -s "${DENDRA_ALERT_RPC_URL}/status"`
-	case "grading":
-		return `curl -s "${DENDRA_ALERT_PROGRAMME_URL}/status"`
 	case "kit":
 		return `curl -s "${DENDRA_ALERT_CAPACITY_URL}"`
 	case "proof":

@@ -93,8 +93,7 @@ func TestNetworkEnvHoldsTheEnvironmentToTheTransportRule(t *testing.T) {
 			t.Fatalf("%s from the environment survived: %v, %v", name, got, err)
 		}
 	}
-	// The node the capacity registry is derived from (capacity.RegistryURL), as the equivalence bench s4 gave it
-	// before G76: a clear tcp node that is not local is refused before any verb reads it.
+	// Refuse a remote cleartext node before deriving the capacity registry address.
 	_, err := NetworkEnv(conf, nets, envOf(map[string]string{NodeEnv: "tcp://rpc.bench.example:26657"}))
 	if !errors.Is(err, wire.ErrClearRemote) || !strings.Contains(err.Error(), NodeEnv) {
 		t.Fatalf("a clear tcp node to a remote host: %v, want a refusal naming %s", err, NodeEnv)

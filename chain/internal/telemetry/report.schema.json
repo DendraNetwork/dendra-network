@@ -48,7 +48,8 @@
         "measurements",
         "health",
         "judge_stages",
-        "kit_update"
+        "kit_update",
+        "node_sync"
       ]
     },
     "measured_at": {
@@ -141,6 +142,7 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
         },
+        "node_why": { "enum": ["disabled", "shared", "declaration", "memory", "disk", "?"] },
         "kit": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9][a-zA-Z0-9 ._:()+,@/-]{0,119}$"
@@ -183,6 +185,9 @@
           "type": "string",
           "pattern": "^[a-f0-9]{64}$"
         },
+        "node_why": {"enum": ["disabled", "shared", "declaration", "memory", "disk", "?"]},
+        "rig_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+        "slot": {"type": "string", "pattern": "^([0-9]|[1-5][0-9]|6[0-3])$"},
         "cards_state": {
           "enum": [
             "measured",
@@ -489,6 +494,7 @@
             "height",
             "reference_height",
             "node_lag",
+            "node_eta",
             "head_age",
             "block_interval",
             "head_arrival_interval",
@@ -519,6 +525,11 @@
             "last_success",
             "rpc_latency",
             "registry_latency",
+            "model_ready",
+            "rpc_null",
+            "rpc_wrong",
+            "rpc_stale",
+            "selftest_at",
             "engine_ready",
             "seat_active",
             "last_verdict_height",

@@ -1,6 +1,4 @@
-// Package searcher does the web searches of a miner. It runs in a container without network, reads what the sources answer,
-// and gives clean results to the miners of its machine, over a socket. It reaches the sources through the door of package
-// searchdoor. It writes no word of a query to a file or a log.
+// Package searcher retrieves public sources for a miner's web searches.
 package searcher
 
 import (
@@ -36,7 +34,6 @@ const (
 	receiptsFolder = "receipts"
 )
 
-// Options are what the start command says.
 type Options struct {
 	Ask, Door, State string // the socket served, the door's, and the folder of the record
 
@@ -48,7 +45,6 @@ type Options struct {
 	ToolImage   string // the image of the search tool with its digest; without one no web engine is asked
 }
 
-// Searcher holds what the searches share.
 type Searcher struct {
 	pace   *pace
 	client *http.Client
@@ -62,7 +58,6 @@ type Searcher struct {
 	forecasts map[string]forecast
 }
 
-// question is a search whose query went through websearch.Query.
 type question struct {
 	text  string
 	kind  websearch.Kind
@@ -109,7 +104,6 @@ func Run(ctx context.Context, o Options, say io.Writer) error {
 	}
 }
 
-// open takes the state folder for this process alone, and reads the record in it.
 func open(o Options, roots *x509.CertPool, now func() time.Time, random func() float64) (*Searcher, func(), error) {
 	if o.Cards < 1 || o.Cards > 256 {
 		return nil, nil, fmt.Errorf("--cards is %d: give the number of cards of this machine, from 1 to 256", o.Cards)
@@ -216,7 +210,6 @@ type lookIn struct {
 	ask    func(*Searcher, context.Context, question) ([]websearch.Result, error)
 }
 
-// where says which open sources are asked for a kind of question. A call that did not say is a question of facts.
 func where(k websearch.Kind) []lookIn {
 	switch k {
 	case websearch.KindNews:

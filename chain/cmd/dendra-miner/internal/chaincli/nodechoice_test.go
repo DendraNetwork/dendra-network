@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +43,7 @@ func TestLocalReady(t *testing.T) {
 		{"catching up", statusDoc(benchChain, "1200", fresh, "true"), false},
 		{"no catching_up flag", statusDoc(benchChain, "1200", fresh, ""), false},
 		{"catching_up as a string", statusDoc(benchChain, "1200", fresh, `"false"`), false},
-		{"another network", statusDoc("dendra-testnet", "1200", fresh, "false"), false},
+		{"another network", statusDoc("dendra-other", "1200", fresh, "false"), false},
 		{"no network", statusDoc("", "1200", fresh, "false"), false},
 		{"no block yet", statusDoc(benchChain, "0", fresh, "false"), false},
 		{"a height that is not a number", statusDoc(benchChain, "-3", fresh, "false"), false},
@@ -270,6 +273,46 @@ esac`)
 	out, _, err = Command("", "status", "--node", n.Remote)
 	if err != nil || !strings.Contains(out, "remote") || time.Since(start) > 4500*time.Millisecond {
 		t.Fatalf("a hung status probe was not cut short: %q, %v after %s", out, err, time.Since(start))
+	}
+}
+
+// A node names a block in its status before the state of that block is written, and refuses a question about it until then. The
+// first automatic stake of a miner failed on it (28 December), and the whole process moved to the network's node.
+func TestAStateBehindTheTipIsAskedAgain(t *testing.T) {
+	const future = "Error: rpc error: code = Unknown desc = cannot query with height in the future; please provide a valid height: invalid height"
+	for _, c := range []struct {
+		name, args, says string
+		refusals, calls  int
+		from             string
+	}{
+		{"the state arrives", "query auth account --height 9", future, 2, 3, "local"},
+		{"another refusal", "query auth account --height 9", "Error: rpc error: code = Internal desc = broken", 2, 1, "remote"},
+		{"a height that never comes", "query auth account --height 99", future, 1000, 0, "remote"},
+	} {
+		asked := filepath.Join(t.TempDir(), "asked")
+		fake(t, `case "$*" in *127.0.0.1*) echo x >> '`+asked+`'; [ "$(wc -l < '`+asked+`')" -gt `+strconv.Itoa(c.refusals)+` ] || { echo '`+c.says+`' >&2; exit 1; }; echo '{"from":"local"}' ;; *) echo '{"from":"remote"}' ;; esac`)
+		n := &NodeChoice{Local: "tcp://127.0.0.1:26657", Remote: "https://rpc.example", ChainID: benchChain, Status: func(string) ([]byte, error) { return statusDoc(benchChain, "9", time.Now(), "false"), nil }}
+		Choose(n)
+		t.Cleanup(func() { Choose(nil) })
+		start := time.Now()
+		out, _, err := Command("", append(strings.Fields(c.args), "--node", n.Remote)...)
+		raw, _ := os.ReadFile(asked)
+		calls := strings.Count(string(raw), "x")
+		if err != nil || !strings.Contains(out, c.from) || c.calls != 0 && calls != c.calls || time.Since(start) > 10*time.Second {
+			t.Errorf("%s: %q, %v after %d calls in %s", c.name, out, err, calls, time.Since(start))
+		}
+		if local := n.Node() == n.Local; local != (c.from == "local") {
+			t.Errorf("%s: the miner now asks %s", c.name, n.Node())
+		}
+	}
+	asked := filepath.Join(t.TempDir(), "asked")
+	fake(t, `echo x >> '`+asked+`'; echo '`+future+`' >&2; exit 1`)
+	Choose(nil)
+	if _, _, err := Command("", "tx", "jobs", "add-stake"); err == nil {
+		t.Error("a refused transaction was taken for sent")
+	}
+	if raw, _ := os.ReadFile(asked); strings.Count(string(raw), "x") != 1 {
+		t.Errorf("a transaction was sent %d times", strings.Count(string(raw), "x"))
 	}
 }
 

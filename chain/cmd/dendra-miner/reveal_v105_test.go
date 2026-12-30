@@ -39,8 +39,8 @@ func v105SessionKey(sk, pk []byte, info string) ([]byte, error) {
 var errV105NoEnvelope = errors.New("no envelope")
 
 // Open opens an envelope {client_eph_pk?, nonce, ct} sealed to sk under aad, as the miner sealed it when
-// it served the job (reveal_worker.py::_decrypt_from_relay). An undecodable or unauthenticated envelope is
-// an error, as the Python raises; an absent one is errV105NoEnvelope.
+// it served the job. An undecodable or unauthenticated envelope is
+// an error. A missing envelope returns errV105NoEnvelope.
 func v105Open(blob wire.Object, sk []byte, ephHex, aad string) (string, string, error) {
 	if blob == nil {
 		return "", "", errV105NoEnvelope

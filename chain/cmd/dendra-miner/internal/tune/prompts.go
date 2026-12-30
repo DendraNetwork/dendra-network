@@ -5,14 +5,10 @@ import (
 	"errors"
 )
 
-// AnswerTokens is how many tokens a bench answer may take. It is long on purpose: the quality guard compares every
-// token the engine chooses, so a longer answer is more decisions compared; a request of the network asks for up to
-// OLLAMA_NUM_PREDICT tokens.
+// Leave enough tokens for differences between candidate answers to appear.
 const AnswerTokens = 512
 
-// DefaultPrompts are bench prompts that ask for a long answer on different subjects (lists, prose, code, a table, a
-// translation): the answer, not the prompt, takes the time. Every greedy answer must be repeated byte for byte by the
-// engine under every setting kept.
+// DefaultPrompts exercise long answers across several subjects.
 var DefaultPrompts = []string{
 	"List the first sixty prime numbers, separated by commas, then explain in detail how you checked them.",
 	"Explain in at least four hundred words why the sky is blue and why sunsets are red.",

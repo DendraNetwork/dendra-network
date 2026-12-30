@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,21 +19,17 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// OwnerTypes is what each owner sub-command puts in the transaction; a prepared transaction is checked
-// against it (modea/owner_tx.py::`TYPES`).
+// OwnerTypes maps each owner command to the expected transaction message.
 var OwnerTypes = map[string]string{
 	"create-miner": "/dendra.jobs.v1.MsgCreateMiner",
 	"update-miner": "/dendra.jobs.v1.MsgUpdateMiner",
 	"delete-miner": "/dendra.jobs.v1.MsgDeleteMiner",
 }
 
-// OwnerTxFile is where the unsigned transaction is kept in the keys volume (miner.py::OWNER_TX_FILE).
+// OwnerTxFile is where the unsigned transaction is kept in the keys volume.
 var OwnerTxFile = map[string]string{"create-miner": "owner-create-miner.json", "update-miner": "owner-update-miner.json"}
 
-// GasAdjustment is the kit's gas margin (modea/dendrad_argv.py::GAS_ADJUSTMENT).
-const GasAdjustment = 1.6
-
-// The owner mode's pauses (miner.py::OWNER_POLL_S, OWNER_REPRINT_S, their defaults).
+// Polling and reminder intervals in owner mode.
 const (
 	OwnerPoll    = 30 * time.Second
 	OwnerReprint = 1800 * time.Second
@@ -52,7 +49,7 @@ func ownerRun(stdin string, args ...string) (int, string, string) {
 }
 
 // FirstLine is the first non-empty line, skipping the build warnings some dendrad binaries print on every
-// call (modea/owner_tx.py::first_line).
+// call.
 func FirstLine(texts ...string) string {
 	for _, t := range texts {
 		for _, ln := range strings.Split(t, "\n") {
@@ -69,7 +66,7 @@ func FirstLine(texts ...string) string {
 }
 
 // OwnerTxArgv is `dendrad tx jobs <sub>` from the owner's address: a simulation draft or the unsigned
-// transaction at gas; positionals after `--` (modea/owner_tx.py::tx_argv). Only the simulation needs a node.
+// transaction at gas; positionals after `--`. Only the simulation needs a node.
 func OwnerTxArgv(sub string, positionals []string, owner, chainID string, nodeFlags []string, dryRun bool, gas uint64, extra []string) []string {
 	args := []string{"tx", "jobs", sub}
 	args = append(args, extra...)
@@ -82,8 +79,7 @@ func OwnerTxArgv(sub string, positionals []string, owner, chainID string, nodeFl
 	return append(append(args, "--"), positionals...)
 }
 
-// GasFromSimulation is the simulated gas times the kit's margin, plus one, or false when it was not read
-// (modea/owner_tx.py::gas_from_simulation, modea/chain_answers.py::simulation_gas_used).
+// GasFromSimulation applies the kit margin and adds one. A failed reading returns false.
 func GasFromSimulation(text string) (uint64, bool) {
 	d, err := wire.Parse([]byte(text))
 	if err != nil {
@@ -93,16 +89,22 @@ func GasFromSimulation(text string) (uint64, bool) {
 	if info == nil {
 		return 0, false
 	}
-	used, ok := wire.ZeroUint(info, "gas_used")
-	if !ok {
+	used, ok := wire.UintValue(info["gas_used"])
+	if !ok || used == 0 {
 		return 0, false
 	}
-	return uint64(float64(used)*GasAdjustment) + 1, true
+	// The kit adds a 60 percent margin and one unit.
+	hi, lo := bits.Mul64(used, 8)
+	if hi >= 5 {
+		return 0, false
+	}
+	limit, _ := bits.Div64(hi, lo, 5)
+	return limit + 1, limit < math.MaxUint64
 }
 
 var digitsOnly = regexp.MustCompile(`^[0-9]+$`)
 
-// OwnerAccount is (account_number, sequence) of an account the chain knows (modea/owner_tx.py::account).
+// OwnerAccount returns (account_number, sequence) of an account the chain knows.
 // Inside an answer that was read and names this address an absent number is 0.
 func OwnerAccount(address string, nodeFlags []string) (string, string, error) {
 	rc, out, stderr := ownerRun("", append([]string{"query", "auth", "account", address, "--output", "json"}, nodeFlags...)...)
@@ -131,13 +133,11 @@ func OwnerAccount(address string, nodeFlags []string) (string, string, error) {
 			}
 		}
 	}
-	if acct == nil || !strings.EqualFold(pyStr(acct["address"]), address) {
+	if address == "" || !strings.EqualFold(wire.Text(acct["address"]), address) {
 		return "", "", fmt.Errorf("the answer for %s is not that account's record", address)
 	}
-	// Both are uint64 on the chain, and the SDK sets the top bit of every account number it draws
-	// (x/auth/types/account_id.go::GenerateID): an int64 refuses every account born after genesis. A named
-	// difference with the Python, whose int() also takes a sign, spaces, null or "" (read as 0), which the
-	// binary never prints: those are refused here.
+	// Both fields are uint64. The SDK sets the top bit on new account numbers (GenerateID),
+	// so int64 would reject accounts created after genesis. Reject signs, spaces, null and empty strings.
 	an, ok1 := wire.ZeroUint(acct, "account_number")
 	seq, ok2 := wire.ZeroUint(acct, "sequence")
 	if !ok1 || !ok2 {
@@ -147,7 +147,7 @@ func OwnerAccount(address string, nodeFlags []string) (string, string, error) {
 }
 
 // CheckOwnerTx is "" when text is exactly one sub message from creator (about minerID when given), signed or
-// unsigned as asked; otherwise why not (modea/owner_tx.py::check_tx).
+// unsigned as asked; otherwise why not.
 func CheckOwnerTx(text, sub, creator, minerID string, signed bool) string {
 	d, err := wire.Parse([]byte(text))
 	if err != nil {
@@ -164,15 +164,19 @@ func CheckOwnerTx(text, sub, creator, minerID string, signed bool) string {
 	if m["@type"] != OwnerTypes[sub] {
 		return fmt.Sprintf("a %v message, not %s", m["@type"], OwnerTypes[sub])
 	}
-	if !strings.EqualFold(pyStr(m["creator"]), creator) {
+	if creator == "" || !strings.EqualFold(wire.Text(m["creator"]), creator) {
 		return fmt.Sprintf("its signer is %v, not the owner %s", m["creator"], creator)
 	}
 	if minerID != "" && m["miner_id"] != minerID {
 		return fmt.Sprintf("it is about the miner %v, not %s", m["miner_id"], minerID)
 	}
-	sigs, _ := d["signatures"].([]any)
-	if signed && len(sigs) == 0 {
-		return "it carries no signature"
+	raw, present := d["signatures"]
+	sigs, ok := raw.([]any)
+	if present && !ok {
+		return "invalid signature list"
+	}
+	if signed && (len(sigs) != 1 || strings.TrimSpace(wire.Text(sigs[0])) == "") {
+		return "expected one owner signature"
 	}
 	if !signed && len(sigs) > 0 {
 		return "it is already signed"
@@ -180,7 +184,6 @@ func CheckOwnerTx(text, sub, creator, minerID string, signed bool) string {
 	return ""
 }
 
-// OwnerPrepared is a prepared owner transaction (modea/owner_tx.py::prepare).
 type OwnerPrepared struct {
 	OK                      bool
 	Why, ChainSaid          string
@@ -190,9 +193,21 @@ type OwnerPrepared struct {
 	Generate                []string
 }
 
-// PrepareOwnerTx makes the three steps that need no key: the simulation of an unsigned draft from the
-// owner's address, the unsigned transaction at that gas times the margin, the owner account's number and
-// sequence. It signs nothing and sends nothing (modea/owner_tx.py::prepare).
+func simulateOwner(draft, owner, chainID string, nodeFlags []string) (uint64, string) {
+	args := []string{"tx", "simulate", "-", "--from", owner, "--chain-id", chainID, "--dry-run", "--output", "json"}
+	rc, out, stderr := ownerRun(draft, append(args, nodeFlags...)...)
+	if rc == 0 {
+		if gas, ok := GasFromSimulation(out); ok {
+			return gas, ""
+		}
+	}
+	if said := FirstLine(stderr, out); said != "" {
+		return 0, said
+	}
+	return 0, fmt.Sprintf("exit %d, no gas estimate", rc)
+}
+
+// PrepareOwnerTx simulates the unsigned draft and reads the owner's account and sequence without signing.
 func PrepareOwnerTx(sub string, positionals []string, owner, chainID string, nodeFlags, extra []string, minerID string) OwnerPrepared {
 	if _, ok := OwnerTypes[sub]; !ok {
 		return OwnerPrepared{Why: "not an owner transaction: " + sub}
@@ -210,21 +225,12 @@ func PrepareOwnerTx(sub string, positionals []string, owner, chainID string, nod
 	if why := produced(rc, draft, stderr); why != "" {
 		return OwnerPrepared{Why: "the unsigned " + sub + " could not be produced: " + why}
 	}
-	sim := append([]string{"tx", "simulate", "-", "--from", owner, "--chain-id", chainID, "--dry-run", "--output", "json"}, nodeFlags...)
-	rc, out, stderr := ownerRun(draft, sim...)
-	gas, ok := uint64(0), false
-	if rc == 0 {
-		gas, ok = GasFromSimulation(out)
-	}
-	if !ok {
-		said := FirstLine(stderr, out)
-		if said == "" {
-			said = fmt.Sprintf("exit %d, no gas estimate", rc)
-		}
+	gas, said := simulateOwner(draft, owner, chainID, nodeFlags)
+	if said != "" {
 		return OwnerPrepared{Why: "the simulation of this " + sub + " was refused or could not be read", ChainSaid: said}
 	}
 	gen := OwnerTxArgv(sub, positionals, owner, chainID, nil, false, gas, extra)
-	rc, out, stderr = ownerRun("", gen...)
+	rc, out, stderr := ownerRun("", gen...)
 	if why := produced(rc, out, stderr); why != "" {
 		return OwnerPrepared{Why: "the unsigned " + sub + " could not be produced: " + why}
 	}
@@ -235,20 +241,20 @@ func PrepareOwnerTx(sub string, positionals []string, owner, chainID string, nod
 	return OwnerPrepared{OK: true, Gas: gas, Unsigned: strings.TrimSpace(out), AccountNumber: an, Sequence: seq, Generate: append([]string{"dendrad"}, gen...)}
 }
 
-// OwnerSignArgv is the sign command for the owner's machine, offline (modea/owner_tx.py::sign_argv).
+// OwnerSignArgv is the sign command for the owner's machine, offline.
 func OwnerSignArgv(src, owner, chainID, accountNumber, sequence, dst string) []string {
 	return []string{"dendrad", "tx", "sign", src, "--from", owner, "--chain-id", chainID, "--offline",
 		"--account-number", accountNumber, "--sequence", sequence, "--output-document", dst}
 }
 
-// OwnerBroadcastArgv is the broadcast of the signed transaction, read on stdin (modea/owner_tx.py::broadcast_argv).
+// OwnerBroadcastArgv is the broadcast of the signed transaction, read on stdin.
 func OwnerBroadcastArgv(nodeFlags []string) []string {
 	return append([]string{"dendrad", "tx", "broadcast", "-"}, nodeFlags...)
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9@%+=:,./_-]+$`)
 
-// Shell quotes argv as shlex.quote does (modea/owner_tx.py::shell).
+// Shell quotes each argument for a POSIX shell.
 func Shell(argv []string) string {
 	out := make([]string, len(argv))
 	for i, a := range argv {
@@ -264,10 +270,7 @@ func Shell(argv []string) string {
 	return strings.Join(out, " ")
 }
 
-// OwnerBlock is the printed procedure for one owner transaction, complete: no placeholder to fill in
-// (miner.py::_owner_block). The first and last commands are typed on this miner's machine, so hostcmd writes
-// them: they name this card's own container and run in PowerShell too. The image is distroless
-// (docker/Dockerfile.miner-go): Docker copies the file out, there is no cat to exec.
+// OwnerBlock uses host commands to copy the unsigned file out of the minimal image.
 func OwnerBlock(keydir, sub string, p OwnerPrepared, owner, chainID, hostName, title string, nodeFlags []string) string {
 	here := hostcmd.Here()
 	signed := strings.ReplaceAll(hostName, ".json", ".signed.json")
@@ -288,22 +291,13 @@ func OwnerBlock(keydir, sub string, p OwnerPrepared, owner, chainID, hostName, t
 	}, "\n")
 }
 
-// OwnerPrepare prepares one owner transaction, keeps the unsigned file in the keys volume (private, atomic)
-// and returns the printed procedure, or why it could not be prepared (miner.py::owner_prepare).
-//
-// The owner's transaction pays its fee (G51): it is signed offline, so the price goes into the unsigned
-// file, as `--gas-prices` over the simulated gas (the CLI rounds gas times price up, as the ante does). The
-// chain never exempts it: an update-miner is not a work message, and a create-miner the owner signs names a
-// miner id derived from the machine's key, not from the signer (x/jobs/keeper/free_work.go::freeWorkMiner).
-// Outside the running testnet a price that is not declared is a refusal (chaincli.GasPrice).
+// OwnerPrepare saves the unsigned transaction privately for the owner. The owner's signature can incur a fee.
 func OwnerPrepare(c *chaincli.Chain, keydir, sub string, positionals []string, owner, mid string, extra []string) (bool, string) {
 	price, err := chaincli.GasPrice(c.ChainID, os.Getenv(chaincli.GasPriceEnv))
 	if err != nil {
 		return false, "         the " + sub + " pays a fee and is not prepared: " + err.Error()
 	}
-	if price != "" {
-		extra = append(append([]string{}, extra...), "--gas-prices", price)
-	}
+	extra = append(append([]string{}, extra...), "--gas-prices", price)
 	p := PrepareOwnerTx(sub, positionals, owner, c.ChainID, c.NodeFlags(), extra, mid)
 	if !p.OK {
 		said := ""
@@ -320,8 +314,7 @@ func OwnerPrepare(c *chaincli.Chain, keydir, sub string, positionals []string, o
 }
 
 // OwnerWait is the owner mode's wait: the machine never sends create-miner; it prepares the registration
-// or an update-miner, prints them, and mines once the chain records its operator key and any named payout
-// (miner.py::owner_wait). The faucet step of the Python is not ported: the mainnet has no faucet.
+// or an update-miner, prints them, and mines once the chain records its operator key and any named payout.
 type OwnerWait struct {
 	Chain                 *chaincli.Chain
 	KeyDir, ID, Addr      string
@@ -330,9 +323,7 @@ type OwnerWait struct {
 	// else the owner (run_verb.go::payoutOf). "" writes none, and the chain pays this machine's key.
 	Payout string
 	Role   string
-	// PayoutNamed is true when the wallet setting names Payout. The owner, written when no wallet is named, goes into
-	// the create-miner only: a record that already exists keeps the payout its owner chose, and no update-miner is
-	// prepared to change it.
+	// Use the owner as an implicit payee only on creation. An existing record keeps its payout.
 	PayoutNamed bool
 	StakeMax    uint64
 	Log         io.Writer
@@ -341,7 +332,6 @@ type OwnerWait struct {
 	Prepared                *bool
 }
 
-// payoutFlags is --payout-address of the wallet, or nothing.
 func (w *OwnerWait) payoutFlags() []string {
 	if w.Payout == "" {
 		return nil

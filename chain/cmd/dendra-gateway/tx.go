@@ -16,13 +16,6 @@ import (
 	"time"
 )
 
-// The chain, spoken to through the dendrad binary, exactly as the prototype's client engine
-// does: transactions (open-job, settle-semantic) go through the CLI because they need the
-// keyring, and so does the transaction lookup. The reads that decode no transaction (params,
-// the miner registry, one miner record) go to the node's REST unless DENDRA_CHAIN_READ=cli
-// (chainread.go); the committee draw and the beacon are asked from the CLI, where the
-// prototype asks them.
-
 var reJID = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 var reTxHash = regexp.MustCompile(`^[A-Fa-f0-9]{64}$`)
 var reDigits = regexp.MustCompile(`^[0-9]+$`)
@@ -44,9 +37,7 @@ func dendradArgv(base []string, sub string, positionals, flags []string) []strin
 	return out
 }
 
-// runCommand runs one dendrad call and returns stdout then stderr combined, with a timeout
-// of t seconds. The combined text is what the parsers read, exactly as the prototype joins
-// the two streams: a binary built with a newer toolchain prints warnings on stderr.
+// Successful reads return only stdout. Diagnostics can contain non-JSON warnings.
 func runCommand(argv []string, t int) (string, error) {
 	stdout, stderr, err := runCommandStreams(argv, t, "")
 	if len(argv) > 1 && (argv[1] == "query" || argv[1] == "status") && err == nil {
@@ -154,35 +145,19 @@ func parseTxDoc(text string) *txDoc {
 	return d
 }
 
-// uintField reads a non-negative integer out of a decoded JSON value: 0 when the field was
-// absent, ok=false when it is present and not a number. A bool is not a number.
+// uintField accepts whole, nonnegative decimal integers.
 func uintField(v any) (int64, bool) {
-	switch n := v.(type) {
-	case nil:
-		return 0, false
-	case json.Number:
-		if !reDigits.MatchString(string(n)) {
+	if f, ok := v.(float64); ok {
+		if f < 0 || f >= 1<<53 || f != float64(int64(f)) {
 			return 0, false
 		}
-		out, err := strconv.ParseInt(string(n), 10, 64)
-		return out, err == nil
-	case float64:
-		if n < 0 || n != float64(int64(n)) {
-			return 0, false
-		}
-		return int64(n), true
-	case string:
-		if !reDigits.MatchString(n) {
-			return 0, false
-		}
-		out, err := strconv.ParseInt(n, 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		return out, true
-	default:
+		return int64(f), true
+	}
+	n, ok := accountUint(v)
+	if !ok || int64(n) < 0 {
 		return 0, false
 	}
+	return int64(n), true
 }
 
 // txCode is the result code of the transaction response in text: the number its code field
@@ -311,234 +286,243 @@ func statusField(cfg *config, read func(doc map[string]any) string) string {
 	return ""
 }
 
-// txFrom signs and broadcasts one `dendrad tx jobs <sub>` with the account named by client.
-// In the private gateway, wait out a pending sequence under the account lock before retrying
-// simulation. An attempt that has reached the signer is never repeated here.
-func (c *chainClient) txFrom(client, sub string, positionals, extraFlags []string, meter *txMeter) (string, error) {
-	chainID, err := c.chainID()
+// The dry run and the signature use the same job, network and timeout.
+type jobTx struct {
+	sub, chainID, price, address, adjustment string
+	args, flags, tail                        []string
+	private, unordered                       bool
+}
+
+func (tx *jobTx) argv(from string, fee []string, more ...string) []string {
+	flags := append(slices.Clone(tx.flags), "--from", from, "--keyring-backend", "test", "--chain-id", tx.chainID, "--yes", "--output", "json")
+	flags = append(flags, fee...)
+	flags = append(flags, tx.tail...)
+	return dendradArgv([]string{"dendrad", "tx", "jobs"}, tx.sub, tx.args, append(flags, more...))
+}
+
+func (c *chainClient) prepareTx(client, sub string, args, flags []string, m *txMeter) (*jobTx, error) {
+	id, err := c.chainID()
 	if err != nil {
-		if sub == "open-job" {
-			return "", &beforeEscrowError{&notSentError{err}}
-		}
-		return "", &notSentError{err}
+		return nil, err
 	}
-	// The fee of the transaction, as the kit pays it (gas.go): a price the grammar refuses, or
-	// none outside the testnet, stops the transaction before anything is signed.
-	price, err := gasPrice(chainID, c.cfg.gasPriceRaw)
+	price, err := gasPrice(id, c.cfg.gasPriceRaw)
 	if err != nil {
-		if sub == "open-job" {
-			return "", &beforeEscrowError{&notSentError{err}}
+		return nil, err
+	}
+	tx := &jobTx{sub: sub, args: args, flags: flags, chainID: id, price: price, adjustment: publicGasAdjustment,
+		tail: append(keyFlags(c.cfg), nodeFlags(c.cfg)...)}
+	switch {
+	case sub == declarationCommand:
+		if m == nil || m.authorizeDeclaration == nil || price == "" {
+			return nil, errors.New("declaration requires bounded gas and a signer reservation")
 		}
-		return "", &notSentError{err}
+	case c.cfg.workloadGate:
+		if m == nil || m.reservation == nil || len(args) < 2 || m.workloadID != args[0] {
+			return nil, errors.New("missing private signer reservation")
+		}
+		switch sub {
+		case "open-job":
+			if m.openingQuote == nil {
+				return nil, errors.New("missing private opening quote")
+			}
+			tx.adjustment = privateOpenGasAdjustment
+		case "settle-semantic":
+			tx.adjustment = privateSettleGasAdjustment
+		default:
+			return nil, errors.New("unsupported private transaction")
+		}
+		tx.private = true
+		tx.flags = append(flags, "--broadcast-mode", "sync", "--timeout-height", "")
+	case sub == "settle-semantic":
+		tx.unordered = true
+		tx.flags = append(flags, "--unordered", "--timeout-duration", c.lifetime().String())
 	}
-	tail := append(keyFlags(c.cfg), nodeFlags(c.cfg)...)
-	argvWith := func(from string, fee []string, more ...string) []string {
-		flags := append(append([]string{}, extraFlags...), "--from", from, "--keyring-backend", "test",
-			"--chain-id", chainID, "--yes", "--output", "json")
-		flags = append(append(append(flags, fee...), tail...), more...)
-		return dendradArgv([]string{"dendrad", "tx", "jobs"}, sub, positionals, flags)
+	if price == "" {
+		return tx, nil
 	}
+	if c.cfg.gasReserve <= 0 {
+		return nil, fmt.Errorf("%s carries a fee and DENDRA_GAS_RESERVE_UDNDR is not above zero: nothing bounds the fee, nothing was sent", sub)
+	}
+	tx.address, err = c.fromAddress(client)
+	if err != nil {
+		return nil, fmt.Errorf("the dry run of %s needs the address of the key: %v; nothing was sent", sub, err)
+	}
+	return tx, nil
+}
+
+// The signer lock covers the estimate and the reservation based on it.
+func (c *chainClient) simulateJob(tx *jobTx, head, until int64) (gas int64, sequence []string, dry string, err error) {
+	fee := []string{"--gas-adjustment", tx.adjustment, "--gas-prices", tx.price}
+	dry, err = runCommand(tx.argv(tx.address, fee, "--dry-run"), 120)
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return 0, nil, "", err
+	}
+	if tx.private && err != nil && reSeqMismatch.MatchString(dry) {
+		gas, sequence, pendingErr := c.simulatePending(dry, tx.address, tx.sub, tx.args, tx.flags, head, until, tx.adjustment, tx.price)
+		if pendingErr == nil {
+			return gas, sequence, "", nil
+		}
+		dry += " (" + pendingErr.Error() + ")"
+	} else if n, ok := gasEstimate(dry); ok && (!tx.private || err == nil) {
+		return n, nil, "", nil
+	}
+	refusal := fmt.Errorf("the dry run of %s gave no gas estimate, nothing was sent: %s", tx.sub, txReason(dry))
+	if tx.sub == "open-job" && err != nil {
+		refusal = explainOpenJobRefusal(refusal, dry)
+	}
+	return 0, nil, dry, refusal
+}
+
+func (c *chainClient) boundedFee(tx *jobTx, m *txMeter, gas int64) ([]string, error) {
+	if tx.sub == declarationCommand {
+		if c.cfg.workloadGate {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			head, err := c.latestHeight(ctx)
+			cancel()
+			if err != nil || head < 1 || head >= m.declarationUntil {
+				return nil, errDeclarationDeferred
+			}
+		}
+		var err error
+		gas, err = c.simulateDeclaration(tx.args[0], tx.address, tx.chainID, tx.price, tx.flags)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cost, ok := gasFee(gas, tx.price)
+	if !ok || cost > c.cfg.gasReserve {
+		return nil, fmt.Errorf("%s needs %d gas, %d udndr at %s, above DENDRA_GAS_RESERVE_UDNDR (%d udndr): nothing was sent", tx.sub, gas, cost, tx.price, c.cfg.gasReserve)
+	}
+	if tx.sub == declarationCommand {
+		if err := m.authorizeDeclaration(tx.address, cost); err != nil {
+			return nil, err
+		}
+	}
+	return []string{"--gas", strconv.FormatInt(gas, 10), "--gas-prices", tx.price}, nil
+}
+
+func (lock *signingKey) yieldFor(d time.Duration) {
+	lock.Unlock()
+	time.Sleep(d)
+	lock.Lock()
+}
+
+// The oldest waiting payment bounds how long openings can go first.
+func (lock *signingKey) yieldToOpenings(patience time.Duration) {
+	for lock.openings.Load() > 0 && (lock.held.IsZero() || time.Since(lock.held) < patience) {
+		if lock.held.IsZero() {
+			lock.held = time.Now()
+		}
+		lock.yieldFor(100 * time.Millisecond)
+	}
+	lock.held = time.Time{}
+}
+
+func (c *chainClient) txFrom(client, sub string, args, flags []string, m *txMeter) (string, error) {
 	notSent := func(err error) error {
 		if sub == "open-job" {
 			return &beforeEscrowError{&notSentError{err}}
 		}
 		return &notSentError{err}
 	}
-	// Every fee is bounded at the source by the reserve, in paid mode as in free mode (money
-	// review A1, G156 s12): a dry run, which never broadcasts (client/tx/tx.go::BroadcastTx
-	// returns after the estimate under --dry-run), gives the gas; a fee above the reserve, a
-	// refused simulation (A4) or an estimate that cannot be read stop the transaction before
-	// anything is signed; otherwise it is sent with that gas fixed, its fee that gas at the price
-	// and never more, whatever the chain then does with it. A fee with no reserve to bound it is
-	// never sent: the kit's --gas auto, unbounded, is not a path of the gateway.
-	declaration := sub == declarationCommand
-	private := c.cfg.workloadGate && !declaration
-	adjustment := publicGasAdjustment
-	if declaration && (meter == nil || meter.authorizeDeclaration == nil || price == "") {
-		return "", notSent(errors.New("declaration requires bounded gas and a signer reservation"))
+	tx, err := c.prepareTx(client, sub, args, flags, m)
+	if err != nil {
+		return "", notSent(err)
 	}
-	if private {
-		if meter == nil || meter.reservation == nil || len(positionals) < 2 || meter.workloadID != positionals[0] {
-			return "", notSent(errors.New("missing private signer reservation"))
-		}
-		if sub == "open-job" && meter.openingQuote == nil {
-			return "", notSent(errors.New("missing private opening quote"))
-		}
-		switch sub {
-		case "open-job":
-			adjustment = privateOpenGasAdjustment
-		case "settle-semantic":
-			adjustment = privateSettleGasAdjustment
-		default:
-			return "", notSent(errors.New("unsupported private transaction"))
-		}
-		extraFlags = append(extraFlags, "--broadcast-mode", "sync", "--timeout-height", "")
-	}
-	unordered := sub == "settle-semantic" && !private
-	if unordered { // never beside a sequence, which the chain refuses on such a transaction
-		extraFlags = append(extraFlags, "--unordered", "--timeout-duration", c.lifetime().String())
-	}
-	bounded := price != ""
-	if bounded && c.cfg.gasReserve <= 0 {
-		return "", notSent(fmt.Errorf("%s carries a fee and DENDRA_GAS_RESERVE_UDNDR is not above zero: nothing bounds "+
-			"the fee, nothing was sent", sub))
-	}
-	// In simulation mode the SDK opens no keyring and takes --from as an address only
-	// (client/context.go::GetFromFields): the dry run names the key by its address.
-	dryFrom := ""
-	if bounded {
-		addr, aerr := c.fromAddress(client)
-		if aerr != nil {
-			return "", notSent(fmt.Errorf("the dry run of %s needs the address of the key: %v; nothing was sent", sub, aerr))
-		}
-		dryFrom = addr
-	}
-	var out string
 	lock := signLock(client)
 	if sub == "open-job" {
 		lock.openings.Add(1)
 		defer lock.openings.Add(-1)
 	}
-	aside := sub == "settle-semantic" && meter != nil && meter.patience > 0
 	lock.Lock()
 	defer lock.Unlock()
-	openingStopped := func() bool {
-		return sub == "open-job" && c.stopping != nil && c.stopping.Err() != nil
-	}
-	backOff := func(attempt int) {
-		lock.Unlock()
-		time.Sleep(time.Duration((1.0 + 0.8*float64(attempt)) * float64(time.Second)))
-		lock.Lock()
-	}
+	stopped := func() bool { return sub == "open-job" && c.stopping != nil && c.stopping.Err() != nil }
 	waitUntil := time.Now().Add(12 * time.Second)
 	var expiredHead int64
-	for attempt := 0; attempt < 6; attempt++ {
-		if openingStopped() {
+	var out string
+	for attempt := range 6 {
+		if stopped() {
 			return "", notSent(errGatewayStopping)
 		}
-		// Signing takes the key for a second or so, and a payment nobody waits for leaves it to the
-		// openings; when openings never stop coming, one payment goes each time the patience is over.
-		for aside && lock.openings.Load() > 0 && (lock.held.IsZero() || time.Since(lock.held) < meter.patience) {
-			if lock.held.IsZero() {
-				lock.held = time.Now()
-			}
-			lock.Unlock()
-			time.Sleep(100 * time.Millisecond)
-			lock.Lock()
+		if sub == "settle-semantic" && m != nil && m.patience > 0 {
+			lock.yieldToOpenings(m.patience)
 		}
-		if aside {
-			lock.held = time.Time{}
-		}
-		var quoteHead, signedUntil int64
-		if private {
-			quoteHead, signedUntil, err = c.privateSigningDeadline(sub, meter)
+		var head, until int64
+		if tx.private {
+			head, until, err = c.privateSigningDeadline(sub, m)
 			if err != nil {
 				return "", notSent(err)
 			}
-			if quoteHead <= expiredHead {
+			if head <= expiredHead {
 				return "", notSent(errExpiredSigningHeight)
 			}
-			extraFlags[len(extraFlags)-1] = strconv.FormatInt(signedUntil, 10)
+			tx.flags[len(tx.flags)-1] = strconv.FormatInt(until, 10)
 		}
-		var fee []string
-		if bounded {
-			var n int64
-			if declaration {
-				if c.cfg.workloadGate {
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-					head, heightErr := c.latestHeight(ctx)
-					cancel()
-					if heightErr != nil || head < 1 || head >= meter.declarationUntil {
-						return "", notSent(errDeclarationDeferred)
-					}
-				}
-				n, err = c.simulateDeclaration(positionals[0], dryFrom, chainID, price, extraFlags)
+		backoff := time.Second + time.Duration(attempt)*800*time.Millisecond
+		var fee, sequence []string
+		if tx.price != "" {
+			var gas int64
+			if sub != declarationCommand {
+				var dry string
+				gas, sequence, dry, err = c.simulateJob(tx, head, until)
 				if err != nil {
-					return "", notSent(err)
-				}
-			} else {
-				// The SDK's dry run names the address and prints the adjusted gas.
-				dry, derr := runCommand(argvWith(dryFrom, []string{"--gas-adjustment", adjustment, "--gas-prices", price}, "--dry-run"), 120)
-				var exit *exec.ExitError
-				if derr != nil && !errors.As(derr, &exit) {
-					return dry, notSent(derr)
-				}
-				var ok bool
-				n, ok = gasEstimate(dry)
-				if !ok || (private && derr != nil) {
 					if attempt < 5 && reSeqMismatch.MatchString(dry) {
-						if !private {
-							backOff(attempt)
+						if !tx.private {
+							lock.yieldFor(backoff)
 							continue
 						}
-						if c.waitPrivateSigningHead(waitUntil, quoteHead, meter.retryUntil) {
+						if c.waitPrivateSigningHead(waitUntil, head, m.retryUntil) {
 							continue
 						}
-					}
-					reason := txReason(dry)
-					err := fmt.Errorf("the dry run of %s gave no gas estimate, nothing was sent: %s", sub, reason)
-					if sub == "open-job" && derr != nil {
-						err = explainOpenJobRefusal(err, dry)
 					}
 					return dry, notSent(err)
 				}
 			}
-			cost, ok := gasFee(n, price)
-			if !ok || cost > c.cfg.gasReserve {
-				return "", notSent(fmt.Errorf("%s needs %d gas, %d udndr at %s, above DENDRA_GAS_RESERVE_UDNDR (%d udndr): "+
-					"nothing was sent", sub, n, cost, price, c.cfg.gasReserve))
-			}
-			if declaration {
-				if err := meter.authorizeDeclaration(dryFrom, cost); err != nil {
-					return "", notSent(err)
-				}
-			}
-			fee = []string{"--gas", strconv.FormatInt(n, 10), "--gas-prices", price}
-		}
-		// Shutdown may begin while simulation or the reservation check runs.
-		if openingStopped() {
-			return "", notSent(errGatewayStopping)
-		}
-		if private {
-			if err := meter.persistSigningDeadline(sub, c.cfg.homeDir, signedUntil); err != nil {
+			fee, err = c.boundedFee(tx, m, gas)
+			if err != nil {
 				return "", notSent(err)
 			}
-			if err := c.consumeWorkload(meter, dryFrom, sub, positionals[1], signedUntil); err != nil {
+		}
+		if stopped() {
+			return "", notSent(errGatewayStopping)
+		}
+		if tx.private {
+			if err := m.persistSigningDeadline(sub, c.cfg.homeDir, until); err != nil {
+				return "", notSent(err)
+			}
+			if err := c.consumeWorkload(m, tx.address, sub, args[1], until); err != nil {
 				if err == errExpiredSigningHeight && attempt < 5 && time.Now().Before(waitUntil) {
-					expiredHead = quoteHead
+					expiredHead = head
 					continue
 				}
 				return "", notSent(err)
 			}
-		}
-		if openingStopped() {
-			return "", notSent(errGatewayStopping)
-		}
-		if unordered && meter != nil && meter.sending != nil {
-			meter.sending(time.Now().Add(signingLimit*time.Second + c.lifetime()))
-		}
-		out, err = runCommand(argvWith(client, fee), signingLimit)
-		if err != nil {
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) {
-				if sub == "open-job" && attempt == 0 && errors.Is(err, exec.ErrNotFound) {
-					return out, &beforeEscrowError{err}
-				}
-				return out, err
+			if stopped() {
+				return "", notSent(errGatewayStopping)
 			}
+		}
+		if tx.unordered && m != nil && m.sending != nil {
+			m.sending(time.Now().Add(signingLimit*time.Second + c.lifetime()))
+		}
+		out, err = runCommand(tx.argv(client, fee, sequence...), signingLimit)
+		var exit *exec.ExitError
+		if err != nil && !errors.As(err, &exit) {
+			if sub == "open-job" && attempt == 0 && errors.Is(err, exec.ErrNotFound) {
+				return out, &beforeEscrowError{err}
+			}
+			return out, err
 		}
 		reason := out
 		doc := parseTxDoc(out)
 		if doc != nil {
 			reason = doc.rawLog
 		}
-		if declaration || private || !reSeqMismatch.MatchString(reason) || c.freeOpeningUnproven(sub, doc) {
+		if sub == declarationCommand || tx.private || !reSeqMismatch.MatchString(reason) || c.freeOpeningUnproven(sub, doc) {
 			return out, nil
 		}
-		backOff(attempt)
+		lock.yieldFor(backoff)
 	}
-	// The output comes back even on failure: the caller only gets a boolean from waitTx, and
-	// without this text a signing failure would look like a sequence failure or a silent node.
 	return out, nil
 }
 
@@ -604,6 +588,8 @@ type txMeter struct {
 	delivery                  *privateDelivery
 	screen                    func(string) bool
 	debitUntil                int64
+	requestedModel            string
+	quotedModel               string
 	openingQuote              func() (int64, error)
 	openUntil                 int64
 	tokensPerSecond           *float64
@@ -651,6 +637,11 @@ func (c *chainClient) txVerdict(out string, timeout int) (txRecord, string) {
 		return txRecord{class: txUnknown, fee: -1}, txReason(out)
 	}
 	if *d.code != 0 {
+		// The SDK reports a duplicate in the mempool as code 19. The first
+		// copy may still land, so keep its hash and the private allowance.
+		if c.cfg != nil && c.cfg.workloadGate && (*d.code == 19 || strings.Contains(strings.ToLower(d.rawLog), "already in mempool cache")) {
+			return txRecord{class: txUnknown, hash: d.txhash, fee: -1}, fmt.Sprintf("transaction %s is already cached (code %d), inclusion is unknown; check the indexed debit before retrying", d.txhash, *d.code)
+		}
 		return txRecord{code: d.code, class: txCheckRefused, fee: 0, hash: d.txhash}, txReason(out)
 	}
 	h := strings.ToUpper(d.txhash)
@@ -760,6 +751,13 @@ func (c *chainClient) openJobModel(jid string, fee int64, client, model string, 
 	if err != nil {
 		return "", err
 	}
+	served := modelID
+	if len(modelFlags) > 0 {
+		served = modelFlags[1]
+	}
+	if meter != nil && meter.quotedModel != "" && meter.quotedModel != served {
+		return "", &beforeEscrowError{fmt.Errorf("the registry now selects %q, the quote was for %q, request a fresh quote", served, meter.quotedModel)}
+	}
 	if c.cfg.workloadGate && (meter == nil || meter.workloadID != jid || meter.openingQuote == nil || len(modelFlags) == 0) {
 		return "", &beforeEscrowError{errors.New("private opening requires an enforced model and a signer quote")}
 	}
@@ -787,10 +785,7 @@ func (c *chainClient) openJobModel(jid string, fee int64, client, model string, 
 		return "", err
 	}
 	meter.reached(stageIncluded)
-	if len(modelFlags) == 0 {
-		return modelID, nil
-	}
-	return model, nil
+	return served, nil
 }
 
 // notSentError is a transaction stopped before its CLI ran: nothing was signed or broadcast.
@@ -860,7 +855,7 @@ func (c *chainClient) commitOf(key string, timeoutS int) (map[string]any, readin
 		return nil, got
 	}
 	rec, _ := doc["commit"].(map[string]any)
-	if rec == nil {
+	if !matchesID(rec, "job_id", "jobId", key) {
 		return nil, readFailed
 	}
 	return rec, readThere
@@ -971,9 +966,8 @@ func (c *chainClient) readJob(jid string) (string, reading) {
 		return "", got
 	}
 	rec, _ := doc["job"].(map[string]any)
-	id, _ := gField(rec, "jobId", "job_id")
 	state, _ := rec["state"].(string)
-	if id != jid || state == "" {
+	if !matchesID(rec, "job_id", "jobId", jid) || state == "" {
 		return "", readFailed
 	}
 	return state, readThere
@@ -1114,7 +1108,7 @@ func (c *chainClient) getBeacon(jid string) string {
 	}
 	beacon, _ := doc["beacon"].(map[string]any)
 	seed, _ := beacon["seed"].(string)
-	if !reSeed.MatchString(seed) {
+	if !matchesID(beacon, "job_id", "jobId", jid) || !reSeed.MatchString(seed) {
 		return ""
 	}
 	return seed

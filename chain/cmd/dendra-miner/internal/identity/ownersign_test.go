@@ -225,7 +225,7 @@ func TestWalletSignOpensOnlyAnEmptyAccount(t *testing.T) {
 func TestWalletSignsTheOperatorReplacement(t *testing.T) {
 	s := newSignCase(t)
 	old := addrOf(t, strangeWords)
-	s.registry = `echo '{"miner":{"creator":"` + s.owner + `","operator":"` + old + `","region":"eu","stake":"5000000","payout_address":"` + s.owner + `"}}'`
+	s.registry = `echo '{"miner":{"miner_id":"` + s.mid + `","creator":"` + s.owner + `","operator":"` + old + `","region":"eu","stake":"5000000","payout_address":"` + s.owner + `"}}'`
 	s.prepare(t, OwnerTxFile["update-miner"], &jobstypes.MsgUpdateMiner{Creator: s.owner, MinerId: s.mid, Operator: s.operator, Region: "eu"})
 	p, err := PlanOwnerSign(s.chain(t), s.keydir, s.keyring, s.owner, s.owner, s.stakeMax)
 	if err != nil || p.Sub != "update-miner" || p.Operator != s.operator || p.Stake != 0 {
@@ -239,7 +239,7 @@ func TestWalletSignsTheOperatorReplacement(t *testing.T) {
 // A miner the chain records as operated by this machine, paid where the settings say, has nothing to sign.
 func TestWalletSignHasNothingToSign(t *testing.T) {
 	s := newSignCase(t)
-	s.registry = `echo '{"miner":{"creator":"` + s.owner + `","operator":"` + s.operator + `","region":"eu","stake":"5000000","payout_address":"` + s.owner + `"}}'`
+	s.registry = `echo '{"miner":{"miner_id":"` + s.mid + `","creator":"` + s.owner + `","operator":"` + s.operator + `","region":"eu","stake":"5000000","payout_address":"` + s.owner + `"}}'`
 	if _, err := PlanOwnerSign(s.chain(t), s.keydir, s.keyring, s.owner, s.owner, s.stakeMax); err != ErrNothingToSign {
 		t.Fatalf("%v", err)
 	}
@@ -267,7 +267,7 @@ func TestWalletSignRefuses(t *testing.T) {
 			s.price = "1000udndr"
 			s.prepare(t, OwnerTxFile["create-miner"], s.create(5_000_000, s.operator, s.owner))
 		}},
-		{"no price outside the testnet", "pays a fee", func(t *testing.T, s *signCase) {
+		{"no price", "pays a fee", func(t *testing.T, s *signCase) {
 			s.price = ""
 			s.prepare(t, OwnerTxFile["create-miner"], s.create(5_000_000, s.operator, s.owner))
 		}},
@@ -284,14 +284,14 @@ func TestWalletSignRefuses(t *testing.T) {
 			s.prepare(t, OwnerTxFile["create-miner"], s.create(5_000_000, s.operator, s.owner))
 		}},
 		{"a miner registered by another wallet", "not by the owner", func(t *testing.T, s *signCase) {
-			s.registry = `echo '{"miner":{"creator":"` + addrOf(t, strangeWords) + `","operator":"x","region":"eu","stake":"1"}}'`
+			s.registry = `echo '{"miner":{"miner_id":"` + s.mid + `","creator":"` + addrOf(t, strangeWords) + `","operator":"x","region":"eu","stake":"1"}}'`
 		}},
 		{"an update that moves the stake", "changes the stake", func(t *testing.T, s *signCase) {
-			s.registry = `echo '{"miner":{"creator":"` + s.owner + `","operator":"x","region":"eu","stake":"5000000"}}'`
+			s.registry = `echo '{"miner":{"miner_id":"` + s.mid + `","creator":"` + s.owner + `","operator":"x","region":"eu","stake":"5000000"}}'`
 			s.prepare(t, OwnerTxFile["update-miner"], &jobstypes.MsgUpdateMiner{Creator: s.owner, MinerId: s.mid, Operator: s.operator, Region: "eu", Stake: 7})
 		}},
 		{"a create-miner where an update is due", "not /dendra.jobs.v1.MsgUpdateMiner", func(t *testing.T, s *signCase) {
-			s.registry = `echo '{"miner":{"creator":"` + s.owner + `","operator":"x","region":"eu","stake":"5000000"}}'`
+			s.registry = `echo '{"miner":{"miner_id":"` + s.mid + `","creator":"` + s.owner + `","operator":"x","region":"eu","stake":"5000000"}}'`
 			s.prepare(t, OwnerTxFile["update-miner"], s.create(5_000_000, s.operator, s.owner))
 		}},
 		{"nothing prepared", "has not prepared", func(t *testing.T, s *signCase) {}},
@@ -330,8 +330,8 @@ func TestFeeOfRoundsUp(t *testing.T) {
 			t.Fatalf("%d x %s: %v %v, want %d", c.gas, c.price, f, err, c.want)
 		}
 	}
-	if f, err := FeeOf(1000, ""); err != nil || !f.IsZero() {
-		t.Fatalf("testnet: %v %v", f, err)
+	if f, err := FeeOf(1000, ""); err == nil {
+		t.Fatalf("computed a fee without a price: %v", f)
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/modelname"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netinfo"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
@@ -31,11 +32,11 @@ const (
 	webSearchSources = "sources" // open sources only
 )
 
-const everyModel = "all" // the word that DENDRA_WEB_SEARCH_MODELS holds alone to open the search on every model
+const everyModel = "all" // the word that DENDRA_WEB_SEARCH_MODELS holds alone to open search on models without a predecessor
 
 const (
 	shareFile       = "state.json"
-	maxShareFile    = 512 << 10
+	maxShareFile    = 1 << 20 // 512 miners with eight 128-byte model IDs each
 	maxSharedMiners = 512
 	maxMinerModels  = 8              // kept for each miner, those it served last
 	shareWindow     = 24 * time.Hour // the miners that answered within it are counted
@@ -132,7 +133,7 @@ func searchModels(value string) (models []string, wrong string) {
 	for id := range strings.SplitSeq(value, ",") {
 		id = strings.TrimSpace(id)
 		switch {
-		case len(id) > maxModelIDLen || !reModelID.MatchString(id):
+		case !modelname.ValidID(id):
 			return nil, fmt.Sprintf("holds %q, which is not a model id", id)
 		case strings.EqualFold(id, everyModel):
 			return nil, "holds " + everyModel + " beside a model id"
@@ -219,7 +220,7 @@ func readShareFile(dir string, now int64) (sharedState, error) {
 	miners := map[string]sharedMiner{}
 	for id, m := range kept.Miners {
 		if sharedMinerID.MatchString(id) && m.At > 0 && m.At <= now && m.Bad >= 0 && m.Bad <= now {
-			maps.DeleteFunc(m.Models, func(model string, at int64) bool { return !sharedMinerID.MatchString(model) || at <= 0 || at > now })
+			maps.DeleteFunc(m.Models, func(model string, at int64) bool { return !modelname.ValidID(model) || at <= 0 || at > now })
 			boundModels(m.Models)
 			miners[id] = m
 		}
@@ -297,7 +298,7 @@ func (s *searchShare) answered(miner string, can bool, proof envelopeProof, mode
 	case proof == badProof:
 		m.Bad = now
 	}
-	if sharedMinerID.MatchString(model) {
+	if modelname.ValidID(model) {
 		if m.Models == nil {
 			m.Models = map[string]int64{}
 		}
@@ -367,9 +368,13 @@ func (s *searchShare) serves() (mode, models string) {
 	return s.mode, strings.Join(s.models, ",")
 }
 
-// opens says that the host lets this model search.
-func (s *searchShare) opens(model string) bool {
-	return slices.Contains(s.models, model) || slices.Contains(s.models, everyModel)
+// Check the serving ID literally. A named model's permission does not follow
+// replaces. Measure the successor and name it before opening search on it.
+func (s *searchShare) permits(model string, successor bool) bool {
+	if slices.Contains(s.models, everyModel) {
+		return !successor
+	}
+	return slices.Contains(s.models, model)
 }
 
 // offer is what a question that asks for a search offers its miner now.
@@ -428,7 +433,7 @@ func (s *searchShare) everyMiner() map[string]sharedMiner {
 // for a model that may not search, and while fewer than half of the miners that answered on it in the last day can. A model
 // that nobody answered on is worth what all the miners are, and so is "".
 func (s *searchShare) announced(model string) (kind string, engines []string) {
-	if s == nil || !s.opens(model) {
+	if s == nil || !s.permits(model, false) {
 		return "", nil
 	}
 	s.mu.Lock()

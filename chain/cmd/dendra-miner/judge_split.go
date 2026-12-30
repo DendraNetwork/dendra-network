@@ -81,11 +81,7 @@ func (s *judgeSplit) resume(answer, prompt string, cap *int, c judgeConfig, f ju
 			s.stage = judgeSplitUnmatched
 		}
 	}
-	trace := map[string]any{"stage": s.stage, "refs": append([]string{}, s.refs...), "n_gen": len(s.refs)}
-	for k, v := range s.notes {
-		trace[k] = v
-	}
-	return judgeResult{Verdict: judgeUnknown, Stage: s.stage, Trace: trace}, nil
+	return judgeTrace(judgeUnknown, s.stage, s.refs, s.notes), nil
 }
 
 const (

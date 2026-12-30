@@ -13,16 +13,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The declaration of the models a miner serves (G8). Once the chain enforces its model registry, a miner is
-// drawn on a job only if it listed the job's model and the job's embedder at or before the job's pool anchor
-// (x/jobs/keeper/job_models.go::servesWork), and sits on its audit jury only if it listed the job's judge and
-// embedder (servesAudit). The list is the chain's, replaced as a whole by `tx jobs set-served-models`
-// (x/jobs/keeper/served_models.go::SetServedModels), which refuses the whole list when one id is not
-// declarable (servedList).
-//
-// What the miner runs is its Wish: the model its engine serves, the embedder the kit computes with, and the
-// judge when the judge role is on. The declaration reads the registry and lists, of what the miner runs, only
-// what the chain would accept; it assumes no list of models of its own.
+// The chain draws juries from declared models. Advertise only eligible models this miner serves.
 
 // Chain is what a declaration reads and signs through; *chaincli.Chain is one.
 type Chain interface {
@@ -34,12 +25,8 @@ type Chain interface {
 
 var _ Chain = (*chaincli.Chain)(nil)
 
-// Wish is what the miner runs.
 type Wish struct {
-	// Work are the ids of the settings' models= line, in their order. The engine serves the first alone
-	// (run_verb.go::legacyEnv sets OLLAMA_MODEL and DENDRA_MODEL_ID to it, and Startup.ForJob answers every
-	// job with it), so only the first is declared: a declared model the engine does not serve would draw the
-	// miner on jobs whose commit the chain refuses (x/jobs/keeper/job_models.go::commitModelAllowed).
+	// Declare only the first configured model. It is the only one the engine serves.
 	Work []string
 	// Embedder is the embedding model the kit computes with (run_verb.go::deployedEmbedModel).
 	Embedder string
@@ -55,9 +42,7 @@ type Wish struct {
 // ReadFiche reads by name or by number.
 const judgeKind = modelregistrytypes.ModelKind_MODEL_KIND_JUDGE
 
-// SunsetMargin is the blocks a model must still have before its sunset to be declared: the transaction
-// lands after three reads and a gas simulation, often two blocks or more after the reading, and the chain
-// refuses the whole list when one id is past its sunset there.
+// SunsetMargin prevents a declaration from expiring while the transaction is in flight.
 const SunsetMargin = 10
 
 // Model is what the declaration reads of one registry record.
@@ -70,17 +55,12 @@ type Model struct {
 	Fiche Fiche
 }
 
-// Registry is the registry as one declaration reads it: the height of the reading, the judge and the
-// embedder in force there ("" for none), the next announced judge ("" for none), and every registered model
-// by id.
+// Registry records the active models and their eligibility at one height.
 type Registry struct {
 	Height          int64
 	Judge, Embedder string
 	NextJudge       string
-	// PastJudges are the judges already activated by the reading and never revoked, latest activation
-	// first: the judge in force among them, and the ones before it that jobs in flight may still be frozen
-	// on, or that the chain hands back to when the one in force is revoked or reaches its sunset
-	// (x/modelregistry/keeper/is_active.go::CurrentOfKind walks the schedule down).
+	// PastJudges remain relevant to jobs that opened before the current judge took over.
 	PastJudges []string
 	Models     map[string]Model
 }
@@ -99,10 +79,7 @@ type Plan struct {
 	Notes   []string
 }
 
-// Declarable mirrors x/modelregistry/types/model.go::DeclarableAt for a transaction that lands within
-// SunsetMargin blocks of height h: registered, never revoked, and not past its sunset by then. An announced
-// model that is not active yet is declarable, so the kit can declare it while it preloads it. The declaration
-// pass and the catalog of `fit` (internal/fit/registry.go) read this one rule.
+// Declarable checks whether the chain will accept this model at the expected height.
 func (r Registry) Declarable(id string) (bool, string) {
 	m, ok := r.Models[id]
 	switch {
@@ -116,23 +93,8 @@ func (r Registry) Declarable(id string) (bool, string) {
 	return true, ""
 }
 
-// MakePlan decides the list from what the miner runs, the registry and `max_served_models`. The priority,
-// when the list would exceed the maximum, is the model the engine serves, then the embedder and the judge
-// in force without which no job draws the miner, then the next announced judge, then the earlier judges,
-// latest first.
-//
-// The kit's embedder is declared while it is declarable, whether or not it is the one in force: jobs in
-// flight frozen on it still draw their audit jury from the current lists (x/jobs/keeper/audit_committee.go),
-// and an embedder announced ahead is declared before it comes into force. The next announced judge is
-// declared ahead for the same reason: a job anchored once it is in force draws only jurors that listed it
-// at or before the anchor (x/jobs/keeper/job_models.go::servesAudit, pool_freeze.go). The earlier judges
-// still declarable stay declared: jobs in flight frozen on them draw their jury from the current lists, and
-// the chain hands the judge back to the latest of them when the one in force is revoked or reaches its sunset.
-func MakePlan(w Wish, r Registry, max uint64) Plan { return makePlan(w, r, max, nil, nil) }
-
-// makePlan is MakePlan with the serve gate and the list the chain holds: serves, when set, says whether this machine
-// can serve a declarable id and why not, and an id it refuses takes no place in the list; served is the chain's list
-// for this miner, whose judges an unread role keeps (Wish.JudgeUnread).
+// Keep past judges for in-flight jobs and declare the next judge before its first draw.
+// The serve gate filters candidates before they count against the registry limit.
 func makePlan(w Wish, r Registry, max uint64, serves func(id string) (bool, string), served []string) Plan {
 	type want struct{ id, skip string }
 	var wants []want
@@ -208,7 +170,6 @@ func makePlan(w Wish, r Registry, max uint64, serves func(id string) (bool, stri
 	return p
 }
 
-// field reads a field of a chain answer under its proto name or its JSON name.
 func field(d wire.Object, snake, camel string) any {
 	if v, ok := d[snake]; ok {
 		return v
@@ -229,7 +190,6 @@ func height(d wire.Object, snake, camel string) (int64, error) {
 	return int64(n), nil
 }
 
-// inForce reads the id of the judge or the embedder of a current-models answer; an absent entry is none.
 func inForce(d wire.Object, name string) (string, error) {
 	raw, present := d[name]
 	if !present || raw == nil {
@@ -250,9 +210,7 @@ func inForce(d wire.Object, name string) (string, error) {
 	return id, nil
 }
 
-// ReadRegistry reads the registry: `query modelregistry current-models 0` for the height and the models in
-// force, `query modelregistry models` for every record. Any answer it cannot read is an error, never an
-// empty registry: a declaration decided on a failed read would clear a miner's list.
+// ReadRegistry reads the model registry and its activation state.
 func ReadRegistry(c Chain) (Registry, error) {
 	cur, err := c.Read("query", "modelregistry", "current-models", "0", "--output", "json")
 	if err != nil {
@@ -334,7 +292,6 @@ func ReadRegistry(c Chain) (Registry, error) {
 	return r, nil
 }
 
-// workInForce reads the ids of the work models in force of a current-models answer; an absent list is none.
 func workInForce(d wire.Object) ([]string, error) {
 	raw, present := d["work"]
 	if !present || raw == nil {
@@ -422,9 +379,7 @@ const (
 	StateUnregistered = "unregistered"
 )
 
-// How long the miner waits before the next pass: a list the chain agrees with is read again every
-// AgreedEvery, to follow a revocation, a sunset or a new judge or embedder in force; any other state is read
-// again after RetryEvery.
+// Recheck even an agreed list because a model can expire or be revoked.
 const (
 	AgreedEvery = 10 * time.Minute
 	RetryEvery  = time.Minute
@@ -473,9 +428,7 @@ type Declarer struct {
 	Gate  Servable
 }
 
-// serves is the gate's answer for a declarable id, on the engine its kind runs on: a judge on the judge's, an
-// embedder (which no commit names) without a check, any other model on the work engine. The engine serves a
-// model under its registry id (run_verb.go::legacyEnv sets OLLAMA_MODEL to it; the judge asks for its id).
+// Check local eligibility before a model takes a slot in the declaration.
 func (d *Declarer) serves(reg Registry, armed bool, notes *[]string) func(string) (bool, string) {
 	gate := d.Gate
 	if gate == nil {
@@ -534,7 +487,21 @@ func (d *Declarer) Pass(now time.Time) Report {
 		return unread(err)
 	}
 	var warned []string
-	plan := makePlan(d.Wish, reg, rep.Max, d.serves(reg, ReadArmed(d.Chain), &warned), served)
+	serves := d.serves(reg, ReadArmed(d.Chain), &warned)
+	plan := makePlan(d.Wish, reg, rep.Max, serves, served)
+	// The margin protects a new transaction. Leave an existing declaration
+	// alone when its only change would be to drop work before sunset.
+	if len(d.Wish.Work) == 1 && len(served) == len(plan.Declare)+1 && uint64(len(served)) <= rep.Max {
+		id := d.Wish.Work[0]
+		m := reg.Models[id]
+		if m.Revoked == 0 && m.ActivateHeight > 0 && m.ActivateHeight <= reg.Height && reg.Height < m.SunsetHeight && m.SunsetHeight-reg.Height <= SunsetMargin &&
+			slices.Contains(served, id) && slices.Equal(slices.DeleteFunc(slices.Clone(served), func(s string) bool { return s == id }), plan.Declare) {
+			if ok, _ := serves(id); ok {
+				plan.Declare = served
+				plan.Skipped = slices.DeleteFunc(plan.Skipped, func(s Skip) bool { return s.ID == id })
+			}
+		}
+	}
 	rep.Planned = append(rep.Planned, plan.Declare...)
 	rep.Skipped = append(rep.Skipped, plan.Skipped...)
 	rep.Notes = append(plan.Notes, warned...)

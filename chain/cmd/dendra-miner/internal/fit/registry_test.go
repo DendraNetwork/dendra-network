@@ -350,13 +350,13 @@ func TestRecordWithNoComputeStartsFromTheSafeFallback(t *testing.T) {
 	if c.Entry.ID != "old" || c.Pinned || c.Settings != Safe() {
 		t.Fatalf("%+v pinned %v settings %+v", c.Entry, c.Pinned, c.Settings)
 	}
-	// A table of a file pins nothing either.
+	// An entry without compute settings uses the safe configuration.
 	if c := mustPick(t, []Card{card(24564, 0)}, Table{{ID: "a", MinMemMB: 5000}}, ""); c.Pinned || c.Settings != Safe() {
 		t.Fatalf("table: pinned %v settings %+v", c.Pinned, c.Settings)
 	}
 }
 
-func mustPickFrom(t *testing.T, cards []Card, cat Catalog, want string) Choice {
+func mustPickFrom(t *testing.T, cards []Card, cat *RegistryCatalog, want string) Choice {
 	t.Helper()
 	c, err := PickFrom(cards, cat, want)
 	if err != nil {

@@ -7,7 +7,7 @@ import (
 	"strconv"
 )
 
-// doctype is the keyword that opens the reference's error page, written there in capitals.
+// Keep the uppercase doctype in the HTTP error page.
 const doctype = "DOCTYPE"
 
 func unsupportedMethod(w http.ResponseWriter, r *http.Request) {

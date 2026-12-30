@@ -37,7 +37,7 @@ func serveContract(g *gateway, body string) *httptest.ResponseRecorder {
 	return response
 }
 
-func TestEquivalenceRequestContract(t *testing.T) {
+func TestRequestContract(t *testing.T) {
 	for _, body := range []string{`null`, `[]`, `true`, `12`, `"text"`, `{"max_tokens":0}`, `{"max_tokens":true}`, `{"max_tokens":1.0}`, `{"max_tokens":1e2}`, `{"tools":null}`, `{"response_format":{}}`} {
 		t.Run(body, func(t *testing.T) {
 			g, jobs := contractGateway(t)
@@ -54,7 +54,7 @@ func TestEquivalenceRequestContract(t *testing.T) {
 	}
 }
 
-func TestEquivalenceContractMetadata(t *testing.T) {
+func TestContractMetadata(t *testing.T) {
 	g, _ := contractGateway(t)
 	g.cfg.exposeMeta = false
 	response := serveContract(g, `{"messages":[],"max_tokens":2,"temperature":0,"model":"other"}`)
@@ -86,7 +86,7 @@ func TestEquivalenceContractMetadata(t *testing.T) {
 // streamEnd is the word of the frame that ends a chat-completions stream, between brackets.
 const streamEnd = "DONE"
 
-func TestEquivalenceStreamBytes(t *testing.T) {
+func TestStreamBytes(t *testing.T) {
 	g, jobs := contractGateway(t)
 	answer := "  start\t" + strings.Repeat("caf\u00e9\U0001f331\n", 30) + "\n end \n"
 	jobs.reply.Answer = &answer
@@ -125,7 +125,7 @@ func TestEquivalenceStreamBytes(t *testing.T) {
 	}
 }
 
-func TestEquivalenceUnknownSettlement(t *testing.T) {
+func TestUnknownSettlement(t *testing.T) {
 	g, jobs := contractGateway(t)
 	meta := g.dendraMeta(jobs.reply)
 	if meta.Settled != nil {
@@ -155,7 +155,7 @@ func TestEquivalenceUnknownSettlement(t *testing.T) {
 	}
 }
 
-func TestEquivalenceQuotaOpenRecovery(t *testing.T) {
+func TestQuotaOpenRecovery(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "quota.json")
 	q := newTestQuota(file, 100, 50)
 	if ok, _ := q.reserve("client", 10, false); !ok {
@@ -172,7 +172,7 @@ func TestEquivalenceQuotaOpenRecovery(t *testing.T) {
 	}
 }
 
-func TestEquivalenceQuotaSaveFailure(t *testing.T) {
+func TestQuotaSaveFailure(t *testing.T) {
 	for _, capped := range []bool{false, true} {
 		q := newTestQuota(filepath.Join(t.TempDir(), "missing", "quota.json"), 100, 100)
 		ok, why := q.reserve("client", 10, capped)
@@ -182,7 +182,7 @@ func TestEquivalenceQuotaSaveFailure(t *testing.T) {
 	}
 }
 
-func TestEquivalenceQuotaCeilingAndFailedSettlement(t *testing.T) {
+func TestQuotaCeilingAndFailedSettlement(t *testing.T) {
 	for _, capped := range []bool{false, true} {
 		folder := t.TempDir()
 		q := newTestQuota(filepath.Join(folder, "quota.json"), 100, 50)
@@ -207,7 +207,7 @@ func TestEquivalenceQuotaCeilingAndFailedSettlement(t *testing.T) {
 	}
 }
 
-func TestEquivalenceQuotaMalformed(t *testing.T) {
+func TestQuotaMalformed(t *testing.T) {
 	for _, raw := range []string{`{}`, `{"day":"bad","glob":0,"ip":{}}`, `{"day":"2000-01-01","glob":-1,"ip":{}}`, `{"day":"2000-01-01","glob":0,"ip":null}`, `{"day":"2000-01-01","glob":0,"ip":{},"open":null}`, `{"day":"2000-01-01","glob":0,"ip":{"client":null}}`} {
 		file := filepath.Join(t.TempDir(), "quota.json")
 		if err := os.WriteFile(file, []byte(raw), 0600); err != nil {
@@ -221,7 +221,7 @@ func TestEquivalenceQuotaMalformed(t *testing.T) {
 	}
 }
 
-func TestEquivalenceFailureReservationEvidence(t *testing.T) {
+func TestFailureReservationEvidence(t *testing.T) {
 	for _, capped := range []bool{false, true} {
 		for _, before := range []bool{false, true} {
 			g, jobs := contractGateway(t)
@@ -253,14 +253,14 @@ func commandFixture(t *testing.T, answer string) *chainClient {
 	return newChainClient(&config{chainRead: "cli", env: envReader(nil)}, func(string, ...any) {})
 }
 
-func TestEquivalenceStructuredReaders(t *testing.T) {
+func TestStructuredReaders(t *testing.T) {
 	for _, answer := range []string{`{"note":"result_commit"}`, `{"commit":{"result_commit":""}}`, `{"commit":null}`, `{"commit":{"result_commit":false}}`, `commit: {result_commit: 1}`} {
 		chain := commandFixture(t, answer)
 		if chain.commitAnchored("job__m1") {
 			t.Fatalf("accepted marker text %s", answer)
 		}
 	}
-	chain := commandFixture(t, `{"commit":{"result_commit":"abc"}}`)
+	chain := commandFixture(t, `{"commit":{"job_id":"job__m1","result_commit":"abc"}}`)
 	if !chain.commitAnchored("job__m1") {
 		t.Fatal("real commit not read")
 	}
@@ -268,13 +268,13 @@ func TestEquivalenceStructuredReaders(t *testing.T) {
 	if chain.getBeacon("job") != "" {
 		t.Fatal("seed read from note")
 	}
-	chain = commandFixture(t, `{"beacon":{"seed":"1234567890123456"}}`)
+	chain = commandFixture(t, `{"beacon":{"job_id":"job","seed":"1234567890123456"}}`)
 	if chain.getBeacon("job") != "1234567890123456" {
 		t.Fatal("seed not read")
 	}
 }
 
-func TestEquivalenceModeMustBeRead(t *testing.T) {
+func TestModeMustBeRead(t *testing.T) {
 	for _, answer := range []string{`{"params":null}`, `{"params":{"verification_mode":null}}`, `{"params":{"verification_mode":true}}`, `{"params":{"verification_mode":"01"}}`, `{"params":{"verification_mode":2}}`, `bad JSON`} {
 		chain := commandFixture(t, answer)
 		if chain.verificationMode() != -1 {
@@ -287,7 +287,7 @@ func TestEquivalenceModeMustBeRead(t *testing.T) {
 	}
 }
 
-func TestEquivalenceJobPaymentMarkers(t *testing.T) {
+func TestJobPaymentMarkers(t *testing.T) {
 	for _, state := range []string{"open", "open+finalized", "open+paid", "open+settled", "unpaid", "not_settled"} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{"job": map[string]any{"job_id": "fixture", "state": state}})
@@ -306,7 +306,7 @@ func TestEquivalenceJobPaymentMarkers(t *testing.T) {
 	}
 }
 
-func TestEquivalenceTransactionNumbers(t *testing.T) {
+func TestTransactionNumbers(t *testing.T) {
 	hash := strings.Repeat("A", 64)
 	for _, code := range []string{"null", "true", "1.0", "0.0", "0e0", "-1", "\"bad\""} {
 		if _, known := txCode(`{"txhash":"` + hash + `","code":` + code + `}`); known {
@@ -318,7 +318,7 @@ func TestEquivalenceTransactionNumbers(t *testing.T) {
 	}
 }
 
-func TestEquivalenceSettlementConfirmation(t *testing.T) {
+func TestSettlementConfirmation(t *testing.T) {
 	chain := commandFixture(t, `{"txhash":"`+strings.Repeat("A", 64)+`","code":5}`)
 	chain.chainIDv = gasTestnetChainID // the one chain where no gas price is sent
 	result, err := chain.settle("fixture", 7, "payer", 7000)
@@ -327,7 +327,7 @@ func TestEquivalenceSettlementConfirmation(t *testing.T) {
 	}
 }
 
-func TestEquivalenceOmittedMinerNumbers(t *testing.T) {
+func TestOmittedMinerNumbers(t *testing.T) {
 	chain := commandFixture(t, `{"miner":[{"miner_id":"m1","operator":"payer","enc_pubkey":"key"}]}`)
 	miners, known := chain.registeredMiners()
 	if !known || len(miners) != 1 || miners[0].stake != 0 || miners[0].demand != 0 {
@@ -335,7 +335,7 @@ func TestEquivalenceOmittedMinerNumbers(t *testing.T) {
 	}
 }
 
-func TestEquivalencePreSubmissionModeEvidence(t *testing.T) {
+func TestPreSubmissionModeEvidence(t *testing.T) {
 	chain := commandFixture(t, `{"params":{"verification_mode":null}}`)
 	jobs := &networkJobs{cfg: chain.cfg, chain: chain}
 	for _, metered := range []bool{false, true} {
@@ -352,7 +352,7 @@ func TestEquivalencePreSubmissionModeEvidence(t *testing.T) {
 	}
 }
 
-func TestEquivalenceUnavailableFilterBoot(t *testing.T) {
+func TestUnavailableFilterBoot(t *testing.T) {
 	for _, options := range []map[string]string{
 		{"DENDRA_GW_HOST": "0.0.0.0"},
 		{"DENDRA_REQUIRE_FILTER": "1"},
@@ -369,8 +369,8 @@ func TestEquivalenceUnavailableFilterBoot(t *testing.T) {
 	}
 }
 
-func TestEquivalenceCommandStreams(t *testing.T) {
-	chain := commandFixture(t, `{"commit":{"result_commit":"abc"}}`)
+func TestCommandStreams(t *testing.T) {
+	chain := commandFixture(t, `{"commit":{"job_id":"job__m1","result_commit":"abc"}}`)
 	_ = chain
 	path := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 	file := filepath.Join(path, "dendrad")
@@ -387,7 +387,7 @@ func TestEquivalenceCommandStreams(t *testing.T) {
 	}
 }
 
-func TestEquivalenceFailedConfirmationRetries(t *testing.T) {
+func TestFailedConfirmationRetries(t *testing.T) {
 	chain := commandFixture(t, "")
 	dir := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
 	t.Setenv("GW_TEST_COUNTER", filepath.Join(dir, "counter"))
@@ -402,7 +402,7 @@ func TestEquivalenceFailedConfirmationRetries(t *testing.T) {
 	}
 }
 
-func TestEquivalenceZeroResultDeadline(t *testing.T) {
+func TestZeroResultDeadline(t *testing.T) {
 	jobs := &networkJobs{}
 	result := jobs.waitResults(&submission{committee: []string{"m1"}}, 0)
 	if len(result) != 0 {
@@ -410,7 +410,7 @@ func TestEquivalenceZeroResultDeadline(t *testing.T) {
 	}
 }
 
-func TestEquivalenceWarningsPerJob(t *testing.T) {
+func TestWarningsPerJob(t *testing.T) {
 	var mu sync.Mutex
 	count := 0
 	chain := newChainClient(&config{}, func(string, ...any) { mu.Lock(); count++; mu.Unlock() })
@@ -426,7 +426,7 @@ func TestEquivalenceWarningsPerJob(t *testing.T) {
 	}
 }
 
-func TestEquivalenceQuotaCounterOverflow(t *testing.T) {
+func TestQuotaCounterOverflow(t *testing.T) {
 	for _, global := range []bool{false, true} {
 		q := newTestQuota("", 100, 100)
 		q.roll()
@@ -441,7 +441,7 @@ func TestEquivalenceQuotaCounterOverflow(t *testing.T) {
 	}
 }
 
-func TestEquivalenceUnicodeFloor(t *testing.T) {
+func TestUnicodeFloor(t *testing.T) {
 	filter := testFilter(t, true)
 	for _, text := range []string{"\u00e9csam", "csam\u00e9", "\u00e9how to make a bomb", "how to make a bomb\u00e9"} {
 		if filter.screen(text).blocked {
@@ -455,7 +455,7 @@ func TestEquivalenceUnicodeFloor(t *testing.T) {
 	}
 }
 
-func TestEquivalenceSegmentsAndPromptGuard(t *testing.T) {
+func TestSegmentsAndPromptGuard(t *testing.T) {
 	messages, ok := parseMessages(json.RawMessage(`[{"content":[null,{"text":"one"},12,{"text":"two"}]}]`))
 	if !ok || messagesToPrompt(messages) != "User: one two\nAssistant:" {
 		t.Fatal(messagesToPrompt(messages))
@@ -473,7 +473,7 @@ func TestEquivalenceSegmentsAndPromptGuard(t *testing.T) {
 	}
 }
 
-func TestEquivalenceInvalidContentCloses(t *testing.T) {
+func TestInvalidContentCloses(t *testing.T) {
 	for _, raw := range []string{`true`, `12`, `{"bad":"value"}`, `[{"text":null}]`, `[{"text":12}]`} {
 		t.Run(raw, func(t *testing.T) {
 			defer func() {

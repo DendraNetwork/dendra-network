@@ -20,15 +20,18 @@ func TestEvaluateRunsInOrderAndHonorsSkip(t *testing.T) {
 	}
 	st := newState()
 	got := f.app.evaluate(context.Background(), &st)
-	if names(got) != "blocks,memory,kit,grading,payout,bot,balance,disk,front" {
+	if names(got) != "blocks,memory,kit,payout,bot,balance,disk,front" {
 		t.Fatalf("the checks did not run in the fixed order (the fixture leaves the proof check off): %s", names(got))
 	}
 	f.proofOn(nil)
-	if all := f.app.evaluate(context.Background(), &st); names(all) != "blocks,memory,kit,grading,payout,bot,proof,balance,disk,front" {
+	checks := "proof"
+	/*
+	*/
+	if all := f.app.evaluate(context.Background(), &st); names(all) != "blocks,memory,kit,payout,bot,"+checks+",balance,disk,front" {
 		t.Fatalf("the proof check runs after the bot check: %s", names(all))
 	}
 	f.setConfig(map[string]string{setSkip: ""})
-	if all := f.app.evaluate(context.Background(), &st); names(all) != "blocks,memory,kit,grading,payout,bot,proof,interval,balance,disk,front" {
+	if all := f.app.evaluate(context.Background(), &st); names(all) != "blocks,memory,kit,payout,bot,"+checks+",interval,balance,disk,front" {
 		t.Fatalf("every check, the balance, disk and front checks after the interval check: %s", names(all))
 	}
 	for _, nr := range got {
@@ -38,7 +41,7 @@ func TestEvaluateRunsInOrderAndHonorsSkip(t *testing.T) {
 	}
 	f.setConfig(map[string]string{setSkip: "blocks,payout"})
 	got = f.app.evaluate(context.Background(), &st)
-	if names(got) != "memory,kit,grading,bot,proof,interval,balance,disk,front" {
+	if names(got) != "memory,kit,bot,"+checks+",interval,balance,disk,front" {
 		t.Errorf("the skipped checks must stay out: %s", names(got))
 	}
 }

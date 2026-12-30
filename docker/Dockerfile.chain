@@ -1,4 +1,4 @@
-# Dendra testnet Cosmos node: the `dendrad` binary, compiled here and run natively (`dendrad start`)
+# Dendra development node: the `dendrad` binary, compiled here and run natively (`dendrad start`)
 # against a frozen genesis assembled on first boot by entrypoint-chain.sh. No ignite at runtime.
 # Build context = repository root.
 # Go: go.mod declares its own toolchain and carries a `tool` block (Go 1.24+); older toolchains fail here.

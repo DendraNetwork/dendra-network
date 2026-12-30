@@ -22,6 +22,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
@@ -71,9 +72,9 @@ case "$1 $2 $3" in
   "query jobs params") echo '{"params":{"verification_mode":1,"enforce_model_registry":false}}' ;;
   "query jobs assigned-committee") [ -f "$D/undrawn" ] && exit 1; echo '{"members":["dm1"]}' ;;
   "query jobs list-miner") echo '{"miner":[{"miner_id":"dm1","operator":"o1","enc_pubkey":"'"$DENDRA_BENCH_PUB"'"}],"pagination":{}}' ;;
-  "query jobs get-beacon") echo '{"beacon":{"seed":"1234567890123456"}}' ;;
+  "query jobs get-beacon") echo '{"beacon":{"job_id":"'"$4"'","seed":"1234567890123456"}}' ;;
   "query jobs get-commit") [ -f "$D/commit-$4" ] && { cat "$D/commit-$4"; exit 0; }
-    [ -f "$D/commit" ] || absent; echo '{"commit":{"result_commit":"abc"}}' ;;
+    [ -f "$D/commit" ] || absent; echo '{"commit":{"job_id":"'"$4"'","result_commit":"abc"}}' ;;
   "query jobs get-job")
     [ -f "$D/unreadable" ] && exit 1
     s=$(cat "$D/job-$4") || absent
@@ -135,6 +136,18 @@ type settleBench struct {
 // newSettleBench starts a gateway on the chain and the home of dir, which a second call resumes.
 func newSettleBench(t *testing.T, dir string, over map[string]string) *settleBench {
 	t.Helper()
+	return startSettleBench(t, dir, over, false)
+}
+
+// A test clock advances when every goroutine is waiting. Keep both HTTP handlers
+// on that clock, since a socket read can be unblocked outside the test.
+func clockedSettlement(t *testing.T, name string, run func(*testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) { synctest.Test(t, run) })
+}
+
+func startSettleBench(t *testing.T, dir string, over map[string]string, inProcess bool) *settleBench {
+	t.Helper()
 	b := &settleBench{t: t, dir: dir, text: "the answer"}
 	bin := filepath.Join(dir, "bin")
 	for _, d := range []string{bin, b.chainFile(""), filepath.Join(dir, "home")} {
@@ -153,21 +166,25 @@ func newSettleBench(t *testing.T, dir string, over map[string]string) *settleBen
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("DENDRA_BENCH_CHAIN", b.chainFile(""))
 	t.Setenv("DENDRA_BENCH_PUB", hex.EncodeToString(miner.PublicKey().Bytes()))
-	relay := httptest.NewServer(b.relayOf(miner))
-	t.Cleanup(relay.Close)
-	node := httptest.NewServer(http.HandlerFunc(b.rest))
-	t.Cleanup(node.Close)
+	relayURL, nodeURL := "http://relay.invalid", "http://node.invalid"
+	if !inProcess {
+		relay := httptest.NewServer(b.relayOf(miner))
+		t.Cleanup(relay.Close)
+		node := httptest.NewServer(http.HandlerFunc(b.rest))
+		t.Cleanup(node.Close)
+		relayURL, nodeURL = relay.URL, node.URL
+	}
 	salt := filepath.Join(dir, "salt")
 	if err := os.WriteFile(salt, []byte(strings.Repeat("s", 32)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	env := map[string]string{
-		"DENDRA_IP_SALT_FILE": salt, "DENDRA_FREE_TIER": "1", "DENDRA_OUT_ALLOW": "32", "DENDRA_REST_URL": node.URL,
+		"DENDRA_IP_SALT_FILE": salt, "DENDRA_FREE_TIER": "1", "DENDRA_OUT_ALLOW": "32", "DENDRA_REST_URL": nodeURL,
 		"DENDRA_FREE_UDNDR_DAY": "1000000", "DENDRA_FREE_MAX_FEE_UDNDR": "20000",
 		"DENDRA_QUOTA_FILE": filepath.Join(dir, "quota.json"), "DENDRA_HOME": filepath.Join(dir, "home"),
 		"DENDRA_FREE_POW_BITS": "8", "DENDRA_GAS_RESERVE_UDNDR": "700", "DENDRA_MIN_GAS_PRICES": "0.01udndr",
 		"DENDRA_FREE_KEYS_IP": "100", "DENDRA_FREE_KEYS_NET48": "100", "DENDRA_FREE_TOK_IP": "1000000",
-		"DENDRA_RELAY": relay.URL, "DENDRA_TIMEOUT": "20",
+		"DENDRA_RELAY": relayURL, "DENDRA_TIMEOUT": "20",
 	}
 	for k, v := range over {
 		env[k] = v
@@ -177,6 +194,10 @@ func newSettleBench(t *testing.T, dir string, over map[string]string) *settleBen
 		t.Fatal(err)
 	}
 	b.g = newGateway(cfg, b.log.logf)
+	if inProcess {
+		b.g.payer.http.Transport = fixtureTransport(http.HandlerFunc(b.rest))
+		b.g.jobs.(*networkJobs).relay.http.Transport = fixtureTransport(b.relayOf(miner))
+	}
 	b.g.payer.chainIDv, b.g.filter, b.g.gwAddr = "dendra-bench", nil, settleBenchAddr
 	b.g.payer.stopping, b.stop = context.WithCancel(context.Background())
 	t.Cleanup(func() { b.stop(); noPaymentLeft(t) })
@@ -213,7 +234,7 @@ func (b *settleBench) rest(w http.ResponseWriter, r *http.Request) {
 	kind, key, _ := strings.Cut(path, "/")
 	args := map[string][]string{
 		"params": {"jobs", "params"}, "miner": {"jobs", "list-miner"}, "assigned_committee": {"jobs", "assigned-committee"},
-		"beacon": {"jobs", "get-beacon"}, "commit": {"jobs", "get-commit", key}, "job": {"jobs", "get-job", key},
+		"beacon": {"jobs", "get-beacon", key}, "commit": {"jobs", "get-commit", key}, "job": {"jobs", "get-job", key},
 	}[kind]
 	hash, isTx := strings.CutPrefix(r.URL.Path, "/cosmos/tx/v1beta1/txs/")
 	switch {
@@ -235,7 +256,7 @@ func (b *settleBench) rest(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			clock = []byte(time.Now().UTC().Format(time.RFC3339Nano))
 		}
-		io.WriteString(w, `{"block":{"header":{"height":"`+string(height)+`","time":"`+string(clock)+`"}}}`)
+		io.WriteString(w, `{"block":{"header":{"chain_id":"dendra-bench","height":"`+string(height)+`","time":"`+string(clock)+`"}}}`)
 		return
 	}
 	b.mu.Lock()
@@ -370,7 +391,9 @@ func (b *settleBench) files() []string {
 	}
 	var names []string
 	for _, e := range entries {
-		names = append(names, e.Name())
+		if !strings.HasPrefix(e.Name(), ".writing-") { // a write under way: its name goes away with the rename
+			names = append(names, e.Name())
+		}
 	}
 	return names
 }
@@ -720,7 +743,7 @@ func TestJobAndCommitReadsHaveThreeAnswers(t *testing.T) {
 		cli    string // what dendrad does for the same thing
 		want   reading
 	}{
-		{"there", 200, `{"commit":{"result_commit":"abc"},"job":{"job_id":"job1","state":"open"}}`, `echo "$BODY"`, readThere},
+		{"there", 200, `{"commit":{"job_id":"job1__dm1","result_commit":"abc"},"job":{"job_id":"job1","state":"open"}}`, `echo "$BODY"`, readThere},
 		{"absent", 404, missing, `echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1`, readAbsent},
 		{"a route the node does not serve", 404, `{"code":12,"message":"Not Implemented","details":[]}`,
 			`echo "Error: rpc error: code = Unimplemented desc = unknown method" >&2; exit 1`, readFailed},
@@ -775,7 +798,7 @@ func TestAnotherJobIsNoReading(t *testing.T) {
 func TestStuckJobGetsOneMoreSettlementAnHour(t *testing.T) {
 	stuck := func(t *testing.T, hour time.Duration, over map[string]string) *settleBench {
 		t.Helper()
-		b := newSettleBench(t, t.TempDir(), over)
+		b := startSettleBench(t, t.TempDir(), over, true)
 		b.quicken()
 		b.g.settlements.lateEvery = hour
 		b.set("commit", "")
@@ -786,7 +809,7 @@ func TestStuckJobGetsOneMoreSettlementAnHour(t *testing.T) {
 		b.until("the reserved settlements", 20*time.Second, func() bool { return strings.Contains(b.log.String(), "one more is sent every") })
 		return b
 	}
-	t.Run("until it is paid", func(t *testing.T) {
+	clockedSettlement(t, "until it is paid", func(t *testing.T) {
 		b := stuck(t, 1500*time.Millisecond, nil)
 		start := time.Now()
 		b.until("two more", 20*time.Second, func() bool { return b.lines("settle") >= freeSettleTries+2 })
@@ -800,7 +823,7 @@ func TestStuckJobGetsOneMoreSettlementAnHour(t *testing.T) {
 			t.Errorf("files %v after the payment", files)
 		}
 	})
-	t.Run("not beyond the budget of the day", func(t *testing.T) {
+	clockedSettlement(t, "not beyond the budget of the day", func(t *testing.T) {
 		b := stuck(t, 200*time.Millisecond, map[string]string{"DENDRA_FREE_UDNDR_DAY": "4300"})
 		if room := 4300 - (b.fee() + 4*700); room < 0 || room >= 700 {
 			t.Fatalf("the bench leaves %d udndr after the question, want room for no settlement", room)
@@ -810,10 +833,10 @@ func TestStuckJobGetsOneMoreSettlementAnHour(t *testing.T) {
 			t.Errorf("%d settlements sent, want %d; files %v", n, freeSettleTries, b.files())
 		}
 	})
-	t.Run("not without a ledger to hold it", func(t *testing.T) {
+	clockedSettlement(t, "not without a ledger to hold it", func(t *testing.T) {
 		b := stuck(t, time.Hour, nil)
 		b.stop()
-		next := newSettleBench(t, b.dir, nil)
+		next := startSettleBench(t, b.dir, nil, true)
 		next.quicken()
 		next.g.settlements.lateEvery, next.g.settlements.reserve = 200*time.Millisecond, nil
 		next.g.settlements.resume()
@@ -822,10 +845,10 @@ func TestStuckJobGetsOneMoreSettlementAnHour(t *testing.T) {
 			t.Errorf("%d settlements sent, want %d; %d jobs followed", n, freeSettleTries, next.g.settlements.running())
 		}
 	})
-	t.Run("counted by the next start too", func(t *testing.T) {
+	clockedSettlement(t, "counted by the next start too", func(t *testing.T) {
 		b := stuck(t, time.Hour, nil)
 		b.stop()
-		next := newSettleBench(t, b.dir, nil)
+		next := startSettleBench(t, b.dir, nil, true)
 		next.quicken()
 		charged := next.fee() + 4*700
 		next.money("the interrupted question charged whole", charged, 0)

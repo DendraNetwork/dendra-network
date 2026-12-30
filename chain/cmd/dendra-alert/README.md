@@ -1,10 +1,9 @@
 # dendra-alert
 
 `dendra-alert` sends the owner's alerts to a private chat channel through a webhook. It runs on
-the chain host every five minutes with the mainnet timer, or from the existing testnet cron. It reads the node and the services on that
+the chain host every five minutes with the mainnet timer. It reads the node and the services on that
 host and posts a message when something needs the owner: the block height stops, the node process
-grows past a memory limit, nodes are still below the kit floor shortly before its deadline, a
-ranked day was left without a grade, or the season payout cron raised its alert or went silent. It
+grows past a memory limit, miners are below the kit floor near its deadline, or a mainnet presence payout was missed. It
 also reads the proof feed (the age of its snapshot, and bursts of slash events), reports the measured
 block interval beside the one the chain parameters assume, and, once the Discord bot is reinstalled on
 the host, checks that the bot is there and can be watched.
@@ -62,7 +61,7 @@ pass with `journalctl -u dendra-watch.service`. The witness units are named `den
 The mainnet payout check reads the latest due presence epoch from the governed cadence and checks
 the node's finalization events for `emission_presence_epoch`, including epochs that paid zero coins.
 When the event is missing it verifies the parameters at that block before alerting. Block results
-are read through the local container. The mainnet board omits the testnet season. An unavailable
+are read through the local container. An unavailable
 proof or capacity feed appears as unknown on the board.
 
 ## Sub-commands
@@ -73,15 +72,12 @@ dendra-alert run      one pass: read, compare with the last pass, post what chan
 dendra-alert check-recipient   validate the alert webhook file locally and exit
 dendra-alert status   read everything and print it, the board as it would be sent now
                       included; posts nothing and writes no state
-dendra-alert network  print the state of the testnet or the mainnet (DENDRA_ALERT_NETWORK) read from public
+dendra-alert network  print the state of the mainnet (DENDRA_ALERT_NETWORK) read from public
                       endpoints only;
                       needs no webhook, no state directory and no host service; writes nothing
 dendra-alert dashboard [--listen 127.0.0.1:8787]
                       serve the state of `network` as a page for your own browser, on a
                       loopback address only; writes nothing
-dendra-alert baseline print the ranked days with no grade that the public status lists now,
-                      as ungraded_ranked_days=0,1,6 (nothing is written; install stores the list
-                      as the accepted days)
 dendra-alert test     post one test message to the webhook, and one to the board webhook
                       when it is set
 dendra-alert help     (also -h, --help)
@@ -97,8 +93,7 @@ every webhook that is set delivered.
 
 ## The network command
 
-`dendra-alert network` prints the state of a public network, the testnet or the mainnet, in one call, from
-any machine. `DENDRA_ALERT_NETWORK` picks the network: `testnet` (the default) or `mainnet`; any other value
+The network command reads the mainnet. If you set DENDRA_ALERT_NETWORK, any value other than mainnet
 is refused at start with exit 2. It reads only public endpoints (GET), needs no webhook, no state directory
 and no `$HOME`, reads nothing on the host, and writes nothing anywhere. It prints one line per figure:
 
@@ -112,7 +107,6 @@ and no `$HOME`, reads nothing on the host, and writes nothing anywhere. It print
 | `vrf key` | the REST `/dendra/jobs/v1/validator_vrf_key/<operator>`, only when `DENDRA_ALERT_NET_VRF_OPERATOR` and `DENDRA_ALERT_NET_VRF_PUBKEY` are set; otherwise the line says `not configured` and is no defect. An anchored key equal to the expected one is fine; a key that is different, or none anchored yet (the message says `host.sh anchor`), is a defect |
 | `active miners`, `nodes`, `kits`, `judges` | the capacity registry, with the same readers as the board: miners present on chain, live and proven nodes, proven nodes by kit, declared active judges. The mainnet reads `/hw-report/totals`. |
 | `proposals` | the REST `/cosmos/gov/v1/proposals` asked for the voting period: id, title, end time, expedited. More than one page is reported as unread |
-| `season`, `ungraded` | the season programme status: day (or `ended`), end time, ranked days with no grade. The mainnet has no programme: the lines say `not applicable on this network` |
 
 A field a feed leaves out is the zero of its type (a count of 0, day 0, not ended). A source that
 cannot be read, or a figure it cannot measure (null, not measured, malformed), prints `?`, adds a line
@@ -131,23 +125,20 @@ the exit code 1, like an unknown figure. There are three:
 - `height`: the latest block is older than `DENDRA_ALERT_NET_STALL_S` seconds, so the chain is not
   producing. A block dated after the reading is not counted as old.
 
-Each address and limit is a setting that is read from the environment only (the settings file is not
-read). An address the environment gives wins over the default of the network, on both networks. The
-defaults depend on `DENDRA_ALERT_NETWORK`:
+Environment variables override these public defaults. The network command ignores the host settings file.
 
-| Setting | Testnet (default) | Mainnet |
-|---|---|---|
-| `DENDRA_ALERT_NETWORK` | `testnet` | `mainnet` |
-| `DENDRA_ALERT_NET_RPC_URL` | `https://testnet-api.dendranetwork.com/rpc` | `https://api.dendranetwork.com/rpc` |
-| `DENDRA_ALERT_NET_REST_URL` | `https://testnet-api.dendranetwork.com/rest` | `https://api.dendranetwork.com/rest` |
-| `DENDRA_ALERT_NET_CAPACITY_URL` | `https://testnet-api.dendranetwork.com/capacity` | none: the lines do not apply |
-| `DENDRA_ALERT_NET_INFO_URL` | `https://testnet-api.dendranetwork.com/network-info.txt` | `https://api.dendranetwork.com/network-info.txt` |
-| `DENDRA_ALERT_PROGRAMME_URL` | `https://testnet-api.dendranetwork.com/final-season/v1` (shared with the grading check) | none: the lines do not apply |
-| `DENDRA_ALERT_NET_STALL_S` | `120` | `60` (blocks come every 5 s) |
-| `DENDRA_ALERT_NET_WINDOW_BLOCKS` | `1000` | `1000` |
-| `DENDRA_ALERT_READ_TIMEOUT_S` | `20` (shared) | `20` (shared) |
-| `DENDRA_ALERT_NET_VRF_OPERATOR` | not set | not set |
-| `DENDRA_ALERT_NET_VRF_PUBKEY` | not set | not set |
+| Setting | Default |
+|---|---|
+| DENDRA_ALERT_NETWORK | mainnet |
+| DENDRA_ALERT_NET_RPC_URL | https://api.dendranetwork.com/rpc |
+| DENDRA_ALERT_NET_REST_URL | https://api.dendranetwork.com/rest |
+| DENDRA_ALERT_NET_CAPACITY_URL | https://api.dendranetwork.com/hw-report/totals |
+| DENDRA_ALERT_NET_INFO_URL | https://api.dendranetwork.com/network-info.txt |
+| DENDRA_ALERT_NET_STALL_S | 60 |
+| DENDRA_ALERT_NET_WINDOW_BLOCKS | 1000 |
+| DENDRA_ALERT_READ_TIMEOUT_S | 20 |
+| DENDRA_ALERT_NET_VRF_OPERATOR | unset |
+| DENDRA_ALERT_NET_VRF_PUBKEY | unset |
 
 `DENDRA_ALERT_NET_VRF_OPERATOR` is the `dendra1...` address of the operator of the validator (45 characters,
 the bech32 alphabet; the checksum is not verified here) and `DENDRA_ALERT_NET_VRF_PUBKEY` is the expected VRF
@@ -200,8 +191,7 @@ is refused, or an address that cannot be bound).
 | `blocks` | the height read from the node's `/status` has not changed for `DENDRA_ALERT_STALL_S` seconds |
 | `memory` | no container runs for the chain service, or `dendrad` holds resident memory plus swap at or above `DENDRA_ALERT_CHAIN_MEM_PERCENT` of its container's memory cap, rounded down to whole MiB. A missing or nonpositive cap, an invalid `GOMEMLIMIT`, or a threshold at or below an active `GOMEMLIMIT` counts as unreadable. |
 | `kit` | inside the lead window before `DENDRA_KIT_DEADLINE`, more proven live nodes than tolerated still declare a kit below `DENDRA_KIT_MIN` |
-| `grading` | a ranked day with sampled answers has no grade, and the owner did not accept it |
-| `payout` | the season payout cron raised its alert file, or wrote nothing to its log for `DENDRA_ALERT_PAYOUT_SILENT_H` hours |
+| `payout` | the latest due mainnet presence payout has no completion event |
 | `bot` | the Discord bot's container exists and does not run, has restarted three times, or its health check says Discord no longer answers it. No container is quiet (not deployed, or taken down on purpose) unless `DENDRA_ALERT_BOT_EXPECTED=1`: then no container fires `bot-missing`, and a running container that reports no health check fires `bot-blind` |
 | `proof` | two alerts from one read of the proof feed. `proof-stale`: the snapshot the feed serves is older than `DENDRA_ALERT_PROOF_MAX_AGE_S` seconds. `slash-burst`: its slash counters rose by `DENDRA_ALERT_SLASH_BURST_EVENTS` events or more within `DENDRA_ALERT_SLASH_WINDOW_H` hours |
 | `interval` | alerts outside a configured positive tolerance. It reports the measured time between blocks over `DENDRA_ALERT_INTERVAL_WINDOW_BLOCKS` blocks beside the interval the parameters assume (`chaintime.TargetBlockSeconds`) and their ratio, in the status and on the board |
@@ -315,13 +305,10 @@ and when the board was turned off (see below); the next pass posts a new message
 | Audits | proof `audit_outcomes.audits_opened`, `.verified` (concluded by a jury) and `.in_progress`; when the feed cannot give one, proof `jobs.resolved_by_quorum` plus `.resolved_by_adjudication`, and `jobs.audit_pending` plus `.deferred_no_jury` |
 | Held | proof `held.count` and `held.total_udndr`, in DNDR with two decimals |
 | Slashes | proof `slashes.events` |
-| Season | programme status `day`, `ended` and `rules.end_time` |
-| Ungraded days | programme status `ungraded_ranked_days`, marked accepted when every day is in `DENDRA_ALERT_ACCEPTED_UNGRADED_DAYS` |
-| Payout cron | what the `payout` check concluded: `ok` and its note, or the alert keys |
+| Presence payout (mainnet) | what the `payout` check concluded: `ok` and its note, or the alert keys |
 
 The summary gives Blocks, Jobs settled, Audits opened and Concluded by a jury as a change and the
-value now (`+16,900 (height 387,116)`), then Nodes, Judges active now and Season day (on the mainnet,
-Active miners and Judges present), and the alerts firing now. The figures it showed are kept in `state.json` for the next one.
+value now (`+16,900 (height 387,116)`), then Active miners, Judges present and the alerts firing now. The figures it showed are kept in `state.json` for the next one.
 
 The zero rule holds on every field. A source that answered but omits a number shows 0, the zero
 value of the field. A value or a section the source sent as null shows `?` in its place, and the
@@ -349,20 +336,16 @@ to an absolute path.
 | `DENDRA_ALERT_DIR` | `{home}/.dendra-alert` | state directory: webhook, board-webhook, settings, state.json, alert.log, run.lock |
 | `DENDRA_ALERT_RPC_URL` | `http://127.0.0.1:26657` | RPC of the chain node on this host |
 | `DENDRA_ALERT_CAPACITY_URL` | `http://127.0.0.1:8092/capacity` | capacity registry on this host (`verified.kit_versions`) |
-| `DENDRA_ALERT_PROGRAMME_URL` | `https://testnet-api.dendranetwork.com/final-season/v1` | season programme API, as the grading cron reads it (`status.ungraded_ranked_days`) |
 | `DENDRA_ALERT_ENV_FILE` | `{home}/dendra/.env` | compose `.env` that carries `DENDRA_KIT_MIN` and `DENDRA_KIT_DEADLINE` |
-| `DENDRA_ALERT_PAYOUT_DIR` | `{home}/.dendra-season-payout` | directory of the season payout cron (season-payout.alert, season-payout.log) |
 | `DENDRA_ALERT_COMPOSE_PROJECT` | `dendra` | compose project name of the chain host |
 | `DENDRA_ALERT_CHAIN_SERVICE` | `chain` | compose service name of the node |
 | `DENDRA_ALERT_STALL_S` | `900` | seconds the block height may stay still before the blocks alert fires |
 | `DENDRA_ALERT_CHAIN_MEM_PERCENT` | `90` | whole percentage of the running chain container's memory cap at which the memory alert fires, from `50` to `99` |
 | `DENDRA_ALERT_KIT_LEAD_H` | `72` | hours before `DENDRA_KIT_DEADLINE` from which the adoption check runs |
 | `DENDRA_ALERT_KIT_BELOW_MAX` | `0` | verified live nodes below `DENDRA_KIT_MIN` tolerated before the adoption alert fires |
-| `DENDRA_ALERT_PAYOUT_SILENT_H` | `7` | hours without a line in season-payout.log before the payout cron counts as silent |
-| `DENDRA_ALERT_ACCEPTED_UNGRADED_DAYS` | (empty) | ranked days with no grade that the owner accepted, separated by commas or spaces |
 | `DENDRA_ALERT_UNKNOWN_PASSES` | `3` | consecutive passes a check may fail to read before an unreadable alert fires |
 | `DENDRA_ALERT_REPEAT_H` | `12` | hours between two reminders of an alert that stays firing |
-| `DENDRA_ALERT_SKIP_CHECKS` | (empty) | checks to leave out, separated by commas: blocks, memory, kit, grading, payout, bot, proof, interval, balance, disk, front |
+| `DENDRA_ALERT_SKIP_CHECKS` | (empty) | checks to leave out, separated by commas: blocks, memory, kit, payout, bot, proof, interval, balance, disk, front |
 | `DENDRA_ALERT_READ_TIMEOUT_S` | `20` | seconds a read of the node, a service or docker may take |
 | `DENDRA_ALERT_PROOF_URL` | `http://127.0.0.1:8090/proof` | proof feed on this host (jobs, audits, held funds, slashes), read by the proof check and for the board |
 | `DENDRA_ALERT_BOARD_SUMMARY_EVERY_H` | `4` | hours between two board summaries; the periods start at 00:00 UTC (every 4: 00, 04, 08, 12, 16, 20). One of 1, 2, 3, 4, 6, 8, 12 or 24 |
@@ -424,11 +407,10 @@ value never appears in a message or an error).
 - 1: `run` or `test` could not deliver a message (to either webhook), or found a board webhook
   file that is there but not ready; `status` found an alert firing, a check it could not read, a
   board source it could not read or a stale proof feed while the board webhook is ready, a state
-  it could not read or a webhook file that is not ready; `baseline` could not read the public
-  status; `network` could not read a source in full (a `?` is on its output) or found a defect (a
+  it could not read or a webhook file that is not ready. `network` could not read a source in full (a `?` is on its output) or found a defect (a
   `defect` line is on its output).
 - 2: usage, or the configuration is not ready (for `network` and `dashboard`, a setting that is not an
-  http or https address, a network other than `testnet` or `mainnet`, a window or stall limit that is not a
+  http or https address, a network other than `mainnet`, a window or stall limit that is not a
   whole number, or only one of the two VRF settings; for `dashboard`, also a listen address
   that is not loopback); for `run` and `test`, also the webhook file or the
   state directory, and for `run` a state that could not be read or saved.

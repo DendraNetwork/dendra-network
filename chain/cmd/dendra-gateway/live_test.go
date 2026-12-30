@@ -217,7 +217,24 @@ type wordsBench struct {
 
 func newWordsBench(t *testing.T, over map[string]string, miner func(*scribe)) *wordsBench {
 	t.Helper()
-	b := &wordsBench{settleBench: newSettleBench(t, t.TempDir(), over), client: http.DefaultClient}
+	// The payment goes on after the reply and may write a file while the folder is removed: it is asked again, where
+	// t.TempDir would call the test failed.
+	folder, err := os.MkdirTemp("", "words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for range 250 {
+			if os.RemoveAll(folder) == nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Errorf("%s could not be removed in 5 s: something still writes there", folder)
+	})
+	b := &wordsBench{settleBench: newSettleBench(t, folder, over), client: http.DefaultClient}
+	// Let the final payment attempt run within the bench deadline even if the proof names another miner.
+	b.quicken()
 	key, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

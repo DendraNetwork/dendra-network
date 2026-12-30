@@ -38,3 +38,10 @@ func TestEngines(t *testing.T) {
 		}
 	}
 }
+
+func TestKitFloorKeepsLastValidValue(t *testing.T) {
+	const file = "KIT_MIN=3\r\n#KIT_MIN=5\u0085\u00a0KIT_MIN\x1f=\t17\u2002\u2029KIT_MIN=1 9\nKIT_MIN=\n"
+	if got := Parse(file, "KIT_MIN"); len(got) != 1 || got["KIT_MIN"] != "17" {
+		t.Errorf("kit floor = %v", got)
+	}
+}

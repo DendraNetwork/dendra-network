@@ -120,7 +120,7 @@ func TestEveryRequestToTheWorkModelKeepsOneRunner(t *testing.T) {
 	if !work.Load() {
 		t.Fatal("load")
 	}
-	if _, _, _, err := work.Answer("a question", 64, 5*time.Second); err != nil { // reasoning refused, then the fall back
+	if _, _, _, err := work.AnswerLive("a question", 64, 5*time.Second, nil); err != nil {
 		t.Fatal(err)
 	}
 	probe := presence.Generator{Endpoint: endpoint, Model: "work", Context: func() int { return work.NumCtx }}

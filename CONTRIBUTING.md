@@ -25,15 +25,6 @@ pays presence once per emission epoch and completes the judges' pay, never out o
 does not draw releases them at finality, a drawn job is paid on an upheld verdict, and a conviction slashes
 the miner and refunds the client. The launch genesis adds no work subsidy to a fee.
 
-**The Final Testnet Season ended** on 7 November 2026 at 23:59 UTC. It was a separate reward programme, coded in
-`services/final_season_*.py` with its rules at
-[the season archive](docs/snapshots/final-season/README.md), and it paid testnet DNDR by a formula
-published in advance. Each ranked day was published with its evidence, and anyone can recompute it with
-`services/final_season_rank.py`. Each testnet DNDR the season paid becomes one mainnet DNDR, credited in
-the mainnet genesis. Keep the two apart: on-chain pay is computed by the keeper code from parameters readable on a
-live node, the season's rewards by the published formula. Describing either as the other is wrong, and so is
-describing the network as offering nothing to earn. `$DNDR` pays for inference and rewards miners inside the
-protocol.
 
 Two independent floors stand between a job and a concluded audit, and **each needs a different
 contribution**. The VRF contributor floor, `committee_min_vrf_contributors`, defers a draw on any block
@@ -61,7 +52,6 @@ either one moves.
 
 - **Chain (Go, Cosmos SDK 0.54.4):** `chain/`, modules `x/jobs`, `x/emission`, `x/modelregistry`. This is the source of truth.
 - **Services of the mainnet (Go):** `chain/cmd/`: gateway, relay, miner and judge, account service, among others.
-- **Reference stack (Python):** `services/`: gateway, miner, relay, client, judge glue, content filter, exporter, faucet. The testnet kit and the local stack run it.
 - **Economic model:** `tokenomics/`.
 - **Run kits:** `deploy/` (the mainnet miner kit is `deploy/mainnet-miner/`), `docker/`.
 - **Design rationale:** the [litepaper](docs/litepaper.md) and the comments of the code that decides. Read them for the area before proposing a protocol change.
@@ -69,7 +59,6 @@ either one moves.
 ## Dev workflow
 
 - Chain and Go services: `cd chain && go build ./... && go test ./...` (Go 1.26.5 or later, as `chain/go.mod` says).
-- Python stack: `cd services && pip install -r requirements.txt` then run components per `deploy/`.
 - Full local network, a separate chain of your own: [Run a local stack](docs/overview.md#or-run-a-separate-local-stack-of-your-own).
 
 ## Pull requests

@@ -40,7 +40,7 @@ func TestBootstrapSignsBinarySession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	memo, err := relay.CanonicalDigest("admission", "m1", "m1", []byte(wantBody))
+	memo, err := relay.CanonicalDigestAt("admission", "m1", "m1", []byte(wantBody), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

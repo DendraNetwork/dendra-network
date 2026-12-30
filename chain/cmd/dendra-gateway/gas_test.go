@@ -11,8 +11,8 @@ import (
 
 // Bench of the gas of the gateway's transactions (gas.go). The mainnet's nodes refuse a
 // transaction without a fee, so the gateway pays as the miner kit does, with the kit's grammar.
-// The kit's package is internal: this bench reads its source and compares the pattern, the
-// testnet id and the decimal bound with the gateway's copy, so that a change on one side alone
+// The kit's package is internal: this bench reads its source and compares the pattern and
+// the decimal bound with the gateway's copy, so that a change on one side alone
 // fails here.
 
 func TestGasPriceGrammar(t *testing.T) {
@@ -56,10 +56,6 @@ func TestGasPriceMatchesTheKitSource(t *testing.T) {
 	pattern := regexp.MustCompile("gasPricePattern = regexp.MustCompile\\(`([^`]+)`\\)").FindStringSubmatch(src)
 	if pattern == nil || pattern[1] != gasPricePattern.String() {
 		t.Errorf("the kit's pattern is %v, the gateway's %q", pattern, gasPricePattern.String())
-	}
-	testnet := regexp.MustCompile(`const testnetChainID = "([^"]+)"`).FindStringSubmatch(src)
-	if testnet == nil || testnet[1] != gasTestnetChainID {
-		t.Errorf("the kit's testnet id is %v, the gateway's %q", testnet, gasTestnetChainID)
 	}
 	bound := regexp.MustCompile(`len\(m\[3\]\) > ([0-9]+)`).FindStringSubmatch(src)
 	if bound == nil || bound[1] != "18" || gasMaxDecimals != 18 {

@@ -23,6 +23,7 @@ type tile struct {
 	Income                                         income
 	Height, Stake, Required                        string
 	Issue, Advisory, Next                          string
+	Memory                                         string
 }
 
 type overview struct {
@@ -217,13 +218,21 @@ func (p *page) describe(t target, b map[string]any, models []string, gpu gpuRead
 	switch {
 	case p.Problem != "":
 		v.Issue = p.Problem
+	case t.Pause != "":
+		v.Level, v.State = levelUnread, t.Pause
 	case t.State != "running":
 		v.Level, v.State = levelBad, "Stopped"
 	case value(b, "registration", "state") == "deferred" || item(b, "registration", "owner_wait") == true:
 		v.Level, v.State = levelWarn, "Warming"
 	default:
+		var updateNote string
 		for _, c := range p.Cards {
 			if c.Level == levelOK {
+				continue
+			}
+			// A missing schedule says nothing about work the card is doing now.
+			if c == updateCard("none") || c == updateCard("legacy") {
+				updateNote = c.Text
 				continue
 			}
 			if c.Level != levelUnread {
@@ -264,6 +273,9 @@ func (p *page) describe(t target, b map[string]any, models []string, gpu gpuRead
 			return
 		}
 		v.Level, v.State = levelOK, "Working"
+		if updateNote != "" {
+			v.Level, v.Advisory = levelWarn, updateNote
+		}
 	}
 }
 

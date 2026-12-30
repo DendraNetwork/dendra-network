@@ -11,7 +11,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/supervise"
 )
 
-// judgeRoleReread is how often a judge=auto miner checks its eligibility.
 const judgeRoleReread = 10 * time.Minute
 
 // roleGate holds the last measured role and wakes the seat when it changes.
@@ -45,7 +44,6 @@ func (g *roleGate) decide(role judgerole.Role) {
 	}
 }
 
-// current is the role: unread until it is decided.
 func (g *roleGate) current() judgerole.Role {
 	role, _ := g.snapshot()
 	return role
@@ -72,10 +70,7 @@ func (g *roleGate) wait(ctx context.Context) (judgerole.Role, bool) {
 	}
 }
 
-// judgeBlock is the judge block of the state document for a judge=auto miner: while the role is unread it carries the
-// key "unread" with its reason (a block not read, internal/status::UnreadKey), and once decided it names the role and
-// why, and carries no "unread". The fields the seat sets beside it (judge_memory, judge_declaration) are the board's
-// and stay.
+// judgeBlock reports the automatic role and its latest reading.
 func judgeBlock(setting string, role judgerole.Role, why string) map[string]any {
 	if role == judgerole.Unread {
 		return map[string]any{"setting": setting, status.UnreadKey: why}
@@ -83,14 +78,7 @@ func judgeBlock(setting string, role judgerole.Role, why string) map[string]any 
 	return map[string]any{"setting": setting, "role": string(role), "why": why}
 }
 
-// judgeRoleTask reads the role of a judge=auto miner at startup and periodically.
-// A change is recorded, published and handed to the seat.
-//
-// A role on that cannot be recorded stays unread: a seat already taken is on only through its record
-// (judgerole/decide.go::firstSeat), so the next start must find what this one acted on. A role off that cannot be
-// recorded is decided all the same (R246: a judge whose gate turns false loses its declaration, and a failed write
-// never keeps it seated): off does not lean on the record, as Decide gives off on a false gate before it reads it.
-// The failure is published with the role, and the record is written again every `every` until it holds.
+// judgeRoleTask retries failed role writes so restarts can recover the latest decision.
 type judgeRoleTask struct {
 	read    func() judgerole.Result
 	record  func(judgerole.Role) error
@@ -99,8 +87,7 @@ type judgeRoleTask struct {
 	every   time.Duration
 	log     func(string)
 
-	// unrecorded is the role off decided whose record is not written yet, with the reason it was decided on; the
-	// task outlives a restart by the supervisor, and the retry with it.
+	// Keep the pending role with the reason its record could not be saved.
 	unrecorded    judgerole.Role
 	unrecordedWhy string
 }
@@ -150,21 +137,16 @@ type judgeParts struct {
 	watch func(ctx context.Context, beat func()) error
 }
 
-// judgeTaskOptions is what the tasks of the judge's seat need.
 type judgeTaskOptions struct {
 	gate *roleGate
-	// auto says the role is read later (judge=auto): the three tasks then exist at once and wait for it. Otherwise
-	// the role is decided already, and only the tasks it owns exist: the seat, with the memory guard and the judge
-	// for the role on.
+	// Wait for the first automatic role decision before starting the seat.
 	auto       bool
 	open       func(role bool) judgeParts
 	runJudge   func(ctx context.Context, beat func()) error
 	registered func() bool
 }
 
-// judgeTasks starts the seat on its first measured role. The memory guard and
-// worker start on the first on reading and keep serving juries already drawn
-// when a later off reading withdraws the declaration.
+// Start the seat once the role is known.
 func judgeTasks(o judgeTaskOptions) []supervise.Task {
 	var once sync.Once
 	var parts judgeParts

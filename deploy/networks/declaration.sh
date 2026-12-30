@@ -22,9 +22,7 @@
 # The format is the Go miner's (chain/cmd/dendra-miner/internal/config/config.go::LoadNetwork): one key=value
 # per line, `#` starts a commentary line, an unknown key, a key given twice or a line without `=` is a refusal, the
 # network name and the chain id follow the miner's expressions, and a URL that is given must have the miner's form.
-# One rule differs on purpose: node and relay may be empty here. The testnet declares neither (its kit reads them
-# from the network-info file it serves, config_url), and the Go miner, which needs both, refuses that declaration
-# by itself. A chain id is always required: the network is the chain id it signs for.
+# The node reader needs a chain id. The miner also needs the node and relay addresses.
 # deploy/mainnet-miner/install.sh reads the same files with the miner's full rule; the bench
 # dendra/onchain-staging/dendra_network_kit_test.sh holds the two readers to the same answers on the format.
 
@@ -103,7 +101,7 @@ network_declaration(){
   fi
   # min_gas_price is the minimum gas price the Go miner pays at (G51), in the node's grammar as the miner reads it
   # (config.go::parseNetwork, chain.go::GasPrice): a plain decimal of at most 18 decimals, then udndr, above zero.
-  # None declared is the running testnet's, which pays nothing.
+  # The miner requires a price before it can pay.
   if [ -n "$D_min_gas_price" ] && ! gas_price_form "$D_min_gas_price"; then
     echo "$name.conf: min_gas_price: not a price above zero of the form <decimal>udndr, at most 18 decimals"; return 2
   fi

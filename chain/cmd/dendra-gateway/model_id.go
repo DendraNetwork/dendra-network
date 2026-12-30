@@ -1,30 +1,27 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/modelname"
 )
 
 // The model a job runs on. The chain refuses an open-job without a model id when its model
 // registry is enforced (jobs param enforce_model_registry), and refuses one with a model id
 // when it is not (x/jobs/keeper/job_models.go::jobModelsAt). So the gateway reads the param
 // before any escrow and acts on it. Under an enforced registry it also reads the work models in
-// force (`query modelregistry current-models`, field `work`) and refuses a model outside that
+// force (`query modelregistry current-models`, field `work`) and resolves names against that
 // list before the escrow: a refusal by the chain would cost a rejected transaction, keep the
 // free-tier quota and read to the caller as a retryable 502. The gateway holds no list of its
 // own: the list is the chain's answer, kept for paramsTTLS. The chain still has the last word
 // (the model must also be active at the job's anchor height, and a model with no server in the
 // pool is refused at the freeze); the pool refusal stays a retryable one on purpose.
 
-// maxModelIDLen and reModelID repeat x/modelregistry/types/model.go (MaxModelIdLen, modelIdRe):
-// the id is checked here so that a malformed value never reaches the argv, and above all never
-// starts with "-".
-const maxModelIDLen = 128
+const maxModelIDLen = modelname.MaxIDLen
 
 // modelsPath is the REST route of `query modelregistry current-models`
 // (chain/proto/dendra/modelregistry/v1/query.proto, CurrentModels): no height reads the
@@ -33,8 +30,6 @@ const modelsPath = "/dendra/modelregistry/v1/current_models"
 
 // maxAcceptedListed bounds the accepted model ids a refusal names.
 const maxAcceptedListed = 20
-
-var reModelID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]*$`)
 
 // modelRefusedError is the refusal of the caller's own model: the registry is enforced and the
 // model named cannot go to the chain. It travels inside a beforeEscrowError, and its message is
@@ -54,7 +49,7 @@ func modelRefusal(err error) (*modelRefusedError, bool) {
 }
 
 // needModelMessage is the refusal of a request that names no model, or the gateway's alias, under
-// an enforced registry. The Python client holds the same text (client.py::NEED_MODEL_MESSAGE).
+// an enforced registry.
 const needModelMessage = "the model registry is enforced on this chain: name a registered model id " +
 	"(read them with `dendrad query modelregistry current-models`)"
 
@@ -110,6 +105,8 @@ func (c *chainClient) workModelInfo() ([]modelInfo, error) {
 		return nil, errors.New("the current models could not be read")
 	}
 	infos := []modelInfo{}
+	active := map[string]bool{}
+	needsHistory := false
 	if raw, has := doc["work"]; has && raw != nil {
 		rows, ok := raw.([]any)
 		if !ok {
@@ -119,14 +116,29 @@ func (c *chainClient) workModelInfo() ([]modelInfo, error) {
 			entry, _ := row.(map[string]any)
 			model, _ := entry["model"].(map[string]any)
 			id, _ := model["id"].(string)
-			if id == "" {
-				return nil, errors.New("a work model of the current models has no text id")
+			prev, ok := predecessor(model)
+			if !ok || !modelname.ValidID(id) || active[id] {
+				return nil, fmt.Errorf("invalid or duplicate current model %q or predecessor %v, check the registry and retry", id, model["replaces"])
 			}
+			active[id] = true
 			info := readModelInfo(id, model)
+			info.replaces = prev
+			needsHistory = needsHistory || prev != ""
 			if c.cfg.workloadGate {
 				info.quoteHeight = answerHeight(doc)
 			}
 			infos = append(infos, info)
+		}
+	}
+	if needsHistory {
+		// Without the history the models in force still serve under their own ids. Only a retired name waits
+		// for a later reading, and it is told so instead of being called unknown.
+		history := c.registryQuery("models", "/dendra/modelregistry/v1/models", nil)
+		if err := attachAliases(infos, active, history); err != nil {
+			c.logf("[gateway] retired model names are not served now: %v", err)
+			for i := range infos {
+				infos[i].retiredUnread = true
+			}
 		}
 	}
 	c.mu.Lock()
@@ -151,14 +163,18 @@ func (c *chainClient) knownWeights(model string) []string {
 }
 
 func (c *chainClient) currentRegistry() map[string]any {
+	return c.registryQuery("current-models", modelsPath, []string{"0"})
+}
+
+func (c *chainClient) registryQuery(command, path string, args []string) map[string]any {
 	var doc map[string]any
 	if c.useREST() {
-		doc = c.restJSON(modelsPath, 60)
+		doc = c.restJSON(path, 60)
 	} else {
-		argv := dendradArgv([]string{"dendrad", "query", "modelregistry"}, "current-models", []string{"0"},
+		argv := dendradArgv([]string{"dendrad", "query", "modelregistry"}, command, args,
 			append([]string{"--output", "json"}, nodeFlags(c.cfg)...))
 		text, err := runCommand(argv, 60)
-		if err != nil || json.Unmarshal([]byte(text), &doc) != nil {
+		if doc = readObject([]byte(text)); err != nil || doc == nil {
 			return nil
 		}
 	}
@@ -168,35 +184,26 @@ func (c *chainClient) currentRegistry() map[string]any {
 // answerHeight is the `height` of a current-models answer (an int64, written as digits or as a
 // number), 0 when it is absent or not one. Every answer of a live chain names a height of 1 or more:
 // one without is no reading, as the miner kit reads it too
-// (chain/cmd/dendra-miner/internal/models/declare.go::ReadRegistry). The Python client holds the
-// same rule (client.py::_answer_height).
+// (chain/cmd/dendra-miner/internal/models/declare.go::ReadRegistry).
 func answerHeight(doc map[string]any) int64 {
-	switch h := doc["height"].(type) {
-	case float64:
-		if h >= 1 && h < 1<<53 && h == float64(int64(h)) {
-			return int64(h)
-		}
-	case string:
-		if n, err := strconv.ParseInt(h, 10, 64); err == nil && h != "" && h[0] != '+' && h[0] != '-' {
-			return n
-		}
-	}
-	return 0
+	return registryHeight(doc["height"])
 }
 
-// advertisedModels is what GET /v1/models announces: the work models in force when the registry
-// is enforced, and enforced=false (the gateway's own alias is announced) when it is not. A read
-// that fails is an error, never an invented list.
-func (c *chainClient) advertisedModels() (ids []string, enforced bool, err error) {
-	enforced, err = c.registryEnforced()
+func registryHeight(value any) int64 {
+	n, ok := uintField(value)
+	if !ok {
+		return 0
+	}
+	return n
+}
+
+func listedModels(engine modelLister) ([]modelInfo, bool, error) {
+	enforced, err := engine.registryEnforced()
 	if err != nil || !enforced {
 		return nil, false, err
 	}
-	ids, err = c.workModels()
-	if err != nil {
-		return nil, true, err
-	}
-	return ids, true, nil
+	models, err := engine.workModelInfo()
+	return models, true, err
 }
 
 // registryEnforced says whether the chain enforces its model registry. proto3 omits a false
@@ -220,8 +227,8 @@ func (c *chainClient) registryEnforced() (bool, error) {
 
 // openJobFlags is the flags open-job takes for the model the caller asked for, decided before
 // any escrow. Registry not enforced: none, whatever the caller named. Enforced: --model-id and
-// the model, an empty model or the gateway's own alias being refused, as is an id the registry
-// could not hold and an id that is not among the work models in force. An error is always before
+// the serving model, including when a retired name leads to it. Refuse missing, malformed
+// and unknown names and the gateway's own alias. An error is always before
 // the escrow; work models that cannot be read are an error that blames no one.
 func (c *chainClient) openJobFlags(model string) ([]string, error) {
 	enforced, err := c.registryEnforced()
@@ -239,19 +246,99 @@ func (c *chainClient) openJobFlags(model string) ([]string, error) {
 		}
 		return nil, &beforeEscrowError{&modelRefusedError{msg}}
 	}
-	if len(model) > maxModelIDLen || !reModelID.MatchString(model) {
+	if !modelname.ValidID(model) {
 		return nil, &beforeEscrowError{&modelRefusedError{fmt.Sprintf(
 			"the model id is not well formed (1 to %d characters, letters, digits and . _ : / -, "+
 				"starting with a letter or a digit)", maxModelIDLen)}}
 	}
-	work, err := c.workModels()
+	infos, err := c.workModelInfo()
 	if err != nil {
 		return nil, &beforeEscrowError{err}
 	}
-	for _, id := range work {
-		if id == model {
-			return []string{"--model-id", model}, nil
+	for _, m := range infos {
+		if m.accepts(model) {
+			return []string{"--model-id", m.id}, nil
 		}
 	}
-	return nil, &beforeEscrowError{&modelRefusedError{notAcceptedMessage(model, work)}}
+	if retiredUnread(infos) {
+		return nil, &beforeEscrowError{errors.New(retiredUnreadMsg(model, infos))}
+	}
+	return nil, &beforeEscrowError{&modelRefusedError{notAcceptedMessage(model, infoIDs(infos))}}
+}
+
+// retiredUnread says that the registry history could not be read with these models: a name that is not in
+// force may be a retired one.
+func retiredUnread(infos []modelInfo) bool {
+	return slices.ContainsFunc(infos, func(m modelInfo) bool { return m.retiredUnread })
+}
+
+func retiredUnreadMsg(model string, infos []modelInfo) string {
+	return fmt.Sprintf("the retired model names could not be read, so %q cannot be matched now, retry or choose %s", model, strings.Join(infoIDs(infos), ", "))
+}
+
+func (m modelInfo) accepts(id string) bool {
+	return m.id == id || slices.Contains(m.aliases, id)
+}
+
+func predecessor(row map[string]any) (string, bool) {
+	raw, present := row["replaces"]
+	prev, ok := raw.(string)
+	return prev, !present || ok && (prev == "" || modelname.ValidID(prev))
+}
+
+// Start at the work models in force. Only the complete registry can tell us
+// about a retired intermediate model. It adds nothing unless the whole
+// history reads.
+func attachAliases(infos []modelInfo, active map[string]bool, history map[string]any) error {
+	type link struct {
+		prev, kind string
+		activated  int64
+	}
+	links := map[string]link{}
+	rows, ok := history["models"].([]any)
+	if !ok || len(rows) == 0 {
+		return errors.New("no registry history was read, check the models query and retry")
+	}
+	for _, raw := range rows {
+		row, _ := raw.(map[string]any)
+		id, _ := row["id"].(string)
+		kind, _ := row["kind"].(string)
+		prev, valid := predecessor(row)
+		height, _ := gField(row, "activate_height", "activateHeight")
+		at := registryHeight(height)
+		if !valid || !modelname.ValidID(id) || links[id].activated != 0 || kind == "" || at == 0 {
+			return fmt.Errorf("invalid registry record %q, expected a unique model with a kind, activation height and valid predecessor, check the registry and retry", id)
+		}
+		links[id] = link{prev, kind, at}
+	}
+	owner := map[string]int{}
+	for i, m := range infos {
+		start, ok := links[m.id]
+		if !ok || start.prev != m.replaces || start.kind != m.kind || (m.kind != "MODEL_KIND_TEXT" && m.kind != "MODEL_KIND_IMAGE") {
+			return fmt.Errorf("registry history disagrees with current model %q, retry with a consistent registry", m.id)
+		}
+		seen := map[string]bool{m.id: true}
+		for id := start.prev; id != ""; id = links[id].prev {
+			if seen[id] || len(seen) > 128 || links[id].kind != m.kind {
+				return fmt.Errorf("invalid predecessor %q for %q, check for missing records, kind changes, cycles or more than 128 links and retry", id, m.id)
+			}
+			seen[id] = true
+			if active[id] {
+				continue
+			}
+			j, taken := owner[id]
+			// Equal activation heights are possible for work models. Break ties by ID.
+			prior := infos[j].id
+			if !taken || start.activated > links[prior].activated || start.activated == links[prior].activated && m.id < prior {
+				owner[id] = i
+			}
+		}
+	}
+	for id, i := range owner {
+		infos[i].aliases = append(infos[i].aliases, id)
+	}
+	for _, m := range infos {
+		slices.Sort(m.aliases)
+	}
+	return nil
 }

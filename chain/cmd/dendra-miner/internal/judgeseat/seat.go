@@ -8,17 +8,12 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 )
 
-// record is a declaration this process sent back (JudgeSeat.returned) or one whose fate was not read
-// (JudgeSeat.pending): the declaration height and the last verdict height it held then.
 type record struct{ height, lastVerdict uint64 }
 
-// Seat is miner.py::JudgeSeat: the judge declaration of one miner, kept in step with its role
-// (Action), noted in the state document (`judge_declaration`). A declared judge the chain no longer draws is
-// sent back through ret; stopped names why this process declares nothing any more.
+// Seat keeps the on-chain declaration in step with the role and tracks recovery from exclusion.
 type Seat struct {
 	ID string
-	// Chain reads through the CLI and signs `tx jobs declare-judge <id> <value>` through the identity's
-	// signer (chaincli.Chain.TxRetry: the closed list of messages, one lock per identity).
+	// Chain serializes signed declarations per identity.
 	Chain presence.Chain
 	CLI   *presence.KitCLI
 	// Ready says whether this machine's judge can answer an audit now (AnswerReady).
@@ -41,11 +36,8 @@ type Seat struct {
 	heldInterval time.Duration
 }
 
-// Wake makes the next turn read at once: the drain or the epoch changed (JudgeSeat.wake).
+// Wake requests a fresh reading after a drain or epoch change.
 func (s *Seat) Wake() { s.nextAt = time.Time{} }
-
-// Stopped is why this process declares nothing any more, or "".
-func (s *Seat) Stopped() string { return s.stopped }
 
 func (s *Seat) log(line string) {
 	if s.Log != nil {
@@ -73,7 +65,7 @@ func (s *Seat) sayOnce(key, line string) {
 	}
 }
 
-// Turn is JudgeSeat.turn: one turn, which returns the value sent and accepted ("true" or "false"), or "".
+// Turn returns the accepted declaration or an empty string when no change was confirmed.
 func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered bool) string {
 	start := time.Now()
 	clock := func() time.Time { return now.Add(time.Since(start)) }
@@ -81,17 +73,16 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 	if roleOn {
 		roleWord = "on"
 	}
-	with := func(fields map[string]any) map[string]any {
+	note := func(fields map[string]any) {
 		fields["role"], fields["draining"] = roleWord, draining
-		return fields
+		s.note(clock(), fields)
 	}
 	if acting != presence.EpochApplied {
-		s.note(clock(), with(map[string]any{"state": "not_sent", "why": "the chain is not known to run epoch 15"}))
+		note(map[string]any{"state": "not_sent", "why": "the chain is not known to run epoch 15"})
 		return ""
 	}
 	if !registered {
-		// A node outage also makes the registration task report false. Read the
-		// declaration before attributing the hold to the node or clearing it.
+		// Check for a node outage even if the registration read also failed.
 		if s.returned != nil && !now.Before(s.nextAt) {
 			state, _, _ := ReadDeclaration(s.run, s.CLI, s.Chain.NodeFlags(), s.ID)
 			s.nextAt = now.Add(TurnEvery)
@@ -100,7 +91,7 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 				s.delayHeldProbe(now)
 			}
 		}
-		s.note(clock(), with(map[string]any{"state": "not_sent", "why": "the chain does not record this miner with this key as operator"}))
+		note(map[string]any{"state": "not_sent", "why": "the chain does not record this miner with this key as operator"})
 		return ""
 	}
 	if s.stopped != "" {
@@ -119,17 +110,55 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 	if s.CLI.Has([]string{"tx", "jobs"}, "declare-judge", "") == 0 {
 		s.stopped = "kit_cli_predates_plan"
 		s.CLI.Predates(s.ID, "`tx jobs declare-judge`")
-		s.note(clock(), with(map[string]any{"state": s.stopped, "why": "the kit's dendrad predates the plan: update the kit with " + hostcmd.Update("")}))
+		note(map[string]any{"state": s.stopped, "why": "the kit's dendrad predates the plan: update the kit with " +
+			hostcmd.Update("")})
 		return ""
 	}
 	node := s.Chain.NodeFlags()
 	state, fields, why := ReadDeclaration(s.run, s.CLI, node, s.ID)
 	if state == ReadUnsupported {
 		s.stopped = "no_read"
-		s.note(clock(), with(map[string]any{"state": s.stopped, "why": why}))
-		s.log(fmt.Sprintf("[daemon] %s: the chain runs epoch 15 and %s, the read of a miner's judge declaration: no declaration is sent, either way, since a `true` sent blind could clear the missed-draw count. The epoch 15 chain draws an undeclared miner into no jury. Said once.", s.ID, why))
+		note(map[string]any{"state": s.stopped, "why": why})
+		s.log(fmt.Sprintf("[daemon] %s: the chain runs epoch 15 and %s, the read of a miner's judge declaration: no "+
+			"declaration is sent, either way, since a `true` sent blind could clear the missed-draw count. The epoch 15 "+
+			"chain draws an undeclared miner into no jury. Said once.", s.ID, why))
 		return ""
 	}
+
+	s.observeDeclaration(now, state, fields, roleWord, draining)
+	act := Action(acting, roleOn, draining, registered, state)
+	if act == "true" {
+		ready, why := s.relayReady()
+		if ready == ReadyYes {
+			ready, why = s.judgeReady()
+			// Only bring forward the first attempt when the judge finishes starting.
+			s.waitingForJudge = ready != ReadyYes && !s.triedDeclaration
+		}
+		if ready != ReadyYes {
+			note(map[string]any{"state": state, "read": fields.doc(), "sent": nil, "why": why})
+			return ""
+		}
+	}
+	var back map[string]any
+	// Action already answered "false" for a declared judge whose role is off or that is draining.
+	if act == "" && state == Declared {
+		act, back = s.ret(now, acting, roleOn, draining, registered, state, fields)
+	}
+	n := map[string]any{"state": state, "read": fields.doc(), "why": why, "sent": nil}
+	if back != nil {
+		n["why"], n["exclusion"] = back["why"], back
+	}
+	if act != "" {
+		n["sent"] = act
+	}
+	note(n)
+	if act == "" {
+		return ""
+	}
+	return s.sendDeclaration(act, fields, back, draining, note)
+}
+
+func (s *Seat) observeDeclaration(now time.Time, state string, fields *Fields, roleWord string, draining bool) {
 	read := state == Declared || state == NotDeclared
 	if !read && s.returned != nil {
 		s.outage = true
@@ -142,7 +171,8 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		s.readSaid = state
 		held := "holds no judge declaration for this miner."
 		if state == Declared {
-			held = fmt.Sprintf("holds this miner's judge declaration (declared at height %d, missed draws %d).", fields.DeclaredHeight, fields.MissedDraws)
+			held = fmt.Sprintf("holds this miner's judge declaration (declared at height %d, missed draws %d).",
+				fields.DeclaredHeight, fields.MissedDraws)
 		}
 		tail := "."
 		if draining {
@@ -150,35 +180,10 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		}
 		s.log(fmt.Sprintf("[daemon] %s: the chain %s Judge role %s%s", s.ID, held, roleWord, tail))
 	}
-	act := Action(acting, roleOn, draining, registered, state)
-	if act == "true" {
-		ready, why := s.relayReady()
-		if ready == ReadyYes {
-			ready, why = s.judgeReady()
-			// Only bring forward the first attempt when the judge finishes starting.
-			s.waitingForJudge = ready != ReadyYes && !s.triedDeclaration
-		}
-		if ready != ReadyYes {
-			s.note(clock(), with(map[string]any{"state": state, "read": fields.doc(), "sent": nil, "why": why}))
-			return ""
-		}
-	}
-	var back map[string]any
-	// Action already answered "false" for a declared judge whose role is off or that is draining.
-	if act == "" && state == Declared {
-		act, back = s.ret(now, acting, roleOn, draining, registered, state, fields)
-	}
-	n := with(map[string]any{"state": state, "read": fields.doc(), "why": why, "sent": nil})
-	if back != nil {
-		n["why"], n["exclusion"] = back["why"], back
-	}
-	if act != "" {
-		n["sent"] = act
-	}
-	s.note(clock(), n)
-	if act == "" {
-		return ""
-	}
+}
+
+func (s *Seat) sendDeclaration(act string, fields *Fields, back map[string]any, draining bool,
+	note func(map[string]any)) string {
 	s.triedDeclaration = true
 	out, _ := s.Chain.Tx("declare-judge", []string{s.ID, act}, nil)
 	h, ok := s.Chain.Fate(out)
@@ -193,19 +198,21 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 			s.returned = &record{h, fields.LastVerdictHeight}
 			s.returnSaid = ""
 		}
-		done := with(map[string]any{"state": s.readSaid, "sent": act, "height": h})
+		done := map[string]any{"state": s.readSaid, "sent": act, "height": h}
 		if back != nil {
 			done["why"], done["exclusion"] = back["why"], back
 		}
-		s.note(clock(), done)
+		note(done)
 		if act == "true" {
-			s.log(fmt.Sprintf("[daemon] %s: judge declared on chain at height %d (declare-judge true): the epoch 15 chain may draw this miner into a jury, and its judge worker answers the seats it gets.", s.ID, h))
+			s.log(fmt.Sprintf("[daemon] %s: judge declared on chain at height %d (declare-judge true): the epoch 15 "+
+				"chain may draw this miner into a jury, and its judge worker answers the seats it gets.", s.ID, h))
 		} else {
 			cause := "the judge role is off"
 			if draining {
 				cause = "this miner is draining"
 			}
-			s.log(fmt.Sprintf("[daemon] %s: judge declaration withdrawn on chain at height %d (declare-judge false, %s): no new jury seat; a seat already anchored stays until its audit concludes.", s.ID, h, cause))
+			s.log(fmt.Sprintf("[daemon] %s: judge declaration withdrawn on chain at height %d (declare-judge false, %s): "+
+				"no new jury seat; a seat already anchored stays until its audit concludes.", s.ID, h, cause))
 		}
 		return act
 	}
@@ -217,14 +224,13 @@ func (s *Seat) Turn(now time.Time, acting string, roleOn, draining, registered b
 		// A return that landed unseen would otherwise leave no record, and its next exclusion would be sent back.
 		s.pending = &record{fields.DeclaredHeight, fields.LastVerdictHeight}
 	}
-	s.note(clock(), with(map[string]any{"state": "not_confirmed", "sent": act, "why": sentWhy}))
-	s.log(fmt.Sprintf("[daemon] %s: declare-judge %s not confirmed (%s); the declaration is read again in %d s before anything is sent.", s.ID, act, sentWhy, int(TurnEvery.Seconds())))
+	note(map[string]any{"state": "not_confirmed", "sent": act, "why": sentWhy})
+	s.log(fmt.Sprintf("[daemon] %s: declare-judge %s not confirmed (%s); the declaration is read again in %d s "+
+		"before anything is sent.", s.ID, act, sentWhy, int(TurnEvery.Seconds())))
 	return ""
 }
 
-// adopt is JudgeSeat._adopt: the first reading after a return whose fate was not read says it. A
-// declaration dated past the one read before the send is that return, recorded as if it had been confirmed;
-// anything else means it did not land, and the record goes.
+// adopt resolves a pending return on the next reading. Only a newer declaration confirms it.
 func (s *Seat) adopt(state string, f *Fields) {
 	p := s.pending
 	s.pending = nil
@@ -262,10 +268,7 @@ func (s *Seat) delayHeldProbe(now time.Time) {
 	s.nextAt = now.Add(s.heldInterval)
 }
 
-// ret is JudgeSeat._return: ("true" or "", the `exclusion` note) for a declared judge Action sends nothing
-// about. Exclusion on the chain's limits and height, then the readiness of the judge, then ReturnAction; the
-// limits, the height and the judge are read only when the step before them asks for it. Each outcome is logged
-// once, until it changes.
+// ret checks exclusion before readiness and logs each changed outcome once.
 func (s *Seat) ret(now time.Time, acting string, roleOn, draining, registered bool, state string, f *Fields) (string, map[string]any) {
 	node := s.Chain.NodeFlags()
 	limits, lwhy := ReadLimits(s.run, node)
@@ -301,9 +304,7 @@ func (s *Seat) ret(now time.Time, acting string, roleOn, draining, registered bo
 		note["why"] = "whether the chain still draws this judge is not known: " + ewhy
 		return "", note
 	}
-	// Held: the declaration is the one this process sent back, no answer moved its last verdict since, and it
-	// was seated since on a concluded audit it left unanswered (the chain bills only seats drawn under the
-	// declaration it holds, keeper/judge.go::recordMissedDraws).
+	// Back off while the same exclusion persists without a new verdict.
 	r := s.returned
 	missed := f.MissedDraws
 	held := r != nil && f.DeclaredHeight == r.height && f.LastVerdictHeight == r.lastVerdict && missed > 0

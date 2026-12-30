@@ -43,9 +43,7 @@ const (
 	searchStateFolder   = "/data/search/state"
 )
 
-// searcherCLI runs the program that searches for every miner of the machine, in a container without network. With "status" it
-// prints how the search goes, as JSON, with "receipts" what left the machine in the last 90 days, and with "models" which models
-// may search. No line it prints holds a word of a query.
+// Run one search service for the machine.
 func searcherCLI(args []string, out, diagnostic io.Writer) int {
 	if len(args) > 0 && args[0] == "models" {
 		return searchModelsCLI(args[1:], out, diagnostic)

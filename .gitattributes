@@ -27,7 +27,6 @@
 # Read line by line by tools that do not strip a carriage return.
 Makefile                text eol=lf
 Dockerfile*             text eol=lf
-docker/Caddyfile        text eol=lf
 
 # Read by a shell and compared as a string: a trailing carriage return makes an equal value unequal,
 # and that failure leaves no error message at all.

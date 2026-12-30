@@ -1,11 +1,14 @@
 package main
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestJudgeUnknownCannotVote(t *testing.T) {
@@ -102,159 +105,158 @@ func TestJudgeAnchorBoundary(t *testing.T) {
 	}
 }
 
-// This bridge runs the shipped Go decisions with scripted boundary doubles. It
-// is a test entry point only, so the command cannot bypass worker memory guards.
-func TestJudgeEquivalenceBridge(t *testing.T) {
-	path := os.Getenv("JUDGE_EQ_IN")
-	if path == "" {
-		return
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := parse(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := []any{}
-	queues := obj(d["queues"])
-	indices := map[string]int{}
-	call := func(name string, args ...any) (any, error) {
-		calls = append(calls, object{"op": name, "args": args})
-		q, _ := queues[name].([]any)
-		i := indices[name]
-		indices[name]++
-		if len(q) == 0 {
-			t.Fatalf("unscripted call %s", name)
+func TestJudgeOpensOnlyReadableReveals(t *testing.T) {
+	const payload = `{"answer":"seven"}`
+	for _, size := range []int{8, 12, 128} {
+		envelope := sealedJudgeInput(t, []byte(payload), size)
+		ct := text(envelope["ct"])
+		envelope["ct"] = ct[:2] + " \n" + ct[2:]
+		if got := obj(judgeOpenReveal(deadlineKey, envelope)); got["answer"] != "seven" {
+			t.Errorf("nonce length %d opened %v, want seven", size, got)
 		}
-		v := q[min(i, len(q)-1)]
-		if o := obj(v); o != nil && o["error"] != nil {
-			if stage := text(o["stage"]); stage != "" {
-				return nil, judgeHold{stage, text(o["error"])}
+		envelope["ct"] = ct[:1] + " " + ct[1:]
+		if got := judgeOpenReveal(deadlineKey, envelope); got != nil {
+			t.Errorf("split hex pair opened %v, want no reveal", got)
+		}
+	}
+	if got, ok := judgeOpenReveal(deadlineKey, sealedJudgeInput(t, []byte(`["seven"]`), 12)).([]any); !ok || len(got) != 1 || got[0] != "seven" {
+		t.Errorf("opened array %v, want the original single element", got)
+	}
+	withBOM := sealedJudgeInput(t, []byte("\xef\xbb\xbf"+payload), 12)
+	if got := obj(judgeOpenReveal(deadlineKey, withBOM)); got["answer"] != "seven" {
+		t.Errorf("UTF-8 signature opened %v, want seven", got)
+	}
+	for name, envelope := range map[string]object{
+		"missing":       nil,
+		"invalid UTF-8": sealedJudgeInput(t, []byte("{\"answer\":\"\xff\"}"), 12),
+		"short nonce":   sealedJudgeInput(t, []byte(payload), 7),
+		"long nonce":    sealedJudgeInput(t, []byte(payload), 129),
+	} {
+		if got := judgeOpenReveal(deadlineKey, envelope); got != nil {
+			t.Errorf("%s opened %v, want no reveal", name, got)
+		}
+	}
+	for _, tc := range []struct {
+		field string
+		value any
+	}{
+		{"ct", "ab"}, {"ct", []any{}}, {"nonce", "11"},
+		{"client_eph_pk", "zz"}, {"client_eph_pk", strings.Repeat("00", 32)},
+	} {
+		envelope := deadlineReveal(t)
+		envelope[tc.field] = tc.value
+		if got := judgeOpenReveal(deadlineKey, envelope); got != nil {
+			t.Errorf("changed %s opened %v, want no reveal", tc.field, got)
+		}
+	}
+}
+
+func TestJudgeStageSettings(t *testing.T) {
+	for name, read := range map[string]func(judgeConfig) bool{
+		"DENDRA_TWOSTAGE":          func(c judgeConfig) bool { return c.twoStage },
+		"DENDRA_JUDGE_RELEVANCE":   func(c judgeConfig) bool { return c.relevance },
+		"DENDRA_JUDGE_SELFCONSIST": func(c judgeConfig) bool { return c.selfConsist },
+		"DENDRA_JUDGE_MULTIOK":     func(c judgeConfig) bool { return c.multiOK },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "")
+			if err := os.Unsetenv(name); err != nil {
+				t.Fatal(err)
 			}
-			return nil, errors.New(text(o["error"]))
-		}
-		return v, nil
-	}
-	truth := func(v any) judgeTruth {
-		if v == true {
-			return judgeTrue
-		}
-		if v == false {
-			return judgeFalse
-		}
-		return judgeUnknown
-	}
-	f := judgeCalls{
-		fields:   func(k string) (object, error) { v, e := call("fields", k); return obj(v), e },
-		root:     func(k string) (string, error) { v, e := call("root", k); return text(v), e },
-		embed:    func(s string) (string, error) { v, e := call("embed", s); return text(v), e },
-		coherent: func(s string) (judgeTruth, error) { v, e := call("coherent", s); return truth(v), e },
-		relevant: func(p, a string) (judgeTruth, error) { v, e := call("relevant", p, a); return truth(v), e },
-		// The hardened judge: the same-fact call carries the question, the multiplicity call reads the question alone, and
-		// the token count of the answer is asked of the engine. The scripted queues give their readings.
-		compare: func(q, a, b string) (judgeTruth, error) { v, e := call("compare", q, a, b); return truth(v), e },
-		open: func(q string) (judgeTruth, error) {
-			// A Python case scripts the multiplicity reading as "multi"; the Go step reads it from the same queue.
-			name := "open"
-			if queues[name] == nil {
-				name = "multi"
+			if !read(judgeConfigFromEnv()) {
+				t.Error("unset stage disabled, want enabled")
 			}
-			v, e := call(name, q)
-			return truth(v), e
-		},
-		count: func(s string) (int, bool, error) {
-			q, _ := queues["count"].([]any)
-			if len(q) == 0 {
-				return 0, false, nil
+			for value, want := range map[string]bool{"": true, "0": false, "1": true} {
+				t.Setenv(name, value)
+				if got := read(judgeConfigFromEnv()); got != want {
+					t.Errorf("value %q enables stage = %v, want %v", value, got, want)
+				}
 			}
-			v, e := call("count", s)
-			n, err := pythonInt(v)
-			return n, e == nil && err == nil, e
-		},
-		generate: func(p string, cap *int, temp float64) (string, error) {
-			var v any
-			if cap != nil {
-				v = *cap
-			}
-			out, e := call("generate", p, v, temp)
-			return text(out), e
-		},
+		})
 	}
-	c := defaultJudgeConfig()
-	c.genDelay = 0
-	conf := obj(d["config"])
-	for name, p := range map[string]*bool{"twostage": &c.twoStage, "relevance": &c.relevance, "selfconsist": &c.selfConsist, "multiok": &c.multiOK, "armed": &c.divergenceArmed, "ambiguity": &c.ambiguityVote} {
-		if v, ok := conf[name].(bool); ok {
-			*p = v
+}
+
+func TestRunJudgeDefaults(t *testing.T) {
+	for _, key := range []string{"DENDRA_JUDGE_NUM_PREDICT", "DENDRA_JUDGE_GEN_RETRIES", "DENDRA_JUDGE_GEN_DELAY", "DENDRA_JUDGE_SC_TEMP", "OLLAMA_TIMEOUT"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
 		}
 	}
-	var cap *int
-	if v, ok := d["max_out"]; ok && v != nil {
-		n, e := pythonInt(v)
-		if e != nil {
-			t.Fatal(e)
-		}
-		cap = &n
+	c := judgeConfigFromEnv()
+	if c.genRetries != 3 || c.genDelay != 2*time.Second || c.temperature != 0.7 || judgeReferenceTimeout() != 600*time.Second {
+		t.Errorf("got retries %d, delay %s, temperature %g, timeout %s, want 3, 2s, 0.7, 600s",
+			c.genRetries, c.genDelay, c.temperature, judgeReferenceTimeout())
 	}
-	var memo judgeMemo
-	var split judgeSplit
-	results := []any{}
-	repeat := 1
-	if n, ok := d["repeat"]; ok {
-		repeat, _ = pythonInt(n)
+	if deployedRevealGrace != 2 || !deployedAdjudicate || deployedEmbedMode != "backend" || deployedEmbedModel != "nomic-embed-text" {
+		t.Fatalf("run uses grace %d, adjudicate %v, embedding %q/%q, want 2, true, backend/nomic-embed-text",
+			deployedRevealGrace, deployedAdjudicate, deployedEmbedMode, deployedEmbedModel)
 	}
-	retry, _ := d["retry"].(bool)
-	if retry {
-		repeat = c.genRetries
-	}
-	for range repeat {
-		var r judgeResult
-		var err error
-		switch text(d["mode"]) {
-		case "parse":
-			r = judgeResult{Verdict: judgeParseVerdict(text(d["raw"])), Stage: "parse", Trace: map[string]any{}}
-		case "open":
-			sk, e := hex.DecodeString(text(d["sk"]))
-			if e != nil {
-				t.Fatal(e)
+	t.Setenv("DENDRA_STATUS_FILE", t.TempDir()+"/status")
+	workPeer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ps":
+			fmt.Fprint(w, `{"models":[{"name":"judge:latest","context_length":4096}]}`)
+		case "/api/chat":
+			var request object
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || obj(request["options"])["num_predict"] != float64(32) {
+				t.Errorf("judge options %v, error %v, want 32 tokens", request["options"], err)
 			}
-			rev := judgeOpenReveal(sk, obj(d["envelope"]))
-			clear(sk)
-			results = append(results, rev)
-			continue
-		case "decide":
-			f.split = &split
-			r, err = judgeDecide(text(d["answer"]), text(d["prompt"]), cap, c, f)
+			fmt.Fprint(w, `{"message":{"content":"YES"},"prompt_eval_count":64}`)
 		default:
-			r, err = memo.revealed("job", "primary", "judge", obj(d["reveal"]), cap, c, f)
+			t.Errorf("unexpected judge path %q, want /api/ps or /api/chat", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
-		if err != nil {
-			r = judgeResult{Verdict: judgeUnknown, Stage: judgeErrorStage(err), Trace: map[string]any{}}
-		}
-		var v any
-		if r.Verdict == judgeTrue {
-			v = true
-		}
-		if r.Verdict == judgeFalse {
-			v = false
-		}
-		encoded, e := judgeCommit(r.Verdict)
-		var wire any
-		if e == nil {
-			wire = encoded
-		}
-		results = append(results, object{"verdict": v, "stage": r.Stage, "trace": r.Trace, "encoded": wire})
-		if retry && !judgeRetry(r.Stage) {
-			break
-		}
+	})
+	e := judgeEngine{model: "judge", endpoint: "http://engine.invalid", numCtx: 4096, timeout: time.Second}
+	if got, err := e.calls(&chain{}).compare("What is two plus two?", "4", "4"); got != judgeTrue || err != nil {
+		t.Errorf("judge returned %v, %v, want an affirmative reading", got, err)
 	}
-	encoded, err := json.Marshal(object{"results": results, "calls": calls})
-	if err != nil {
+}
+
+func TestMissingRevealDefaultsToAbstention(t *testing.T) {
+	t.Setenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN", "")
+	if err := os.Unsetenv("DENDRA_JUDGE_NOREVEAL_ABSTAIN"); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(os.Getenv("JUDGE_EQ_OUT"), encoded, 0600); err != nil {
-		t.Fatal(err)
+	t.Setenv("DENDRA_JUDGE_TWOSTAGE_NOREVEAL", "")
+	// If the worker looks for a verdict too early, even an existing commit must not end the wait.
+	fakeCLI(t, `echo '{"commit":{"result_commit":"0"}}'`)
+	w := judgeWorker{ledger: newJudgeLedger("judge", "test", false)}
+	w.config.divergenceArmed = true
+	w.options.grace = deployedRevealGrace
+	o := sealedObservation(10, 0)
+	o.now = time.Now()
+	w.missing(o, false, nil, nil)
+	if o.audit.abstainPending || o.audit.done {
+		t.Fatal("first miss ended the grace period, want another reading")
+	}
+	w.missing(o, false, nil, nil)
+	if !o.audit.abstainPending || o.audit.abstainFinal || o.audit.done || !o.audit.next.After(o.now) {
+		t.Fatalf("after two misses got %+v, want a pending abstention and another attempt", o.audit)
+	}
+}
+
+func TestJudgeStartupRefusals(t *testing.T) {
+	t.Setenv("DENDRA_PUBLIC", "true")
+	t.Setenv("DENDRA_JUDGE_ABSTAIN_VOTE", "1")
+	t.Setenv("DENDRA_JUDGE_BACKEND", "ollama")
+	t.Setenv("DENDRA_EMBED_MODE", "backend")
+	t.Setenv("DENDRA_JUDGE_TIMEOUT_S", "1")
+	t.Setenv("DENDRA_JUDGE_TRACE_PLAIN", "0")
+	for _, tc := range []struct{ name, value, want string }{
+		{"DENDRA_JUDGE_TRACE_PLAIN", "1", "public exposure forbids plaintext judge traces"},
+		{"DENDRA_PUBLIC", "unknown", "unrecognized DENDRA_PUBLIC setting"},
+		{"DENDRA_JUDGE_TIMEOUT_S", "nan", "DENDRA_JUDGE_TIMEOUT_S must be positive and finite"},
+		{"DENDRA_JUDGE_BACKEND", "nli", "the native worker requires the Ollama judge backend"},
+		{"DENDRA_EMBED_MODE", "st", "sentence-transformers embedding is outside this port"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.name, tc.value)
+			_, err := openJudge("bench", "http://relay.invalid", t.TempDir(), judgeOptions{})
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("%s=%q gave %v, want %q", tc.name, tc.value, err, tc.want)
+			}
+		})
 	}
 }

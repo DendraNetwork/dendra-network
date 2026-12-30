@@ -147,19 +147,6 @@ func TestTransactionReaders(t *testing.T) {
 	}
 }
 
-func TestAvailabilityWindows(t *testing.T) {
-	for _, tc := range []struct {
-		h, dl  uint64
-		dk, hk bool
-		want   string
-	}{{42, 0, true, true, "open"}, {42, 42, true, true, "open"}, {43, 42, true, true, "closed"}, {100, 0, true, true, "stale"}, {42, 0, false, true, "unknown"}, {42, 0, true, false, "unknown"}} {
-		got, next := availabilityWindow(0, 100, tc.dl, tc.h, tc.dk, tc.hk)
-		if got != tc.want || next == nil || *next != 100 {
-			t.Fatalf("window %+v: %s", tc, got)
-		}
-	}
-}
-
 func TestEngineCapsAndTokenFallback(t *testing.T) {
 	var got object
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -179,8 +166,8 @@ func TestEngineCapsAndTokenFallback(t *testing.T) {
 		if err != nil || answer != "  answer  " || in != 1 || out != 2 {
 			t.Fatal(answer, in, out, err)
 		}
-		n, _ := pythonInt(obj(got["options"])["num_predict"])
-		if n != tc.want {
+		n, _ := uintValue(obj(got["options"])["num_predict"])
+		if n != uint64(tc.want) {
 			t.Fatal("cap", n, tc.want)
 		}
 	}
@@ -213,7 +200,7 @@ func TestEmbeddingSplitAndQuantize(t *testing.T) {
 
 func TestNewestAndDrain(t *testing.T) {
 	if featureEmbed("A\u0130B") != featureEmbed("ai b") {
-		t.Fatal("Python lowercase expansion lost")
+		t.Fatal("lowercase dotted I lost its combining dot")
 	}
 	keys := []any{"old__m", "job1800000000001__m", "new__m", "job1800000000002__m", "other__x", "__m"}
 	want := []string{"job1800000000002__m", "job1800000000001__m", "new__m", "old__m"}
@@ -264,6 +251,9 @@ func fakeCLI(t *testing.T, body string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// A verb of an earlier case may have left its own runner and node behind.
+	chaincli.Use(nil)
+	chaincli.Choose(nil)
 }
 
 func TestProofFlags(t *testing.T) {

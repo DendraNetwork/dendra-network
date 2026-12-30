@@ -17,9 +17,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// A question that the model may search the web for. The model is given one tool, or none, and never runs anything: a call is
-// a text that the miner reads (search_loop.go). Every request has the options of the usual ones, so the engine keeps the
-// model it loaded. The usual path (answer.go) stays as it is and answers when this one cannot.
+// A tool call is text for the miner to interpret. The model executes nothing.
 
 const (
 	searchTool     = "web_search"
@@ -42,7 +40,6 @@ var callForm = regexp.MustCompile(`(?i)<[|\x{ff5c}]?/?tool[_\x{2581}]call|<funct
 
 const callFormSize = 64 // bytes that hold any of them
 
-// SearchCall is what the model asks to look for, as it wrote it.
 type SearchCall struct {
 	Query string
 	Kind  websearch.Kind
@@ -83,9 +80,7 @@ func (c *SearchChat) add(message wire.Object, size int) {
 	c.messages, c.size = append(c.messages, message), c.size+size
 }
 
-// recentTurns keeps what comes before the first turn, then the turns that fit in room, the last ones. A turn begins with a
-// line of the user that follows a line of the assistant. Two lines of the same side in a row mean that a message holds a line
-// that begins like a turn: where the last question starts is not certain then, and nothing is cut.
+// Keep the preamble and newest turns when space is limited.
 func recentTurns(prompt string, room int) (string, bool) {
 	if len(prompt) <= room {
 		return prompt, true
@@ -216,7 +211,6 @@ func (c *SearchChat) Found(call SearchCall, message string) {
 	c.add(wire.Object{"role": "tool", "tool_name": searchTool, "content": message}, len(message))
 }
 
-// Size is how many bytes the model has to read.
 func (c *SearchChat) Size() int { return c.size }
 
 // Write lets the model write its answer, without the tool. A model that calls it all the same has written nothing, whatever

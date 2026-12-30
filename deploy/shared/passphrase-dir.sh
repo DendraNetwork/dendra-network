@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
 # passphrase-dir.sh -- the single check of the directory that holds the miner's keyring passphrase.
-# Sourced, never run, by the three scripts that touch that directory:
-#   deploy/join.sh                      creates it and the passphrase, sets it 0700, writes it into .env;
-#   deploy/testnet-miner/encrypt-keys.sh  the same, when it encrypts a keyring that was unencrypted;
-#   deploy/uninstall.sh                 backs the passphrase up and, under --delete-keys, removes it.
-#
 # Why a directory of its own, and why one check. The kit sets that directory 0700, mounts it into the miner,
 # archives it and, under uninstall --delete-keys, removes the passphrase from it. A directory that already
 # holds something else ($HOME, ~/.ssh, the application's settings in ~/.config/dendra) is changed by each of

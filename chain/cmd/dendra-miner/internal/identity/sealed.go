@@ -16,7 +16,6 @@ import (
 // EnvelopeMagic starts a sealed key file.
 const EnvelopeMagic = "DENDRA-SKENC1\n"
 
-// GCM is AES-GCM under key.
 func GCM(key []byte) (cipher.AEAD, error) {
 	b, err := aes.NewCipher(key)
 	if err != nil {

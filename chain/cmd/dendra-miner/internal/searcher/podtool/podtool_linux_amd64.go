@@ -35,7 +35,6 @@ var (
 // kit has: whoever reads this pod's disk could try queries against it. A secret drawn at each start, and kept nowhere, takes its place.
 func environment() []string { return append(slices.Clone(settings), "SEARXNG_SECRET="+rand.Text()) }
 
-// searchTool is SearXNG in the folder with the files of its image. What docker-compose.yml lets it write is what it has here.
 func searchTool(root string) program {
 	return program{
 		Name: "search tool", User: User, Root: root, Folder: "/usr/local/searxng", UnixOnly: true, Addresses: addressesMax, Command: command,

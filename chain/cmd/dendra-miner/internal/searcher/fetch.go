@@ -69,7 +69,6 @@ func newClient(door string, roots *x509.CertPool) (*http.Client, error) {
 	}, nil
 }
 
-// page is an answer that has the form that was asked for.
 type page struct {
 	header http.Header
 	body   []byte   // nil when the source says that nothing changed
@@ -150,8 +149,7 @@ func failed(ctx context.Context, err error) failure {
 	return errUnavailable
 }
 
-// restAsked reads how long a source wants to be left alone, between a minute and a week. GitHub gives a time instead of a
-// delay.
+// Account for sources that specify a retry time instead of a delay.
 func restAsked(h http.Header, now time.Time) time.Duration {
 	d := restDefault
 	after := strings.TrimSpace(h.Get("Retry-After"))

@@ -161,7 +161,7 @@ func (q *quotaState) migrateCounters(old map[string]int64, issued bool) map[stri
 			continue
 		}
 		value := key[len(prefix):]
-		// Python checkpoints may already contain the classic keyed address.
+		// Older checkpoints may already contain the keyed address.
 		if digest, keyedAlready := strings.CutPrefix(value, "ip-"); !keyedAlready || !reHex32.MatchString(digest) {
 			value = q.privateKey(value)
 		}
@@ -174,7 +174,7 @@ func (q *quotaState) migrateCounters(old map[string]int64, issued bool) map[stri
 var storedDigest = regexp.MustCompile(`(^|[|:])ip-[a-f0-9]{32}$`)
 
 func hasUnverifiedCounters(doc *quotaFileDoc) bool {
-	// The Python writer had no spending ledger. Its older files could hold
+	// Files without a spending ledger may contain
 	// clear addresses, or only a global count, under the same local date.
 	if doc.Spent == nil && *doc.Glob > 0 {
 		return true
@@ -290,8 +290,8 @@ func (q *quotaState) load() error {
 		for key, value := range q.open {
 			if value > 0 {
 				q.classicUsage = true
-				q.glob = maxInt64(q.glob, q.freeDay)
-				q.ip[key] = maxInt64(q.ip[key], q.freeIP)
+				q.glob = max(q.glob, q.freeDay)
+				q.ip[key] = max(q.ip[key], q.freeIP)
 			}
 		}
 	}
@@ -393,13 +393,13 @@ func quotaSumExceeds(current, estimate, cap int64) bool {
 func (q *quotaState) settle(key string, est, real int64, ceiling ...bool) {
 	capped := len(ceiling) > 0 && ceiling[0]
 	if capped {
-		real = min64(real, est)
+		real = min(real, est)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.roll()
-	q.glob = maxInt64(0, q.glob+real-est)
-	q.ip[key] = maxInt64(0, q.ip[key]+real-est)
+	q.glob = max(0, q.glob+real-est)
+	q.ip[key] = max(0, q.ip[key]+real-est)
 	if !capped {
 		q.open[key] -= est
 		if q.open[key] <= 0 {
@@ -407,11 +407,4 @@ func (q *quotaState) settle(key string, est, real int64, ceiling ...bool) {
 		}
 	}
 	q.save()
-}
-
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }

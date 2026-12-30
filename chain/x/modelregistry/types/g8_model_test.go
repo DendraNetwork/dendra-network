@@ -13,7 +13,7 @@ import (
 )
 
 // The digest of a compute configuration is the SHA-256 of a versioned canonical encoding, one line per
-// field. The vector is pinned in hex as computed by a separate implementation (Python, hashlib), and the
+// field. The pinned hex vector comes from an independent implementation, and the
 // encoding is written out here, so a change to either is seen.
 func TestComputeDigestVector(t *testing.T) {
 	c := types.ComputeConfig{Engine: "ollama-0.34.4", KvCacheType: "q8_0", Speculative: true, ParallelSlots: 4, ContextTokens: 8192}

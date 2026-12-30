@@ -23,20 +23,18 @@ SEARXNG = "/usr/local/searxng/"
 GRAFANA_STARTUP_SECONDS = 240
 SEARXNG_STARTUP_SECONDS = 120
 # What the Go miner image ships; the cloud image copies it from there (docker/Dockerfile.cloud).
-GO_MINER = ["/app/networks/mainnet.conf", "/app/networks/mainnet.conf.sig", "/app/networks/testnet.conf",
+GO_MINER = ["/app/networks/mainnet.conf", "/app/networks/mainnet.conf.sig",
             "/app/RELEASE_SIGNERS", "/app/built-for/CONSENSUS_EPOCH", "/app/built-for/KIT_VERSION",
             "/app", BIN + "dendra-miner", BIN + "dendrad"]
-PYTHON_MINER = ["/app", "/entrypoint.sh", BIN + "dendrad", BIN + "dendra-vrf", "/app/miner_selftest.py"]
 INPUTS = {
     "chain": ["/go/bin/dendrad", "/go/bin/dendra-vrf", "/entrypoint-chain.sh"],
     "node": [BIN + "dendrad", BIN + "dendra-vrf", BIN + "dendra-miner", "/node-join.sh"],
-    "miner": PYTHON_MINER + ["/app/built-for/KIT_VERSION", "/app/built-for/CONSENSUS_EPOCH"],
-    "services": PYTHON_MINER,
     "cloud": GO_MINER + ["/opt/dendra/docker/cloud-start.sh", "/opt/dendra/deploy", "/etc/dendra/rented-host", "/bin/ollama"],
     "miner-go": GO_MINER,
     "gateway-go": [BIN + "dendra-gateway", BIN + "dendrad"], "relay-go": [BIN + "dendra-relay"],
     "accounts": [BIN + "dendra-accounts", BIN + "dendra-workload", BIN + "dendrad"],
     "gate": ["/dendra-rpc-gate"],
+    "proof": [BIN + "dendra-proof"],
     "ollama": ["/bin/ollama"], "prometheus": ["/bin/prometheus", "/etc/prometheus/prometheus.yml"],
     "grafana": ["/usr/share/grafana/bin/grafana", "/usr/share/grafana/conf/defaults.ini"],
     "caddy": ["/usr/bin/caddy", "/etc/caddy/Caddyfile"],
@@ -140,6 +138,8 @@ def fixtures(path, target, category):
         path.write_text("groups: []\n")
     elif target == "/data/config/vrf_key":
         path.write_bytes(bytes(range(32)))
+    elif target == "/published/genesis.json":
+        path.write_text("{}")
     else:
         path.mkdir()
         if target == "/run/dendra-secrets":
@@ -270,7 +270,7 @@ def check_node_startup(cid, entry, mounts):
                                f"{(result.stderr or result.stdout).strip()}")
     elif "volume /root/.dendra rw" in mounts:
         if entry != ["/node-join.sh"]:
-            raise ValueError("the testnet node image has no join entrypoint")
+            raise ValueError("the node image has no join entrypoint")
         result = docker("exec", "-e", "CHAIN_ID=", cid, *entry, check=False)
         if result.returncode != 1 or "[node] FATAL: CHAIN_ID is not set in the kit .env" not in result.stdout:
             raise RuntimeError(f"node join did not reach its missing CHAIN_ID check ({result.returncode}): "
@@ -323,7 +323,7 @@ def smoke(kind, config, cid, targets, profile):
         usage = docker("exec", cid, BIN + "dendra-miner", "upnp", "-h", check=False).stderr.lower()
         if "usage of dendra-miner upnp" not in usage:
             raise ValueError("the node router verb did not reach its flag parser")
-    elif kind in ("chain", "services", "miner", "node"):
+    elif kind in ("chain", "node"):
         client = ["dendrad", "version"]
         if kind == "node" and "/root/.dendra" in targets:
             client += ["--home", "/tmp/image-check-client"]
@@ -331,14 +331,6 @@ def smoke(kind, config, cid, targets, profile):
             raise ValueError("dendrad returned an empty version")
         if kind == "node":
             check_node_startup(cid, entry, profile["mounts"])
-        if kind in ("miner", "services"):
-            run("/entrypoint.sh", "cli", "--help")
-            health = ["python3", "/app/miner_selftest.py", "--heartbeat"] if kind == "services" else image_health()
-            require_unhealthy(health)
-            run("python3", "-c", 'import time,json; json.dump({"written_at":int(time.time())},'
-                'open("/tmp/dendra-miner-status.json","w"))')
-            if not run(*health).startswith("healthy:"):
-                raise ValueError("the Python health check did not report a fresh heartbeat")
     elif kind == "cloud":
         if not run(BIN + "dendrad", "version", "--home", "/tmp/image-check-client"):
             raise ValueError("dendrad returned an empty version")
@@ -399,6 +391,14 @@ def smoke(kind, config, cid, targets, profile):
         binary = "dendra-workload" if "/run/secrets/workload_api_key" in targets else "dendra-accounts"
         if not run(*(entry if binary == "dendra-accounts" else [BIN + binary]), "--version").startswith(binary + " "):
             raise ValueError("missing version from " + binary)
+    elif kind == "proof":
+        if not run(*entry, "--version").startswith("dendra-proof "):
+            raise ValueError("the proof reader did not report its version")
+        if run(*entry, "--selftest").strip() != "dendra-proof self-test passed":
+            raise ValueError("the proof reader self-test did not pass")
+        http(cid, "8090/proof", '"refresh"', entry,
+             ["DENDRA_PROOF_MAINNET=1", "DENDRA_CHAIN_READ=rest", "DENDRA_NODE=tcp://127.0.0.1:9",
+              "DENDRA_REST_URL=http://127.0.0.1:9", "DENDRA_SUPPLY_GENESIS=/published/genesis.json"])
     elif kind == "ollama":
         if "entrypoint" in profile:
             if run(*profile["entrypoint"], "echo shell-started") != "shell-started":
@@ -540,19 +540,10 @@ def check(kind, image, sabotage):
             reply.write_text("fixture\n")
             reply.chmod(0o644)
         with container(image, ["--user", "0:0", *helper_flags], ["sleep", "600"]) as bare:
-            if kind in ("miner", "services"):
-                # The public tree renames several scripts. Check the names that this image actually dispatches.
-                dispatcher = output("exec", bare, BB, "cat", "/entrypoint.sh")
-                scripts = set(re.findall(r"\bpython3 +([\w-]+\.py)\b", dispatcher))
-                if not scripts:
-                    raise ValueError("the Python entrypoint names no service scripts")
-                inputs.extend("/app/" + name for name in sorted(scripts))
             if sabotage:
                 target = INPUTS[kind][0]
                 if kind in ("miner-go", "cloud"):
                     target = "/app/networks/mainnet.conf"
-                if kind in ("services", "miner"):
-                    target = "/app/miner_selftest.py"
                 directory = str(Path(target).parent)
                 if directory == "/":
                     directory = str(Path(CA).parent)

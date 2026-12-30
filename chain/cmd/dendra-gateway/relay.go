@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/live"
@@ -83,11 +82,9 @@ func (rc *relayClient) get(kind, key string, retries int) map[string]any {
 		if err != nil || resp.StatusCode != 200 {
 			continue
 		}
-		var doc map[string]any
-		if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
-			continue
+		if doc := readObject(body); doc != nil {
+			return doc
 		}
-		return doc
 	}
 	return nil
 }
@@ -154,7 +151,7 @@ func (rc *relayClient) result(key string, seconds int) (doc map[string]any, proo
 	var with struct {
 		Proof seal.ProofField `json:"proof"`
 	}
-	if json.Unmarshal(body, &doc) != nil || json.Unmarshal(body, &with) != nil {
+	if doc = readObject(body); doc == nil || json.Unmarshal(body, &with) != nil {
 		return nil, proof, false
 	}
 	return doc, with.Proof, false
@@ -230,25 +227,10 @@ func strField(doc map[string]any, name string) string {
 	return s
 }
 
-// intField reads an integer field, 0 when absent, and ok=false when present but not a number.
+// An omitted token count is zero. Reject a malformed pair together.
 func intField(doc map[string]any, name string) (int64, bool) {
-	if doc == nil {
-		return 0, false
-	}
-	v, has := doc[name]
-	if !has || v == nil {
+	if doc[name] == nil {
 		return 0, true
 	}
-	switch n := v.(type) {
-	case float64:
-		return int64(n), true
-	case string:
-		out, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		return out, true
-	default:
-		return 0, false
-	}
+	return uintField(doc[name])
 }

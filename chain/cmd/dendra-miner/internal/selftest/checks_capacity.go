@@ -12,7 +12,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The capacity sender's words (capacity_sender.py: PAY_NOTE, `SENT`, `ABSENT`, STATUS_FILE_ENV, STATUS_FILE_DEFAULT).
+// Fields shared with the capacity sender.
 const (
 	payNote             = capacity.PayNote
 	capacitySent        = "sent"
@@ -21,19 +21,17 @@ const (
 	capacityStatusFile  = "/tmp/dendra-capacity-status.json"
 	capacityLogs        = "read the capacity task in the miner's logs"
 	capacityNoURLFix    = "check capacity_url in the network's signed declaration"
-	capacityStaleAfter  = 24 * time.Hour // capacity_server.py::STALE_S, its default (miner_selftest.py::CAPACITY_STALE_S)
+	capacityStaleAfter  = 24 * time.Hour // Registry reports expire after one day.
 	capacityReadTimeout = 15 * time.Second
 )
 
-// capacityRetried are the rounds the sender repeats by itself (miner_selftest.py::CAPACITY_RETRIED).
 var capacityRetried = map[string]bool{"unread": true, "refused": true, "unreachable": true, "error": true}
 
-// registryURL reads the registry settings using the same rules as the sender.
 func registryURL(env Env) (string, string) {
 	return capacity.RegistryURL(env)
 }
 
-// senderRound is miner_selftest.py::capacity_sender_round: the last round of the capacity sender, with a
+// senderRound is the last round of the capacity sender, with a
 // string outcome and a whole `at`, or nil.
 func senderRound(env Env) wire.Object {
 	path := env.Or(capacityStatusEnv, capacityStatusFile)
@@ -62,10 +60,9 @@ func senderWords(env Env, now time.Time) string {
 	}
 	at, _ := whole(d["at"])
 	age := max(0, now.Unix()-at)
-	return fmt.Sprintf("the miner's own sender, %d min ago: %s (%s)", age/60, d["outcome"], clip(pyStr(d["why"]), 200))
+	return fmt.Sprintf("the miner's own sender, %d min ago: %s (%s)", age/60, d["outcome"], clip(wire.Text(d["why"]), 200))
 }
 
-// capacityFix is miner_selftest.py::capacity_fix.
 func capacityFix(env Env, sentFix string) string {
 	u, why := registryURL(env)
 	if u == "" {
@@ -75,7 +72,7 @@ func capacityFix(env Env, sentFix string) string {
 	if d == nil {
 		return "the miner sends reports automatically after startup. " + capacityLogs
 	}
-	outcome, last := d["outcome"].(string), clip(oneLine(pyStr(d["why"])), 200)
+	outcome, last := d["outcome"].(string), clip(oneLine(wire.Text(d["why"])), 200)
 	switch {
 	case outcome == capacitySent:
 		return sentFix
@@ -87,8 +84,7 @@ func capacityFix(env Env, sentFix string) string {
 	return "the miner's last attempt was " + outcome + " (" + last + "). " + capacityLogs
 }
 
-// c8Capacity is miner_selftest.py::c8_capacity: this identity's signed capacity report is in the registry,
-// attributed on chain and fresh.
+// c8Capacity checks that the registry has a fresh signed report attributed to this identity on chain.
 func c8Capacity(ctx context.Context, c *Ctx) Result {
 	id, name := "C8", Names["C8"]
 	now := c.now()
@@ -97,8 +93,7 @@ func c8Capacity(ctx context.Context, c *Ctx) Result {
 	if u == "" {
 		u = senderURL
 	}
-	// (opts.node_id or env.get("DENDRA_SIGN_KEY", "")).strip(): a --node-id of spaces is given, and empty once
-	// stripped; it does not fall back to the environment.
+	// A whitespace-only --node-id is explicit. Trimming it must not select an environment fallback.
 	if c.Opts.InventoryError != "" {
 		return result(id, name, Unmeasured, "the capacity inventory was not read", payNote, c.Opts.InventoryError)
 	}
@@ -106,7 +101,7 @@ func c8Capacity(ctx context.Context, c *Ctx) Result {
 	if nodeID == "" {
 		nodeID = c.Env["DENDRA_SIGN_KEY"]
 	}
-	nodeID = strings.TrimFunc(nodeID, pySpace)
+	nodeID = strings.TrimSpace(nodeID)
 	if u == "" {
 		return result(id, name, KO, "no public capacity registry address: "+senderWhy,
 			payNote, capacityNoURLFix)

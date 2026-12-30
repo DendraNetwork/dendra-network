@@ -1,0 +1,175 @@
+== balance.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 52<CR>
+Connection: close<CR>
+<CR>
+{"balance":{"denom":"udndr","amount":"99984999900"}}
+== balance.request
+/cosmos/bank/v1beta1/balances/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/by_denom?denom=udndr
+X-Cosmos-Block-Height: 21
+
+== cli-params.json
+{
+  "params": {
+    "min_stake": "1000",
+    "protocol_fee_bps": "1500",
+    "validator_reward_bps": "5000",
+    "team_fee_bps": "2000",
+    "miner_vest_bps": "3000",
+    "slash_leak_bps": "8000",
+    "epoch_blocks": "100",
+    "work_gate_bps": "15000",
+    "fee_burn_bps": "500",
+    "committee_reveal_delay": "1",
+    "avail_epoch_blocks": "20",
+    "avail_require_demand": true,
+    "dispute_window": "10",
+    "dispute_bond": "1000",
+    "verification_mode": "1",
+    "audit_sample_bps": "2000",
+    "audit_resolve_timeout": "240",
+    "hold_bps": "10000",
+    "min_kit_floor_notice_blocks": "17280",
+    "max_served_models": "8",
+    "free_msgs_per_miner_per_block": "8",
+    "free_msgs_per_block": "2000",
+    "free_tx_max_gas": "2000000",
+    "stake": {
+      "draw_cap_udndr": "200000000",
+      "jury_cap_udndr": "200000000",
+      "unbonding_seconds": "1209600",
+      "max_unbonding_entries": "7",
+      "zero_stake_draw_weight_udndr": "5000000"
+    }
+  }
+}
+
+== cli-results.json
+{"height":21,"txs_results":[{"code":0,"data":"Ei4KLC9kZW5kcmEuam9icy52MS5Nc2dQcm92ZUF2YWlsYWJpbGl0eVJlc3BvbnNl","log":"","info":"","gas_wanted":"600000","gas_used":"70152","events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"sender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true}]},{"type":"tx","attributes":[{"key":"fee","value":"25udndr","index":true},{"key":"fee_payer","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true}]},{"type":"tx","attributes":[{"key":"acc_seq","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/3","index":true}]},{"type":"tx","attributes":[{"key":"signature","value":"zplqM9BxCACVG4eUjump/mgnzJ+QDUsbUw+MtGYDXFEoGx6higGWQDxo7oqunuAiK2D92giIs/y1H2/DmG56kQ==","index":true}]},{"type":"message","attributes":[{"key":"action","value":"/dendra.jobs.v1.MsgProveAvailability","index":true},{"key":"sender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true},{"key":"module","value":"jobs","index":true},{"key":"msg_index","value":"0","index":true}]}],"codespace":""}],"finalize_block_events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"amount","value":"25udndr","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"commission","attributes":[{"key":"amount","value":"2.450000000000000000udndr","index":true},{"key":"validator","value":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"rewards","attributes":[{"key":"amount","value":"24.500000000000000000udndr","index":true},{"key":"validator","value":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","index":true},{"key":"mode","value":"BeginBlock","index":true}]}],"validator_updates":null,"consensus_param_updates":{"block":{"max_bytes":22020096,"max_gas":-1},"evidence":{"max_age_num_blocks":100000,"max_age_duration":172800000000000,"max_bytes":1048576},"validator":{"pub_key_types":["ed25519"]},"version":{},"abci":{},"authority":{}},"app_hash":"RR+ykixGq8Te/1IlGGBH+ddro+T2+/4dZyUP4+Kxzrs="}
+
+== emission.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 257<CR>
+Connection: close<CR>
+<CR>
+{"params":{"reserve_release_bps":"2200","work_split_bps":"5000","avail_split_bps":"2000","work_gate_bps":"15000","epoch_blocks":"6307200","model":"EMISSION_MODEL_RESERVE_SPLIT","presence":null,"project_addresses":[],"governance":null,"validator_gate":null}}
+== emission.request
+/dendra/emission/v1/params
+X-Cosmos-Block-Height: 21
+
+== gov.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 47<CR>
+X-Cosmos-Block-Height: 47<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 59<CR>
+Connection: close<CR>
+<CR>
+{"proposals":[],"pagination":{"next_key":null,"total":"0"}}
+== gov.request
+/cosmos/gov/v1/proposals?proposal_status=PROPOSAL_STATUS_VOTING_PERIOD&pagination.limit=100
+
+== initial-block.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 1279<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"block_id":{"hash":"0D08EC8AC5016D152862907B09DC61B2AAECA194616BF0224106D8783413F887","parts":{"total":1,"hash":"30D0273C40629F558B18596B4063EF23FBBBD64B3EF63F0E298D9125FC893BC8"}},"block":{"header":{"version":{"block":"11"},"chain_id":"dendra-testnet","height":"1","time":"2026-12-29T07:45:57Z","last_block_id":{"hash":"","parts":{"total":0,"hash":""}},"last_commit_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","data_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","validators_hash":"9212D4CA276B9362334454240E8790570AE41C8B8634CD4F9A8B0D7BFD45DEE4","next_validators_hash":"9212D4CA276B9362334454240E8790570AE41C8B8634CD4F9A8B0D7BFD45DEE4","consensus_hash":"048091BC7DDC283F77BFBF91D73C44DA58C3DF8A9CBC867405D8B7F3DAADA22F","app_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","last_results_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"9B8AAF4A01168C643B751664107E9C5693B14B37"},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"0","round":0,"block_id":{"hash":"","parts":{"total":0,"hash":""}},"signatures":[]}}}}
+== initial-block.request
+/block?height=1
+
+== params.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+83a<CR>
+{"params":{"min_stake":"1000","protocol_fee_bps":"1500","validator_reward_bps":"5000","team_fee_bps":"2000","miner_vest_bps":"3000","slash_leak_bps":"8000","epoch_blocks":"100","work_gate_bps":"15000","fee_burn_bps":"500","enforce_model_registry":false,"committee_reveal_delay":"1","avail_epoch_blocks":"20","avail_payout_bps":"0","avail_require_demand":true,"vrf_beacon_pubkey":"","committee_seed_source":"0","dispute_window":"10","dispute_bond":"1000","verification_mode":"1","audit_sample_bps":"2000","audit_adaptive":"0","audit_probation_jobs":"0","audit_resolve_timeout":"240","silence_slash_bps":"0","appeal_window":"0","audit_min_quorum":"0","hold_bps":"10000","committee_min_vrf_contributors":"0","avail_threshold_bps":"0","avail_deadline_blocks":"0","avail_slash_bps":"0","avail_slash_max":"0","avail_fail_window":"0","avail_fail_k":"0","juror_freshness_blocks":"0","miner_prune_blocks":"0","audit_unwind_blocks":"0","team_address":"","job_expiry_blocks":"0","work_committee_size":"0","assignment_stake_cap_multiple":"0","audit_committee_draw_size":"0","min_kit_version":"0","judge_verdict_window_blocks":"0","judge_missed_draws_max":"0","avail_sample_bps":"0","committee_min_vrf_power_bps":"0","next_min_kit_version":"0","next_min_kit_version_height":"0","min_kit_floor_notice_blocks":"17280","max_served_models":"8","min_model_pool":"0","free_msgs_per_miner_per_block":"8","free_msgs_per_block":"2000","free_tx_max_gas":"2000000","kit_floor_raise_not_before":"0","job_early_expiry_blocks":"0","job_retention_blocks":"0","stake":{"draw_cap_udndr":"200000000","jury_cap_udndr":"200000000","unbonding_seconds":"1209600","max_unbonding_entries":"7","zero_stake_draw_weight_udndr":"5000000","newcomer_seconds":"0","newcomer_max_fee_udndr":"0","newcomer_audit_bps":"0","judge_min_stake_udndr":"0"},"open_phase":null,"registration_cap":null,"card_proof":null,"presence_prorata":null,"sealed_verdicts":false,"verdict_commit_blocks":"0","verdict_reveal_blocks":"0","audit_max_rounds":"0","judge_pay_mode":"JUDGE_PAY_MODE_OFF","judge_share_bps":"0","judge_weights_signer":"","unwound_honest_pay_bps":"0"}}<CR>
+0<CR>
+<CR>
+
+== params.request
+/dendra/jobs/v1/params
+X-Cosmos-Block-Height: 21
+
+== ready.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 1080<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"protocol_version":{"p2p":"8","block":"11","app":"0"},"id":"4d3e0ad48ba2778d4612298740994f64c32703fc","listen_addr":"tcp://127.0.0.1:27656","network":"dendra-testnet","version":"0.39.4","channels":"402021222330386061","moniker":"wire","other":{"tx_index":"on","rpc_address":"tcp://127.0.0.1:27657"}},"sync_info":{"latest_block_hash":"648BBB875DBF63D28DCA6968EF81FAF81D137032935E79A1574EA01013402F40","latest_app_hash":"61EB3ACC566D941BE5B7C636DD73A4FBCE149FB3C0252CE07B96D8E16ACCF25C","latest_block_height":"2","latest_block_time":"2026-12-29T07:45:57.086593994Z","earliest_block_hash":"0D08EC8AC5016D152862907B09DC61B2AAECA194616BF0224106D8783413F887","earliest_app_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","earliest_block_height":"1","earliest_block_time":"2026-12-29T07:45:57Z","catching_up":false},"validator_info":{"address":"9B8AAF4A01168C643B751664107E9C5693B14B37","pub_key":{"type":"tendermint/PubKeyEd25519","value":"xWvjQbaolVdBjPJP6PkrnjEKP4nXbZdx7f3tSS9sjko="},"voting_power":"600000"}}}
+== ready.request
+/status
+
+== seed.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 228<CR>
+Connection: close<CR>
+<CR>
+{"committee_seed_source":"0","committee_min_vrf_contributors":"0","latest_seed_height":"0","latest_contributors":"0","has_recent_seed":false,"current_height":"21","contributor_power_bps":"0","committee_min_vrf_power_bps":"6667"}
+== seed.request
+/dendra/jobs/v1/committee_seed_health
+X-Cosmos-Block-Height: 21
+
+== starting.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 814<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"protocol_version":{"p2p":"8","block":"11","app":"0"},"id":"4d3e0ad48ba2778d4612298740994f64c32703fc","listen_addr":"tcp://127.0.0.1:27656","network":"dendra-testnet","version":"0.39.4","channels":"402021222330386061","moniker":"wire","other":{"tx_index":"on","rpc_address":"tcp://127.0.0.1:27657"}},"sync_info":{"latest_block_hash":"","latest_app_hash":"","latest_block_height":"0","latest_block_time":"1970-01-01T00:00:00Z","earliest_block_hash":"","earliest_app_hash":"","earliest_block_height":"0","earliest_block_time":"1970-01-01T00:00:00Z","catching_up":false},"validator_info":{"address":"9B8AAF4A01168C643B751664107E9C5693B14B37","pub_key":{"type":"tendermint/PubKeyEd25519","value":"xWvjQbaolVdBjPJP6PkrnjEKP4nXbZdx7f3tSS9sjko="},"voting_power":"600000"}}}
+== starting.request
+/status
+
+== vrf.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 93<CR>
+Connection: close<CR>
+<CR>
+{"operator":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","pubkey_hex":"","anchored":false}
+== vrf.request
+/dendra/jobs/v1/validator_vrf_key/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft
+X-Cosmos-Block-Height: 21
+

@@ -90,3 +90,35 @@ func TestFramedFinalKeepsWhitespace(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerationRejectsInvalidTokenCounts(t *testing.T) {
+	for _, reply := range []string{`{"response":"ok","eval_count":true}`, `{"response":"ok","prompt_eval_count":1.9}`, `{"response":"ok","eval_count":null}`} {
+		request := func(string, string, []byte, map[string]string, time.Duration) ([]byte, int, error) {
+			return []byte(reply), 200, nil
+		}
+		e := Engine{Name: "ollama", Model: "bench"}
+		if _, _, _, err := e.generate("q", 64, time.Second, request); err == nil {
+			t.Errorf("accepted %s", reply)
+		}
+	}
+}
+
+func TestOllamaTokenMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		reply   string
+		in, out int
+	}{
+		{`{"model":"gemma3:4b","created_at":"2025-01-02T03:04:05Z","response":"Eight 八.","done":true,"done_reason":"stop","prompt_eval_count":17,"eval_count":3}`, 17, 3},
+		{`{"model":"gemma3:4b","response":"Eight 八.","done":true,"done_reason":"stop"}`, 3, 2},
+		{`{"model":"gemma3:4b","response":"Eight 八.","done":true,"prompt_eval_count":0,"eval_count":2}`, 3, 2},
+	} {
+		request := func(string, string, []byte, map[string]string, time.Duration) ([]byte, int, error) {
+			return []byte(tc.reply), 200, nil
+		}
+		e := Engine{Name: "ollama", Model: "gemma3:4b"}
+		got, in, out, err := e.generate("What is 4+4?", 64, time.Second, request)
+		if err != nil || got != "Eight 八." || in != tc.in || out != tc.out {
+			t.Errorf("%s gave %q, %d, %d, %v", tc.reply, got, in, out, err)
+		}
+	}
+}

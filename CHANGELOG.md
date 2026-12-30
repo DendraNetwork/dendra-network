@@ -19,6 +19,49 @@ The number follows the two gates of `VERSION`:
 `v1.0.0` is the mainnet genesis. The earlier `v0.1` line designated trees of the previous testnet and was
 withdrawn; its names are not reused.
 
+## v1.0.9
+
+`kit_version` moves from 12 to 13; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A kit
+from `v1.0.2` to `v1.0.8` with a working daily update takes it by itself. On HiveOS, install the release package. If
+your miner has not reached `v1.0.8`, run `bash deploy/mainnet-miner/kit_update.sh` once in your clone (on Windows,
+inside Ubuntu).
+
+### The miner kit
+
+- **Your miner declines clearly illegal requests.** It checks each question and each answer for child sexual abuse,
+  chemical and biological weapons, and instructions for a bomb or a mass shooting. The check uses a short list of
+  expressions, so a question that only mentions one can be declined. A declined job is not paid, brings no penalty and
+  the client is refunded.
+- **Keys and stake are explained before you act.** `wallet recover` says who controls the stake, and only shows how to
+  remove the keys after it has confirmed that a separate wallet of yours created the miner. The plan shows the staking
+  choice of each card. The hourly top-up can stake money you send to a card's key; it cannot touch your own wallet. If
+  the app saved a stake target, a manual install with `--no-auto-stake` asks you to choose Off first.
+- **Fewer lost jobs.** A finished answer that could not be delivered is sent again for up to 10 minutes while the job
+  can still be paid. A model that says nothing no longer uses up the whole time before a second try. A model that falls
+  back to the processor is seen before the next job. A miner that cannot read its job queue for two minutes stops
+  proving presence and says why.
+- **Your local node.** The kit and the app show how many blocks it is behind and an estimate of the time left. A node
+  that stays stuck is restarted by itself, three times at most.
+- **Card memory check.** A registered miner now keeps serving during the check and gives the card back when a job
+  arrives. The time allowed follows the size of the card. A failed card is tested a second time the same day, and the
+  app says what to try. A card that drives a screen is not tested.
+- **Models by name.** The kit shows the real name of each model instead of a label such as `text-8gb`. Any NVIDIA card
+  with 8 GB or more can work, with no upper limit. When the network replaces a model with one your kit knows, the kit prepares the new
+  one first and removes the old one only after the new one has answered a job.
+- **Safer upkeep.** An interrupted key restore can be run again. Engine settings you added to the kit's `.env` are kept
+  when it installs again. Host logs stay under 1 MiB each. If only the app fails to come back after an update, your
+  miner stays on the new release. The web search tool no longer fails to start at times.
+- **Stopping updates.** `bash deploy/mainnet-miner/kit_update.sh --stop-updates` stops them until your next
+  installation.
+- **HiveOS.** A flight sheet that names another network is refused: remove its `NETWORK` line.
+- **Private telemetry** also carries the delay of your local node or why there is none, and a random number that groups
+  the cards of one machine: never a question, an answer or a job.
+
+### The repository
+
+- **The former test network is gone from the repository.** The uninstaller and the backup tool still recognise an old
+  installation.
+
 ## v1.0.8
 
 `kit_version` moves from 11 to 12; `consensus_epoch` stays at 16, so no node forks and none needs a new binary. A kit
@@ -587,7 +630,7 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   that did not answer (`chain/x/jobs/keeper/judge.go::recordMissedDraws`, run by
   `chain/x/jobs/keeper/miner_vitality.go::clearAuditCommittee` before the seats are purged). A seat held only
   on the re-adjudication jury adds none: the kit's judge reads the audit jury alone and commits verdicts only
-  (`services/judge_worker.py` runs `query jobs audit-committee` without `--redo`). A judge seated on both
+  (`prototype/mode-a/judge_worker.py` runs `query jobs audit-committee` without `--redo`). A judge seated on both
   juries is counted once. An audit seat adds none when its miner left the registry, when its miner is not a
   declared judge at that moment, when every seat its judge holds on the job was anchored below the height of the
   declaration it holds (`judge.go::seatsPredateDeclaration`), or when one of those reads fails. One definition of
@@ -642,17 +685,17 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
 - **A miner that does not judge** is no longer drawn into audit juries. Its work draw, its presence and its pay
   are unchanged.
 - **A judge** is seated only once declared. The miner daemon declares `true` on the epoch 15 chain while its
-  container runs the judge role (`DENDRA_MINER_JUDGE=1`, `services/miner.py::judge_role_on`) and
+  container runs the judge role (`DENDRA_MINER_JUDGE=1`, `prototype/mode-a/miner_daemon.py::judge_role_on`) and
   `false` once the role is off or the drain is set, each only when a reading of the chain holds the other state,
-  since a second `true` resets the missed-draw count (`services/miner.py::JudgeSeat`).
+  since a second `true` resets the missed-draw count (`prototype/mode-a/miner_daemon.py::JudgeSeat`).
   The one exception is a declared judge the chain no longer draws: its missed draws at `judge_missed_draws_max`, or
   neither its last verdict nor its declaration within `judge_verdict_window_blocks` of the node's latest height, each
   limit read from the chain's params, where 0 selects the chain's compiled value
-  (`services/miner.py::judge_exclusion`, the predicate of
+  (`prototype/mode-a/miner_daemon.py::judge_exclusion`, the predicate of
   `chain/x/jobs/keeper/judge.go::eligibleAsJudgeAt`). The daemon declares that judge again, once, while its role
   is on, it is not draining, and its judge can answer: a judge worker runs with its model (its judge state tied to
-  its live process, `services/miner_selftest.py::judge_worker_model`), the judge engine lists that model and
-  the memory guard lets it be used (`miner.py::judge_answer_ready`, `judge_return_action`). A judge the daemon
+  its live process, `prototype/mode-a/miner_selftest.py::judge_worker_model`), the judge engine lists that model and
+  the memory guard lets it be used (`miner_daemon.py::judge_answer_ready`, `judge_return_action`). A judge the daemon
   declared again that is then seated on a concluded audit, answers none, and is excluded once more, by the count or
   by the window, is not declared again by that process; a restart of the miner's container lifts that. A return whose
   confirmation was not read is recognised at the next reading of the declaration. A limit, a height or a field that
@@ -692,7 +735,7 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   the chain records the identity under that key's operator, and again every 3600 seconds after a report goes out
   (see "The signed capacity report" under The kit). Under the season's rule set with a kit floor, a day is paid
   only to an identity whose latest signed capacity report at or before the day's last block declares a kit at or
-  above `kit_min` (`services/final_season_calc.py::kit_allows_pay`).
+  above `kit_min` (`prototype/mode-a/final_season_calc.py::kit_allows_pay`).
 
 ### The kit
 
@@ -738,10 +781,10 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   machine runs short. The compose file sets the engine's context to 4096 tokens (`OLLAMA_CONTEXT_LENGTH`,
   `deploy/testnet-miner/docker-compose.yml`), and the override sets its thread count (`LLAMA_ARG_THREADS`) when the
   survey counted the physical cores. No caller of that engine sends a context size or a thread count
-  (`services/modea/memwatch.py::engine_options` returns none).
+  (`prototype/mode-a/modea/memwatch.py::engine_options` returns none).
 - **The judge's memory watch.** In the container of a miner whose judge role is on, the daemon reads the machine's
   memory every `DENDRA_MEMWATCH_PERIOD_S` seconds (5 when unset) and sets the judge's mode under the ceiling
-  (`services/modea/memwatch.py::MemWatch`). It unloads the model when memory pressure (`some avg10`) reaches
+  (`prototype/mode-a/modea/memwatch.py::MemWatch`). It unloads the model when memory pressure (`some avg10`) reaches
   `DENDRA_MEMWATCH_PSI_SOME_PCT` (10 when unset), when pages go to swap while the model is loaded and the room beside
   the file cache is below the headroom or not known, or when the file cache itself is being taken. The judge then
   stays on demand and waits before its next load: 60 seconds, doubled at each strike up to 30 minutes
@@ -765,9 +808,9 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   installation writes another limit (`memwatch.py::MemWatch.note_oom`). On a machine whose miner serves the judge
   model on the judge's engine, the presence probe and every request pass the same check: while it is closed no
   presence proof is sent, and the daemon tries again while the availability window is open
-  (`services/miner.py::gated_probe`). At start, such a miner no longer loads the model to see where
+  (`prototype/mode-a/miner_daemon.py::gated_probe`). At start, such a miner no longer loads the model to see where
   it runs; the daemon waits for the engine to list it, within `DENDRA_SERVE_GUARD_WAIT_S` seconds (900 when unset)
-  (`services/serve_guard.py::decide`, `miner.py::judge_engine_ready`).
+  (`prototype/mode-a/serve_guard.py::decide`, `miner_daemon.py::judge_engine_ready`).
 - **What the judge's memory reports.** The daemon's heartbeat carries the decision under `judge_memory` (mode,
   ceiling, the check and its reason, whether the model is loaded, its footprint, the unloads and the out-of-memory
   errors). `bash deploy/testnet-miner/judge.sh status` ends with those lines and with the judge's seat on the chain,
@@ -780,13 +823,13 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   `judge_verdict_window_blocks` of the draw height (at 0, the juror freshness window,
   `chain/x/jobs/keeper/judge.go::effectiveJudgeVerdictWindow`). The status does not report that case: its seat
   line compares the missed draws with their limit and reads no window. The daemon reads both cases
-  (`services/miner.py::judge_exclusion`) and declares the judge again in either one, under the
+  (`prototype/mode-a/miner_daemon.py::judge_exclusion`) and declares the judge again in either one, under the
   conditions of "A judge" above, since a new declaration clears the count and opens the window again from its
   height (`chain/x/jobs/keeper/judge.go::declareJudge`).
   The signed capacity report declares `judge_mode` (`resident`, `on-demand`, `none` or `unknown`) and, when the
   juror's ledger was read, `judge_memory_abstentions`. The registry publishes only counts of reports by mode
   (`judge_modes`) and by band of abstentions (`judge_memory_abstention_bands`: `0`, `1-9`, `10+`, `unread`), and no
-  row carries its own (`services/capacity_server.py::_public_row`). For a kit that asks for the judge, the
+  row carries its own (`prototype/mode-a/capacity_server.py::_public_row`). For a kit that asks for the judge, the
   hourly check H7 fails when pages went to swap since the last scheduled run and the judge's model is loaded at the
   time of the check or its mode is resident, or when memory pressure `full avg300` is above zero
   (`deploy/testnet-miner/miner_health.sh`, H7). On HiveOS, the `ver` field of the stats adds `judge resident` or
@@ -809,7 +852,7 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   run-time settings are carried from slot 0's `.env` to every slot's, since slot 0's judge engine serves every slot
   (`deploy/join.sh`, `SLOT_CARRIED_KEYS`).
 - **The signed capacity report leaves from the miner's container.** `docker/entrypoint-services.sh` starts
-  `services/capacity_sender.py` beside the daemon once the daemon has written the identity's key, and
+  `prototype/mode-a/capacity_sender.py` beside the daemon once the daemon has written the identity's key, and
   relaunches it when it stops while the daemon runs. Each slot of a machine with one identity per card runs its own
   container, so each identity sends its own report. A miner whose key does not appear starts no sender and says so in
   its log. The sender builds the report as `deploy/testnet-miner/publish-capacity.sh` does. It starts from the
@@ -831,15 +874,15 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   the report was not sent or not counted, the messages of `deploy/join.sh`, `publish-capacity.sh`, check C8 and the
   Dendra application point to this sender and say, in short, that the season pays nothing to an identity without a
   signed report. That rule applies from the season day the season status names in `kit_rules_from_day`
-  (`services/final_season_calc.py::kit_allows_pay`).
+  (`prototype/mode-a/final_season_calc.py::kit_allows_pay`).
 - **The commitment journal is read or the pass stops.** The daemon journals each commitment before it deposits the
   answer. A journal that exists and cannot be read stops the pass, so no job is served, and the heartbeat names it
   (`journal_error`). A journal that cannot be written leaves the job undeposited and stops the pass too
-  (`services/miner.py::_journal_for_pass`, `JournalUnreadable`, `_journal_commitment`). Self-test
+  (`prototype/mode-a/miner_daemon.py::_journal_for_pass`, `JournalUnreadable`, `_journal_commitment`). Self-test
   check C9 then fails with the remedy: free the disk or make the key volume writable when the journal cannot be
   written, or move the unreadable file aside and restart the miner when it cannot be read.
 - `DENDRA_JUDGE_TRACE=1` writes one file per identity in that identity's key directory
-  (`judge-trace-<identity>.jsonl`) in place of `/tmp` (`services/judge_worker.py::trace_destination`). The
+  (`judge-trace-<identity>.jsonl`) in place of `/tmp` (`prototype/mode-a/judge_worker.py::trace_destination`). The
   trace file is opened without following a link, and nothing is written to it unless it is a plain file with a
   single link, owned by the user the judge runs as; the verdict goes out either way (`judge_worker.py::_trace_write`).
 - **A metrics exporter for the miner's health.** `chain/cmd/dendra-exporter` serves the reports of the miner
@@ -946,7 +989,7 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   (`verdicts_anchored`, `verdicts_refused`), and prints `?` for a key the state file does not carry. On v0.2.2
   it read other keys and printed 0 for figures it had not read.
 - **A verdict names the model that judged.** The judge worker writes the model it ran, `judge_model`, in the
-  `--model-id` of every verdict (`services/judge_worker.py::main`). `DENDRA_JUDGE_MODEL_ID` is only the
+  `--model-id` of every verdict (`prototype/mode-a/judge_worker.py::main`). `DENDRA_JUDGE_MODEL_ID` is only the
   fallback for the model to run when the chain pins none, and it no longer replaces the model named in a verdict;
   the worker prints a warning when the two differ.
 - The release notes of a tree that registers a plan say so, with what a joiner does until the network declares
@@ -988,7 +1031,7 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   (`deploy/install.ps1::Install-ResumeCopy`).
 - **The line for a kit left on v0.2.2 at the halt checks that the tag carries its own name** before the clone moves, as
   the daily update does: a signature alone does not tell which name a forge published the signed object under.
-- **A verdict and a marker carry the weights digest of their model.** `services/reveal_worker.py::ModelAnchor`
+- **A verdict and a marker carry the weights digest of their model.** `prototype/mode-a/reveal_worker.py::ModelAnchor`
   reads the SHA-256 digest of the model from the engine that serves the call (`read_weights_digest`, the `/api/tags`
   listing) and writes it with `--weights-hash`, next to `--model-id`, on the commit. A digest that is not found is not written, nothing is
   guessed, and the read is repeated every `WEIGHTS_RETRY_S` while it is missing. The judge worker does this for
@@ -997,8 +1040,8 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   without the digest is refused (`chain/x/jobs/keeper/msg_server_commit.go::CreateCommit`).
 - `deploy/testnet/join_validator.sh` refuses before it builds, stops or writes anything when the binary built from
   the clone cannot replay the remote chain (`deploy/testnet/join_validator.sh::upgrade_gate`).
-- `services/cli.py` reads the committee size of a submission from the chain's verification mode
-  when `--k` is not given, in place of a fixed 3 (`services/client.py::_submit_committee_k`).
+- `prototype/mode-a/dendra_cli.py` reads the committee size of a submission from the chain's verification mode
+  when `--k` is not given, in place of a fixed 3 (`prototype/mode-a/dendra_client.py::_submit_committee_k`).
 
 ### The application, Windows and the refusals
 
@@ -1031,7 +1074,7 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   `state not read` (`deploy/app/ui/index.html::headerPill`). A rule of the table fires red when the health check C8
   fails: no capacity registry address, or no fresh signed capacity report of the identity that the chain attributes
   to its operator (`dendra_app.py::STATUS_RULES`, rule `capacity_report`;
-  `services/miner_selftest.py::c8_capacity`).
+  `prototype/mode-a/miner_selftest.py::c8_capacity`).
 - **A first screen of cards, and more views.** The application opens on a dashboard: one card per subject (the
   judge's mode and abstentions, the capacity report, the kit, the node, the relay, the work of the latest ranked
   day), each green, amber or red with one sentence (`dendra_app.py::dashboard_view`). A diagnosis view lists each
@@ -1133,9 +1176,9 @@ withdrawn tag (`deploy/testnet-miner/kit_update.sh::stage_candidate`).
   `deploy/join.sh`, `deploy/testnet-miner/judge.sh`, `kit_update.sh`, `backup-keys.sh`, `encrypt-keys.sh`,
   `exit-miner.sh` and `publish-capacity.sh`). When the relay refuses a request for access and sends a `help`
   field, the miner's log quotes it after the relay's own reason, and prints nothing in its place when the field is
-  missing (`services/relay_client.py::_relay_fields`). The text a program reads in a refusal is unchanged:
+  missing (`prototype/mode-a/relay_client.py::_relay_fields`). The text a program reads in a refusal is unchanged:
   the address travels in a field of its own.
-  Tests: `services/tests/test_refusal_help.py`.
+  Tests: `prototype/mode-a/tests/test_refusal_help.py`.
 
 ### Across the upgrade: what the kit does, and what needs a gesture
 
@@ -1250,13 +1293,13 @@ plan and its height) and
 ### Services run by the network
 
 - The services read the chain over the node's REST and RPC in process, without starting `dendrad` for each read
-  (`services/client.py`); transaction search and decoding stay on the CLI.
+  (`prototype/mode-a/dendra_client.py`); transaction search and decoding stay on the CLI.
   `DENDRA_CHAIN_READ=cli` in the network's deployment returns every read to the CLI, and any other value but
   `rest` or empty stops the services at start.
 - The relay keeps its `/list` answer per suffix while the store has not changed, bounded in entries and in
-  bytes (`services/relay.py`). The Proof builds its feed in a background thread, one build at a
+  bytes (`prototype/mode-a/relay_server.py`). The Proof builds its feed in a background thread, one build at a
   time, and waits between two builds the longer of `DENDRA_PROOF_REFRESH_S` and four times the last build
-  (`services/the_proof.py::refresh_gap`). The capacity registry caches its on-chain reads
+  (`prototype/mode-a/the_proof.py::refresh_gap`). The capacity registry caches its on-chain reads
   (`DENDRA_CAPACITY_ONCHAIN_CACHE_S`, `DENDRA_CAPACITY_NODE_CACHE_S`), and the season service reads the chain's
   status every `DENDRA_FINAL_SEASON_WATCH_S`.
 - In `docker-compose.yml`, the other services that start without a profile and those of the `public` profile carry
@@ -1267,10 +1310,10 @@ plan and its height) and
   file served before the run stays, and the run names the height to wait for.
 - The faucet's refusal of a stale kit names the installer instead of an update line that ends in
   `git checkout -B main origin/main`: download `install.sh`, read it, and run `bash install.sh --yes` with the
-  options of the first installation (`services/faucet.py::REFUSAL_STALE_KIT`).
+  options of the first installation (`prototype/mode-a/faucet_daemon.py::REFUSAL_STALE_KIT`).
 - The capacity registry follows the kit floor. When `DENDRA_KIT_MIN` names a floor the registry can read, the
   reports that declare a kit below it, or none, leave the declared list `nodes` and the top-level totals, and
-  `below_kit_min` counts them, stale ones included (`services/capacity_server.py::kit_filter_state`,
+  `below_kit_min` counts them, stale ones included (`prototype/mode-a/capacity_server.py::kit_filter_state`,
   `aggregate`). `kit_filter.state` reads `applied`, `dormant` (no floor set, nothing left out) or `unreadable` (a
   floor is set and cannot be read, and nothing is left out); `below_kit_min` is null unless the state is
   `applied`. The `verified` block keeps the signed reports of every kit, `verified.kit_versions` included.
@@ -1284,15 +1327,15 @@ plan and its height) and
   free-tier reservation whose real use has no proven ceiling (the flat rate: `DENDRA_DYN_PRICING` other than `1`)
   is recorded as open in the same atomic save as the counters, and leaves with its settlement. A restart on the
   same day that finds one still open charges that key its daily cap (`DENDRA_FREE_TOK_IP`) and closes the free
-  tier to every key until the daily reset (`services/gateway.py::_charge_open_at_cap`). A
+  tier to every key until the daily reset (`prototype/mode-a/dendra_gateway.py::_charge_open_at_cap`). A
   reservation the gateway cannot save is refused, and the client receives HTTP 503 with the code
-  `quota_unavailable` (`gateway.py::quota_reserve`, `run_dendra`). With metered pricing, a settlement is
+  `quota_unavailable` (`dendra_gateway.py::quota_reserve`, `run_dendra`). With metered pricing, a settlement is
   capped at the estimate the escrow covers (`quota_settle`).
 - The faucet saves its anti-abuse state before it grants a drip; when that save fails it answers 503 with
-  `state unavailable` and grants nothing (`services/faucet.py`, `_rate_ok`). Its default listen
+  `state unavailable` and grants nothing (`prototype/mode-a/faucet_daemon.py`, `_rate_ok`). Its default listen
   address (`DENDRA_FAUCET_HOST`) is the loopback. Listening beyond it with `DENDRA_FAUCET_POW_BITS` at 0 prints a
   warning that names that setting, and `DENDRA_PUBLIC=1` without proof of work still refuses to start
-  (`faucet.py::exposure_check`).
+  (`faucet_daemon.py::exposure_check`).
 
 ## v0.2.2
 
@@ -1342,7 +1385,7 @@ it starts with `5a668979`, `git fetch --force --tags origin` moves the tag to th
   when the tree pins none, the node is built from the clone; another consensus epoch is refused, outside
   the join after a governed upgrade (next section).
 - The miner's heartbeat carries `kit_behind` and `kit_latest`, null until both numbers were read
-  (`services/miner.py`), and the desktop application shows a banner when the kit is behind.
+  (`prototype/mode-a/miner_daemon.py`), and the desktop application shows a banner when the kit is behind.
 
 ### Across a consensus upgrade
 
@@ -1360,7 +1403,7 @@ it starts with `5a668979`, `git fetch --force --tags origin` moves the tag to th
   epoch-15-jurors-are-judges`, then the jobs module version). On the epoch 14 chain it sends no
   `kit_version` in its presence proofs and declares no judge, since that chain decodes neither; on the epoch
   15 chain the declaration follows the container's judge role and its drain, sent only when a reading of
-  the chain holds the other state (`services/miner.py`).
+  the chain holds the other state (`prototype/mode-a/miner_daemon.py`).
 
 ### Signed releases
 
@@ -1381,16 +1424,16 @@ it starts with `5a668979`, `git fetch --force --tags origin` moves the tag to th
 ### Joining and the relay
 
 - A new miner retries its two start-up deposits until the relay accepts them
-  (`services/miner.py`), and the relay re-reads the registry when it meets a miner it does
-  not know yet, at most once per `REGISTRY_RETRY` (`services/relay.py`). Before, a miner
+  (`prototype/mode-a/miner_daemon.py`), and the relay re-reads the registry when it meets a miner it does
+  not know yet, at most once per `REGISTRY_RETRY` (`prototype/mode-a/relay_server.py`). Before, a miner
   registered after the relay's last read got `UNKNOWN_MINER` on its deposits, and did not try them again
   until it restarted.
 - Signed deposits, the capacity report and the faucet request carry `kit_version`, read from the file the
-  image ships (`services/modea/kit_version.py`). From `KIT_DEADLINE`, the relay refuses a deposit
+  image ships (`prototype/mode-a/modea/kit_version.py`). From `KIT_DEADLINE`, the relay refuses a deposit
   from a kit below `KIT_MIN`, or one that declares none (`STALE_KIT`). The faucet refuses a request that
   declares a kit below `KIT_MIN` and serves one that declares none, since the wallet page, the gateway's
   funding and `deploy/testnet/join_validator.sh` send none (network side,
-  `services/faucet.py::H.do_POST`).
+  `prototype/mode-a/faucet_daemon.py::H.do_POST`).
   Both values are set in the network's deployment (`DENDRA_KIT_MIN`, `DENDRA_KIT_DEADLINE`), the pair
   `network-info.txt` publishes; the relay prints at start whether its kit floor is dormant, announced
   or armed, and `GET /stats` reports it. Reads stay open, so an old kit can still read what it needs to
@@ -1408,7 +1451,7 @@ it starts with `5a668979`, `git fetch --force --tags origin` moves the tag to th
 
 ### Season services, run by the network
 
-- A rule set the season switches to on an announced day (`services/final_season_rules.py`,
+- A rule set the season switches to on an announced day (`prototype/mode-a/final_season_rules.py`,
   `DENDRA_FINAL_SEASON_KIT_RULES_FROM_DAY`): no pay for the day to an identity whose latest signed
   capacity report, at or before the day's end, declares a kit below `KIT_MIN`, or that has no such report;
   0.5 DNDR per active judge per day under the five conditions of `final_season_facts.py::judge_presence`; 60 percent of the pay during a
@@ -1418,10 +1461,10 @@ it starts with `5a668979`, `git fetch --force --tags origin` moves the tag to th
   `grader-cpu`, `DENDRA_FINAL_SEASON_GRADER_CPU_TOKEN`). The release ships the code, and the grader stays
   off until the operator starts that profile, pulls its model, sets the token and schedules the grading run
   on the host; an answer is incoherent only when every
-  grader that graded it says so (`services/final_season_facts.py::answer_incoherent`). The status carries
+  grader that graded it says so (`prototype/mode-a/final_season_facts.py::answer_incoherent`). The status carries
   `ungraded_ranked_days`, the ranked days whose sampled answers received no grade.
 - The payments tool writes the season's list of addresses and amounts with its SHA-256
-  (`services/final_season_payout.py`, `--season-list`) and archives the published rankings
+  (`prototype/mode-a/final_season_payout.py`, `--season-list`) and archives the published rankings
   (`--archive-rankings`); the generator opens no request inside the stop margin before the season's end.
 - The faucet and the gateway sign from their own keyring volumes (`faucet-keys`, `gateway-keys`), each
   adopted once from the chain's shared keyring (`docker/entrypoint-services.sh::adopt_service_key`).
@@ -1590,7 +1633,7 @@ still joins, and `deploy/join.sh` warns that its kit is behind when it runs.
   key, and records the state in its heartbeat (`enc_key`); it never rotates the key itself.
 - An answer too long for the embedding model's context is no longer refused at commit: it is embedded in
   pieces, cut at the ASCII whitespace nearest the middle while the engine refuses a piece, and the vectors
-  are averaged by length (`services/modea/miner.py::answer_embedding`). An answer that fits is
+  are averaged by length (`prototype/mode-a/modea/miner.py::answer_embedding`). An answer that fits is
   embedded as before, so an anchor already on chain stays checkable.
 - A served model named without a tag is looked up in the engine as `<name>:latest`: its commits no longer
   carry an empty `weights_hash`.
@@ -1601,7 +1644,7 @@ still joins, and `deploy/join.sh` warns that its kit is behind when it runs.
 ### Judging and reveals
 
 - The judge checks a revealed answer against the primary's anchor with the miner's own function
-  (`services/modea/miner.py::answer_embedding`). The judge of every earlier kit compared a 64-value
+  (`prototype/mode-a/modea/miner.py::answer_embedding`). The judge of every earlier kit compared a 64-value
   vector with a 384-value anchor, and so abstained on every revealed audit.
   Two vectors of different
   lengths, or a cosine below `ANCHOR_IDENTITY_COS`, still abstain.
@@ -1703,7 +1746,7 @@ still joins, and `deploy/join.sh` warns that its kit is behind when it runs.
 - The desktop application shows, for each identity, the keys at rest, the payout address, the last health
   run and the exit command, and the recovery phrase until three of its words are typed back, after which it
   removes the phrase from the machine.
-- The faucet (`faucet.py`, run by the network) can drip the chain's `min_stake`, read from the chain
+- The faucet (`faucet_daemon.py`, run by the network) can drip the chain's `min_stake`, read from the chain
   (`DENDRA_FAUCET_AMOUNT=min_stake`): what one identity locks to register. A `min_stake` that cannot be
   read, or that reads 0, refuses the drip. `GET /` on the faucet says the amount and where it comes from.
 - Final Testnet Season, the unwound-audit rule set (`final_season_rules.RULES`):

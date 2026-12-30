@@ -51,7 +51,7 @@ func (a *app) withinPlanGrace(at int64) bool {
 func (a *app) haltView(st *alertState) chainView {
 	v := viewOf(st)
 	plan := a.cfg.planHeight
-	if !a.cfg.mainnet || plan == 0 || !v.read || v.height > plan {
+	if plan == 0 || !v.read || v.height > plan {
 		st.Halt = nil
 		return v
 	}

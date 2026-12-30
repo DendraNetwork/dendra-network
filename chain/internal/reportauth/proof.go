@@ -16,8 +16,7 @@ import (
 )
 
 // The proof of a signed report, the same one the relay and the capacity registry read: an amino document under a
-// chain id no chain accepts, whose memo is the digest of a canonical message. services/modea/relay_canon.py
-// and relay_carrier.py hold the form; dendra_hwreg_equiv_test.sh compares the two in both directions.
+// chain id no chain accepts, whose memo is the digest of a canonical message.
 const (
 	relayDomain    = "dendra/relay-write/v1"
 	carrierChainID = "dendra/relay-write/v1"

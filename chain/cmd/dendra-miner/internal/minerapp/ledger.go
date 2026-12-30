@@ -21,9 +21,7 @@ const (
 // accepts no miner name that contains it.
 const walletMark = "@"
 
-// ledger is what the chain paid one miner, or one wallet without naming a
-// miner, in the blocks From to To. The pay of a miner is the whole amount
-// earned: the part sent to its wallet and the part held.
+// The ledger tracks payments to one miner or unattributed income for a wallet.
 type ledger struct {
 	From, To  int64
 	Start, At int64
@@ -46,10 +44,7 @@ func (l *ledger) add(at int64, pay uint64, n int) {
 	l.Days[k].Count += n
 }
 
-// ledger continues after the block cursor. The rig's own node indexes the
-// events of the blocks it keeps; a node without that index returns nil.
-// who is a miner, or a wallet after walletMark. When the time runs out before
-// the first block, the ledger comes back empty and without its time.
+// Resume after the last block counted. A node without an event index cannot provide a ledger.
 func (read nodeReader) ledger(tip map[string]any, who string, cursor int64, until time.Time) *ledger {
 	h, stamp := chainTip(tip)
 	top, _ := strconv.ParseInt(h, 10, 64)
@@ -190,7 +185,6 @@ func bankEvent(e payEvent) bool {
 	return e.kind == "coin_spent" || e.kind == "coin_received" || e.kind == "transfer" || e.kind == "message"
 }
 
-// paysOut is a transfer from a module that pays miners to an ordinary account.
 func paysOut(e payEvent) bool {
 	from, to := e.a["sender"], e.a["recipient"]
 	return e.kind == "transfer" && (from == jobsModule || from == emissionModule) && to != jobsModule && to != emissionModule && to != feeCollector
@@ -222,9 +216,7 @@ func earned(events []payEvent, who string) (sum uint64, n int, ok bool) {
 	return named(events, who)
 }
 
-// named adds up the pay of one miner. Held pay names its miner; the transfer
-// just before it is the part paid at once. A held amount released later is
-// not counted again.
+// Associate the immediate transfer with its held payment without counting the later release twice.
 func named(events []payEvent, id string) (sum uint64, n int, ok bool) {
 	for k, e := range events {
 		if e.kind != "held_pay_queued" || e.a["miner_id"] != id {
@@ -281,9 +273,7 @@ func unnamed(events []payEvent, wallet string) (sum uint64, n int, ok bool) {
 	return sum, n, true
 }
 
-// delegation marks the rewards of delegated stake, which are not mining pay.
-// An epoch pays the cards, then the delegators, the judges and the unwound
-// audits, and its closing event gives the sum of each group.
+// Keep delegation rewards separate from miner earnings.
 func delegation(events []payEvent) (map[int]bool, bool) {
 	marked := map[int]bool{}
 	for k, e := range events {

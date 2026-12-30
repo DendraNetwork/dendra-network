@@ -20,7 +20,7 @@ var (
 	vrfPublicPattern = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
-// FileIsSealed says whether a key file starts with the envelope header (modea/crypto.py::file_is_sealed).
+// FileIsSealed says whether a key file starts with the envelope header.
 func FileIsSealed(path string) (bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -40,10 +40,7 @@ type EncryptionKey struct {
 	Sealed bool
 }
 
-// OpenEncryptionKey opens or creates <keydir>/<mid>.sk (miner.py::main, "encryption identity"). A
-// file that exists and does not open is a refusal, never replaced: a new key would be a second encryption
-// identity, and every request sealed to the anchored one would stay closed. A file found unencrypted while
-// a passphrase is there to seal it is sealed in place.
+// OpenEncryptionKey never replaces an existing key it cannot read.
 func OpenEncryptionKey(keydir, mid string, k *Keyring) (*EncryptionKey, error) {
 	path := filepath.Join(keydir, mid+".sk")
 	var sk []byte
@@ -86,15 +83,10 @@ type VRFKey struct {
 	Created bool
 }
 
-// ErrVRFUnavailable is a VRF key that is neither opened nor created (miner.py::vrf_identity raises
-// RuntimeError "VRF identity unavailable").
+// ErrVRFUnavailable stops registration when the miner can neither open nor create its VRF key.
 var ErrVRFUnavailable = errors.New("VRF identity unavailable; registration stopped")
 
-// OpenVRFKey opens or creates <keydir>/<mid>.vrf (miner.py::vrf_identity). The Python asks dendra-vrf
-// for the key; here x/jobs/vrf, the package dendra-vrf runs, generates it in process, and the public key is
-// the second half of the secret, as `dendra-vrf pubkey` prints it. A sealed file that does not open is a
-// keyring refusal; a file that opens to anything else than 128 hexadecimal digits is ErrVRFUnavailable.
-// Neither is ever replaced.
+// OpenVRFKey creates a key only when the file is absent.
 func OpenVRFKey(keydir, mid string, k *Keyring) (*VRFKey, error) {
 	path := filepath.Join(keydir, mid+".vrf")
 	if _, err := os.Lstat(path); err == nil {

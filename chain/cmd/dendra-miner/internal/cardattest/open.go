@@ -9,10 +9,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// Open is the client of an identity already opened (run's identity.Open), in self-registration: its chain view signs
-// each request with the Creator's key, a signer per request so that the account sequence is read again each time, as
-// hwsend.Open signs the hardware report. env names the attestor (URLOf) and the reader's directory; with no attestor,
-// no chain or no address, the client is not Configured and asks nothing.
+// Open uses the active identity and reads a fresh account sequence for each signature.
 func Open(env map[string]string, chain *chaincli.Chain, address, keydir string) *Client {
 	u := URLOf(env)
 	if u == "" || chain == nil || address == "" || chain.ID == "" || chain.ChainID == "" {

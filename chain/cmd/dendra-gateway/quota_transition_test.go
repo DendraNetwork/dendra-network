@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// The Python gateway wrote this digest for 192.0.2.17 with 32 'a' bytes as its salt.
+// Digest of 192.0.2.17 with 32 'a' bytes as the salt.
 const pythonClient = "ip-3e6560a59c8c886ea595505f4873336b"
 
 func TestAuditClassicBudgetTransition(t *testing.T) {
@@ -126,7 +126,7 @@ func TestAuditUnverifiedQuotaSalt(t *testing.T) {
 	}
 }
 
-// At 02:30 UTC on December 2 the Python writer in UTC-10 still records December 1.
+// At 02:30 UTC on December 2 a checkpoint dated in UTC-10 still records December 1.
 func TestAuditLegacyCivilDay(t *testing.T) {
 	const day = "2026-12-01"
 	start := time.Date(2026, 12, 2, 2, 31, 0, 0, time.UTC)

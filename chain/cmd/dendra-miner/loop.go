@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -54,27 +55,24 @@ type miner struct {
 	blockTime, blockReadAt, blockMeasuredAt time.Time
 	draining                                atomic.Bool  // read by the daemon and the registration tasks
 	liveOff                                 atomic.Int64 // until when the relay is not asked to take the words of an answer (live.go)
-	// journalNote hears every read and write of the commitment journal a pass makes: e is nil when it
-	// succeeded (run_verb.go writes the failures into the state document, as jobs.journal_error).
-	journalNote func(kind string, e *journalError)
-	listingNote func(int, error)
-	failureNote func(object)
+	journalNote                             func(kind string, e *journalError)
+	listingNote                             func(int, error)
+	failureNote                             func(object)
+	servedNote                              func(object)
 	// serving is the serve gate's verdict on the work model (serve_gate.go): a job is taken only on a model served.
 	serving     serving
 	mainnetWork bool
 	cardNote    func(string)
 
-	// What the pause after a held pass goes by: when the last list was asked for, and whether the relay held it. The
-	// upkeep of the chain keeps its own pace, since a list told at once can bring several passes a second.
-	listedAt, upkeepAt time.Time
-	listHeld           bool
+	listedAt, upkeepAt     time.Time
+	queueDown, journalDown time.Time
+	listHeld               bool
 
 	search *webSearch // the web search of this machine (search_loop.go)
 	turn   turn       // when the question at hand was asked, and who waits behind it
 }
 
-// journalError is a commitment journal a pass could not read or write (miner.py::_journal_for_pass,
-// _journal_commitment): the pass stops on it, and C9 of the self-test reads it from the state document.
+// journalError stops a pass on a commitment journal read or write failure. C9 reads it from the state document.
 type journalError struct {
 	Kind, Path string
 	Err        error
@@ -180,7 +178,6 @@ func openMinerForRole(id, relay, dir, backend string, cpuJudge bool) (*miner, er
 	if backend == "ollama" {
 		m.serving.gate = models.ProcessGate()
 	}
-	// The profile the tuning measured for this machine (G140), when there is one and it is still valid for it.
 	if backend == "ollama" && !cpuJudge {
 		applyTuningAtStart(realTuneDeps(), m.engine.Model)
 	}
@@ -245,12 +242,14 @@ func (m *miner) fail(d object, key, kind, why string, counted bool, retryData ob
 		first = object{"at": e["last_at"], "kind": e["kind"], "why": e["why"]}
 	}
 	// The attempt limit covers the whole job, including failures recorded by an older kit.
-	count, _ := pythonInt(e["counted"])
+	// A damaged counter starts again at zero, for an error here would try the job for ever.
+	count, _ := wire.Count(e, "counted")
+	count = min(count, math.MaxInt-1)
 	if text(e["kind"]) != kind {
 		e = object{"kind": kind}
 	}
-	n, _ := pythonInt(e["failures"])
-	n++
+	n, _ := wire.Count(e, "failures")
+	n = min(n, math.MaxInt-1) + 1
 	e["failures"] = n
 	if counted {
 		count++
@@ -307,8 +306,7 @@ func (m *miner) drain() bool {
 	return m.draining.Load()
 }
 
-// gatewayJobMS reads the opening time of a job in its id: "job", the milliseconds, and eight random digits for the
-// questions of the site (cmd/dendra-gateway/job.go::networkJobs.submitJob).
+// gatewayJobMS reads the opening time in milliseconds from a gateway job ID.
 var gatewayJobMS = regexp.MustCompile(`^job([0-9]{13})(?:x[0-9a-f]{8})?$`)
 
 func newest(keys any, suffix string) []string {
@@ -320,7 +318,7 @@ func newest(keys any, suffix string) []string {
 			out = append(out, k)
 		}
 	}
-	// Reverse the input first so unknown ages and equal timestamps keep Python's tie order.
+	// Reverse first so tied and unknown ages keep reverse input order.
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
@@ -361,16 +359,6 @@ func (m *miner) stale(jid string) bool {
 	return m.blockTime.Add(time.Since(m.blockMeasuredAt)).Sub(time.UnixMilli(n)).Seconds() > limit
 }
 
-// journalFlags are the model flags of an answer's commit, from its journal entry: the model, its weights, the
-// config_hash recorded when the job ran (an entry of an earlier kit has none, and none is sent), and the answer hash
-// computed then under those same weights (F15; an entry of an earlier kit has none, and the chain refuses its
-// primary commit).
-func journalFlags(e object) []string {
-	return journalFlagsWith(e, commitAnswerFlags(text(e["answer_hash"])))
-}
-
-// journalFlagsWith are journalFlags with the answer flag already read (anchor reads it once for the result and the
-// flags of one commit).
 func journalFlagsWith(e object, answer []string) []string {
 	var f []string
 	for _, pair := range [][2]string{{"model_id", "--model-id"}, {"weights_hash", "--weights-hash"}} {
@@ -382,20 +370,12 @@ func journalFlagsWith(e object, answer []string) []string {
 	return append(f, answer...)
 }
 
-// anchoredNow is the result_commit of the commit under key and its answer flag, from one reading of the flag
-// (crypto.go::miner.anchoredResult); an empty result anchors nothing.
 func (m *miner) anchoredNow(key string, e object) (string, []string) {
 	answer := commitAnswerFlags(text(e["answer_hash"]))
 	return m.anchoredResult(key, e, answer), answer
 }
 
-func (m *miner) anchor(key string, e object, tries int) bool {
-	return m.anchorFailure(key, e, tries) == ""
-}
-
 func (m *miner) anchorFailure(key string, e object, tries int) string {
-	// G154: the hash of the embedding on a chain that reads the answer hash, nothing when no answer flag can go there
-	// (crypto.go::miner.anchoredResult). The result and the flag come from one reading.
 	commit, answer := m.anchoredNow(key, e)
 	if commit == "" {
 		return "cannot construct a compatible commitment"
@@ -407,8 +387,7 @@ func (m *miner) anchorFailure(key string, e object, tries int) string {
 	if m.chain.matches(key, commit) {
 		return ""
 	}
-	// Admission checked the model before inference. Finish the recorded answer
-	// with its original weights even if the card policy has changed since.
+	// Finish an admitted answer even when model policy changes during inference.
 	reason := "commit inclusion not confirmed"
 	for n := 0; n < tries; n++ {
 		// The kit is this process's, never the journal's: a replay after an update declares the new kit.
@@ -437,6 +416,10 @@ func (m *miner) anchorFailure(key string, e object, tries int) string {
 	}
 	return reason
 }
+
+// refusalKept limits how long an unlisted refusal stays in the journal.
+const refusalKept = 48 * time.Hour
+
 func (m *miner) savePending(key string, journal, fails object) error {
 	if err := m.writeJournal(journal); err != nil {
 		je := &journalError{Kind: "write", Path: filepath.Join(m.dir, journalName), Err: err}
@@ -448,8 +431,7 @@ func (m *miner) savePending(key string, journal, fails object) error {
 	return nil
 }
 
-// Use the original computation time for the whole delivery, across retries and restarts.
-// For an older entry without a timestamp, recover the job time or persist the first observation.
+// Use the original computation time across retries and restarts.
 func (m *miner) expireDelivery(key string, e, journal, fails object, now time.Time) (bool, error) {
 	stamp, _ := uintValue(e["ts"])
 	if stamp == 0 || stamp > uint64(now.Unix()) {
@@ -481,9 +463,7 @@ func (m *miner) expireDelivery(key string, e, journal, fails object, now time.Ti
 // Match the default DENDRA_TIMEOUT in chain/cmd/dendra-gateway/main.go::loadConfig.
 const gatewayDefaultWait = 240 * time.Second
 
-// The gateway starts waiting after submission (cmd/dendra-gateway/job.go::waitResults).
-// Its timestamped job IDs give an earlier bound. For opaque IDs, use the miner's first reading,
-// or the computation time of an entry written by a kit that did not record the reading.
+// Allow for the gap between submission and the gateway's wait.
 func depositRetryDeadline(key, suffix string, e object) time.Time {
 	stamp, _ := strconv.ParseInt(fmt.Sprint(e["request_seen_at"]), 10, 64)
 	if stamp <= 0 {
@@ -496,7 +476,7 @@ func depositRetryDeadline(key, suffix string, e object) time.Time {
 			stamp = ms
 		}
 	}
-	return time.UnixMilli(stamp).Add(gatewayDefaultWait)
+	return time.UnixMilli(stamp).Add(gatewayMaxWait)
 }
 
 // deliver resumes a computed answer from the journal, including after the request leaves the relay.
@@ -536,6 +516,16 @@ func (m *miner) deliver(key string, e, journal, fails object, responseListed boo
 		if !deposited {
 			ctx := context.Background()
 			if retrying {
+				var check time.Time
+				deadline, check = m.retryWindow(strings.TrimSuffix(key, "__"+m.id), fe, deadline)
+				if !check.IsZero() {
+					if fe == nil {
+						fe = object{"kind": "deposit"}
+						fails[key] = fe
+					}
+					fe["check_after"] = check.Unix()
+					return m.writeFailures(fails)
+				}
 				if !time.Now().Before(deadline) {
 					return nil
 				}
@@ -572,6 +562,9 @@ func (m *miner) deliver(key string, e, journal, fails object, responseListed boo
 		return err
 	}
 	m.done[key] = true
+	if m.servedNote != nil && m.model != "" && text(e["model_id"]) == m.model {
+		m.servedNote(object{"id": m.model, "at": time.Now().Unix()})
+	}
 	if _, ok := fails[key]; ok {
 		delete(fails, key)
 		m.writeFailures(fails)
@@ -589,20 +582,30 @@ func (m *miner) readyForRequest() string {
 		}
 		return "model or weights refused by the registry gate"
 	}
-	if m.engine.Name == "ollama" {
-		loaded, _, _ := judgeseat.ModelLoaded(m.engine.Endpoint, m.engine.Model)
-		if loaded == nil {
+	return m.workPlacement()
+}
+
+func (m *miner) workPlacement() string {
+	if m.engine.Name != "ollama" {
+		return ""
+	}
+	check := func() (*bool, string) {
+		return judgeseat.WorkLoaded(m.engine.Endpoint, m.engine.Model, m.mainnetWork)
+	}
+	loaded, why := check()
+	if loaded != nil && !*loaded {
+		if m.engine.Load() {
+			loaded, why = check()
+		}
+	}
+	if loaded == nil {
+		if !m.mainnetWork {
 			return "work engine is unavailable"
 		}
-		if !*loaded {
-			if m.engine.Load() {
-				loaded, _, _ = judgeseat.ModelLoaded(m.engine.Endpoint, m.engine.Model)
-			}
-			if loaded != nil && *loaded {
-				return ""
-			}
-			return "work model is not loaded"
-		}
+		return why
+	}
+	if !*loaded {
+		return "work model is not loaded"
 	}
 	return ""
 }
@@ -628,8 +631,7 @@ func (m *miner) poll(ctx context.Context, beat func(), turn func() error) error 
 	return nil
 }
 
-// pause is the time to wait after a turn. The wait of the relay counts in the pace, and so does the time of a job. After an
-// error the miners of a relay that stopped do not come back all at once.
+// pause counts the relay wait toward the polling interval.
 func (m *miner) pause(err error, now time.Time) time.Duration {
 	switch {
 	case err != nil:
@@ -645,13 +647,13 @@ func (m *miner) pause(err error, now time.Time) time.Duration {
 // pass is one turn without a wait at the relay.
 func (m *miner) pass() error { return m.passHeld(context.Background(), 0) }
 
-// passHeld is one turn of the daemon: the queue of the miner, which the relay may hold for wait seconds while it does not
-// change, then the jobs in it.
+// passHeld replays saved work before handling newly listed requests.
 func (m *miner) passHeld(ctx context.Context, wait int) error {
-	if now := time.Now(); wait == 0 || m.upkeepAt.IsZero() || now.Sub(m.upkeepAt) >= pollEvery {
+	now := time.Now()
+	upkeep := wait == 0 || m.upkeepAt.IsZero() || now.Sub(m.upkeepAt) >= pollEvery
+	if upkeep {
 		m.upkeepAt = now
 		m.epochTick()
-		m.presence()
 	}
 	m.listedAt = time.Now()
 	lst, held, listingErr := m.relayClient().HoldListing(ctx, wait)
@@ -664,6 +666,12 @@ func (m *miner) passHeld(ctx context.Context, wait int) error {
 		m.listingNote(len(mine), listingErr)
 	}
 	journal, err := m.journal()
+	now = time.Now()
+	noteOutage(&m.queueDown, listingErr, now)
+	noteOutage(&m.journalDown, err, now)
+	if upkeep {
+		m.presence()
+	}
 	if err != nil {
 		je := &journalError{Kind: "read", Path: m.journalPath(), Err: err}
 		m.noteJournal("read", je)
@@ -671,39 +679,21 @@ func (m *miner) passHeld(ctx context.Context, wait int) error {
 	}
 	m.noteJournal("read", nil)
 	fails := m.failures()
-	responses := map[string]bool{}
-	for _, key := range newest(lst["res"], "__"+m.id) {
-		responses[key] = true
-	}
-	listed := map[string]bool{}
-	for _, key := range mine {
-		listed[key] = true
-	}
-	// A listed key may disappear from the next index while its envelope is still readable.
-	// Limit direct fetches to the request age budget, measured from its last listing.
 	suffix := "__" + m.id
-	var pending []string
-	for key, entry := range fails {
-		f := obj(entry)
-		seen, _ := uintValue(f["listed_at"])
-		if listingErr == nil && !listed[key] && journal[key] == nil && strings.HasSuffix(key, suffix) && text(f["kind"]) == "fetch" &&
-			seen > 0 && time.Since(time.Unix(int64(seen), 0)).Seconds() <= positiveEnv("DENDRA_REQUEST_MAX_AGE_S", 600) {
-			pending = append(pending, key)
-		}
+	responses := keySet(newest(lst["res"], suffix))
+	listed := keySet(mine)
+	keys, err := m.pendingJobs(mine, listed, journal, fails, listingErr == nil)
+	if err != nil {
+		return err
 	}
-	// Pending commitments outlive both relay listings and process restarts.
-	for key := range journal {
-		if !listed[key] && strings.HasSuffix(key, suffix) {
-			pending = append(pending, key)
-		}
-	}
-	sort.Strings(pending)
-	keys := append(pending, mine...)
 	for i, key := range keys {
 		if !safeKey.MatchString(key) || m.done[key] {
 			continue
 		}
 		e := obj(journal[key])
+		if e["refused"] == true {
+			continue
+		}
 		fe := obj(fails[key])
 		if len(e) > 0 {
 			expired, err := m.expireDelivery(key, e, journal, fails, time.Now())
@@ -723,54 +713,10 @@ func (m *miner) passHeld(ctx context.Context, wait int) error {
 		if listingErr != nil || responses[key] || !failureDue(fe) {
 			continue
 		}
-		jid := strings.TrimSuffix(key, "__"+m.id)
-		if len(e) == 0 && m.stale(jid) {
-			continue
-		}
-		if why := m.readyForRequest(); why != "" {
-			m.fail(fails, key, "serve", why, false, nil)
-			continue
-		}
-		m.presence()
-		requestSeenAt := time.Now().UnixMilli()
-		if seen, err := strconv.ParseInt(fmt.Sprint(fe["request_seen_at"]), 10, 64); err == nil && seen > 0 && seen < requestSeenAt {
-			requestSeenAt = seen
-		}
-		req, err := m.relayClient().ReadRequest(key)
-		if err != nil {
-			var observation object
-			if listed[key] {
-				observation = object{"listed_at": time.Now().Unix(), "request_seen_at": requestSeenAt}
-			}
-			m.fail(fails, key, "fetch", err.Error(), false, observation)
-			continue
-		}
-		if m.model != "" && m.whash == "" && time.Since(m.weightsAt) >= 300*time.Second {
-			m.readWeights()
-		}
-		weights := m.commitWeights()
-		m.turn = m.turnOf(requestSeenAt, keys[i+1:], func(key string) bool { return responses[key] || len(obj(journal[key])) > 0 })
-		body, commit, pc, ah, err := m.handle(jid, req, weights)
-		if err != nil {
-			stage := jobStageError{"seal", "could not seal the response"}
-			errors.As(err, &stage)
-			counted := (stage.stage == "generation" || stage.stage == "embedding") && m.engine.Probe()
-			m.fail(fails, key, stage.stage, stage.reason, counted, nil)
-			continue
-		}
-		e = m.journalEntry(commit, pc, weights, ah)
-		e["request_seen_at"] = requestSeenAt
-		e["sealed"] = body
-		journal[key] = e
-		if err := m.savePending(key, journal, fails); err != nil {
-			return err
-		}
-		m.search.forget(jid)
-		if err := m.deliver(key, e, journal, fails, false); err != nil {
+		if err := m.answerRequest(key, listed[key], journal, fails, keys[i+1:], responses); err != nil {
 			return err
 		}
 	}
-	// Preserve a vanished request's last failure for incident diagnosis. Only a successful poll can retire it.
 	if listingErr == nil {
 		changed := false
 		for key, entry := range fails {
@@ -785,4 +731,115 @@ func (m *miner) passHeld(ctx context.Context, wait int) error {
 		}
 	}
 	return listingErr
+}
+
+func keySet(keys []string) map[string]bool {
+	set := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		set[k] = true
+	}
+	return set
+}
+
+// Retry saved deliveries even when the relay no longer lists the request.
+func (m *miner) pendingJobs(mine []string, listed map[string]bool, journal, fails object,
+	listingOK bool) ([]string, error) {
+	suffix := "__" + m.id
+	var pending []string
+	for key, entry := range fails {
+		f := obj(entry)
+		seen, _ := uintValue(f["listed_at"])
+		if listingOK && !listed[key] && journal[key] == nil && strings.HasSuffix(key, suffix) &&
+			text(f["kind"]) == "fetch" &&
+			seen > 0 && time.Since(time.Unix(int64(seen), 0)).Seconds() <=
+			positiveEnv("DENDRA_REQUEST_MAX_AGE_S", 600) {
+			pending = append(pending, key)
+		}
+	}
+	forgotten := false
+	for key, entry := range journal {
+		if e := obj(entry); e["refused"] == true {
+			at, _ := uintValue(e["ts"])
+			if listingOK && !listed[key] && time.Since(time.Unix(int64(at), 0)) > refusalKept {
+				delete(journal, key)
+				forgotten = true
+			}
+		} else if !listed[key] && strings.HasSuffix(key, suffix) {
+			pending = append(pending, key)
+		}
+	}
+	if forgotten {
+		if err := m.writeJournal(journal); err != nil {
+			return nil, &journalError{Kind: "write", Path: m.journalPath(), Err: err}
+		}
+	}
+	sort.Strings(pending)
+	return append(pending, mine...), nil
+}
+
+func (m *miner) answerRequest(key string, listed bool, journal, fails object, behind []string,
+	responses map[string]bool) error {
+	fe := obj(fails[key])
+	jid := strings.TrimSuffix(key, "__"+m.id)
+	if len(obj(journal[key])) == 0 && m.stale(jid) {
+		return nil
+	}
+	if why := m.readyForRequest(); why != "" {
+		m.fail(fails, key, "serve", why, false, nil)
+		return nil
+	}
+	m.presence()
+	requestSeenAt := time.Now().UnixMilli()
+	if seen, err := strconv.ParseInt(fmt.Sprint(fe["request_seen_at"]), 10, 64); err == nil && seen > 0 &&
+		seen < requestSeenAt {
+		requestSeenAt = seen
+	}
+	req, err := m.relayClient().ReadRequest(key)
+	if err != nil {
+		var observation object
+		if listed {
+			observation = object{"listed_at": time.Now().Unix(), "request_seen_at": requestSeenAt}
+		}
+		m.fail(fails, key, "fetch", err.Error(), false, observation)
+		return nil
+	}
+	if m.model != "" && m.whash == "" && time.Since(m.weightsAt) >= 300*time.Second {
+		m.readWeights()
+	}
+	weights := m.commitWeights()
+	m.turn = m.turnOf(requestSeenAt, behind, func(key string) bool {
+		return responses[key] || len(obj(journal[key])) > 0
+	})
+	body, commit, pc, ah, err := m.handle(jid, req, weights)
+	if category, ok := err.(contentRefusal); ok {
+		// Close before the single deposit attempt. A lost notice cannot turn into paid work on restart.
+		journal[key] = object{"refused": true, "ts": time.Now().Unix()}
+		if err := m.savePending(key, journal, fails); err != nil {
+			return err
+		}
+		m.search.forget(jid)
+		if _, ok := fails[key]; ok {
+			delete(fails, key)
+			m.writeFailures(fails)
+		}
+		fmt.Fprintf(os.Stderr, "job %s: refused %s\n", jid, category)
+		_ = m.relayClient().PutResponse(key, body, m.kit, m.relaySigner())
+		return nil
+	}
+	if err != nil {
+		stage := jobStageError{"seal", "could not seal the response"}
+		errors.As(err, &stage)
+		counted := (stage.stage == "generation" || stage.stage == "embedding") && m.engine.Probe()
+		m.fail(fails, key, stage.stage, stage.reason, counted, nil)
+		return nil
+	}
+	e := m.journalEntry(commit, pc, weights, ah)
+	e["request_seen_at"] = requestSeenAt
+	e["sealed"] = body
+	journal[key] = e
+	if err := m.savePending(key, journal, fails); err != nil {
+		return err
+	}
+	m.search.forget(jid)
+	return m.deliver(key, e, journal, fails, false)
 }

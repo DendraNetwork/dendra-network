@@ -9,14 +9,16 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/asciijson"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
-// Deps is what a round reaches outside this process (capacity_sender.py::Deps).
 type Deps struct {
 	// Registry runs `dendrad query jobs get-miner <id> --output json [--node <node>]`.
 	Registry func(id, node string) Answer
@@ -24,7 +26,7 @@ type Deps struct {
 	Selftest func(flag string) Answer
 	// Address is the address of the signing key, or an error.
 	Address func(key string) (string, error)
-	// Sign returns the signature headers of body (capacity_sign.py::signed_headers).
+	// Sign returns the signature headers of body.
 	Sign func(body []byte, key, ident, node string) (map[string]string, error)
 	// Post sends the report: the HTTP code (0 when nothing answered), why, and the registry's answer.
 	Post func(url string, body []byte, headers map[string]string) (int, string, string)
@@ -32,17 +34,14 @@ type Deps struct {
 	Now  func() time.Time
 }
 
-// Result is the outcome of one round, the fields capacity_sender.py::one_round writes.
+// Result records the outcome of one round.
 type Result map[string]any
 
-// Outcome is the round's outcome word.
 func (r Result) Outcome() string { s, _ := r["outcome"].(string); return s }
 
 var slotPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 
-// OneRound is capacity_sender.py::one_round. Nothing is posted unless the inventory is readable, the key
-// resolves, the chain records this identity with that key as its operator, and the body is signed: never an
-// unsigned report.
+// OneRound requires a readable inventory, signing key and registration before posting.
 func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	ident := Identity(keydir, asked)
 	out := Result{"identity": ident, "at": d.Now().Unix()}
@@ -67,13 +66,23 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 		slot = "0"
 	}
 	if !slotPattern.MatchString(slot) {
-		return done(BadSlot, fmt.Sprintf("DENDRA_SLOT=%s is not a slot number: host_share cannot be declared", pyRepr(slot)))
+		return done(BadSlot, fmt.Sprintf("DENDRA_SLOT=%q is not a slot number: host_share cannot be declared", slot))
+	}
+	if label, ok := env["DENDRA_CARD_LABEL"]; ok {
+		number, found := strings.CutPrefix(label, "g")
+		if !found || !telemetry.ValidSlot(number) {
+			msg := "Read card label %q, expected g0 through g63. Check the installed card slot."
+			return done(BadSlot, fmt.Sprintf(msg, wire.Clip(label, 30)))
+		}
+		slot = number
+		inv.Fields = slices.DeleteFunc(inv.Fields, func(f Field) bool { return f.Key == "slot" })
+		inv.Fields = append(inv.Fields, Field{"slot", []byte(asciijson.Quote(slot))})
 	}
 	key := ident
 	address, err := d.Address(key)
 	reason := "it has no address"
 	if err != nil {
-		address, reason = "", clip(err.Error(), 160)
+		address, reason = "", wire.Clip(err.Error(), 160)
 	}
 	if address == "" {
 		return done(NoKey, fmt.Sprintf("the signing key %s does not resolve in this container's keyring (%s): nothing is signed, so nothing is sent", key, reason))
@@ -94,7 +103,7 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	out["judge_role"], out["judge_role_why"], out["judge_mode"], out["kit_version"], out["slot"] = role, roleWhy, mode, kitValue, slot
 	headers, err := d.Sign(body, key, ident, node)
 	if err != nil {
-		return done(Unsigned, fmt.Sprintf("signing returned nothing (%s): nothing is sent", clip(err.Error(), 160)))
+		return done(Unsigned, fmt.Sprintf("signing returned nothing (%s): nothing is sent", wire.Clip(err.Error(), 160)))
 	}
 	if len(headers) == 0 {
 		return done(Unsigned, "signing returned nothing: nothing is sent")
@@ -112,15 +121,7 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	return done(Refused, fmt.Sprintf("%s refused the report (HTTP %d)", url, code), "http_code", code)
 }
 
-// pyRepr is Python's repr() of a plain string.
-func pyRepr(s string) string {
-	if strings.Contains(s, "'") && !strings.Contains(s, `"`) {
-		return `"` + s + `"`
-	}
-	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), "'", `\'`) + "'"
-}
-
-// ProvenOf is capacity_sender.py::proven_of: the registry's own word on whether it proved the signature.
+// ProvenOf returns the registry's own word on whether it proved the signature.
 func ProvenOf(answer string) any {
 	d, err := wire.Parse([]byte(answer))
 	if err != nil {
@@ -132,19 +133,18 @@ func ProvenOf(answer string) any {
 	return nil
 }
 
-// Post is capacity_sender.py::_post_default: a POST that never follows a redirect (the registry's answer is
-// read as it is), bounded by PostTimeout, the answer read up to 4096 bytes. tlsConfig nil uses the system roots.
+// Post bounds the exchange and never follows redirects.
 func Post(tlsConfig *tls.Config) func(string, []byte, map[string]string) (int, string, string) {
 	return func(url string, body []byte, headers map[string]string) (int, string, string) {
 		req, err := http.NewRequest("POST", url, bytes.NewReader(body))
 		if err != nil {
-			return 0, clip(err.Error(), 200), ""
+			return 0, wire.Clip(err.Error(), 200), ""
 		}
 		req.Header.Set("Content-Type", "application/json")
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
-		// The registry is a network address: held to the transport rule before it is dialled (G76).
+		// Check the destination before sending the signed report.
 		var base http.RoundTripper
 		if tlsConfig != nil {
 			base = &http.Transport{TLSClientConfig: tlsConfig}
@@ -152,7 +152,7 @@ func Post(tlsConfig *tls.Config) func(string, []byte, map[string]string) (int, s
 		client := wire.NetworkClient(PostTimeout, base)
 		r, err := client.Do(req)
 		if err != nil {
-			return 0, clip(err.Error(), 200), ""
+			return 0, wire.Clip(err.Error(), 200), ""
 		}
 		defer r.Body.Close()
 		if r.StatusCode != 200 {
@@ -160,7 +160,7 @@ func Post(tlsConfig *tls.Config) func(string, []byte, map[string]string) (int, s
 		}
 		b, err := wire.ReadBounded(r.Body, 4096)
 		if err != nil {
-			return 0, clip(err.Error(), 200), ""
+			return 0, wire.Clip(err.Error(), 200), ""
 		}
 		return 200, "", strings.ToValidUTF8(string(b), string(utf8.RuneError))
 	}
@@ -174,20 +174,16 @@ func LineOf(r Result, next time.Duration) string {
 	}
 	nxt := fmt.Sprintf("next round in %d min", max(1, int(math.RoundToEven(next.Seconds()/60))))
 	if r.Outcome() == Sent {
-		return fmt.Sprintf("sent: %s (kit %s, judge role %s); %s", r["why"], pyValue(r["kit_version"]), pyValue(r["judge_role"]), nxt)
+		kit := r["kit_version"]
+		if kit == nil {
+			kit = "unknown"
+		}
+		return fmt.Sprintf("sent: %s (kit %v, judge role %s); %s", r["why"], kit, r["judge_role"], nxt)
 	}
 	return fmt.Sprintf("not sent (%s): %s. %s; %s", r.Outcome(), r["why"], pay, nxt)
 }
 
-func pyValue(v any) string {
-	if v == nil {
-		return "None"
-	}
-	return fmt.Sprint(v)
-}
-
-// WriteStatus is capacity_sender.py::write_status: the round, when the last report was sent and what the
-// registry said of it, and the next round. The file is replaced whole.
+// WriteStatus replaces the whole file with the outcome, last send time, registry verdict and next attempt.
 func WriteStatus(path string, r Result, sentAt any, nextAt int64, proven any) error {
 	doc := map[string]any{}
 	for k, v := range r {
@@ -201,8 +197,7 @@ func WriteStatus(path string, r Result, sentAt any, nextAt int64, proven any) er
 	return wire.PrivateWrite(path, b)
 }
 
-// Sender is capacity_sender.py::run_forever: a round after FirstDelay, then after Period once sent, or after
-// RetryDelay of the rounds in a row that sent nothing. Round makes one round and says how long to wait.
+// Sender waits FirstDelay before starting. Use Period after a successful send and RetryDelay after a failure.
 type Sender struct {
 	Asked, Keydir, Status string
 	Env                   map[string]string
@@ -222,7 +217,10 @@ func (s *Sender) Round() (Result, time.Duration) {
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
-				res = Result{"identity": s.Asked, "at": s.Deps.Now().Unix(), "outcome": Error, "why": clip(fmt.Sprintf("the round raised %v", p), 200)}
+				res = Result{
+					"identity": s.Asked, "at": s.Deps.Now().Unix(), "outcome": Error,
+					"why": wire.Clip(fmt.Sprintf("the round raised %v", p), 200),
+				}
 			}
 		}()
 		res = OneRound(s.Asked, s.Keydir, s.Env, s.Deps)

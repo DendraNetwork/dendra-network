@@ -103,7 +103,7 @@ func checkDeliveryFailure(t *testing.T, m *miner, kind, reason string) {
 	last, _ := l.Float64()
 	v, _ := e["next_at"].(json.Number)
 	next, _ := v.Float64()
-	n, _ := pythonInt(e["failures"])
+	n, _ := uintValue(e["failures"])
 	if text(e["kind"]) != kind || !strings.Contains(text(e["why"]), reason) || n < 1 || last <= 0 || next <= last || e["abandoned"] == true || m.done[deliveryKey] {
 		t.Fatalf("missing retry for %s (%s): stage=%v reason=%v attempts=%d", kind, reason, e["kind"], e["why"], n)
 	}
@@ -243,7 +243,7 @@ func TestDeliveryReplaysUnlistedCommit(t *testing.T) {
 	if err := m.writeJournal(object{deliveryKey: object{"commit": hash, "deposited": true}}); err != nil {
 		t.Fatal(err)
 	}
-	m.chain.ChainID = "dendra-testnet"
+	m.chain.ChainID = "dendra"
 	log := filepath.Join(t.TempDir(), "attempts")
 
 	fakeCLI(t, `case "$*" in *"tx jobs create-commit"*) echo attempt >> "`+log+`"; echo '{"code":5,"txhash":"`+hash+`"}';; *) exit 1;; esac`)
@@ -317,7 +317,7 @@ func TestDeliveryCommitDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ name, commit, chainID, want string }{
 		{"incompatible", "1,0", "", "compatible commitment"},
 		{"before_broadcast", strings.Repeat("ab", 32), "", "not broadcast"},
-		{"inclusion_unknown", strings.Repeat("ab", 32), "dendra-testnet", "inclusion"},
+		{"inclusion_unknown", strings.Repeat("ab", 32), "dendra", "inclusion"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := deliveryMiner(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, `{"req":[],"res":[%q]}`, deliveryKey) })
@@ -437,8 +437,8 @@ func TestDeliveryAttemptLimitSurvivesStageChanges(t *testing.T) {
 	m.fail(m.failures(), deliveryKey, "fetch", "relay returned HTTP 503", false, nil)
 	m.fail(m.failures(), deliveryKey, "embedding", "embedding failed", true, nil)
 	final := obj(m.failures()[deliveryKey])
-	total, _ := pythonInt(final["counted"])
-	attempts, _ := pythonInt(final["failures"])
+	total, _ := uintValue(final["counted"])
+	attempts, _ := uintValue(final["failures"])
 	if total != 3 || attempts != 1 || final["abandoned"] != true || failureDue(final) {
 		t.Fatalf("stage change reset the job attempt limit: counted=%d stage attempts=%d refused=%v", total, attempts, final["abandoned"])
 	}

@@ -168,9 +168,9 @@ func TestVerbsWithoutNetworkReadNoDeclaration(t *testing.T) {
 // A chain id the environment names otherwise is a refusal of the verb.
 func TestVerbsRefuseAnotherChainIDInTheEnvironment(t *testing.T) {
 	pointVerbsAt(t, "chain_id=dendra-9\nnode=https://node.invalid\nrelay=https://relay.invalid\n")
-	t.Setenv(config.ChainIDEnv, "dendra-testnet")
+	t.Setenv(config.ChainIDEnv, "dendra")
 	if err := applyNetwork("keys"); err == nil {
-		t.Fatal("keys accepted DENDRA_CHAIN_ID=dendra-testnet on a machine declared for dendra-9")
+		t.Fatal("keys accepted DENDRA_CHAIN_ID=dendra on a machine declared for dendra-9")
 	}
 }
 

@@ -1,7 +1,4 @@
-// Command placesgen writes the list of places of package searcher from three files of GeoNames, downloaded by hand into a
-// folder of their own: https://download.geonames.org/export/dump/ cities15000.zip, admin1CodesASCII.txt and countryInfo.txt.
-//
-//	placesgen <folder of the three files> <folder of package searcher> <day of the download>
+// Command placesgen builds the searcher's place list from local inputs.
 package main
 
 import (

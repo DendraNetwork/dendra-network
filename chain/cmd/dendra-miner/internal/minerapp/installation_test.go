@@ -161,7 +161,7 @@ func TestBrowserOnFabricatedInstallation(t *testing.T) {
 	call("POST", "/action", cmd("stop"), 403)
 	tab = call("POST", "/session", fmt.Sprintf(`{"token":%q}`, open("--token")), 200)
 	call("POST", "/action", cmd("stop"), 204)
-	if !strings.Contains(call("GET", "/?slot=1", "", 200), "<dd>exited</dd>") {
+	if !strings.Contains(call("GET", "/?slot=1", "", 200), "<dd>Stopped by request</dd>") {
 		t.Fatal("stop lost")
 	}
 	call("POST", "/action", cmd("start"), 204)

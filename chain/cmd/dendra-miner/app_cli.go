@@ -126,8 +126,15 @@ func monitorCLI(args []string) int {
 		}
 	}
 	doc := map[string]any{"schema": 1, "hourly": hourly, "loaded": loaded, "role": role}
-	if raw, err := os.ReadFile(status.DefaultPath); err == nil && json.Valid(raw) {
-		doc["status"] = json.RawMessage(raw)
+	if notice := cardMemoryNotice(); notice.Message != "" {
+		doc["card_memory"] = notice.Message
+	}
+	if budget := diskBudget(); budget != nil {
+		doc["local_node_budget"] = budget
+	}
+	if d, err := readMinerStatus(status.DefaultPath); err == nil {
+		doc["status"] = d
+		raw, _ := json.Marshal(d)
 		minerapp.MonitorStake(doc, raw, role)
 	}
 	if json.NewEncoder(os.Stdout).Encode(doc) != nil {

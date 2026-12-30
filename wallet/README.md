@@ -194,9 +194,9 @@ Opened as a file, the page cannot read `version.json` and signs nothing. After a
 
 The project plays the page in a real browser before each release: a kept wallet, an old page that signs nothing, the
 installation, and the password rules that the wallet shares with the chat page.
-From the repository root, run `node wallet/tests/wallet.test.mjs` with Node 22 or later. These offline tests
-use synthetic responses and a stub signer. They also exercise the bundled fee calculator and transaction
-encoder. Before release, check direct signing, amino signing and rejection in the desktop extension wallet with a disposable account.
+The wallet tests use synthetic responses and a stub signer. They exercise the bundled fee calculator
+and transaction encoder. Before release, check direct signing, amino signing and rejection in the desktop
+extension wallet with a disposable account.
 Switch accounts during approval. Rehearse a confirmed transfer, a refused transfer and recovery after a
 lost response on an isolated network. Verify the balance, node identity, both transaction indexes, fee
 calculation and receipt lookup on the intended gateway. Scan the address QR with an independent wallet.

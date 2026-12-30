@@ -17,8 +17,8 @@
 # deploy/launch/launch_public.sh writes after a deployment and the CONSENSUS_EPOCH line of
 # network-info.txt. Between the release of a new epoch and the governed upgrade the two differ on
 # purpose, and the readers of this line act on that difference:
-#   - deploy/testnet-miner/kit_update.sh applies a release of the same epoch as a kit update and stages a
-#     release of a higher epoch without applying it; deploy/testnet-miner/node_upgrade_watch.sh applies
+#   - deploy/mainnet-miner/kit_update.sh applies a release of the same epoch as a kit update and stages a
+#     release of a higher epoch without applying it. The upgrade watcher applies
 #     the stage when the node halts at the height of a plan the staged tree registers;
 #   - deploy/join.sh::verify_consensus_epoch refuses a tree of another epoch than the one network-info.txt
 #     declares, except one epoch ahead under --after-upgrade, for a plan this tree registers, once that plan

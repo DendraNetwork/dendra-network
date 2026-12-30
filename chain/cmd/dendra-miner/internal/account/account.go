@@ -1,15 +1,4 @@
-// Package account asks the project's account service to open this machine's account on the chain (R273 e, R276).
-//
-// A new key has no account: the chain refuses every transaction of a signer it does not know, even one exempt from
-// fees (the audit of the genesis, finding B1). The service sends 1 udndr to an address
-// the chain does not know yet, at most 50 a day (UTC) for the whole network and 8 per client, and the account then
-// exists. The kit asks for the machine's own key only: the key that signs the registration and the work. The wallet
-// that is paid becomes an account with its first pay.
-//
-// The service's contract (the account service, behind the https front of the mainnet host): POST <url> with the body
-// {"address":"dendra1..."}; 200 and {"txhash":"...","amount_udndr":1} once the account exists (the answer can take
-// up to 150 s), or one of four errors, {"error":"already_exists"} with 409, "daily_cap" with 429, "bad_address" with
-// 400, "unavailable" with 503. Each answer has its own message and its own next step (State).
+// Package account requests an on-chain account for a new key and distinguishes refusal from delay.
 package account
 
 import (
@@ -43,7 +32,6 @@ const Timeout = 160 * time.Second
 // RetryLater is the pause after an unavailable service or an answer that was not read.
 const RetryLater = 10 * time.Minute
 
-// maxBody bounds the answer read.
 const maxBody = 4 << 10
 
 var txHash = regexp.MustCompile(`^[0-9A-Fa-f]{64}$`)
@@ -77,11 +65,9 @@ func (c *Client) now() time.Time {
 	return time.Now()
 }
 
-// Configured says whether the network names a service.
 func (c *Client) Configured() bool { return c != nil && c.URL != "" }
 
-// Open asks the service to open addr's account. Every way out is a Result with its line; nothing panics and nothing
-// is retried here: the caller holds the next attempt until RetryAt.
+// Open requests an account and returns the service outcome with a message for the operator.
 func (c *Client) Open(ctx context.Context, addr string) Result {
 	now := c.now()
 	later := func(state, line string) Result {

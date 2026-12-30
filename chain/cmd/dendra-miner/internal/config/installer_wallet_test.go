@@ -27,12 +27,12 @@ func installerWallet(t *testing.T) string {
 
 const installerImage = "registry.example.invalid/dendra/miner-go@sha256:"
 
-// Without --wallet, --owner or DENDRA_PAYOUT_ADDRESS the installer refuses, on the mainnet and on the testnet, before
+// Without --wallet, --owner or DENDRA_PAYOUT_ADDRESS the installer refuses, on mainnet, before
 // it writes anything (R257).
 func TestInstallerRefusesWithoutAWallet(t *testing.T) {
 	installerNeedBash(t)
 	tr := newInstallerTree(t, validDeclaration("dendra-guard-test"))
-	for _, network := range []string{"mainnet", "testnet"} {
+	for _, network := range []string{"mainnet"} {
 		dir := filepath.Join(t.TempDir(), "inst")
 		rc, _, stderr := runEnv(t, tr, nil, "--network", network, "--image", installerImage+installerDigest,
 			"--model", "testmodel:1b", "--judge", "off", "--dir", dir, "--yes")
@@ -112,7 +112,7 @@ func TestInstallerPassesTheRentedFlag(t *testing.T) {
 		want bool
 	}{{[]string{"DENDRA_RENTED_HOST=1"}, true}, {nil, false}, {[]string{"DENDRA_RENTED_HOST=0"}, false}} {
 		dir := filepath.Join(t.TempDir(), "inst")
-		rc, _, stderr := runEnv(t, tr, c.env, "--network", "testnet", "--image", installerImage+installerDigest, "--model", "testmodel:1b",
+		rc, _, stderr := runEnv(t, tr, c.env, "--network", "mainnet", "--model", "testmodel:1b",
 			"--judge", "off", "--dir", dir, "--yes", "--wallet", installerWallet(t))
 		if rc != 0 {
 			t.Fatalf("%v: exit %d: %s", c.env, rc, stderr)
@@ -188,6 +188,13 @@ func installerFunction(t *testing.T, name string) string {
 // the address to the directory mounted on /out.
 const fakeWalletDocker = `#!/bin/bash
 { printf 'docker'; printf ' [%s]' "$@"; printf '\n'; } >> "$CALLS"
+case "$*" in
+  *nvidia-smi*) echo 'GPU 0: Fixture Card (UUID: GPU-0)' ;;
+  "context inspect "*) echo unix:///var/run/docker.sock ;;
+  "info "*DriverStatus*) echo null ;;
+  "info "*) echo "$HOME" ;;
+  *" probe --daily-budget "*) cat >/dev/null; echo text-12gb ;;
+esac
 if [ "${1:-}" = run ] && [ "${@: -3:1}" = create ]; then
   prev=""
   for a in "$@"; do
@@ -250,8 +257,7 @@ func TestInstallerWalletNewOnATerminal(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "inst")
 	tmp := t.TempDir()
 	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-	line := "bash " + q(filepath.Join(tr.root, "deploy", "mainnet-miner", "install.sh")) + " --network testnet --image " +
-		q(installerImage+installerDigest) + " --model testmodel:1b --judge off --dir " + q(dir) + " --yes --wallet new"
+	line := "bash " + q(filepath.Join(tr.root, "deploy", "mainnet-miner", "install.sh")) + " --network mainnet --model testmodel:1b --judge off --dir " + q(dir) + " --yes --wallet new"
 	cmd := exec.Command(scriptBin, "-qec", line, "/dev/null")
 	cmd.Env = []string{"PATH=" + tr.bin + ":" + os.Getenv("PATH"), "HOME=" + tr.home, "TMPDIR=" + tr.home, "CALLS=" + tr.calls,
 		"FAKE_ADDRESS=" + installerWallet(t), "TMPDIR=" + tmp}
@@ -266,7 +272,7 @@ func TestInstallerWalletNewOnATerminal(t *testing.T) {
 	if s.Owner != "" || s.Wallet != installerWallet(t) {
 		t.Fatalf("owner %q, wallet %q, want the new wallet %s", s.Owner, s.Wallet, installerWallet(t))
 	}
-	for _, want := range []string{"[ok] new wallet " + installerWallet(t), "docker exec dendra-miner-testnet-miner-1 dendra-miner sweep", "docker exec -it dendra-miner-testnet-miner-1 dendra-miner wallet recover"} {
+	for _, want := range []string{"[ok] new wallet " + installerWallet(t), "docker exec dendra-miner-mainnet-miner-1 dendra-miner sweep", "docker exec -it dendra-miner-mainnet-miner-1 dendra-miner wallet recover"} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("the output does not say %q:\n%s", want, b)
 		}

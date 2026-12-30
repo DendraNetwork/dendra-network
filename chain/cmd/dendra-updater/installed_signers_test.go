@@ -92,7 +92,7 @@ func (rig installedSignersRig) publish(t *testing.T, name, candSigners string, s
 // reader reads the clone as a pass does (pass.go::readClone, then the strict reader of the installed file).
 func (rig installedSignersRig) reader(t *testing.T) *runner {
 	t.Helper()
-	k := &kit{Dir: filepath.Join(rig.clone, "deploy", "testnet-miner"), Repo: rig.clone}
+	k := &kit{Dir: filepath.Join(rig.clone, "deploy", "mainnet-miner"), Repo: rig.clone}
 	r := &runner{k: k, st: newState(), rr: &rerun{OwnNode: true}}
 	if o := r.readClone(); o != nil {
 		t.Fatalf("readClone: %+v", o)
@@ -212,5 +212,27 @@ func TestStageCheckVerifiesWithInstalledSigners(t *testing.T) {
 				t.Fatalf("the honest stage was removed: state %q (%s), stat %v", r.stg.State, r.stg.Why, statErr)
 			}
 		})
+	}
+}
+
+func TestInstalledUpgradePaths(t *testing.T) {
+	tree := t.TempDir()
+	kit := filepath.Join(tree, "deploy", "testnet-miner")
+	if err := os.MkdirAll(kit, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(tree, "deploy", "join.sh"), "--after-upgrade)\n")
+	if why := stageTreeFinishes(tree); !strings.Contains(why, "deploy/testnet-miner/node_upgrade_watch.sh") {
+		t.Fatalf("missing watcher: %q", why)
+	}
+	write(filepath.Join(kit, "node_upgrade_watch.sh"), "")
+	if why := stageTreeFinishes(tree); why != "" {
+		t.Fatal(why)
 	}
 }

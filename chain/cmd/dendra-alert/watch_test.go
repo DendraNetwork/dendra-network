@@ -240,6 +240,14 @@ func newBankFake(t *testing.T) *bankFake {
 	t.Helper()
 	b := &bankFake{t: t, route: map[string]func() (int, string){}}
 	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/dendra/emission/v1/params" {
+			fmt.Fprint(w, `{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"1000000000"}}`)
+			return
+		}
+		if r.URL.Path == "/dendra/jobs/v1/params" {
+			fmt.Fprint(w, `{"params":{"min_kit_version":"0"}}`)
+			return
+		}
 		b.mu.Lock()
 		b.calls = append(b.calls, r.Method+" "+r.URL.RequestURI())
 		b.mu.Unlock()
@@ -420,14 +428,12 @@ func TestBalanceAlertIsDeduplicatedRepeatedAndResolved(t *testing.T) {
 	}
 	// A reminder after the repeat interval, with the current figure.
 	f.advance(13 * time.Hour)
-	touchPayout(t, f) // the payout cron logged meanwhile, so that no other alert mixes in
 	f.run()
 	m := f.messages()
 	if len(m) != 2 || !strings.Contains(m[1], "still firing balance-accounts") || !strings.Contains(m[1], "holds 300,000 udndr") {
 		t.Fatalf("reminder: %q", m)
 	}
 	// Unreadable after low: the same key, changed, not resolved.
-	touchPayout(t, f)
 	b.body(accountsAddr, 500, "down")
 	f.advance(5 * time.Minute)
 	f.run()
@@ -442,14 +448,6 @@ func TestBalanceAlertIsDeduplicatedRepeatedAndResolved(t *testing.T) {
 	m = f.messages()
 	if len(m) != 4 || !strings.Contains(m[3], "resolved balance-accounts") {
 		t.Fatalf("recovery: %q", m)
-	}
-}
-
-// touchPayout dates the payout log at the clock of the fixture: the payout check counts a log older than a few hours as silent.
-func touchPayout(t *testing.T, f *fixture) {
-	t.Helper()
-	if err := os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -889,50 +887,15 @@ func TestMainnetWatchFiveMinuteCycle(t *testing.T) {
 	f.intervalOn(map[string]string{setNetwork: "mainnet", "DENDRA_ALERT_INTERVAL_TOLERANCE_PCT": "20",
 		"DENDRA_ALERT_RECEIPT_FILE": receipt, setRESTURL: params.URL, setAccountsAddr: accountsAddr, setAccountsMin: "100",
 		setPlanHeight: "501", setStallS: "300", setUnknownN: "1", setProject: "dendra-node", setService: "node", setRepeatH: "1"})
-	f.status = func() (int, string) { t.Error("mainnet read the season programme"); return 500, "" }
 	f.writeEnv("KIT_MIN=\nKIT_DEADLINE=\n")
 	board := f.enableBoard()
-	original := f.app.runCmd
 	paid := true
-	f.app.runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if len(args) > 5 && args[0] == "exec" && args[4] == "emission" && args[5] == "params" {
-			return []byte(`{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"100"}}`), nil
-		}
-		if len(args) > 0 && args[0] == "exec" {
-			if len(args) < 6 || strings.Join(args[:5], " ") != "exec dendra-node-node-1 dendrad query block-results" {
-				return nil, fmt.Errorf("unexpected command %v", args)
-			}
-			events := "[]"
-			if paid {
-				events = `[{"type":"emission_presence_epoch"}]`
-			}
-			return []byte(fmt.Sprintf(`{"height":%s,"finalize_block_events":%s}`, args[5], events)), nil
-		}
-		return original(ctx, name, args...)
-	}
+	f.mockPresencePayouts(&paid)
 	passes := 0
 	pass := func(want ...string) {
 		passes++
 		t.Helper()
-		before := len(f.messages())
-		if rc := f.run(); rc != 0 {
-			t.Fatalf("watch exit %d", rc)
-		}
-		var got []string
-		for _, m := range f.messages()[before:] {
-			line, _, _ := strings.Cut(m, "\n")
-			got = append(got, strings.TrimPrefix(line, "[dendra-alert] "))
-		}
-		sort.Strings(got)
-		sort.Strings(want)
-		if strings.Join(got, ",") != strings.Join(want, ",") {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-		b, err := os.ReadFile(receipt)
-		if err != nil || strings.TrimSpace(string(b)) != strconv.FormatInt(f.clock.Unix(), 10) {
-			t.Fatalf("missing completed pass at %s: %q, %v", f.clock, b, err)
-		}
-		f.advance(5 * time.Minute)
+		f.checkWatchPass(receipt, want...)
 	}
 	f.chainEvery(150, 5)
 	pass()
@@ -997,6 +960,50 @@ func TestMainnetWatchFiveMinuteCycle(t *testing.T) {
 	}
 }
 
+func (f *fixture) mockPresencePayouts(paid *bool) {
+	original := f.app.runCmd
+	f.app.runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if len(args) > 5 && args[0] == "exec" && args[4] == "emission" && args[5] == "params" {
+			return []byte(`{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"100"}}`), nil
+		}
+		if len(args) > 0 && args[0] == "exec" {
+			if len(args) < 6 || strings.Join(args[:5], " ") != "exec dendra-node-node-1 dendrad query block-results" {
+				return nil, fmt.Errorf("unexpected command %v", args)
+			}
+			events := "[]"
+			if *paid {
+				events = `[{"type":"emission_presence_epoch"}]`
+			}
+			return []byte(fmt.Sprintf(`{"height":%s,"finalize_block_events":%s}`, args[5], events)), nil
+		}
+		return original(ctx, name, args...)
+	}
+}
+
+func (f *fixture) checkWatchPass(receipt string, want ...string) {
+	t := f.t
+	t.Helper()
+	before := len(f.messages())
+	if rc := f.run(); rc != 0 {
+		t.Fatalf("watch exit %d", rc)
+	}
+	var got []string
+	for _, m := range f.messages()[before:] {
+		line, _, _ := strings.Cut(m, "\n")
+		got = append(got, strings.TrimPrefix(line, "[dendra-alert] "))
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	b, err := os.ReadFile(receipt)
+	if err != nil || strings.TrimSpace(string(b)) != strconv.FormatInt(f.clock.Unix(), 10) {
+		t.Fatalf("missing completed pass at %s: %q, %v", f.clock, b, err)
+	}
+	f.advance(5 * time.Minute)
+}
+
 func TestOutsideWitnessLosesAndRegainsHostClock(t *testing.T) {
 	host, outside := newFixture(t), newFixture(t)
 	host.healthy()
@@ -1020,7 +1027,7 @@ func TestOutsideWitnessLosesAndRegainsHostClock(t *testing.T) {
 		t.Fatal("host pass failed")
 	}
 	observe("resolved watch-silent")
-	outside.status = func() (int, string) { t.Error("witness status read the host board"); return 500, "" }
+	outside.capacity = func() (int, string) { t.Error("witness status read the host board"); return 500, "" }
 	if rc := outside.app.cmdStatus(); rc != 0 {
 		t.Fatalf("healthy witness status: %d", rc)
 	}
@@ -1106,7 +1113,7 @@ func TestVotedHaltBetweenTimerPasses(t *testing.T) {
 }
 
 func TestMainnetDashboardOnLoopback(t *testing.T) {
-	f := newNetFake(t)
+	f := newChainFake(t, "dendra")
 	server := httptest.NewUnstartedServer(nil)
 	t.Cleanup(server.Close)
 	board, _, code := setupDashboard([]string{"--listen", server.Listener.Addr().String()}, f.mainnetEnv(nil), io.Discard)
@@ -1126,11 +1133,11 @@ func TestMainnetDashboardOnLoopback(t *testing.T) {
 		t.Fatalf("mainnet dashboard: %v, %+v", err, report)
 	}
 	for _, line := range report.Lines {
-		if line.Name == "season" && line.Value == "not applicable on this network" {
+		if line.Name == "active miners" && line.Value == "68" {
 			return
 		}
 	}
-	t.Fatal("mainnet dashboard did not identify the absent season")
+	t.Fatal("mainnet dashboard did not report active miners")
 }
 
 func TestPayoutUsesTheScheduleInForceAtTheDueBlock(t *testing.T) {

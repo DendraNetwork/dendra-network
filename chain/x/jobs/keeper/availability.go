@@ -72,7 +72,7 @@ func (k Keeper) runAvailabilityEpoch(ctx context.Context, h int64) error {
 // boundary. The epoch 14 binary rolled the challenge of (U-1)/eb in that EndBlock and wrote no entry,
 // so until block U commits, the query and CheckTx both count it one epoch lower. It is left as is,
 // because the two agree: the miner daemon compares the reported epoch with the height
-// (services/miner.py, avail_window), reads the answer as stale and asks again at block U,
+// in internal/presence/window.go, treats the answer as stale and asks again at block U,
 // where both read U/eb. A correction in the query alone would make the daemon send a proof that CheckTx
 // counts one epoch lower and refuses as too late once avail_deadline_blocks is armed, and the daemon
 // then settles that challenge as closed for its whole window.

@@ -7,11 +7,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
-// PayeeLine says in plain words where the chain pays the income of rec (x/jobs/keeper/payee.go::PayeeOf), and
-// whether that account is this machine's key (addr): the key a stolen machine, its backup or its passphrase gives
-// away. A wallet protects the income only while this machine's key is not the record's Creator: the Creator alone
-// changes the payout and deletes the miner, which returns the stake to it (msg_server_miner.go::UpdateMiner,
-// ::DeleteMiner), so the line says so when it is.
+// PayeeLine names the actual recipient, including the operator when no payout address is set.
 func PayeeLine(mid string, rec Registration, addr string) string {
 	payee := rec.Payee()
 	switch {
@@ -26,11 +22,7 @@ func PayeeLine(mid string, rec Registration, addr string) string {
 	}
 }
 
-// AlignPayout writes the wallet into the record when the record holds another payout address (F27): an update-miner that carries --payout-address, the record's own operator, no region (NoRegion), and a stake of 0,
-// which asks for no bond change (msg_server_miner.go::UpdateMiner). The chain lets only the Creator change the payout,
-// so it is sent only when this machine's key is the Creator; otherwise the line names the key that can. An empty
-// wallet sends nothing: UpdateMiner keeps a payout that a message leaves empty and cannot clear one. A refusal or an
-// unread answer is logged, and the next reading tries again; the payee is logged once per change.
+// AlignPayout updates a registration whose current payee differs from the selected wallet.
 func (r *Registrar) AlignPayout(rec Registration) {
 	r.alignPayout(rec, r.Payout)
 }
@@ -80,8 +72,5 @@ func (r *Registrar) sayPayee(rec Registration) {
 	}
 }
 
-// NoRegion is the region every create-miner and update-miner of the kit carries: none. The kit does not know where a
-// machine is and publishes no location. UpdateMiner keeps the stored region when the message's is empty
-// (x/jobs/keeper/msg_server_miner.go::UpdateMiner), and nothing on chain validates it. It is a positional of the
-// command line, so a command printed for a human shows it as a pair of single quotes (Shell).
+// NoRegion leaves the existing region unchanged on update. The CLI still needs the empty argument.
 const NoRegion = ""

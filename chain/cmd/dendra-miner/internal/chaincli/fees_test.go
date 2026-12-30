@@ -11,18 +11,13 @@ import (
 )
 
 // The kit's gas price follows the node's grammar (docker/entrypoint-chain.sh::dendra_min_gas_prices): a
-// positive decimal followed by udndr, zero allowed on the running testnet only, and nothing defaulted
-// outside it.
+// positive decimal followed by udndr. A paid transaction always needs a price.
 func TestGasPriceGrammar(t *testing.T) {
 	for _, c := range []struct {
 		chain, raw, want string
 		ok               bool
 	}{
-		{"dendra-testnet", "", "", true},
-		{"dendra-testnet", "0udndr", "", true},
-		{"dendra-testnet", "0.000udndr", "", true},
-		{"dendra-testnet", "0.0025udndr", "0.0025udndr", true},
-		{"dendra-testnet", "0", "", false},
+		{"dendra", "0", "", false},
 		{"dendra", "", "", false},
 		{"dendra", "0udndr", "", false},
 		{"dendra", "0.000udndr", "", false},
@@ -105,7 +100,7 @@ func TestPaidMessageCarriesTheGasPrice(t *testing.T) {
 	}
 }
 
-// Outside the running testnet a paid message without a declared price is refused before the CLI runs:
+// A paid message without a declared price is refused before the CLI runs.
 // no price is guessed, and nothing is signed.
 func TestPaidMessageRefusedWithoutAPrice(t *testing.T) {
 	t.Setenv(GasPriceEnv, "")
@@ -117,27 +112,10 @@ func TestPaidMessageRefusedWithoutAPrice(t *testing.T) {
 	}
 	t.Setenv(GasPriceEnv, "0udndr")
 	if _, err := c.Tx("update-miner", nil, nil); !errors.Is(err, ErrGasPrice) {
-		t.Fatalf("paid message at a zero price outside the testnet: %v", err)
+		t.Fatalf("paid message at a zero price: %v", err)
 	}
 	if calls := recorded(t, dir); calls != nil {
 		t.Fatalf("the CLI ran for a refused transaction: %q", calls)
-	}
-}
-
-// On the running testnet nothing changes: no price declared is the zero price, and no fee flag is sent.
-func TestTestnetSendsNoFee(t *testing.T) {
-	t.Setenv(GasPriceEnv, "")
-	dir := argvFake(t, okTx)
-	c := &Chain{ID: "m", ChainID: "dendra-testnet", Backend: "test"}
-	for _, sub := range []string{"update-miner", "create-commit", "adjudicate-dispute"} {
-		if _, err := c.Tx(sub, nil, nil); err != nil {
-			t.Fatal(sub, err)
-		}
-	}
-	for _, call := range recorded(t, dir) {
-		if strings.Contains(call, "--gas-prices") || strings.Contains(call, "--fees") {
-			t.Fatalf("a fee went out on the testnet: %q", call)
-		}
 	}
 }
 
@@ -251,7 +229,7 @@ func TestTxRetryReportsTheFinalAttempt(t *testing.T) {
 				exit 1
 			fi
 			`+tc.last)
-			c := &Chain{ID: "m", ChainID: testnetChainID, Backend: "test"}
+			c := &Chain{ID: "m", ChainID: "dendra", Backend: "test"}
 			out, err := c.TxRetry("create-commit", nil, nil, func(out string) bool {
 				return strings.Contains(out, "account sequence mismatch")
 			})

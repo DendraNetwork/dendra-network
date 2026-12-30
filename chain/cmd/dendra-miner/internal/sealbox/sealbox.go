@@ -1,16 +1,5 @@
-// Package sealbox keeps the sealed verdicts of a judge on disk (consensus epoch 16).
-//
-// On a sealed jury a seat first sends a seal, sha256 of its vote and a 32-byte salt
-// (x/jobs/types/verdict_seal.go::SealOf), then opens it in the reveal phase with the same vote and salt. A
-// judge that loses the salt between the two cannot open its seal and is billed a missed draw; a judge that
-// opened with another vote would be refused by the chain. So the vote and the salt of a seat are drawn once,
-// written to disk atomically before any seal leaves the process, and never written again with another vote. The one
-// exception is a record the judge gives up on purpose (Forget): its vote is never opened.
-//
-// One file per seat, `<dir>/<sha256 of the seat>.json`, mode 0600 (the salt is a secret until the reveal),
-// written through a temporary file of its own (fsync, then a rename, or a link that fails when the record exists
-// for a creation, then fsync of the directory). A file that cannot be read is an error, never an absence: an
-// absence would let the judge draw a second salt for a seat that may already be sealed.
+// Package sealbox persists a judge's votes and salts across restarts.
+// Treat an unreadable record as an error so a second salt can never replace a sealed one.
 package sealbox
 
 import (
@@ -28,8 +17,7 @@ import (
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
-// The jury kinds and the votes a judge seals, as the chain numbers them (x/jobs/types/verdict.pb.go). The two
-// abstentions are sealed too (R226): revealed, an abstention is the seat's answer and the seat is not billed.
+// Use the chain's vote numbers. A revealed abstention counts as an answered seat.
 const (
 	JuryAudit         = int32(jobstypes.JuryKind_JURY_KIND_AUDIT)
 	JuryRedo          = int32(jobstypes.JuryKind_JURY_KIND_REDO)
@@ -50,11 +38,7 @@ type Seat struct {
 	Jury    int32  `json:"jury"`
 }
 
-// Record is what a judge keeps for one seat.
-//
-// Rounds lists every round for which a seal may have left the process, noted before the broadcast;
-// Confirmed is the round whose seal the judge saw included with code 0 (0: none seen). Revealed says the
-// reveal was seen included.
+// Record tracks attempted rounds before broadcast and confirms one only after successful inclusion.
 type Record struct {
 	Version   int      `json:"version"`
 	Seat      Seat     `json:"seat"`
@@ -71,9 +55,7 @@ func (r Record) Seal(round uint64) string {
 		jobstypes.VerdictVote(r.Vote), r.Salt)
 }
 
-// RevealRounds are the rounds a reveal tries, in order: the confirmed one first, then the other noted
-// rounds, the latest first. A reveal under a round whose seal is not on the chain is refused before any
-// state changes, so trying a wrong round costs nothing; the vote and the salt are the same for all.
+// RevealRounds tries the confirmed round first, then other possible rounds from newest to oldest.
 func (r Record) RevealRounds() []uint64 {
 	out := make([]uint64, 0, len(r.Rounds))
 	if r.Confirmed != 0 {
@@ -216,9 +198,7 @@ func (b *Box) write(r *Record) error {
 	return b.place(b.path(r.Seat), raw, os.Rename)
 }
 
-// place writes raw, complete, to a temporary file of its own in the box (mode 0600, synced), puts it at path with
-// move (os.Rename replaces the file there, os.Link fails when one exists), then syncs the directory. The temporary
-// name is drawn per write, so two processes on the same box never write into each other's file.
+// Sync the complete record before publishing it under the seat's name.
 func (b *Box) place(path string, raw []byte, move func(oldname, newname string) error) error {
 	f, err := os.CreateTemp(b.dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
@@ -249,13 +229,7 @@ func (b *Box) place(path string, raw []byte, move func(oldname, newname string) 
 	return d.Sync()
 }
 
-// Create returns the record of a seat, writing it first with a fresh salt when there is none. An existing
-// record is returned as it is, whatever vote is asked: the first vote written is the seat's vote.
-//
-// The creation is exclusive: the new record, complete and synced under a name of its own, is linked to the seat's
-// name, which fails when that name exists. When another process on the same directory (a second judge) linked
-// first, its record is the seat's and is the one returned: every caller seals with the salt on disk. Create never
-// returns a nil record without an error.
+// Create returns the record that won the link race so every judge uses the same salt for this seat.
 func (b *Box) Create(s Seat, vote int32) (*Record, error) {
 	if r, err := b.Load(s); err != nil || r != nil {
 		return r, err

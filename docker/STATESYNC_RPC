@@ -25,4 +25,4 @@
 # Format. One URL per line: https only, a host name, an optional port and path, no query, nothing else on the
 # line. join.sh refuses the whole file if one line is anything else. Comment and blank lines are ignored.
 # Nothing here is specific to one genesis: the network each server serves is checked at every join.
-https://testnet-api.dendranetwork.com/rpc
+https://api.dendranetwork.com/rpc

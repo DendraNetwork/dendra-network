@@ -1,7 +1,6 @@
 package tune
 
 import (
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -59,6 +58,8 @@ func DefaultAxes(cores int) Axes {
 // Limits bound a search. MemoryMB and Prompts are required: with no ceiling nothing is kept, and no prompt gives no
 // quality guard.
 type Limits struct {
+	// StopOnFailure stops a startup comparison at the first engine or memory failure.
+	StopOnFailure bool
 	// MemoryMB is the ceiling of the loaded model's memory: the memory the card offered before the load.
 	MemoryMB uint64
 	// Prompts are the bench prompts; every candidate must answer each exactly as the engine's defaults do.
@@ -183,9 +184,7 @@ func measure(r Runner, s Settings, lim Limits, want []string) measured {
 	return m
 }
 
-// Tune searches the axes by coordinate descent, one option at a time, the best value of an axis kept for the next: the
-// engine's defaults are measured first and are the reference every answer is compared with. Whatever fails, the
-// outcome keeps the zero Settings.
+// Tune varies one setting at a time and keeps only measured improvements with identical answers.
 func Tune(r Runner, axes Axes, lim Limits) Outcome {
 	if lim.Margin <= 0 {
 		lim.Margin = 0.03
@@ -247,6 +246,10 @@ func Tune(r Runner, axes Axes, lim Limits) Outcome {
 			}
 		}
 		out.Trials = append(out.Trials, t.Trial)
+		if lim.StopOnFailure && (t.Verdict == VerdictMemory || t.Verdict == VerdictError) {
+			out.Reason = t.Detail
+			return false
+		}
 		return true
 	}
 	descend := func() {
@@ -277,6 +280,3 @@ func firstNonEmpty(a, b string) string {
 	}
 	return b
 }
-
-// ErrNoCeiling is returned by callers that need a ceiling and found none.
-var ErrNoCeiling = errors.New("the memory the card offers is unknown")

@@ -1,9 +1,4 @@
-// Package relay is the miner's client of the relay: its queue listing, request reads, and signed deposits.
-//
-// Since step 0 of G73 a deposit is never sent unsigned. Before, a signing failure sent the deposit without
-// signature headers ("relay deposit sent unsigned", relay.go::put), and so does the Python reference
-// (relay_client.py::_signature): at the mainnet the relay requires the signature, so an unsigned deposit
-// is only a refusal postponed. A signing failure is now a failed deposit, retried like any other.
+// Package relay reads jobs and signs deposits. Failed signing must never result in an unsigned write.
 package relay
 
 import (
@@ -102,9 +97,7 @@ func Headers(endpoint string) map[string]string {
 // 1 MiB): no item it stores is longer.
 const relayDepositBound = 1 << 20
 
-// MaxItem bounds the read of one relay item: twice relayDepositBound, so that an item the relay stored is
-// always read whole, and an answer past it is refused (wire.ErrBodyBound) instead of read into memory.
-// A listing keeps wire.MaxHTTPBody: its size grows with the queue, which the relay does not bound.
+// Allow for encoding overhead when limiting a relay item.
 const MaxItem = 2 * relayDepositBound
 
 func transportError(prefix, target string, status int, err error) error {
@@ -118,7 +111,6 @@ func transportError(prefix, target string, status int, err error) error {
 	return fmt.Errorf("%s: %s: %w", prefix, target, err)
 }
 
-// validator is what a listing request sends and reads beside the list itself.
 type validator struct {
 	tag  string // the ETag known before the request, then the one of the answer
 	wait int    // seconds the relay may hold the request, 0 for none
@@ -159,15 +151,12 @@ func (c *Client) readRelayObject(ctx context.Context, path string, limit int64, 
 	return d, status, nil
 }
 
-// ReadListing reads the miner's queue as it is now.
 func (c *Client) ReadListing() (wire.Object, error) {
 	d, _, err := c.HoldListing(context.Background(), 0)
 	return d, err
 }
 
-// HoldListing reads the miner's queue and lets the relay keep the request up to seconds while the queue is the one of
-// the last reading, so that a new question is told at once. held says that the relay kept to it: the caller may ask again
-// without a pause of its own. A relay that does not know the preference answers at once and says nothing.
+// HoldListing lets the relay wait for a queue change. A completed hold permits immediate polling.
 func (c *Client) HoldListing(ctx context.Context, seconds int) (d wire.Object, held bool, err error) {
 	c.listingMu.Lock()
 	defer c.listingMu.Unlock()
@@ -220,6 +209,19 @@ func (c *Client) readListing(ctx context.Context, path string, v *validator) (wi
 	return d, status, nil
 }
 
+// CountRequests uses the same body parser and queue checks as readListing.
+func CountRequests(body []byte, id string) (int, error) {
+	d, err := wire.Parse(body)
+	if err != nil {
+		return 0, errors.New("invalid relay JSON object")
+	}
+	d, err = listingForMiner(d, "__"+id)
+	if err != nil {
+		return 0, err
+	}
+	return len(d["req"].([]any)), nil
+}
+
 func listingForMiner(d wire.Object, suffix string) (wire.Object, error) {
 	if _, ok := d["req"].([]any); !ok {
 		return nil, errors.New("missing request queue")
@@ -247,11 +249,6 @@ func ListingPath(id string) string { return "/list?suffix=" + url.QueryEscape("_
 
 // ListingSuffixRefused identifies relays that may only support the unfiltered route.
 func ListingSuffixRefused(status int) bool { return status == 400 || status == 404 || status == 405 }
-
-func (c *Client) Listing() wire.Object {
-	d, _ := c.ReadListing()
-	return d
-}
 
 // OnlyListing keeps the keys that end with suffix; a listing of the wrong shape is no listing.
 func OnlyListing(d wire.Object, suffix string) wire.Object {
@@ -302,20 +299,9 @@ func ReadItem(endpoint, kind, key string) (wire.Object, int) {
 	return nil, 0
 }
 
-// Get reads one request, or nil.
-func (c *Client) Get(key string) wire.Object {
-	d, _ := c.ReadRequest(key)
-	return d
-}
-
 func (c *Client) ReadRequest(key string) (wire.Object, error) {
 	d, _, err := c.readRelayObject(context.Background(), "/req/"+url.PathEscape(key), MaxItem, nil)
 	return d, err
-}
-
-// Put deposits one sealed response. It reports success only for a 2xx answer to a signed deposit.
-func (c *Client) Put(key string, body wire.Object, kit *uint64, s *Signer) bool {
-	return c.PutResponse(key, body, kit, s) == nil
 }
 
 // PutResponse keeps response bodies and signing material out of delivery diagnostics.
@@ -345,23 +331,17 @@ func (c *Client) PutResponseContext(ctx context.Context, key string, body wire.O
 		h[k] = v
 	}
 	target := c.URL + "/res/" + url.PathEscape(key)
-	_, status, _, err := call(ctx, "POST", target, b, h, 30*time.Second, MaxItem, "")
-	if err != nil {
+	reply, status, _, err := call(ctx, "POST", target, b, h, 30*time.Second, MaxItem, "")
+	if err != nil && status < 400 {
 		return transportError("sealed response transport failed", target, status, err)
 	}
 	if status < 200 || status >= 300 {
-		return fmt.Errorf("sealed response deposit returned HTTP %d: %s", status, target)
+		return refusal("sealed response deposit", status, reply)
 	}
 	return nil
 }
 
-// CanonicalDigest is the hexadecimal digest of one relay write at height 0, the memo of the signed document.
-func CanonicalDigest(kind, key, id string, body []byte) (string, error) {
-	return CanonicalDigestAt(kind, key, id, body, 0)
-}
-
-// CanonicalDigestAt is the digest of one relay write claiming the chain height height
-// (modea/relay_canon.py::digest: the height closes the message as eight bytes, big-endian).
+// CanonicalDigestAt binds the write to its height, encoded last as eight big-endian bytes.
 func CanonicalDigestAt(kind, key, id string, body []byte, height uint64) (string, error) {
 	var message bytes.Buffer
 	for _, s := range []string{Domain, kind, key, id} {
@@ -381,8 +361,7 @@ func CanonicalDigestAt(kind, key, id string, body []byte, height uint64) (string
 	return wire.Digest(message.Bytes()), nil
 }
 
-// Signer signs relay writes for one identity. It takes only a 32-byte digest, under Domain only: it is the
-// relay signer of the security review (G73 section 7), separate from the chain signer and without a generic sign.
+// Signer signs only 32-byte digests in the relay domain.
 type Signer struct {
 	Chain   *chaincli.Chain
 	Address string
@@ -395,8 +374,7 @@ func (s *Signer) Sign(kind, key string, body []byte) (map[string]string, error) 
 	return s.SignAt(kind, key, body, 0)
 }
 
-// SignAt signs one write claiming the chain height height, which the relay reads as its anti-replay bound
-// (hw_sender.py signs its report at the node's height).
+// SignAt signs the chain height with the write so the relay can enforce its replay window.
 func (s *Signer) SignAt(kind, key string, body []byte, height uint64) (map[string]string, error) {
 	if s == nil || s.Chain == nil {
 		return nil, errors.New("no relay signer")
@@ -483,7 +461,7 @@ func (s *Signer) SignAt(kind, key string, body []byte, height uint64) (map[strin
 }
 
 // SignBytes are the bytes `dendrad tx sign --sign-mode amino-json` signs for a relay write, as the relay
-// rebuilds them (modea/relay_carrier.py::document_amino_note): sorted keys, compact, integers as strings.
+// rebuilds them with sorted keys, compact separators and integers encoded as strings.
 func SignBytes(memo, address string, account, sequence uint64) ([]byte, error) {
 	doc := map[string]any{
 		"account_number": strconv.FormatUint(account, 10),
@@ -504,8 +482,7 @@ func SignBytes(memo, address string, account, sequence uint64) ([]byte, error) {
 	return bytes.TrimRight(out.Bytes(), "\n"), nil
 }
 
-// Verify checks a relay signature the way the relay will: the key derives the identity's address, and the
-// signature (low-S) verifies over the rebuilt document. Before step 0 only the lengths were checked.
+// Verify checks the derived address and the low-S signature over the reconstructed document.
 func Verify(pub, signature []byte, memo, address string, account, sequence uint64) error {
 	hrp, want, err := bech32.DecodeAndConvert(address)
 	if err != nil {

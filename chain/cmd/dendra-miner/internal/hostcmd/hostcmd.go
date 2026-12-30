@@ -1,10 +1,4 @@
-// Package hostcmd writes the commands the kit advises the way they run on the miner's machine.
-//
-// The miner's binary lives in a container, so `dendra-miner status` typed on the machine is not found. Every message
-// that advises a command asks this package for it. The compose file tells the container its own name, and the
-// installer tells it where the kit is and, on Windows, which WSL distribution holds it. A card slot therefore names
-// its own container, whatever the number of cards. Where the binary runs without the kit (a rented pod, a build on
-// the PATH) nothing is told and the plain command is the right one.
+// Package hostcmd formats commands for the operator's host and installation.
 package hostcmd
 
 import (
@@ -76,7 +70,6 @@ func (w Where) told() string {
 // Here is the place this process runs for.
 func Here() Where { return From(os.Getenv) }
 
-// host is a command of the Linux machine. wsl.exe is found from PowerShell and from the WSL shell alike.
 func (w Where) host(command string) string {
 	if w.Distro != "" {
 		return "wsl.exe -d " + w.Distro + " --exec " + command
@@ -139,7 +132,6 @@ func (w Where) Signed(file string) string {
 	return w.fed(run+w.Image+" exit --yes --signed -", file)
 }
 
-// fed is a command of the machine that reads a file of the folder the reader is in.
 func (w Where) fed(command, file string) string {
 	command += " < " + file
 	if w.Distro != "" {
@@ -156,8 +148,6 @@ func (w Where) Feed(args, file string) string {
 	return w.fed("docker exec -i "+w.Container+" dendrad "+args, file)
 }
 
-// CopyOut copies a file of the miner's volumes to the folder the reader is in. Docker reads it itself: the miner's
-// image has no cp.
 func (w Where) CopyOut(from, to string) string {
 	if w.Container == "" {
 		return "cp " + from + " " + to
@@ -186,7 +176,6 @@ func (w Where) Move(from, to string) string {
 	return w.host(run + w.Tools + " " + from + " " + to)
 }
 
-// project is the compose project of this slot.
 func (w Where) project() string { return strings.TrimSuffix(w.Container, "-miner-1") }
 
 // KeysVolume is the volume that holds this slot's keys (docker-compose.yml, volumes).
@@ -248,8 +237,6 @@ func (w Where) Search(args string) string {
 	return w.kit("control.sh", args)
 }
 
-// Reinstall runs the installer again with the options it recorded, which writes every setting again. Without --yes
-// it only prints its plan. The options are read when the command runs, so none is copied into a log.
 func (w Where) Reinstall(args string) string {
 	if w.Kit == "" || w.Settings == "" {
 		return w.kit("install.sh", strings.TrimRight("--network mainnet "+args, " "))
@@ -274,6 +261,11 @@ func (w Where) Option(option, value string) string {
 		drop = ""
 	}
 	return w.host("bash -c 'bash " + w.Kit + "/install.sh $(sed -n " + drop + "-e s/^DENDRA_INSTALL_ARGS=//p " + w.installed() + "/.env) " + added + "'")
+}
+
+// VerifyBackup runs from a fresh release folder in a Linux or WSL shell, even when the old kit is gone.
+func VerifyBackup() string {
+	return `read -r -p "Backup path: " archive && bash deploy/shared/backup-keys.sh verify "$archive"`
 }
 
 // Install runs the installer with the options given here.

@@ -16,13 +16,7 @@ import (
 // ErrClearRemote is the refusal of an unencrypted network address (http:// or tcp://) whose host is not local.
 var ErrClearRemote = errors.New("plain transport to a host that is not local")
 
-// LocalHost tells whether host names this machine: a loopback IP or localhost. A private address (192.168.x, 10.x,
-// 172.16/12) is not local: a home Wi-Fi or a rented machine's network is a path, and whoever sits on it reads a clear
-// request. No other name is local either, a one-label one included (security review C1): a name the compose of the
-// mainnet kit does not declare goes to Docker's resolver, then to the host's DNS and its search domains, the home
-// router included, which answers for any machine of the Wi-Fi that calls itself so. dendra-node, the testnet node
-// kit's alias, is such a name for the mainnet kit, which declares no node service and joins no network that does
-// (second review K1).
+// LocalHost recognizes loopback and localhost. Private networks can still include other machines.
 func LocalHost(host string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback()
@@ -30,11 +24,7 @@ func LocalHost(host string) bool {
 	return strings.EqualFold(host, "localhost")
 }
 
-// CheckTransport is the transport rule of every network address the kit reads (G76, audit M2): the node, the
-// relay, the capacity and hardware registries. https is accepted, its certificate verified by the system
-// roots (no client of the kit skips the verification or replaces the roots); http and tcp are accepted only
-// for a local host (LocalHost); anything else is refused. A refusal of an unencrypted address wraps ErrClearRemote. The
-// engines and alert_url are not network addresses and are not held to it.
+// CheckTransport allows cleartext network connections only on the local host.
 func CheckTransport(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -79,9 +69,7 @@ func (c checked) RoundTrip(r *http.Request) (*http.Response, error) {
 	return c.base.RoundTrip(r)
 }
 
-// NetworkClient is the HTTP client of a network address: every request held to CheckTransport before it is
-// dialled, no redirect followed, the whole exchange bounded by timeout. base nil is the default transport, with its
-// proxy held to tlsOnlyProxy.
+// NetworkClient enforces transport checks for network addresses.
 func NetworkClient(timeout time.Duration, base http.RoundTripper) *http.Client {
 	if base == nil {
 		t := http.DefaultTransport.(*http.Transport).Clone()
@@ -157,10 +145,7 @@ func downloadProxyResponse(ctx context.Context, _ *url.URL, _ *http.Request, res
 	return nil
 }
 
-// tlsOnlyProxy is the proxy of the environment (HTTP_PROXY, HTTPS_PROXY, NO_PROXY) for https only. A request in
-// clear is local by the transport rule and never crosses a proxy: a proxy named by the environment, or by Docker's
-// own proxies setting, would read it whole, the relay token included (security review C3). An https request may
-// cross one: TLS runs end to end inside its `CONNECT`.
+// Only encrypted connections may use the proxy selected by the environment.
 func tlsOnlyProxy(r *http.Request) (*url.URL, error) {
 	if !strings.EqualFold(r.URL.Scheme, "https") {
 		return nil, nil

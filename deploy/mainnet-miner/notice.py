@@ -113,8 +113,9 @@ def valid(body, now):
 
 
 def note(root, reason):
-    with (root/"kit-update.log").open("a") as log:
-        print(utc_now().strftime(TIME), "[notice]", reason, file=log)
+    line = f"{utc_now().strftime(TIME)} [notice] {reason}\n"
+    subprocess.run(["bash", Path(__file__).with_name("update-schedule.sh"), "--log", root/"kit-update.log"],
+                   input=line.encode(), timeout=10, check=True)
 
 
 def visit(root):

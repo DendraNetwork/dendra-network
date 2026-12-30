@@ -8,18 +8,15 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 )
 
-// The serve gate in the daemon and the judge (internal/models/serve.go). A model is served (its jobs taken, its
-// commits sent) only when the gate serves it; the commit then carries the config_hash of the verdict, and every
-// inference on the model asks for the registry's context (num_ctx). The declaration asks the same gate
-// (models.Declarer), so that a model the machine cannot serve is not declared either.
+// Check eligibility in both the daemon and the judge before using a registered model.
 
 // commitConfigFlags is presence.CommitConfigFlags, which the tests replace: the help it reads is read once per
 // process.
 var commitConfigFlags = presence.CommitConfigFlags
 
-// commitAnswerFlags is presence.CommitAnswerFlags, which the tests replace for the same reason.
 var commitAnswerFlags = presence.CommitAnswerFlags
 
 // commitAnswerUnread is presence.CommitAnswerUnread, which the juror asks when a commit shows no answer_hash; the
@@ -44,9 +41,7 @@ type serving struct {
 	said    string
 }
 
-// check asks the gate about model id, served by the engine as engineModel, says a verdict that changed, and
-// reports whether the model is served. Without a gate (the mock backend, the tests of other cases) or without a
-// model named, nothing is checked and the commit carries no config_hash, as before the gate.
+// Check the registry id against the model actually served by the engine.
 func (s *serving) check(c models.Chain, role models.Role, id, engineModel, who string) bool {
 	if s.gate == nil || strings.TrimSpace(id) == "" {
 		s.verdict = models.Verdict{}
@@ -56,17 +51,15 @@ func (s *serving) check(c models.Chain, role models.Role, id, engineModel, who s
 	if why := s.verdict.Why(); why != s.said {
 		s.said = why
 		if why == "" {
-			fmt.Printf("[%s] %s (%s model): its weights and its configuration agree with the model registry\n", who, id, role)
+			fmt.Printf("[%s] %s (%s model): its weights and its configuration agree with the model registry\n", who, workmodel.Display(id), role)
 		} else {
-			fmt.Fprintf(os.Stderr, "[%s] %s\n", who, why)
+			fmt.Fprintf(os.Stderr, "[%s] %s\n", who, workmodel.Display(why))
 		}
 	}
 	return s.verdict.Serve
 }
 
-// readWeights reads the weights hash of the model the daemon names, for its commits without a gate. Under a gate it
-// reads nothing: the gate checked the weights under the engine's name of the model (OLLAMA_MODEL), which the
-// registry id (DENDRA_MODEL_ID) need not be, and every commit names the gate's (serving.weights).
+// Reuse the gate's weights check because the engine can serve a model under a different name.
 func (m *miner) readWeights() {
 	if m.serving.gate != nil {
 		return
@@ -92,16 +85,12 @@ func (m *miner) serves() bool {
 	return ok
 }
 
-// commitWeights is the weights hash the daemon's next answer names (serving.weights). The pass reads it once per
-// job, before the inference, and gives the same value to the answer hash (handle) and to the journal entry, whose
-// --weights-hash the commit sends: the juror recomputes the answer hash under the weights_hash the commit carries.
+// Use the verified weights for the next commitment.
 func (m *miner) commitWeights() string {
 	return m.serving.weights(func() string { return m.whash })
 }
 
-// journalEntry is the journal entry of an answer just computed: its commitments, the model and the weights it
-// names (commitWeights, read before the inference), the config_hash of the verdict it ran under, and the answer
-// hash handle computed under those weights (F15), so that a replay sends what was computed then.
+// Save the commitments needed to retry delivery without regenerating the answer.
 func (m *miner) journalEntry(commit, pc, weights, answerHash string) object {
 	e := object{"commit": commit, "pcommit": pc, "ts": time.Now().Unix()}
 	if m.model != "" {
@@ -119,8 +108,6 @@ func (m *miner) journalEntry(commit, pc, weights, answerHash string) object {
 	return e
 }
 
-// judgeServing is the judge worker's two verdicts: its judge model on the judge's engine, and the work model its
-// reference generations and its redo re-inferences run on.
 type judgeServing struct{ judge, work serving }
 
 func newJudgeServing() judgeServing {
@@ -128,8 +115,7 @@ func newJudgeServing() judgeServing {
 	return judgeServing{judge: serving{gate: g}, work: serving{gate: g}}
 }
 
-// judgeServes reports whether the judge judges now, and sets the context of the judge's calls and of its
-// reference generations.
+// Check judge readiness and apply the context chosen by the registry.
 func (w *judgeWorker) judgeServes() bool {
 	ok := w.serving.judge.check(&w.chain.Chain, models.RoleJudge, w.model, w.model, "judge")
 	w.engine.numCtx = int(w.serving.judge.verdict.ContextTokens)

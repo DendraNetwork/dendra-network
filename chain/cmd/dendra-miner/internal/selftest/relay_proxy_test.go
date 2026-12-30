@@ -41,13 +41,13 @@ func TestQueueCheckGivesTheTokenToNoProxyInClear(t *testing.T) {
 	var token atomic.Value
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxied.Add(1) // a `CONNECT` counts too
-		_, _ = w.Write([]byte(`{"req":{}}`))
+		_, _ = w.Write([]byte(`{"req":[],"res":[]}`))
 	}))
 	defer proxy.Close()
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		served.Add(1)
 		token.Store(r.Header.Get("X-Dendra-Token"))
-		_, _ = w.Write([]byte(`{"req":{}}`))
+		_, _ = w.Write([]byte(`{"req":[],"res":[]}`))
 	}))
 	defer relay.Close()
 	u, err := url.Parse(relay.URL)

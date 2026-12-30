@@ -142,8 +142,6 @@ func writeTelemetryProbe(dir, root string, d hw.Detail, sensors map[string]map[s
 	return writeTelemetryJSON(filepath.Join(dir, telemetry.SnapshotFile), telemetry.Payload{Inventory: &h, Metrics: metrics})
 }
 
-// Read the hardware volume selected for this miner. The standalone observer
-// uses the same freshness and validation rules through telemetry.ReadSnapshot.
 func readTelemetryProbe(dir string, now time.Time) telemetry.Payload {
 	if dir == "" {
 		dir = hwsend.DetailDirDefault
@@ -175,11 +173,6 @@ func writeCapacityInventory(dir, machine, model string, h *telemetry.Hardware) e
 	return writeTelemetryJSON(filepath.Join(dir, capacity.InventoryName), inventory)
 }
 
-// judgeBackend is deploy/hw_probe.sh's JUDGE_BACKEND: "cpu" when this machine passes the CPU judge's gate
-// (judgerole.ReadGate: the system RAM reaches the floor, the judge model is allowed), "none" otherwise, an unread
-// RAM included. The capacity registry counts a judge only when its role is active and this field says "cpu"
-// (services/capacity_server.py::present_hardware); the kit's inventory never carried it before, so no CPU
-// judge was counted on the explorer or by the Discord bot.
 func judgeBackend(h *telemetry.Hardware) string {
 	var ram *int64
 	if h != nil {
@@ -212,7 +205,7 @@ type processProbe struct {
 	endpoint, model, source string
 	version                 *uint64
 	samples                 *telemetry.Samples
-	chainRPC                string
+	chainRPC, chainID       string
 	healthFile              string
 	judge                   bool
 	stages                  func() telemetry.JudgeOutcomes
@@ -266,6 +259,12 @@ func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetr
 			fallback := telemetry.BasicHardware("/")
 			h = &fallback
 		}
+		if rig := os.Getenv("DENDRA_RIG_ID"); telemetry.InstanceID(rig) {
+			h.Rig = rig
+		}
+		if slot, ok := strings.CutPrefix(os.Getenv("DENDRA_CARD_LABEL"), "g"); ok && telemetry.ValidSlot(slot) {
+			h.Slot = slot
+		}
 		h.Process, h.Commit = telemetry.SafeLabel(processVersion), telemetry.SafeLabel(processCommit)
 		if h.Process == "dev" {
 			h.Process = ""
@@ -283,27 +282,7 @@ func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetr
 		if q.version != nil {
 			h.Kit = fmt.Sprint(*q.version)
 		}
-		var residents struct{ Models *[]residentModel }
-		if telemetry.ReadJSON(ctx, q.endpoint, "/api/ps", &residents) == nil && residents.Models != nil && len(*residents.Models) <= 64 {
-			if q.cardEngine {
-				if card := engineCard(h.Cards); card != nil {
-					card.OtherVRAM = otherVRAM(*card, *residents.Models)
-				}
-			}
-			names := make([]string, 0, len(*residents.Models))
-			for _, model := range *residents.Models {
-				if name := telemetry.SafeLabel(model.Name); name != "" {
-					names = append(names, name)
-				}
-			}
-			if len(names) == len(*residents.Models) {
-				h.LoadedModels = &names
-				h.Rates = q.samples.ResidentRates(names, time.Now())
-				if q.cloud {
-					h.Rates = podRates("/tmp/dendra-pod-decode.json", names, time.Now())
-				}
-			}
-		}
+		q.readResidents(ctx, h)
 		h.Model, h.ModelSource = telemetry.SafeLabel(q.model), telemetry.SafeLabel(q.source)
 		var v struct{ Version string }
 		if telemetry.ReadJSON(ctx, q.endpoint, "/api/version", &v) == nil {
@@ -335,13 +314,20 @@ func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetr
 				ready = telemetry.Measured("engine_ready", 1)
 			}
 		}
-		latency := telemetry.Unavailable("rpc_latency")
-		start := time.Now()
-		var status struct{ Result json.RawMessage }
-		if telemetry.ReadJSON(ctx, q.chainRPC, "/status", &status) == nil && len(status.Result) > 0 {
-			latency = telemetry.Measured("rpc_latency", float64(time.Since(start).Milliseconds()))
+		resident := telemetry.Unavailable("model_ready")
+		if ready.Value != nil && q.model != "" {
+			if models, ok := q.residents(ctx); ok {
+				resident = telemetry.Measured("model_ready", 0)
+				for _, m := range models {
+					if enginepkg.ModelRef(m.Name) == enginepkg.ModelRef(q.model) {
+						resident = telemetry.Measured("model_ready", 1)
+						break
+					}
+				}
+			}
 		}
-		metrics := []telemetry.Metric{ready, latency, q.samples.LastSuccess()}
+		metrics := []telemetry.Metric{ready, resident, q.samples.LastSuccess()}
+		metrics = append(metrics, telemetry.RPCHealth(ctx, q.chainRPC, q.chainID)...)
 		if q.healthFile != "" {
 			metrics = append(metrics, healthCounts(q.healthFile, time.Now())...)
 		}
@@ -368,12 +354,47 @@ func (q processProbe) collect(ctx context.Context, kind telemetry.Kind) telemetr
 	}
 }
 
+func (q processProbe) residents(ctx context.Context) ([]residentModel, bool) {
+	var listing struct{ Models *[]residentModel }
+	if telemetry.ReadJSON(ctx, q.endpoint, "/api/ps", &listing) != nil || listing.Models == nil ||
+		len(*listing.Models) > 64 {
+		return nil, false
+	}
+	return *listing.Models, true
+}
+
+func (q processProbe) readResidents(ctx context.Context, h *telemetry.Hardware) {
+	models, ok := q.residents(ctx)
+	if !ok {
+		return
+	}
+	if q.cardEngine {
+		if card := engineCard(h.Cards); card != nil {
+			card.OtherVRAM = otherVRAM(*card, models)
+		}
+	}
+	names := make([]string, 0, len(models))
+	for _, model := range models {
+		if name := telemetry.SafeLabel(model.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(names) == len(models) {
+		h.LoadedModels = &names
+		h.Rates = q.samples.ResidentRates(names, time.Now())
+		if q.cloud {
+			h.Rates = podRates("/tmp/dendra-pod-decode.json", names, time.Now())
+		}
+	}
+}
+
 func healthCounts(path string, now time.Time) []telemetry.Metric {
 	names := []string{"selftest_passed", "selftest_failed", "selftest_unmeasured"}
 	keys := []string{selftest.OK, selftest.KO, selftest.Unmeasured}
 	var b struct {
-		At      int64          `json:"generated_epoch"`
-		Summary map[string]int `json:"summary"`
+		At      int64             `json:"generated_epoch"`
+		Checks  []selftest.Result `json:"checks"`
+		Summary map[string]int    `json:"summary"`
 	}
 	raw, err := os.ReadFile(path)
 	readable := err == nil && json.Unmarshal(raw, &b) == nil && b.At > 0
@@ -389,6 +410,25 @@ func healthCounts(path string, now time.Time) []telemetry.Metric {
 			}
 		}
 	}
+	// Include the date only for a complete, internally consistent hourly run.
+	seen := map[string]int{}
+	for _, check := range b.Checks {
+		seen[check.ID]++
+	}
+	complete := len(b.Checks) == b.Summary["checks"]
+	for i := 1; i <= 12; i++ {
+		id := fmt.Sprintf("C%d", i)
+		if i <= 9 || seen["C10"]+seen["C11"]+seen["C12"] > 0 {
+			complete = complete && seen[id] == 1
+		}
+	}
+	for key, n := range selftest.Counts(b.Checks) {
+		v, ok := b.Summary[key]
+		complete = complete && ok && v == n
+	}
+	if readable && complete && age >= 0 && age <= 70*time.Minute {
+		metrics = append(metrics, telemetry.Measured("selftest_at", float64(b.At)))
+	}
 	return metrics
 }
 
@@ -397,7 +437,6 @@ const machineLink = "/data/telemetry-link"
 // kitUpdateFile is written by deploy/mainnet-miner/update-schedule.sh::publish_visits.
 const kitUpdateFile = "kit-update.json"
 
-// kitUpdateLine is what `dendra-miner status` says of the kit's own updates.
 func kitUpdateLine(dir string, now time.Time) string {
 	raw, err := os.ReadFile(filepath.Join(dir, kitUpdateFile))
 	if err != nil {
@@ -466,6 +505,11 @@ func runTelemetry(ctx context.Context, n *config.Network, dir, instance string, 
 		if err == nil {
 			defer q.Close()
 			agent := &telemetry.Agent{Scope: scope, Endpoint: target, Queue: q, Authorize: proof, Collect: collect, Log: log, DeliveryStatus: telemetry.DeliveryStatus(env("DENDRA_TELEMETRY_STATUS_DIR", os.Getenv("DENDRA_TELEMETRY_MACHINE_DIR")))}
+			if reason := os.Getenv("DENDRA_NODE_WHY"); role == telemetry.Miner && reason != "" {
+				agent.NodeStatus = func() telemetry.Payload {
+					return telemetry.Payload{Inventory: &telemetry.Hardware{NodeWhy: telemetry.NodeReason(reason), CardsState: "unavailable"}}
+				}
+			}
 			agent.Run(ctx)
 			return
 		}
@@ -495,7 +539,7 @@ func startJudgeTelemetry(parent context.Context, n *config.Network, w *judgeWork
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	probe := processProbe{judge: true, endpoint: w.engine.endpoint, model: w.model, source: w.source,
-		version: w.kit, samples: w.engine.telemetry, chainRPC: w.chain.Node, stages: w.ledger.tally.snapshot}
+		chainID: n.ChainID, version: w.kit, samples: w.engine.telemetry, chainRPC: w.chain.Node, stages: w.ledger.tally.snapshot}
 	go func() {
 		defer close(done)
 		tag := sha256.Sum256([]byte(w.chain.ID))

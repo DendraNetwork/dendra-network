@@ -1,9 +1,4 @@
-// Package status is the miner's single state document, read by `dendra-miner status --json` and by every
-// reader of the host (G73 section 1.4). It lives in the data volume, not in /tmp (F10 of the kit audit), and is
-// written by a temporary file, fsync and rename (modea/heartbeat.py::write_atomic renames without fsync:
-// a named difference of the bench).
-//
-// The rule of zero: a block that was not read is null with its reason, never a value.
+// Package status maintains the shared state document read by host scripts and the miner app.
 package status
 
 import (
@@ -22,19 +17,12 @@ import (
 // Schema is the version of the document. A reader refuses a schema it does not know.
 const Schema = 1
 
-// DefaultPath is the document's place in the data volume.
 const DefaultPath = "/data/state/status.json"
 
-// Blocks are the names a document may carry, each filled by the task that owns it. Among them, "capacity" is
-// the last round of the capacity sender (internal/capacity::OneRound, which C8 of the self-test reads), and
-// "confinement" the report of the process confinement (internal/confine::Apply), and "hardware" the last
-// round of the hardware report sender (internal/hwsend::OneRound), and "reveal" the last round of the reveal
-// worker: each disputed job's phase against its window, and the alerts (internal/reveal::Worker.Status, G127).
+// Blocks lists the permitted sections of the state document.
 var Blocks = []string{"identity", "registration", "presence", "jobs", "judge", "capacity", "confinement", "kit",
-	"models", "engine", "disk", "settings", "hardware", "reveal", "p2p"}
+	"models", "engine", "disk", "settings", "hardware", "reveal", "p2p", "work_model"}
 
-// unpublished are the reasons of the blocks whose words say more than "not published yet" until their owner
-// writes them.
 var unpublished = map[string]string{
 	"capacity":    "the capacity sender has not finished a round yet",
 	"hardware":    "the hardware report sender has not finished a round yet",
@@ -50,7 +38,6 @@ type Unread struct {
 	Unread string `json:"unread"`
 }
 
-// Document is the state document.
 type Document struct {
 	Schema    int                        `json:"schema"`
 	WrittenAt time.Time                  `json:"written_at"`
@@ -59,8 +46,7 @@ type Document struct {
 	Blocks    map[string]json.RawMessage `json:"blocks"`
 }
 
-// Board collects the blocks the tasks publish between two writes: the value each block's owner sets, and
-// apart from it the fields the daemon sets into a block (SetField).
+// Board collects each task's latest readings between state writes.
 type Board struct {
 	mu               sync.Mutex
 	blocks           map[string]any
@@ -72,7 +58,6 @@ type Board struct {
 	relayFailedSince time.Time
 }
 
-// NewBoard returns a board where every block is unread, with its reason.
 func NewBoard() *Board {
 	b := &Board{blocks: map[string]any{}, fields: map[string]map[string]any{}}
 	for _, name := range Blocks {
@@ -91,6 +76,8 @@ func known(name string) error {
 			return nil
 		}
 	}
+	// Some writers run inside callbacks with no error return.
+	fmt.Fprintf(os.Stderr, "Unknown status block %q. Only registered blocks can be written. Please report this kit error.\n", name)
 	return fmt.Errorf("unknown status block %q", name)
 }
 
@@ -105,13 +92,12 @@ func (b *Board) Set(name string, v any) error {
 	return nil
 }
 
-// SetField publishes one field of a block beside what the block's owner sets: the daemon writes judge_memory
-// and judge_declaration into the judge block, and journal_error and the commit counters into the jobs block,
-// under the names of the Python heartbeat (miner.py::_status_note), which the self-test reads
-// (internal/selftest). The fields are kept apart from the owner's value, so neither writer erases the other's:
-// a Set of the block keeps them, and Document lays them over the owner's object (a field wins over an owner's
-// key of the same name). Over a block that is unread they sit beside its reason, which stays. The key
-// "unread" is the mark of a block not read, and is refused.
+// NoteWorkModel replaces the whole notice, including when the card recovers.
+func (b *Board) NoteWorkModel(message string) {
+	_ = b.Set("work_model", map[string]string{"message": message})
+}
+
+// SetField preserves the block owner's unread reason and overlays fields from other tasks.
 func (b *Board) SetField(name, key string, v any) error {
 	if err := known(name); err != nil {
 		return err
@@ -150,7 +136,6 @@ func render(v any, fields map[string]any) (json.RawMessage, error) {
 	return json.Marshal(obj)
 }
 
-// Document renders the board and the task states.
 func (b *Board) Document(tasks []supervise.State, now time.Time) (*Document, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

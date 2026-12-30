@@ -48,8 +48,8 @@ func TestStatusListsPostedAlerts(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
 	st := newState()
-	st.Alerts["grading-ungraded"] = alertRecord{
-		Check: "grading", Fingerprint: "days=3",
+	st.Alerts["kit-adoption"] = alertRecord{
+		Check: "kit", Fingerprint: "below=1",
 		Since: f.clock.Add(-2 * time.Hour).Unix(), LastSent: f.clock.Add(-1 * time.Hour).Unix(),
 	}
 	if err := saveState(f.dir, st); err != nil {
@@ -58,7 +58,7 @@ func TestStatusListsPostedAlerts(t *testing.T) {
 	var out bytes.Buffer
 	f.app.out = &out
 	f.app.cmdStatus()
-	contains(t, "status", out.String(), "posted   grading-ungraded")
+	contains(t, "status", out.String(), "posted   kit-adoption")
 	contains(t, "status", out.String(), "2026-10-24 04:00")
 	contains(t, "status", out.String(), "2026-10-24 05:00")
 }

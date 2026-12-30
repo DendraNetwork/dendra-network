@@ -82,8 +82,7 @@ func (c *Chain) Query(sub string, pos ...string) (wire.Object, error) {
 	return wire.Parse([]byte(out))
 }
 
-// Messages limits Tx and TxRetry to these jobs messages (G73 section 7). The paid settlement has
-// its own entry point, SettleAnswer, to cap the fee and reserve a single broadcast.
+// Messages restricts the general transaction path. Paid settlements require a separate fee cap and reservation.
 var Messages = map[string]bool{
 	"create-miner": true, "update-miner": true, "rotate-miner-keys": true, "delete-miner": true,
 	"declare-judge": true, "create-commit": true, "prove-availability": true, "adjudicate-dispute": true,
@@ -93,41 +92,21 @@ var Messages = map[string]bool{
 	"unbond-stake": true,
 }
 
-// WorkMessages are the messages the chain exempts from fees within a quota (R153,
-// x/jobs/keeper/free_work.go::freeWorkMiner): registration, the served models, the judge declaration,
-// commitments (answers, verdicts, markers) and presence. The kit sends them without a fee first; past the
-// quota, or when the chain does not grant the exemption (a judge declaration with missed draws, a gas above
-// free_tx_max_gas), the node refuses them with code 13 and the kit sends them once more, paying
-// (TxRetry). fees_test.go::TestWorkMessagesAreTheChainsExemption reads the chain's list from its source.
+// WorkMessages mirrors the chain's fee exemptions. A quota refusal can still require a paid retry.
 var WorkMessages = map[string]bool{"create-miner": true, "create-commit": true, "prove-availability": true,
 	"set-served-models": true, "declare-judge": true}
 
-// GasPriceEnv names the minimum gas price the kit pays at: the same variable as the node's, with the same
-// grammar (docker/entrypoint-chain.sh::dendra_min_gas_prices, G51, R116).
+// GasPriceEnv uses the same price format as the node entrypoint.
 const GasPriceEnv = "DENDRA_MIN_GAS_PRICES"
 
-// testnetChainID is the running testnet, whose nodes start at 0udndr (chain/app/epoch_guard.go,
-// epoch14GenesisChainID; docker/entrypoint-chain.sh::dendra_min_gas_prices).
-const testnetChainID = "dendra-testnet"
-
-// ErrGasPrice is a refusal of the gas price: malformed, zero outside the running testnet, or not declared
-// where one is required.
+// ErrGasPrice marks a missing or invalid price on a paying transaction.
 var ErrGasPrice = errors.New("gas price")
 
 var gasPricePattern = regexp.MustCompile(`^([0-9]+)(\.([0-9]+))?udndr$`)
 
-// GasPrice is the price a paying transaction of chainID carries, read from raw (the value of GasPriceEnv).
-// The empty answer with no error is the zero price of the running testnet: no fee is sent. raw must be a
-// plain decimal followed by udndr, at most 18 decimals, no sign, blank, exponent or list. Zero in any
-// spelling is the testnet's alone. Outside the testnet an empty raw is a refusal, never a default: the
-// mainnet price is the one its genesis decides (G1), and a kit that guessed it would either be refused by
-// every node or overpay.
+// GasPrice refuses a missing price: a guess can overpay or block the transaction.
 func GasPrice(chainID, raw string) (string, error) {
-	testnet := chainID == testnetChainID
 	if raw == "" {
-		if testnet {
-			return "", nil
-		}
 		return "", fmt.Errorf("%w: %s is not set for chain %q, which requires a declared gas price", ErrGasPrice, GasPriceEnv, chainID)
 	}
 	m := gasPricePattern.FindStringSubmatch(raw)
@@ -138,9 +117,6 @@ func GasPrice(chainID, raw string) (string, error) {
 		return "", fmt.Errorf("%w: %s %q has more than 18 decimals", ErrGasPrice, GasPriceEnv, raw)
 	}
 	if strings.Trim(m[1]+m[3], "0") == "" {
-		if testnet {
-			return "", nil
-		}
 		return "", fmt.Errorf("%w: %s %q is zero, but chain %q requires a positive gas price", ErrGasPrice, GasPriceEnv, raw, chainID)
 	}
 	return raw, nil
@@ -175,15 +151,8 @@ func (c *Chain) Tx(sub string, pos []string, flags []string) (string, error) {
 	return out, err
 }
 
-// TxRetry signs one message, up to six times while retry says so. All transactions of one identity in
-// this process are serialized, so the daemon, the judge and presence never race for a sequence.
-// The final attempt's output remains available for checking the broadcast even on a TxProcessError.
-//
-// The fee (G51, R153): a work message goes out without a fee, and the first answer that is the ante's fee
-// refusal sends it once more at the gas price of GasPrice; any other message pays from its first attempt.
-// The fee is `--gas-prices` over the simulated gas: the CLI rounds gas times price up, as the ante does.
-// A paying message with no price where one is required is refused before the CLI runs; a work message
-// refused for its fee without one comes back with the node's answer and an error naming the price.
+// TxRetry holds the identity lock across retries so workers cannot race for the same sequence.
+// A fee refusal can require a paid attempt. Keep the final output to check uncertain broadcasts.
 func (c *Chain) TxRetry(sub string, pos, flags []string, retry func(string) bool) (string, error) {
 	if !Messages[sub] {
 		return "", fmt.Errorf("%w: %q is not a miner message", ErrMessageRefused, sub)
@@ -205,7 +174,7 @@ func (c *Chain) TxRetry(sub string, pos, flags []string, retry func(string) bool
 	}
 	argv := func(pay bool) []string {
 		args := append([]string{"tx", "jobs", sub}, flags...)
-		if pay && price != "" {
+		if pay {
 			args = append(args, "--gas-prices", price)
 		}
 		args = append(args, "--from", c.ID)
@@ -232,10 +201,8 @@ func (c *Chain) TxRetry(sub string, pos, flags []string, retry func(string) bool
 			if priceErr != nil {
 				return out, fmt.Errorf("%s refused for its fee past the free quota: %w", sub, priceErr)
 			}
-			if price != "" {
-				pay = true
-				continue
-			}
+			pay = true
+			continue
 		}
 		if !retry(out) {
 			break
@@ -320,12 +287,7 @@ func (c *Chain) Status() wire.Object {
 // ErrChainID is a refusal of the chain identity.
 var ErrChainID = errors.New("chain identity")
 
-// PinChainID returns the chain id transactions are signed for. It is the configured one (the kit's network
-// file, or DENDRA_CHAIN_ID where a bench still drives the miner by environment); the node only confirms
-// it. Not configured is a refusal, and so is a node that names another network. Before step 0 the node's
-// answer alone was enough (loop.go::openMiner), so whoever answered on the RPC chose what the miner signed
-// for (M2 of the kit security audit). The Python reference (modea/chain_id.py) still accepts the node
-// alone: a named difference of the equivalence bench.
+// PinChainID checks the node against the configured signing domain. A node cannot choose that domain.
 func PinChainID(configured, fromNode string) (string, error) {
 	configured, fromNode = strings.TrimSpace(configured), strings.TrimSpace(fromNode)
 	if configured == "" {

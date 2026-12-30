@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/modelname"
 )
 
 // The board is a second, optional view for the owner: one message in a private channel that every
@@ -55,6 +57,7 @@ var messageIDRE = regexp.MustCompile(`^[0-9]{1,20}$`)
 // since the feeds leave zeros out; null means the feed could not measure it. Any other form fails
 // the read of the feed.
 type jint struct {
+	set  bool
 	n    int64
 	null bool
 }
@@ -68,7 +71,7 @@ func (j *jint) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &n); err != nil {
 		return err
 	}
-	*j = jint{n: n}
+	*j = jint{n: n, set: true}
 	return nil
 }
 
@@ -131,6 +134,7 @@ func (s *section[T]) UnmarshalJSON(b []byte) error {
 
 // capacityFeed is what the board reads from the capacity registry.
 type capacityFeed struct {
+	Generated int64 `json:"generated_at"`
 	LiveNodes count `json:"live_nodes"`
 	Onchain   section[struct {
 		Measured jbool  `json:"measured"`
@@ -147,7 +151,7 @@ type capacityFeed struct {
 	}] `json:"verified"`
 }
 
-// proofRefresh dates what the proof feed serves (the_proof.py::publish): current is false while its
+// proofRefresh dates what the proof feed serves: current is false while its
 // builds fail and it serves the last snapshot kept, and the snapshot time is null while none was built.
 type proofRefresh struct {
 	Current      *bool  `json:"current"`
@@ -216,17 +220,6 @@ func added(parts ...*count) fig {
 	return sum
 }
 
-// programmeFeed is what the board reads from the status of the season programme. The list of ungraded
-// days keeps the rule of the grading check: an absent list is not an empty one.
-type programmeFeed struct {
-	Day   jint  `json:"day"`
-	Ended jbool `json:"ended"`
-	Rules section[struct {
-		EndTime string `json:"end_time"`
-	}] `json:"rules"`
-	Ungraded *[]int `json:"ungraded_ranked_days"`
-}
-
 // readFeed reads one source of the board. An answer of null fails: it is not a feed of zeros.
 func readFeed[T any](ctx context.Context, a *app, url string) (T, error) {
 	var s section[T]
@@ -251,7 +244,8 @@ type boardWorkloadFeed struct {
 	}
 	Classes []struct {
 		Class         string
-		Serving       *int `json:"latest_serving_miners"`
+		ServingModel  string `json:"serving_model"`
+		Serving       *int   `json:"latest_serving_miners"`
 		Drawn         *int
 		AnsweredDrawn *int                        `json:"answered_drawn"`
 		Service       struct{ P50 *float64 }      `json:"service_seconds"`
@@ -259,8 +253,6 @@ type boardWorkloadFeed struct {
 		Fairness      struct{ Mean *float64 }     `json:"fairness"`
 	}
 }
-
-var workloadClassLabel = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
 
 func (a *app) workloadBoard(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, min(15*time.Second, time.Duration(a.cfg.readS)*time.Second))
@@ -295,14 +287,18 @@ func (a *app) workloadBoard(ctx context.Context) string {
 	lines := []string{"Serving count from each class's last sampled model"}
 	remaining := embedMaxValue - len(lines[0]) - len(fairness) - len(money) - 48
 	for i, c := range feed.Classes {
-		if !workloadClassLabel.MatchString(c.Class) {
+		if !modelname.ValidID(c.Class) {
 			continue
 		}
 		answered := "?"
 		if c.Drawn != nil && *c.Drawn > 0 && c.AnsweredDrawn != nil && *c.AnsweredDrawn >= 0 && *c.AnsweredDrawn <= *c.Drawn {
 			answered = fmt.Sprintf("%.0f%%", 100*float64(*c.AnsweredDrawn)/float64(*c.Drawn))
 		}
-		line := fmt.Sprintf("%s  %s serving  %s answered  %s s  %s / %s tok/s  %s settled/miner", c.Class,
+		label := c.Class
+		if modelname.ValidID(c.ServingModel) && c.ServingModel != label {
+			label += " (" + c.ServingModel + ")"
+		}
+		line := fmt.Sprintf("%s  %s serving  %s answered  %s s  %s / %s tok/s  %s settled/miner", label,
 			whole(c.Serving), answered, number(c.Service.P50, "%.3g"), number(c.Speed.P50, "%.3g"),
 			number(c.Speed.P90, "%.3g"), number(c.Fairness.Mean, "%.3g"))
 		remaining -= len(line) + 1
@@ -502,8 +498,7 @@ type boardView struct {
 	workload   string
 
 	height, settled, opened, concluded fig
-	nodes, miners, judges, seasonDay   string
-	mainnet                            bool
+	miners, judges                     string
 }
 
 // firingKeys lists the alerts that fire after this pass, delivered or not: the findings of each check
@@ -535,10 +530,7 @@ func firingKeys(st *alertState, results []namedResult, unknown map[string]int, u
 	return keys
 }
 
-// composeBoard reads the sources of the board and builds its fields; firing lists the alerts that fire
-// after the pass. The node, its memory and the payout cron come from what the checks of the pass read.
-// Capacity, proof and programme are read here side by side, so that the board waits for the slowest
-// of them and not for their sum.
+// composeBoard reads the three independent feeds together. Use the pass results for local checks.
 func (a *app) composeBoard(ctx context.Context, firing []string, results []namedResult) boardView {
 	now := a.now()
 	b := boardView{firing: firing}
@@ -550,99 +542,86 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 		}
 	}
 	var (
-		capFeed                   capacityFeed
-		proof                     proofFeed
-		prog                      programmeFeed
-		capErr, proofErr, progErr error
-		wg                        sync.WaitGroup
+		capFeed          capacityFeed
+		proof            proofFeed
+		capErr, proofErr error
+		wg               sync.WaitGroup
 	)
-	wg.Add(3)
-	go func() { defer wg.Done(); capFeed, capErr = readFeed[capacityFeed](ctx, a, a.cfg.capacity) }()
-	go func() { defer wg.Done(); proof, proofErr = readFeed[proofFeed](ctx, a, a.cfg.proof) }()
-	go func() {
-		defer wg.Done()
-		if !a.cfg.mainnet {
-			prog, progErr = readFeed[programmeFeed](ctx, a, a.cfg.programme+"/status")
-		} else {
-			b.workload = a.workloadBoard(ctx)
-		}
-	}()
+	wg.Go(func() { capFeed, capErr = readFeed[capacityFeed](ctx, a, a.cfg.capacity) })
+	wg.Go(func() { proof, proofErr = readFeed[proofFeed](ctx, a, a.cfg.proof) })
+	wg.Go(func() { b.workload = a.workloadBoard(ctx) })
 	wg.Wait()
-	if capErr == nil {
-		b.miners = capFeed.activeMiners().String()
-	} else {
-		b.miners = "?"
-	}
+
+	// A malformed kit count does not invalidate the miner count.
+	b.miners = "?"
 	var kits []kitCount
 	if capErr == nil {
+		b.miners = capFeed.activeMiners().String()
 		kits, capErr = capFeed.kits()
 	}
 	if proofErr == nil {
 		proofErr = proof.check()
 	}
-	// A proof feed whose builds fail serves the last snapshot it kept: its figures are real but old.
-	stale := proofErr == nil && !*proof.Refresh.Current
-	if stale {
-		b.stale = append(b.stale, "proof, figures of "+atMinute(proof.Refresh.Generated)+
-			", its refresh failing since "+atMinute(proof.Refresh.FailingSince))
-	}
-	var days []int
-	if progErr == nil && prog.Ungraded != nil {
-		days, progErr = normalizeDays(*prog.Ungraded)
-	}
-	for _, s := range []sourceErr{{"capacity", capErr}, {"proof", proofErr}, {"programme", progErr}} {
+	for _, s := range []sourceErr{{"capacity", capErr}, {"proof", proofErr}} {
 		if s.err != nil {
 			b.unreadable = append(b.unreadable, s.name)
 			b.errs = append(b.errs, s)
 		}
 	}
-	// A check and a source can share a name (the proof check and the proof feed): it is named once.
+	// The proof check and the proof feed share a name.
 	b.unreadable = unique(b.unreadable)
 
-	add := func(name, value string) {
-		b.fields = append(b.fields, embedField{Name: name, Value: value, Inline: true})
-	}
-	// A field of a check shows what that check read; a skipped check shows nothing it did not read.
-	fromCheck := func(name string, show func(checkResult) string) string {
-		r, ran := byName[name]
-		switch {
-		case r.paused:
-			return r.Note
-		case !ran:
-			return "not checked (skipped)"
-		case r.Err != nil:
-			return "?"
-		}
-		return show(r)
-	}
-	// A field of a source shows "?" whole when the source could not be read.
-	fromSource := func(err error, show func() string) string {
-		if err != nil {
-			return "?"
-		}
-		return show()
-	}
+	b.addNodeFields(byName, now)
+	b.addCapacityFields(capFeed, kits, capErr)
+	b.addProofFields(proof, proofErr)
+	b.add("Presence payout", fromCheck(byName, "payout", payoutText))
+	return b
+}
 
+func (b *boardView) add(name, value string) {
+	b.fields = append(b.fields, embedField{Name: name, Value: value, Inline: true})
+}
+
+func fromCheck(byName map[string]checkResult, name string, show func(checkResult) string) string {
+	r, ran := byName[name]
+	switch {
+	case r.paused:
+		return r.Note
+	case !ran:
+		return "not checked (skipped)"
+	case r.Err != nil:
+		return "?"
+	}
+	return show(r)
+}
+
+func fromSource(err error, show func() string) string {
+	if err != nil {
+		return "?"
+	}
+	return show()
+}
+
+func (b *boardView) addNodeFields(byName map[string]checkResult, now time.Time) {
 	if r, ran := byName["blocks"]; ran && r.Err == nil && r.fig.height > 0 {
 		b.height = fig{n: r.fig.height, ok: true}
 	}
-	add("Height", fromCheck("blocks", func(checkResult) string { return b.height.String() }))
-	add("Last block", fromCheck("blocks", func(r checkResult) string {
+	b.add("Height", fromCheck(byName, "blocks", func(checkResult) string { return b.height.String() }))
+	b.add("Last block", fromCheck(byName, "blocks", func(r checkResult) string {
 		if r.fig.blockTime.IsZero() {
 			return "?"
 		}
 		return ago(now.Sub(r.fig.blockTime))
 	}))
-	// The interval check is on the board only when it runs: a check left out shows nothing it did not measure.
 	if _, ran := byName["interval"]; ran {
-		add("Block interval", fromCheck("interval", func(r checkResult) string {
+		b.add("Block interval", fromCheck(byName, "interval", func(r checkResult) string {
 			if r.fig.interval == "" {
 				return "not measured (planned stop)"
 			}
 			return r.fig.interval
 		}))
 	}
-	add("Node memory", fromCheck("memory", func(r checkResult) string {
+	b.add("Node memory", fromCheck(byName, "memory", func(r checkResult) string {
 		if r.fig.memRead {
 			return fmt.Sprintf("%s MiB (alert from %s)", thousands(r.fig.memMiB), thousands(r.fig.memThresholdMiB))
 		}
@@ -653,35 +632,33 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 		}
 		return "?"
 	}))
+}
 
+func (b *boardView) addCapacityFields(capFeed capacityFeed, kits []kitCount, capErr error) {
 	v := capFeed.Verified
-	b.nodes = fromSource(capErr, func() string {
-		return capFeed.LiveNodes.fig().String() + " live, " + capFeed.provenNodes().String() + " proven"
-	})
 	b.judges = fromSource(capErr, func() string { return capFeed.judgesActive().String() })
-	// On the mainnet the registry counts the machines that send their hardware, and the judges among the miners present.
-	b.mainnet = a.cfg.mainnet
-	gpus, judges := "GPUs proven", " active, declared"
-	if b.mainnet {
-		gpus, judges = "GPUs reported", " present"
-		add("Machines reporting", fromSource(capErr, func() string { return capFeed.LiveNodes.fig().String() }))
-	} else {
-		add("Nodes", b.nodes)
-	}
-	add(gpus, fromSource(capErr, func() string {
+	b.add("Machines reporting", fromSource(capErr, func() string { return capFeed.LiveNodes.fig().String() }))
+	b.add("GPUs reported", fromSource(capErr, func() string {
 		gib := within(v.null, v.v.VRAMMB.fig())
 		gib.n /= 1024
 		return within(v.null, v.v.GPUs.fig()).String() + ", " + gib.String() + " GiB VRAM"
 	}))
-	add("Judges", fromSource(capErr, func() string { return b.judges + judges }))
-	add("Active miners", b.miners)
-	add("Kits proven", fromSource(capErr, func() string {
+	b.add("Judges", fromSource(capErr, func() string { return b.judges + " present" }))
+	b.add("Active miners", b.miners)
+	b.add("Kits proven", fromSource(capErr, func() string {
 		if v.null || v.v.Kits.null {
 			return "?"
 		}
 		return kitsText(kits)
 	}))
+}
 
+func (b *boardView) addProofFields(proof proofFeed, proofErr error) {
+	stale := proofErr == nil && !*proof.Refresh.Current
+	if stale {
+		b.stale = append(b.stale, "proof, figures of "+atMinute(proof.Refresh.Generated)+
+			", its refresh failing since "+atMinute(proof.Refresh.FailingSince))
+	}
 	jobs, audits, held, slashes := proof.Jobs, proof.Audits, proof.Held, proof.Slashes
 	settled := within(jobs.null, jobs.v.Settled.fig())
 	opened := within(audits.null, audits.v.Opened.fig())
@@ -693,7 +670,7 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	if !inProgress.ok && !jobs.null {
 		inProgress = added(jobs.v.Pending, jobs.v.Deferred)
 	}
-	// The summary compares figures of now only: a kept snapshot would date its change to the wrong day.
+	// A stale snapshot would date the change to the wrong day.
 	if proofErr == nil && !stale {
 		b.settled, b.opened, b.concluded = settled, opened, concluded
 	}
@@ -701,64 +678,29 @@ func (a *app) composeBoard(ctx context.Context, firing []string, results []named
 	if stale {
 		mark = " (stale)"
 	}
-	add("Jobs", fromSource(proofErr, func() string {
+	b.add("Jobs", fromSource(proofErr, func() string {
 		return within(jobs.null, jobs.v.Total.fig()).String() + " total, " + settled.String() + " settled" + mark
 	}))
-	add("Audits", fromSource(proofErr, func() string {
+	b.add("Audits", fromSource(proofErr, func() string {
 		return opened.String() + " opened, " + concluded.String() + " by a jury, " +
 			inProgress.String() + " in progress" + mark
 	}))
-	add("Held", fromSource(proofErr, func() string {
+	b.add("Held", fromSource(proofErr, func() string {
 		return within(held.null, held.v.Count.fig()).String() + " jobs, " + dndr(within(held.null, held.v.Total.fig())) + " DNDR" + mark
 	}))
-	add("Slashes", fromSource(proofErr, func() string { return within(slashes.null, slashes.v.Events.fig()).String() + mark }))
+	b.add("Slashes", fromSource(proofErr, func() string { return within(slashes.null, slashes.v.Events.fig()).String() + mark }))
+}
 
-	payoutLabel := "Payout cron"
-	if a.cfg.mainnet {
-		b.seasonDay = "not applicable"
-		payoutLabel = "Presence payout"
-	} else {
-		b.seasonDay = fromSource(progErr, func() string {
-			switch {
-			case prog.Ended.null:
-				return "?"
-			case prog.Ended.v:
-				return "ended"
-			}
-			return prog.Day.fig().String()
-		})
-		add("Season", fromSource(progErr, func() string {
-			switch {
-			case prog.Ended.null:
-				return "?"
-			case prog.Ended.v:
-				return "ended"
-			}
-			end := "?"
-			if t, err := time.Parse(time.RFC3339, prog.Rules.v.EndTime); err == nil && !prog.Rules.null {
-				end = t.UTC().Format("2006-01-02 15:04") + " UTC"
-			}
-			return "day " + prog.Day.fig().String() + ", ends " + end
-		}))
-		add("Ungraded days", fromSource(progErr, func() string {
-			if prog.Ungraded == nil {
-				return "?"
-			}
-			return a.ungradedLine(days)
-		}))
+func payoutText(r checkResult) string {
+	if len(r.Findings) == 0 {
+		return "ok: " + r.Note
 	}
-	add(payoutLabel, fromCheck("payout", func(r checkResult) string {
-		if len(r.Findings) == 0 {
-			return "ok: " + r.Note
-		}
-		keys := make([]string, len(r.Findings))
-		for i, f := range r.Findings {
-			keys[i] = f.Key
-		}
-		sort.Strings(keys)
-		return strings.Join(keys, ", ")
-	}))
-	return b
+	keys := make([]string, len(r.Findings))
+	for i, f := range r.Findings {
+		keys[i] = f.Key
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ", ")
 }
 
 // unique drops the repeats of a list and keeps the order of first appearance.
@@ -772,23 +714,6 @@ func unique(list []string) []string {
 		}
 	}
 	return out
-}
-
-// ungradedLine shows the ranked days with no grade and whether the owner accepted them.
-func (a *app) ungradedLine(days []int) string {
-	if len(days) == 0 {
-		return "none"
-	}
-	var open []int
-	for _, d := range days {
-		if !a.cfg.accepted[d] {
-			open = append(open, d)
-		}
-	}
-	if len(open) == 0 {
-		return joinDays(days) + " (accepted)"
-	}
-	return joinDays(days) + " (not accepted: " + joinDays(open) + ")"
 }
 
 func (b boardView) color() int {
@@ -833,8 +758,8 @@ func liveEmbed(b boardView, now time.Time) embed {
 	}
 	fitEmbed(&e)
 	if b.workload != "" && len(e.Fields) < embedMaxFields &&
-		embedSize(e)+len("Generator, 24 h")+utf8.RuneCountInString(b.workload) <= embedMaxTotal {
-		e.Fields = append(e.Fields, embedField{Name: "Generator, 24 h", Value: b.workload})
+		embedSize(e)+len("Client, 24 h")+utf8.RuneCountInString(b.workload) <= embedMaxTotal {
+		e.Fields = append(e.Fields, embedField{Name: "Client, 24 h", Value: b.workload})
 	}
 	return e
 }
@@ -883,10 +808,7 @@ func summaryEmbed(b boardView, bs *boardState, now time.Time, everyH int) embed 
 		alerts = fmt.Sprintf("%d: %s", len(b.firing), strings.Join(b.firing, ", "))
 	}
 	field := func(name, value string) embedField { return embedField{Name: name, Value: value, Inline: true} }
-	network := []embedField{field("Nodes", b.nodes), field("Judges active now", b.judges), field("Season day", b.seasonDay)}
-	if b.mainnet {
-		network = []embedField{field("Active miners", b.miners), field("Judges present", b.judges)}
-	}
+	network := []embedField{field("Active miners", b.miners), field("Judges present", b.judges)}
 	e := embed{
 		Title:       summaryTitle,
 		Description: strings.Join(lines, "\n"),
@@ -1104,6 +1026,8 @@ func (a *app) runBoard(ctx context.Context, st *alertState, results []namedResul
 	}
 	ctx, cancel := context.WithTimeout(ctx, boardBudget(a.cfg.readS))
 	defer cancel()
+	/*
+	*/
 	b := a.composeBoard(ctx, firingKeys(st, results, st.Unknown, a.cfg.unknownN), results)
 	for _, e := range b.errs {
 		a.logf("board: %s: cannot read: %v", e.name, e.err)
@@ -1165,7 +1089,7 @@ func (a *app) printBoard(b boardView) {
 		fmt.Fprintf(a.out, "%-8s %s: %s\n", "board", f.Name, f.Value)
 	}
 	if b.workload != "" {
-		fmt.Fprintf(a.out, "%-8s Generator, 24 h: %s\n", "board", b.workload)
+		fmt.Fprintf(a.out, "%-8s Client, 24 h: %s\n", "board", b.workload)
 	}
 	for _, e := range b.errs {
 		fmt.Fprintf(a.out, "%-8s %s unreadable  %v\n", "board", e.name, e.err)

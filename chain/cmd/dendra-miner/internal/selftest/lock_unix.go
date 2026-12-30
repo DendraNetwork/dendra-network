@@ -9,10 +9,7 @@ import (
 	"syscall"
 )
 
-// OneAtATime is miner_selftest.py::_one_at_a_time: Held with a release when this process holds the lock,
-// Busy when another self-test holds it, Unguarded when no lock can be taken here (an absent or read-only
-// directory, a lock path that is a link or another user's file): the run then goes on, as before the lock
-// existed. The lock dies with the process: no stale file ever blocks a later run.
+// OneAtATime distinguishes lock contention from failure to inspect or acquire the lock.
 func OneAtATime(env Env, keydir string) (LockState, func()) {
 	path := env["DENDRA_SELFTEST_LOCK"]
 	if path == "" {

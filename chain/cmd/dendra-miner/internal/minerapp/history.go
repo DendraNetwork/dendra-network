@@ -33,18 +33,14 @@ type series struct {
 	NoIndex         bool   `json:",omitempty"`
 }
 
-// history keeps one series per card for the pay that names its miner, and one
-// per wallet for the pay that names none. Every payment is in exactly one, so
-// a wallet that becomes shared changes what is shown and never what is counted.
+// Assign each payment to one series so wallet and miner totals never overlap.
 type history struct {
 	mu      sync.RWMutex
 	Slots   [64]series
 	Wallets map[string]series
 }
 
-// income is what the pages show for a card. The pay of a wallet used by this
-// miner alone is part of its figures. Pay to a wallet that several miners use
-// stays apart in Shared, since the chain does not say which one earned it.
+// Only an exclusive wallet's income can be attributed to a single card.
 type income struct {
 	Since, AsOf, Today, Week, Total, Wallet, Missed string
 	Shared                                          shared
@@ -77,7 +73,6 @@ func (h *history) cursor(slot int, id string) int64 {
 	return 0
 }
 
-// wallet is the payout address last read for a miner, with its own cursor.
 func (h *history) wallet(slot int, id string) (address string, cursor int64) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()

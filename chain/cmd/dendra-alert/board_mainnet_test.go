@@ -67,7 +67,7 @@ func TestMainnetBoardPresenceUnreadable(t *testing.T) {
 
 func mainnetBoardFixture(capacity, proof string) boardView {
 	const base = "https://fixture.invalid"
-	a := newApp(config{mainnet: true, capacity: base + "/capacity", proof: base + "/proof"}, io.Discard)
+	a := newApp(config{capacity: base + "/capacity", proof: base + "/proof"}, io.Discard)
 	a.runCmd = func(context.Context, string, ...string) ([]byte, error) {
 		return nil, errors.New("no workload in the fixture")
 	}

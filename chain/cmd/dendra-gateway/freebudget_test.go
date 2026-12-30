@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // Bench of the free budget through the gateway's HTTP surface (freebudget.go, handler.go,
@@ -43,10 +45,6 @@ func (s *freeStub) quick(string, int64, int64, string, string, int) (*jobResult,
 
 func (s *freeStub) quickMetered(string, int64, int64, int64, string, string, int) (*jobResult, error) {
 	return nil, errors.New("the free budget never takes the metered path")
-}
-
-func (s *freeStub) advertisedModels() ([]string, bool, error) {
-	return infoIDs(s.infos), s.enforced, s.regErr
 }
 
 func (s *freeStub) registryEnforced() (bool, error)     { return s.enforced, s.regErr }
@@ -114,9 +112,7 @@ func freeGateway(t *testing.T, over map[string]string) (*gateway, *freeStub) {
 		env[k] = v
 	}
 	cfg, err := loadConfig(envReader(env))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	g := newGateway(cfg, func(string, ...any) {})
 	stub := &freeStub{enforced: true, infos: stubModels(), balance: 10_000_000, answer: "hello there",
 		recs: []txRecord{{sub: "open-job", class: txIncludedOK, fee: 612}, {sub: "settle-semantic", class: txIncludedOK, fee: 400}}}
@@ -331,6 +327,31 @@ func TestFreeRefusalCodes(t *testing.T) {
 			t.Errorf("the first question: %d", code)
 		}
 	})
+	checkTrialRefusals(t, ip)
+	t.Run("upstream_error spends what was broadcast", func(t *testing.T) {
+		g, stub := freeGateway(t, nil)
+		stub.err = errors.New("settle failed")
+		stub.recs = []txRecord{{sub: "open-job", class: txIncludedOK, fee: 612}, {sub: "settle-semantic", class: txUnknown, fee: -1}}
+		tok := takeToken(t, g, ip)
+		if code, doc := askFree(g, tok, "text-8gb", ip); code != 502 || errCode(doc) != "upstream_error" {
+			t.Errorf("%d %v", code, doc)
+		}
+		spent, _, held, _ := g.quota.budgetState()
+		if spent != 1_000+600*4 || held != 0 {
+			t.Errorf("an unknown settlement spent %d (held %d), want the reservation 3400", spent, held)
+		}
+	})
+	t.Run("quota_unavailable", func(t *testing.T) {
+		g, _ := freeGateway(t, nil)
+		tok := takeToken(t, g, ip)
+		g.quota.file = filepath.Join(t.TempDir(), "missing-dir", "quota.json")
+		if code, doc := askFree(g, tok, "text-8gb", ip); code != 503 || errCode(doc) != "quota_unavailable" {
+			t.Errorf("%d %v", code, doc)
+		}
+	})
+}
+
+func checkTrialRefusals(t *testing.T, ip string) {
 	t.Run("trial_tokens_exhausted", func(t *testing.T) {
 		g, _ := freeGateway(t, map[string]string{"DENDRA_FREE_TOKENS_IP": "1"})
 		takeToken(t, g, ip)
@@ -367,27 +388,7 @@ func TestFreeRefusalCodes(t *testing.T) {
 			t.Errorf("%d %v", code, doc)
 		}
 	})
-	t.Run("upstream_error spends what was broadcast", func(t *testing.T) {
-		g, stub := freeGateway(t, nil)
-		stub.err = errors.New("settle failed")
-		stub.recs = []txRecord{{sub: "open-job", class: txIncludedOK, fee: 612}, {sub: "settle-semantic", class: txUnknown, fee: -1}}
-		tok := takeToken(t, g, ip)
-		if code, doc := askFree(g, tok, "text-8gb", ip); code != 502 || errCode(doc) != "upstream_error" {
-			t.Errorf("%d %v", code, doc)
-		}
-		spent, _, held, _ := g.quota.budgetState()
-		if spent != 1_000+600*4 || held != 0 {
-			t.Errorf("an unknown settlement spent %d (held %d), want the reservation 3400", spent, held)
-		}
-	})
-	t.Run("quota_unavailable", func(t *testing.T) {
-		g, _ := freeGateway(t, nil)
-		tok := takeToken(t, g, ip)
-		g.quota.file = filepath.Join(t.TempDir(), "missing-dir", "quota.json")
-		if code, doc := askFree(g, tok, "text-8gb", ip); code != 503 || errCode(doc) != "quota_unavailable" {
-			t.Errorf("%d %v", code, doc)
-		}
-	})
+
 }
 
 func TestFreeBudgetTrustedProxy(t *testing.T) {
@@ -470,9 +471,7 @@ func TestBootFreeBudgetRefusals(t *testing.T) {
 	boot := func(env map[string]string, chainID string) (int, string) {
 		env["DENDRA_FREE_TIER"], env["DENDRA_CHAIN_READ"], env["DENDRA_GW_HOST"] = "1", "cli", "0.0.0.0"
 		cfg, err := loadConfig(envReader(env))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		g := newGateway(cfg, func(string, ...any) {})
 		g.jobs.(*networkJobs).chain.chainIDv = chainID
 		return bootFreeBudget(cfg, g, func(string, ...any) {})
@@ -494,9 +493,7 @@ func TestBootFreeBudgetRefusals(t *testing.T) {
 
 func TestQuotaFileHeldOnce(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "quota.json")
-	if err := holdQuotaFile(path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, holdQuotaFile(path))
 	if err := holdQuotaFile(path); err == nil {
 		t.Error("a second gateway holds the same ledger")
 	}

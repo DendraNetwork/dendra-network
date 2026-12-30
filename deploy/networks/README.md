@@ -18,7 +18,7 @@ without `=` is a refusal that names the line.
 | `capacity_url` | no | The capacity registry URL, when the network has one; `https://`, or `http://` for a local one only. |
 | `config_url` | no | The network-info file the network serves: the address `deploy/install.sh` and `deploy/install.ps1` default to for that network. |
 | `hw_report_url` | no | The hardware registry the Go miner's private hardware report goes to (`internal/hwsend`); none sends no report. On a machine that judges, the report also says how many audits ended valid, invalid or abstained and how many votes were turned down, by stage (`internal/telemetry/judge.go`): numbers and the names of the stages, never a question, an answer or a job. |
-| `min_gas_price` | no | The minimum gas price the Go miner pays at, in the node's grammar: a plain decimal above zero, at most 18 decimals, then `udndr` (`chain/cmd/dendra-miner/internal/chaincli/chain.go::GasPrice`). None declared is the running testnet's, which pays nothing; any other chain refuses to pay without it. |
+| `min_gas_price` | no | The minimum gas price the Go miner pays at, in the node's grammar: a plain decimal above zero, at most 18 decimals, then `udndr` (`chain/cmd/dendra-miner/internal/chaincli/chain.go::GasPrice`). The miner refuses to pay without it. |
 | `statesync_rpc` | no | The servers the node of the Go kit takes its state sync trust point from: one to four `https://` URLs, separated by commas. Never read from the network-info file. With fewer than two independent servers, a full node replays verified blocks from genesis. |
 | `account_url` | no | The service that opens the account of a new machine key (`chain/cmd/dendra-miner/internal/account`): an `https://` URL, or `http://` for a local one only. |
 | `genesis_url` | no | The genesis file a node of the Go kit starts from: an `https://` URL. Declared with `genesis_sha256` or not at all (`chain/cmd/dendra-miner/internal/config/config.go::parseNetwork`). |
@@ -30,11 +30,7 @@ installer read them over TLS, the certificate verified by the system roots, and 
 machine, a loopback address or `localhost` (`chain/cmd/dendra-miner/internal/wire/transport.go::CheckTransport`).
 Any other unencrypted address, a private one or a one-label name such as `dendra-node` included, is a refusal.
 
-A required key left empty is a refusal that names it. `mainnet.conf` takes its chain id and addresses at
-genesis, and a tree made before then holds them empty; it carries the gas price decided for the mainnet's genesis,
-the price each validator starts its node with, and the state sync servers and the account service of the mainnet
-host's contract. `testnet.conf` carries the testnet chain id and its network-info address, and leaves node and
-relay to that network-info file, which the testnet kit reads (so the Go miner refuses it, naming the key).
+The mainnet declaration supplies the chain id, addresses, gas price and state sync servers. A missing required value is a refusal.
 
 ## The genesis pin, keyed by chain id
 
@@ -51,14 +47,7 @@ network-info file.
   `dendra-miner run` reads the one named by the `network=` line of its settings file. `deploy/mainnet-miner/install.sh`
   reads the copy in the clone it runs from and writes a directory per chain id; its compose project and volumes carry
   the network's name (`dendra-miner-<network>`, `dendra-<network>-*`).
-- `deploy/join.sh --network <name>` reads `<name>.conf` of its clone (`resolve_network`): the default is the testnet,
-  or the network the clone recorded (`DENDRA_NETWORK` in the node kit's `.env`). One clone joins one network: a
-  second network runs from a second clone, which `deploy/install.sh --network <name>` puts in
-  `$HOME/dendra-network-<name>`. The node of a network other than the testnet runs as the compose project
-  `dendra-node-<name>`, so its chain volume is its own; two nodes on one host also need their own host ports
-  (`DENDRA_P2P_PORT`, `DENDRA_RPC_PORT`, `DENDRA_REST_PORT` in the second node kit's `.env`). A network-info file
-  that serves another chain than the declared one is refused. The miner kit of `deploy/join.sh`
-  (`deploy/testnet-miner`) is the testnet's; on another network the miner is the Go miner.
+- `deploy/join.sh --validator` reads `mainnet.conf` and checks any network already recorded in the clone. The mainnet project is `dendra-node-mainnet`.
 - `deploy/install.sh` and `deploy/install.ps1` run before any clone exists, so they carry the chain id and the
   network-info address of each declared network; a bench of the repository holds them equal to these files.
 
@@ -87,6 +76,6 @@ A key signs a network file only when its line in `docker/RELEASE_SIGNERS` lists 
 On a public access host, place the witness Compose settings in the host state directory as `witness.env`
 with mode 0600. The host firewall then includes TCP 8443 for the direct TLS listener. The validator role keeps
 this port closed. Bind the peer port and witness to the public interface and the metrics port to a private
-interface. Give each witness its own Comet node key and certificate. Set `DENDRA_ACCESS_IDS` to the public
+interface. Give each witness its own identity: `dendra-miner p2p-witness --identity <file> --new-identity` creates it once and prints the public key to declare. The witness presents that key over TLS, and a node talks to no other server, so no certificate authority is involved and nothing has to be renewed. Set `DENDRA_ACCESS_IDS` to the public
 access node IDs. The witness prunes detailed observations older than a day and keeps up to 128 identities confirmed within the past day. The exporter's summary contains counts. To monitor registered miners, mount the registry's
 `aggregates/` directory using `DENDRA_NODE_COUNTS_DIR` and add the private scrape addresses to the file-based target discovery of your monitoring service.

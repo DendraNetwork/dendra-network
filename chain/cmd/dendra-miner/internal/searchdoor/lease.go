@@ -19,14 +19,7 @@ const (
 	leasesADay = 40 // for one engine, in 24 hours: a second wall if the searcher's own count is at fault
 )
 
-// desk opens one engine to the search tool for the time of one search. The searcher alone holds its socket:
-//
-//	searcher: LET www.bing.com
-//	door:     OK, or NO when the name is not on the list, a lease is open, or this name had its 40 of the day
-//	searcher: closes its writing side when the search is done
-//	door:     its last line, with what passed: up=3012 down=48211 connections=1 cut=no
-//
-// The tool keeps its connections open between two searches, so only the end of a lease closes the engine.
+// A lease isolates one search even when the tool keeps connections open between searches.
 type desk struct {
 	names []string
 	time  time.Duration
@@ -93,7 +86,6 @@ func (l *lease) leave(up, down int64, cut bool) {
 	l.open.Done()
 }
 
-// end closes the lease, waits until both sides of its connections are closed, and says what passed.
 func (d *desk) end(l *lease) string {
 	d.mu.Lock()
 	d.current = nil
@@ -132,7 +124,6 @@ func (d *desk) serve(c net.Conn) {
 // ErrNotLet is the door's NO: a name that is not on its list, a lease that is still open, or a name that had its 40 of the day.
 var ErrNotLet = errors.New("the search door did not open this engine")
 
-// Lease is the searcher's side of an open lease.
 type Lease struct {
 	c    net.Conn
 	read *bufio.Reader

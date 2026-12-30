@@ -14,14 +14,9 @@ func TestConfigMoreRefusals(t *testing.T) {
 	bad := []struct{ name, val string }{
 		{setDir, "relative/alert"},
 		{setCapacity, "capacity-without-scheme"},
-		{setProgramme, "ftp://x"},
-		{setPayoutDir, "relative/payout"},
 		{setMemPercent, "0"},
 		{setKitLeadH, "0"},
-		{setSilentH, "0"},
 		{setReadS, "0"},
-		{setAccepted, "-1"},
-		{setAccepted, "1.5"},
 		{setSkip, "blocks,payout,more"},
 	}
 	for _, b := range bad {
@@ -32,7 +27,7 @@ func TestConfigMoreRefusals(t *testing.T) {
 	}
 	env := map[string]string{
 		"HOME": t.TempDir(), setStallS: "1", setMemPercent: "50", setKitLeadH: "1",
-		setKitBelowMax: "0", setSilentH: "1", setUnknownN: "1", setRepeatH: "1", setReadS: "1",
+		setKitBelowMax: "0", setUnknownN: "1", setRepeatH: "1", setReadS: "1",
 	}
 	if _, err := loadConfig(func(k string) string { return env[k] }); err != nil {
 		t.Errorf("the smallest legal values were refused: %v", err)
@@ -41,16 +36,15 @@ func TestConfigMoreRefusals(t *testing.T) {
 
 func TestConfigTrimsTrailingSlashes(t *testing.T) {
 	env := map[string]string{
-		"HOME":       t.TempDir(),
-		setRPC:       "http://127.0.0.1:26657///",
-		setProgramme: "http://127.0.0.1:8080/v1/",
+		"HOME": t.TempDir(),
+		setRPC: "http://127.0.0.1:26657///",
 	}
 	c, err := loadConfig(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.rpcURL != "http://127.0.0.1:26657" || c.programme != "http://127.0.0.1:8080/v1" {
-		t.Errorf("trailing slashes must go: %q %q", c.rpcURL, c.programme)
+	if c.rpcURL != "http://127.0.0.1:26657" {
+		t.Errorf("trailing slashes must go: %q", c.rpcURL)
 	}
 }
 
@@ -90,8 +84,8 @@ func TestParseSettingsFileDetails(t *testing.T) {
 	if err != nil || m[setStallS] != "\"120" {
 		t.Errorf("a quote with no closing one stays part of the value: %v %q", err, m)
 	}
-	m, err = parseSettingsFile(setSkip + "=payout,grading\n")
-	if err != nil || m[setSkip] != "payout,grading" {
+	m, err = parseSettingsFile(setSkip + "=payout,kit\n")
+	if err != nil || m[setSkip] != "payout,kit" {
 		t.Errorf("the value keeps its commas: %v %q", err, m)
 	}
 	if _, err := parseSettingsFile("=5\n"); err == nil {

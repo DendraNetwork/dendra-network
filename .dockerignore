@@ -28,7 +28,7 @@ wallet/
 .build-complete
 
 # Operator secrets. The whole build context is handed to the Docker daemon and lands in the layer
-# cache, whether or not a `COPY` instruction names the file. `deploy/testnet-miner/.env` is created by every operator
+# cache, whether or not a `COPY` instruction names the file. `deploy/node-kit/.env` is created by every operator
 # who follows the miner README, and it carries the relay token.
 #
 # The patterns cover each family of names, not one canonical name: `*.bak` above only matches names

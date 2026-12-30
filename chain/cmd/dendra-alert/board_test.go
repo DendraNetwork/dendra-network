@@ -22,21 +22,19 @@ import (
 // webhook. A fake chat webhook on loopback stands for the channel; it answers POST, with or without
 // wait=true, and PATCH of a message it knows.
 
-// freshRefresh is the refresh section of a feed whose last build succeeded (the_proof.py::publish).
+// freshRefresh is the refresh section of a feed whose last build succeeded.
 const freshRefresh = `"refresh":{"current":true,"attempted_at":1792821540,"failing_since":null,"reason":null,"snapshot_generated_at":1792821480}`
 
 const proofJSON = `{` + freshRefresh + `,"jobs":{"total":17083,"settled":16378},"audit_outcomes":{"audits_opened":3304,"verified":65,"in_progress":156},"held":{"count":156,"total_udndr":1040000},"slashes":{"events":4}}`
 
 // staleRefresh is the refresh section of a feed that serves the snapshot it built at 05:40, its builds
-// failing since 05:45 (the_proof.py::publish).
+// failing since 05:45.
 const staleRefresh = `"refresh":{"current":false,"attempted_at":1792821540,"failing_since":1792820700,"reason":"refresh failed (TimeoutError)","snapshot_generated_at":1792820400}`
 
-// notBuiltProof is what the proof feed serves until its first build completes (the_proof.py::new_cache).
+// notBuiltProof is what the proof feed serves until its first build completes.
 const notBuiltProof = `{"refresh":{"current":false,"attempted_at":null,"failing_since":null,"reason":"first refresh not completed","snapshot_generated_at":null,"build_s":null,"gap_s":null,"slow_build":null}}`
 
 const capacityJSON = `{"live_nodes":29,"onchain":{"measured":true,"registered":75,"present":27},"verified":{"live_nodes":26,"gpus":26,"vram_total_mb":348160,"judge_roles":{"active":15,"mute":2},"kit_versions":{"0":1,"3":25}}}`
-
-const programmeJSON = `{"day":22,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[0,1,6]}`
 
 func proofWith(settled, opened, verified int) string {
 	return fmt.Sprintf(`{`+freshRefresh+`,"jobs":{"total":17083,"settled":%d},"audit_outcomes":{"audits_opened":%d,"verified":%d,"in_progress":156},"held":{"count":156,"total_udndr":1040000},"slashes":{"events":4}}`,
@@ -170,13 +168,12 @@ func (b *boardFake) lastLive() embed {
 	return embed{}
 }
 
-// pass runs one pass at the current clock, with the chain at height and a fresh payout log.
+// pass runs one pass at the current clock, with the chain at height.
 func (f *fixture) pass(height int) int {
 	f.t.Helper()
 	f.rpc = func() (int, string) {
 		return 200, rpcJSON(strconv.Itoa(height), f.clock.Add(-12*time.Second).Format(time.RFC3339Nano), false)
 	}
-	os.Chtimes(filepath.Join(f.home, "payout", "season-payout.log"), f.clock, f.clock)
 	return f.app.cmdRun()
 }
 
@@ -283,7 +280,7 @@ func TestBoardFailureKeepsTheIDAndNeverStopsTheAlerts(t *testing.T) {
 	b := f.enableBoard()
 	f.pass(100)
 	id := f.board().MessageID
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	var out bytes.Buffer
 	f.app.out = &out
 	for i, code := range []int{500, 429, 503} {
@@ -297,7 +294,7 @@ func TestBoardFailureKeepsTheIDAndNeverStopsTheAlerts(t *testing.T) {
 		}
 		contains(t, "run log", out.String(), fmt.Sprintf("board: the live message was not updated: delivery failed: HTTP %d", code))
 	}
-	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing grading-ungraded") {
+	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing kit-adoption") {
 		t.Errorf("the alert must go out while the board fails: %q", m)
 	}
 	for _, c := range b.all()[1:] {
@@ -318,7 +315,7 @@ func TestBoardFailureKeepsTheIDAndNeverStopsTheAlerts(t *testing.T) {
 func TestBoardWebhookFileProblemsFailThePassButNotTheAlerts(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	b := f.enableBoard()
 	p := filepath.Join(f.dir, boardWebhookFile)
 	var out bytes.Buffer
@@ -328,7 +325,7 @@ func TestBoardWebhookFileProblemsFailThePassButNotTheAlerts(t *testing.T) {
 		t.Errorf("a board webhook of mode 644 must exit 1, got %d", c)
 	}
 	contains(t, "run log", out.String(), "has mode 0644")
-	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing grading-ungraded") {
+	if m := f.messages(); len(m) != 1 || !strings.Contains(m[0], "firing kit-adoption") {
 		t.Errorf("the alert must go out whatever the board file: %q", m)
 	}
 	if len(b.all()) != 0 {
@@ -361,10 +358,10 @@ func TestBoardFieldsFromSources(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
 	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.setConfig(map[string]string{setAccepted: "0,1,6"})
+
+	f.setConfig(nil)
 	f.summaryPostedNow()
-	writeProc(t, f.app.procRoot, 4242, "VmRSS:\t 1263616 kB\nVmSwap:\t 0 kB\n")
+	writeMemoryCgroup(t, f, "node", 1234<<20, 2048<<20, 0)
 	b := f.enableBoard()
 	if c := f.pass(387116); c != 0 {
 		t.Fatalf("exit %d", c)
@@ -374,18 +371,17 @@ func TestBoardFieldsFromSources(t *testing.T) {
 		{"Height", "387,116", true},
 		{"Last block", "12 s ago", true},
 		{"Node memory", "1,234 MiB (alert from 1,843)", true},
-		{"Nodes", "29 live, 26 proven", true},
-		{"GPUs proven", "26, 340 GiB VRAM", true},
-		{"Judges", "15 active, declared", true},
+		{"Machines reporting", "29", true},
+		{"GPUs reported", "26, 340 GiB VRAM", true},
+		{"Judges", "15 present", true},
 		{"Active miners", "27", true},
 		{"Kits proven", "kit 3: 25, kit 0: 1", true},
 		{"Jobs", "17,083 total, 16,378 settled", true},
 		{"Audits", "3,304 opened, 65 by a jury, 156 in progress", true},
 		{"Held", "156 jobs, 1.04 DNDR", true},
 		{"Slashes", "4", true},
-		{"Season", "day 22, ends 2026-11-08 00:00 UTC", true},
-		{"Ungraded days", "0,1,6 (accepted)", true},
-		{"Payout cron", "ok: no alert file, log 0 min old (limit 7 h)", true},
+		{"Presence payout", "ok: the first presence payout is not due yet", true},
+		{"Client, 24 h", "?", false},
 	}
 	if len(e.Fields) != len(want) {
 		t.Fatalf("want %d fields, got %d: %+v", len(want), len(e.Fields), e.Fields)
@@ -400,7 +396,7 @@ func TestBoardFieldsFromSources(t *testing.T) {
 		t.Errorf("title, description, color, footer or time: %+v", e)
 	}
 	// A check the owner left out shows that it was not checked, never a number.
-	f.setConfig(map[string]string{setAccepted: "0,1,6", setSkip: "memory"})
+	f.setConfig(map[string]string{setSkip: "memory"})
 	f.advance(5 * time.Minute)
 	f.pass(387200)
 	if got := fieldValue(t, b.lastLive(), "Node memory"); got != "not checked (skipped)" {
@@ -428,12 +424,26 @@ func TestBoardMemoryThresholdFromLastReading(t *testing.T) {
 	}
 }
 
-func TestBoardUnreadableAndUnmeasured(t *testing.T) {
+func newBoardFixture(t *testing.T) *fixture {
+	t.Helper()
 	f := newFixture(t)
 	f.healthy()
 	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.setConfig(map[string]string{setAccepted: "0,1,6"})
+	f.setConfig(nil)
+	return f
+}
+
+func checkBoardFields(t *testing.T, e embed, fields map[string]string) {
+	t.Helper()
+	for name, want := range fields {
+		if got := fieldValue(t, e, name); got != want {
+			t.Errorf("%s: want %q, got %q", name, want, got)
+		}
+	}
+}
+
+func TestBoardUnreadableAndUnmeasured(t *testing.T) {
+	f := newBoardFixture(t)
 	f.summaryPostedNow()
 	b := f.enableBoard()
 	var out bytes.Buffer
@@ -448,6 +458,47 @@ func TestBoardUnreadableAndUnmeasured(t *testing.T) {
 		}
 		return b.lastLive()
 	}
+	checkProofReadings(t, f, step, &out)
+	f.proof = func() (int, string) { return 200, proofJSON }
+	// The registry could not measure the chain: no count is shown for it.
+	f.capacity = func() (int, string) {
+		return 200, `{"live_nodes":3,"onchain":{"measured":false,"why":"the node is catching up"},"verified":{"kit_versions":{}}}`
+	}
+	e := step()
+	checkBoardFields(t, e, map[string]string{
+		"Active miners": "?", "Kits proven": "none", "Machines reporting": "3", "Judges": "0 present",
+	})
+	// A kit key that is not a kit number fails the read, and the key is never shown.
+	f.capacity = func() (int, string) {
+		return 200, `{"live_nodes":3,"verified":{"kit_versions":{"[x](https://e.example)":1}}}`
+	}
+	e = step()
+	if got := fieldValue(t, e, "Kits proven"); got != "?" || !strings.Contains(e.Description, "Unreadable: capacity") {
+		t.Errorf("a foreign kit key must leave the registry unreadable: %q %q", got, e.Description)
+	}
+	for _, c := range b.all() {
+		raw, _ := json.Marshal(c.embeds)
+		if strings.Contains(string(raw), "e.example") {
+			t.Errorf("a declared text reached the board: %s", raw)
+		}
+	}
+	for _, key := range []string{"03", "+3", "-1", " 3"} {
+		f.capacity = func() (int, string) { return 200, `{"verified":{"kit_versions":{"` + key + `":1}}}` }
+		if got := fieldValue(t, step(), "Kits proven"); got != "?" {
+			t.Errorf("the kit key %q is not a kit number written plainly: %q", key, got)
+		}
+	}
+	f.capacity = func() (int, string) { return 200, capacityJSON }
+	// Alerts firing: red, and the keys in the description.
+	f.adoption(1)
+	e = step()
+	if e.Description != "Alerts firing: kit-adoption" || e.Color != colorFiring {
+		t.Errorf("a firing alert must be named and red: %q %x", e.Description, e.Color)
+	}
+}
+
+func checkProofReadings(t *testing.T, f *fixture, step func() embed, out *bytes.Buffer) {
+	t.Helper()
 	// A source that cannot be read: "?" in each of its fields, its name in the description, amber.
 	f.proof = func() (int, string) { return 500, "" }
 	e := step()
@@ -465,14 +516,10 @@ func TestBoardUnreadableAndUnmeasured(t *testing.T) {
 		return 200, `{` + freshRefresh + `,"jobs":{"total":5,"settled":4},"audit_outcomes":{"audits_opened":7,"verified":null,"in_progress":null},"held":null,"slashes":{}}`
 	}
 	e = step()
-	for name, want := range map[string]string{
+	checkBoardFields(t, e, map[string]string{
 		"Jobs": "5 total, 4 settled", "Audits": "7 opened, ? by a jury, ? in progress",
 		"Held": "? jobs, ? DNDR", "Slashes": "0",
-	} {
-		if got := fieldValue(t, e, name); got != want {
-			t.Errorf("%s: want %q, got %q", name, want, got)
-		}
-	}
+	})
 	if e.Description != "No alert firing." || e.Color != colorQuiet {
 		t.Errorf("a null section does not make the source unreadable: %q %x", e.Description, e.Color)
 	}
@@ -482,7 +529,6 @@ func TestBoardUnreadableAndUnmeasured(t *testing.T) {
 		`{` + freshRefresh + `,"jobs":{"total":-1}` + rest, `{` + freshRefresh + `,"jobs":{"total":1.5}` + rest,
 		`{` + freshRefresh + `,"jobs":{},"audit_outcomes":{},"held":{},"slashes":{"events":"4"}}`, `null`, `[]`,
 	} {
-		body := body
 		f.proof = func() (int, string) { return 200, body }
 		if got := fieldValue(t, step(), "Jobs"); got != "?" {
 			t.Errorf("proof %s must be unreadable: %q", body, got)
@@ -493,69 +539,6 @@ func TestBoardUnreadableAndUnmeasured(t *testing.T) {
 	if e := step(); fieldValue(t, e, "Jobs") != "0 total, 0 settled" || e.Description != "No alert firing." {
 		t.Errorf("present sections that omit their numbers: %q %q", fieldValue(t, e, "Jobs"), e.Description)
 	}
-	f.proof = func() (int, string) { return 200, proofJSON }
-	// The registry could not measure the chain: no count is shown for it.
-	f.capacity = func() (int, string) {
-		return 200, `{"live_nodes":3,"onchain":{"measured":false,"why":"the node is catching up"},"verified":{"kit_versions":{}}}`
-	}
-	e = step()
-	for name, want := range map[string]string{
-		"Active miners": "?", "Kits proven": "none", "Nodes": "3 live, 0 proven", "Judges": "0 active, declared",
-	} {
-		if got := fieldValue(t, e, name); got != want {
-			t.Errorf("%s: want %q, got %q", name, want, got)
-		}
-	}
-	// A kit key that is not a kit number fails the read, and the key is never shown.
-	f.capacity = func() (int, string) {
-		return 200, `{"live_nodes":3,"verified":{"kit_versions":{"[x](https://e.example)":1}}}`
-	}
-	e = step()
-	if got := fieldValue(t, e, "Kits proven"); got != "?" || !strings.Contains(e.Description, "Unreadable: capacity") {
-		t.Errorf("a foreign kit key must leave the registry unreadable: %q %q", got, e.Description)
-	}
-	for _, c := range b.all() {
-		raw, _ := json.Marshal(c.embeds)
-		if strings.Contains(string(raw), "e.example") {
-			t.Errorf("a declared text reached the board: %s", raw)
-		}
-	}
-	for _, key := range []string{"03", "+3", "-1", " 3"} {
-		key := key
-		f.capacity = func() (int, string) { return 200, `{"verified":{"kit_versions":{"` + key + `":1}}}` }
-		if got := fieldValue(t, step(), "Kits proven"); got != "?" {
-			t.Errorf("the kit key %q is not a kit number written plainly: %q", key, got)
-		}
-	}
-	f.capacity = func() (int, string) { return 200, capacityJSON }
-	// Alerts firing: red, and the keys in the description.
-	f.status = func() (int, string) {
-		return 200, `{"day":22,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[0,1,6,9]}`
-	}
-	e = step()
-	if e.Description != "Alerts firing: grading-ungraded" || e.Color != colorFiring {
-		t.Errorf("a firing alert must be named and red: %q %x", e.Description, e.Color)
-	}
-	if got := fieldValue(t, e, "Ungraded days"); got != "0,1,6,9 (not accepted: 9)" {
-		t.Errorf("ungraded days: %q", got)
-	}
-	// The season ended, then a status that does not say whether it ended.
-	f.status = func() (int, string) { return 200, `{"day":31,"ended":true,"ungraded_ranked_days":[]}` }
-	e = step()
-	if got := fieldValue(t, e, "Season"); got != "ended" {
-		t.Errorf("an ended season: %q", got)
-	}
-	if got := fieldValue(t, e, "Ungraded days"); got != "none" {
-		t.Errorf("an empty list: %q", got)
-	}
-	f.status = func() (int, string) { return 200, `{"day":null,"ended":null}` }
-	e = step()
-	if got := fieldValue(t, e, "Season"); got != "?" {
-		t.Errorf("a season whose end is not read: %q", got)
-	}
-	if got := fieldValue(t, e, "Ungraded days"); got != "?" {
-		t.Errorf("an absent list is not an empty one: %q", got)
-	}
 }
 
 // An alert stays firing while its check cannot read, as reconcile keeps it: the board says both.
@@ -564,13 +547,13 @@ func TestBoardKeepsTheAlertsOfAnUnreadableCheck(t *testing.T) {
 	f.healthy()
 	f.summaryPostedNow()
 	b := f.enableBoard()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	f.pass(100)
-	f.status = func() (int, string) { return 500, "" }
+	f.adoption(-1)
 	f.advance(5 * time.Minute)
 	f.pass(160)
 	e := b.lastLive()
-	if e.Description != "Alerts firing: grading-ungraded\nUnreadable: grading, programme" || e.Color != colorFiring {
+	if e.Description != "Alerts firing: kit-adoption\nUnreadable: kit, capacity" || e.Color != colorFiring {
 		t.Errorf("the alert on record must stay on the board beside what is unreadable: %q %x", e.Description, e.Color)
 	}
 }
@@ -580,8 +563,8 @@ func TestStateWithoutBoardStillDecodes(t *testing.T) {
 	// A state.json as the program wrote it before the board.
 	old := `{
   "blocks": {"height": 42, "moved_at": 1000, "seen": true},
-  "unknown": {"grading": 1},
-  "alerts": {"grading-ungraded": {"check": "grading", "fingerprint": "days=3", "since": 5, "last_sent": 6}}
+  "unknown": {"kit": 1},
+  "alerts": {"kit-adoption": {"check": "kit", "fingerprint": "below=1", "since": 5, "last_sent": 6}}
 }
 `
 	os.WriteFile(statePath(dir), []byte(old), 0o600)
@@ -589,7 +572,7 @@ func TestStateWithoutBoardStillDecodes(t *testing.T) {
 	if err != nil || note != "" {
 		t.Fatalf("a state without the board must load: %v %q", err, note)
 	}
-	if st.Board != nil || st.Blocks.Height != 42 || st.Alerts["grading-ungraded"].Since != 5 {
+	if st.Board != nil || st.Blocks.Height != 42 || st.Alerts["kit-adoption"].Since != 5 {
 		t.Errorf("the old state lost data or grew a board: %+v", st)
 	}
 	h := int64(9)
@@ -672,7 +655,7 @@ func TestBoardNoWebhookValueLeaks(t *testing.T) {
 	board := b.srv.URL + b.base
 	var out bytes.Buffer
 	f.app.out = &out
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	height := 100
 	pass := func() {
 		t.Helper()
@@ -695,7 +678,7 @@ func TestBoardNoWebhookValueLeaks(t *testing.T) {
 	// Webhooks nobody answers: the errors name the failure, not the address.
 	os.WriteFile(webhookPath(f.dir), []byte("http://127.0.0.1:1/hook/SECRETALERTTOKEN\n"), 0o600)
 	os.WriteFile(filepath.Join(f.dir, boardWebhookFile), []byte("http://127.0.0.1:1/board/SECRETBOARDTOKEN\n"), 0o600)
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3,4]}` }
+	f.adoption(2)
 	pass()
 	f.app.cmdTest()
 	f.app.cmdStatus()
@@ -722,8 +705,8 @@ func TestBoardStatus(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
 	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.setConfig(map[string]string{setAccepted: "0,1,6"})
+
+	f.setConfig(nil)
 	f.rpc = func() (int, string) { return 200, rpcJSON("387116", f.clock.Format(time.RFC3339Nano), false) }
 	b := f.enableBoard()
 	var out bytes.Buffer
@@ -734,7 +717,6 @@ func TestBoardStatus(t *testing.T) {
 	for _, line := range []string{
 		"board webhook: ready\n", "board message: none yet\n", "summary: never\n",
 		"board    No alert firing.\n", "board    Height: 387,116\n", "board    Kits proven: kit 3: 25, kit 0: 1\n",
-		"board    Payout cron: ok: no alert file, log 0 min old (limit 7 h)\n",
 	} {
 		contains(t, "status", out.String(), line)
 	}
@@ -908,10 +890,6 @@ func TestBoardFeedNumberForms(t *testing.T) {
 		if err := json.Unmarshal([]byte(bad), &proofFeed{}); err == nil {
 			t.Errorf("%s was accepted", bad)
 		}
-	}
-	var d programmeFeed
-	if err := json.Unmarshal([]byte(`{"day":-2}`), &d); err != nil || d.Day.fig() != (fig{n: -2, ok: true}) {
-		t.Errorf("a day before the season starts is a number: %v %+v", err, d)
 	}
 }
 

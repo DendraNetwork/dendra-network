@@ -14,9 +14,7 @@ import (
 	"time"
 )
 
-// The web search of the machine, on the Rig page. The kit decides and says it: deploy/mainnet-miner/search.sh leaves its last
-// outcome in web-search.last, with the sentence to show. The searcher counts. This file reads both and changes nothing: the page
-// gives the commands of the kit to type. Nothing here touches the state of a miner or its alerts.
+// The rig page controls search for the machine.
 
 const notMeasured = "Not measured"
 
@@ -162,7 +160,6 @@ func (i *installation) readSearch(ctx context.Context) *searchPanel {
 	return p
 }
 
-// kitSaid takes the commands out of the sentence of the kit, because the page writes them apart, and names them in their order.
 func kitSaid(said string) (text string, verbs []string, ok bool) {
 	said, ok = strings.CutPrefix(said, "Web search: ")
 	if !ok || said == "" || len(said) > 1200 {

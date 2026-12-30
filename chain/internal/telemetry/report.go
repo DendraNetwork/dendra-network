@@ -11,6 +11,7 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,6 +32,7 @@ const (
 	Judge Role = "judge"
 	Node  Role = "node"
 
+	NodeSync     Kind = "node_sync"
 	Inventory    Kind = "inventory"
 	Heartbeat    Kind = "heartbeat"
 	Measurements Kind = "measurements"
@@ -137,6 +139,10 @@ func (r Report) Payload() (Payload, error) {
 		return p, errors.New("body does not match report kind")
 	}
 	switch r.Kind {
+	case NodeSync:
+		if r.Window == 0 && p.nodeStatus(r.Role) {
+			return p, nil
+		}
 	case Inventory:
 		if p.Inventory != nil && len(p.Metrics) == 0 && r.Window == 0 {
 			return p, nil
@@ -188,6 +194,9 @@ type Payload struct {
 }
 
 type Hardware struct {
+	NodeWhy      string             `json:"node_why,omitempty"`
+	Rig          string             `json:"rig_id,omitempty"`
+	Slot         string             `json:"slot,omitempty"`
 	Rates        map[string]float64 `json:"tokens_per_second,omitempty"`
 	Details      Readings           `json:"details,omitempty"`
 	LoadedModels *[]string          `json:"loaded_models,omitempty"`
@@ -269,7 +278,18 @@ func withoutIdentifiers(s string) string {
 	return s
 }
 
+func ValidSlot(s string) bool {
+	n, err := strconv.ParseUint(s, 10, 6)
+	return err == nil && strconv.FormatUint(n, 10) == s
+}
+
 func (h Hardware) valid() bool {
+	if h.NodeWhy != "" && NodeReason(h.NodeWhy) != h.NodeWhy {
+		return false
+	}
+	if h.Rig != "" && !InstanceID(h.Rig) || h.Slot != "" && !ValidSlot(h.Slot) {
+		return false
+	}
 	for _, s := range []string{h.CPU, h.System, h.Platform, h.Distribution, h.Release, h.Kernel, h.Architecture,
 		h.Kit, h.Process, h.Commit, h.Consensus, h.Engine, h.Model, h.ModelSource} {
 		if s != "" && SafeLabel(s) == "" {
@@ -347,6 +367,7 @@ var metricSpecs = map[string]metricSpec{
 	"judge_ram_used":        {"mib", "engine_cgroup", 0, 1 << 40},
 	"height":                {"blocks", "rpc", 0, 1 << 52},
 	"reference_height":      {"blocks", "reference_rpc", 0, 1 << 52},
+	"node_eta":              {"seconds", "rpc_comparison", 0, 1 << 52},
 	"node_lag":              {"blocks", "rpc_comparison", 0, 1 << 52},
 	"head_age":              {"milliseconds", "rpc", 0, 1 << 40},
 	"block_interval":        {"milliseconds", "block_headers", 0, 1 << 40},
@@ -378,6 +399,11 @@ var metricSpecs = map[string]metricSpec{
 	"last_success":          {"unix_seconds", "process", 0, 1 << 40},
 	"rpc_latency":           {"milliseconds", "rpc", 0, 1 << 40},
 	"registry_latency":      {"milliseconds", "collector", 0, 1 << 40},
+	"model_ready":           {"boolean", "engine", 0, 1},
+	"rpc_null":              {"boolean", "rpc", 0, 1},
+	"rpc_wrong":             {"boolean", "rpc", 0, 1},
+	"rpc_stale":             {"boolean", "rpc", 0, 1},
+	"selftest_at":           {"unix_seconds", "selftest", 0, 1 << 40},
 	"engine_ready":          {"boolean", "engine", 0, 1},
 	"seat_active":           {"boolean", "chain", 0, 1},
 	"last_verdict_height":   {"blocks", "chain", 0, 1 << 52},

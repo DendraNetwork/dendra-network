@@ -15,7 +15,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 )
 
-// The registration states (miner.py::`REGISTERED`, `DEFERRED`, `REFUSED`, `UNREAD`).
+// The registration states.
 const (
 	Registered = "registered"
 	Deferred   = "deferred"
@@ -23,18 +23,14 @@ const (
 	Unread     = "unread"
 )
 
-// RegisterRetry is the pause before the next registration attempt (miner.py::REGISTER_RETRY_S, the
-// default 600 s of DENDRA_REGISTER_RETRY_S, a constant here as G73 section 1.3 says). Its cooldown factor
-// served only the faucet, which the mainnet does not have.
+// RegisterRetry is the pause between registration attempts.
 const RegisterRetry = 600 * time.Second
 
 // AccountPendingRetry is the pause after the account service sent its transfer and the node does not show the
 // account yet.
 const AccountPendingRetry = time.Minute
 
-// Stake is the stake an owner's registration carries (ownertx.go): the chain's min_stake, never a guess, and only
-// when 0 < stake <= stakeMax (B3 of the kit security audit, the zero rule: 0 < amt <= `CAP`). The self-registration
-// carries the stake the chain requires of its role instead (ArrivalStake). "" is the reason when no stake can be sent.
+// Stake is the amount the owner authorizes for registration.
 func Stake(minStake int64, stakeMax uint64) (int64, string) {
 	if minStake <= 0 {
 		return 0, "stake_zero"
@@ -45,42 +41,31 @@ func Stake(minStake int64, stakeMax uint64) (int64, string) {
 	return minStake, ""
 }
 
-// Registrar makes the self-registration of one identity (miner.py::register_attempt and
-// registration_step): this machine's key creates the miner and signs its work. It is never used in owner mode: the
-// owner registers.
+// Registrar creates a miner with the key that signs its work. In owner mode the owner registers instead.
 type Registrar struct {
 	Chain    *chaincli.Chain
 	ID, Addr string
 	EncPub   string // the X25519 public key, anchored as the fifth argument
 	VRFPub   string // anchored with --vrf-pubkey; "" sends none and says so once
-	// Payout is the wallet the chain pays this miner's income to (the setting wallet, config.PayoutAddressWhy):
-	// create-miner carries it as --payout-address, and a record that holds another one gets an update-miner that
-	// writes it (AlignPayout). "" sends none, and the chain pays the operator, this machine's key. With AutoStake the
-	// wallet is written once the miner's stake reaches its role's minimum: until then the chain pays this machine's
-	// key, whose balance the kit stakes from.
+	// Delay automatic payout until the operator has funded the role's minimum stake.
 	Payout string
 	// StakeMax caps the stake a registration carries; StakeAuto caps it at the role's minimum read on the chain
 	// instead (the setting stake_max auto, the default), so that the kit stakes what the chain asks and no more.
 	StakeMax  uint64
 	StakeAuto bool
-	// AutoStake says the kit stakes the required stake of the day out of this machine's balance (the setting
+	// AutoStake enables hourly top-ups from this machine's balance unless the app saved a choice (the setting
 	// auto_stake, install.sh --no-auto-stake turns it off).
 	AutoStake bool
 	StakeDir  string
-	// Role is the role whose required stake the registration reads: RoleMiner, or RoleBoth for a miner that judges.
-	// "" is RoleMiner.
+	// Role selects the required stake for registration.
 	Role string
 	// Accounts opens this machine's account when the chain has none (the network file's account_url). nil, or a
-	// client with no URL, asks nothing: a testnet key is funded another way.
+	// client with no URL, makes no request.
 	Accounts *account.Client
 	Log      io.Writer
 	Sleep    func(time.Duration)
 	Now      func() time.Time
-	// Attest asks the card attestor (internal/cardattest.Client): a statement of this identity's card read on the
-	// chain keeps a registration under min_stake out of the registration cap
-	// (x/jobs/keeper/registration_cap.go::admitRegistration). It is asked before a registration under the role's
-	// minimum; it changes nothing to the stake, which is the chain's required stake for everyone. nil, or an attestor
-	// not configured, asks nothing.
+	// Card attestation can affect the registration cap. It never reduces the required stake.
 	Attest Attester
 	// Shortfall is what the last TopUp left missing of the stake read ahead, nil when the stake covers it or the pass
 	// read nothing; the auto-stake task writes it to the state document.
@@ -91,8 +76,7 @@ type Registrar struct {
 	payeeSaid      string
 	nonCreatorSaid string
 	// heldSaid is the stake below which the wallet was last said held, so that the line is printed once per change.
-	heldSaid string
-	// saidState is the last state of the auto-stake that was logged (TopUp).
+	heldSaid   string
 	saidState  string
 	stakeFloor uint64         // last settled add for callers without a stake directory
 	topUp      *StakeAddition // pending top-up for callers without a stake directory
@@ -123,11 +107,7 @@ func (r *Registrar) role() string {
 	return r.Role
 }
 
-// Attempt is one registration attempt: (registered, ""), (unread, registry_unread | account_unread | params_unread),
-// (deferred, account_daily_cap | account_unavailable | account_pending | stake_unfunded), (refused, chain_refused |
-// stake_above_cap | account_bad_address). The account comes first: the chain refuses a registration from a key it has
-// no account for, fee or no fee. The stake is the chain's required stake for the role at the time the transaction
-// lands (ReadRoleStake), 0 during the welcome's first days.
+// Attempt checks the account first and estimates the required stake at transaction inclusion.
 func (r *Registrar) Attempt() (string, string) {
 	r.retryAt = time.Time{}
 	rec := Registry(r.Chain, r.ID)
@@ -302,20 +282,22 @@ func (r *Registrar) alignStakePayout(rec Registration, policy AutoStakePolicy) {
 	r.AlignPayout(rec)
 }
 
-// sayHeld says once per change why the wallet is not the payout yet. The default (minimum) line is the one the kit has
-// always printed; a chosen target says it holds earnings up to the target.
+// sayHeld explains why the wallet is not the payout yet, once per change.
 func (r *Registrar) sayHeld(hold uint64, mode string) {
 	if s := mode + strconv.FormatUint(hold, 10); s != r.heldSaid {
 		r.heldSaid = s
-		if mode == AutoStakeTarget {
-			logf(r.Log, "[daemon] %s: automatic staking uses the earnings of this machine's key %s up to the chosen target of %s, then pays the wallet %s. The sweep keeps the stake still missing.", r.ID, r.Addr, dndr(hold), r.Payout)
+		if mode == AutoStakeUnreadable {
+			logf(r.Log, "[daemon] %s: the chain pays this machine's key %s. Automatic staking is paused because the saved choice is unreadable. Save the choice again in the app.", r.ID, r.Addr)
 			return
 		}
-		logf(r.Log, "[daemon] %s: the chain pays this machine's key %s until the miner's stake reaches %s, the minimum of a %s or stake_max when lower: the kit stakes the stake the chain requires each day out of that pay (auto-stake), then writes the wallet %s as the payout. Until then, "+hostcmd.Miner("sweep")+" moves to the wallet what the key holds beyond the stake still missing. The installer's option --no-auto-stake pays the wallet from the start and stakes nothing: "+hostcmd.Option("--no-auto-stake", "")+" shows the plan, and --yes at its end applies it.", r.ID, r.Addr, dndr(hold), r.role(), r.Payout)
+		reason := "the minimum of a " + r.role() + " or stake_max when lower"
+		if mode == AutoStakeTarget {
+			reason = "the payout threshold for the chosen target and installed limit"
+		}
+		logf(r.Log, "[daemon] %s: the chain pays this machine's key %s until the miner's stake reaches %s, %s. Every hour, the kit can stake this key's balance, including transfers, minus a fee reserve, up to the requirement 48 hours ahead (from ramp start if later) or a higher target. The payout then goes to %s. "+hostcmd.Miner("sweep")+" keeps the stake still missing. To stop top-ups, choose Off in the app or run "+hostcmd.Miner("stake auto-stake off")+".", r.ID, r.Addr, dndr(hold), reason, r.Payout)
 	}
 }
 
-// RegistrationDoc is the registration block of the state document.
 type RegistrationDoc struct {
 	State   string `json:"state"`
 	Reason  string `json:"reason"`
@@ -340,10 +322,7 @@ func (r *Registrar) RestoreAccountWait(path string, now time.Time) RegistrationD
 	return r.savedAccountWait
 }
 
-// Step is Attempt, and when the next one is due (miner.py::registration_step): the time an answer named (the
-// account service's daily cap at 00:00 UTC), else RegisterRetry. A draining miner registers nothing: the registry is
-// still read, a miner the chain records stays registered, and an absent one is deferred with the reason draining,
-// retried as soon as the drain is gone.
+// Step keeps reading the registry during drain but defers new registrations.
 func (r *Registrar) Step(now time.Time, draining bool) RegistrationDoc {
 	if r.savedAccountWait.RetryAt > now.Unix() {
 		return r.savedAccountWait
@@ -372,13 +351,7 @@ func (r *Registrar) Step(now time.Time, draining bool) RegistrationDoc {
 	return RegistrationDoc{State: st, Reason: why, RetryAt: retry}
 }
 
-// AllowsProof says whether an availability proof may be attempted after the registration reading
-// (miner.py::registration_allows_proof): registered, or the registry not read.
-func AllowsProof(d RegistrationDoc) bool {
-	return d.State == Registered || (d.State == Unread && d.Reason == "registry_unread")
-}
-
-// NotRegisteredLine is the line a miner not registered yet prints (miner.py::not_registered_line).
+// NotRegisteredLine is the line a miner not registered yet prints.
 func NotRegisteredLine(mid, reason string, delay time.Duration) string {
 	if reason == "draining" {
 		return fmt.Sprintf("[daemon] %s is not registered, and it is draining (the file drain in its key directory): no registration is attempted while that file is there. Removing it registers this miner again at the next pass. It receives no job until then.", mid)

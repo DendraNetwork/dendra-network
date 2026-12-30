@@ -20,7 +20,7 @@ What it does, in this order, and nothing else:
      waits for that user to exist instead, and goes on;
   4. enables systemd in the distribution (/etc/wsl.conf, [boot] systemd=true) and restarts WSL, because
      Docker inside WSL is a systemd service;
-  4b. outside the testnet and with -Judge, compares the memory the WSL VM sees with what a judge needs (with the node,
+  4b. with -Judge, compares the memory the WSL VM sees with what a judge needs (with the node,
      unless -NoNode); when it is short it writes [wsl2] memory= into %UserProfile%\.wslconfig, keeping a copy of the
      file, and restarts WSL. It never lowers a setting, and leaves 4 GB to Windows;
   5. installs git and ssh-keygen inside the distribution and clones the repository into ~/dendra-network there (the
@@ -33,17 +33,14 @@ What it does, in this order, and nothing else:
   6. runs that copy of install.sh with --yes inside the distribution (see that file for what it does: it decides
      the role of this PC with deploy/hw_probe.sh --role before it changes anything). The copy, not the clone's own
      deploy/install.sh: once the clone sits on an older release, that file is the older release's installer.
-     Outside the testnet, and for a miner or a judge, it is told in DENDRA_WINDOWS_PORT_FORWARD (nat or mirrored)
+     For a miner or a judge, it is told in DENDRA_WINDOWS_PORT_FORWARD (nat or mirrored)
      that this file carries the node's port from Windows;
-  6b. outside the testnet and without -NoNode, unless install.sh refused: lets other nodes reach the node on TCP
+  6b. without -NoNode, unless install.sh refused: lets other nodes reach the node on TCP
      26656 (see "The node's port" below);
   7. registers a logon task that keeps the WSL virtual machine alive, unless install.sh refused this PC (exit 2).
      The task starts WSL again after a shutdown. After a Windows reboot it waits for your next sign-in.
      See "Windows startup" in deploy/README.md for the optional Task Scheduler setup. -NoKeepAlive skips this step;
-  8. prints the command that reads this PC's health from Windows, and where its alert file lives: the hourly
-     check runs inside the distribution, where nothing on the Windows desktop shows it. Outside the testnet, the
-     commands that read the miner's containers and log instead. With a miner, also the command that opens the desktop
-     application in the Windows browser (deploy/app/open_windows.ps1).
+  8. prints the validator health command or the miner status, logs and browser shortcut.
 
 It changes nothing without -Yes: run it once without the switch and it prints the plan.
 It is not meant to be run from a URL. Download it, read it, then run it from an administrator PowerShell
@@ -54,17 +51,12 @@ opened from your own account (WSL, the clone and the logon task belong to the ac
   ... -Yes -Light        read the chain from the public RPC instead of running a node (join.sh --remote-rpc)
   ... -Yes -Miner        mine without asking for the judge role (needs an NVIDIA card WSL can use: no mining
                          model runs on the CPU; deploy/hw_probe.sh --role decides)      ... -Yes -Validator
-  ... -Yes -NoJudge      decline the judge seat on a PC that can judge (on the testnet the seat is on by default
-                         there; recorded)                            ... -Yes -Judge (outside the testnet)
+  ... -Yes -NoJudge      decline the judge seat on a PC that can judge
   ... -Yes -NoAutoUpdate accepted and without effect on the mainnet, where the daily signed update is always on
-                         (on the testnet it turns the update off)
-  ... -Yes -PayoutLock   (testnet) declare the payout address locked with its first declaration (cannot be
-                         corrected later)
   ... -NoKeepAlive       do not register the logon task              ... -Distro <name>   (default Ubuntu)
   ... -NoResume          do not leave the resume task before the restart (run this file again by hand)
-  ... -Network testnet   the network to join (install.sh --network): the mainnet by default once it is declared,
-                         the testnet before
-  ... -Yes -Owner dendra1...                           required for a miner outside the testnet; the model follows
+  ... -Network mainnet   use the declared mainnet
+  ... -Yes -Owner dendra1...                           required for a miner; the model follows
       [-Judge|-NoJudge]                the card and the judge seat the memory unless named
       [-StakeMax <udndr>]                              here; relayed as --owner, --judge and --stake-max
   ... -Yes -NoNode       no node next to the miner (install.sh --no-node; the node runs by default)
@@ -72,9 +64,6 @@ opened from your own account (WSL, the clone and the logon task belong to the ac
   ... -Yes -NoAutoStake  no automatic staking (install.sh --no-auto-stake)
   ... -Yes -NoGpu        give the engine no NVIDIA card, for a PC whose Docker cannot hand the card over, or one that
                          only judges (install.sh --no-gpu). --no-gpu is accepted here too.
-  ... -Yes -PayoutAddress dendra1...   (testnet) where the Final Testnet Season pays this miner (install.sh
-                         --payout-address, then join.sh, which verifies its checksum before anything changes; a key
-                         not on this PC)
   ... -Yes -Gpus all     one miner per NVIDIA card (also accepts indices such as "0,2" or GPU UUIDs).
                          On mainnet each miner signs with its own machine key. -Owner is the payout wallet.
                          WSL 2 Docker must expose exactly the requested UUID to each container.
@@ -107,16 +96,15 @@ Uninstall, the same way: plan first, nothing without -Yes.
   ... -Uninstall -Yes -KeepRegistration   a miner still registered (or whose registration cannot be read):
                                           remove the kit anyway and keep its keys (uninstall.sh --keep-registration)
 It removes the kit of the network named by -Network; without it, the one the distribution holds (with two, it asks
-which). On the testnet it runs deploy/uninstall.sh inside the distribution (see that file for what it removes and
-what it keeps: the miner's keys always, unless -DeleteKeys). On another network it runs the clone's
+which). For an older installation it runs the original uninstall script. For mainnet it runs
 deploy/uninstall.sh --network when that file knows the option, and otherwise removes the containers of the miner's
 compose project, keeping its keys, state and passphrase file; -DeleteKeys is refused in that second case. It then
 removes the node's port forwarding, and the logon task unless another Dendra kit still runs in there. It never
 unregisters the distribution: `wsl --unregister` deletes everything in it, Docker volumes and keys included, and is
 printed for you to run yourself once the backup is copied out.
 
-The node's port. A miner needs no incoming connection: it dials out. On the testnet no port is opened. On another
-network the node runs next to the miner by default and TCP 26656 is opened for it: a Windows firewall rule; a logon
+The miner dials out. Peers reach the node through its forwarded port.
+The node runs beside the miner by default. Windows opens TCP 26656 with a firewall rule and a logon
 task "Dendra node port forward" that runs with administrator rights, from a script only administrators can change,
 and forwards the PC's port into WSL (not needed under mirrored networking, where a Hyper-V firewall rule is added
 instead); and, unless -NoUpnp, a mapping asked to the router over UPnP. Behind carrier-grade NAT the mapping does not
@@ -135,7 +123,6 @@ param(
   [switch]$Judge,
   [switch]$NoJudge,
   [switch]$NoAutoUpdate,
-  [switch]$PayoutLock,
   [switch]$Validator,
   [switch]$NoNode,
   [switch]$NoUpnp,
@@ -152,7 +139,6 @@ param(
   [string]$RepoUrl = "https://github.com/DendraNetwork/dendra-network.git",
   [string]$Gpus = "",
   [string]$Network = "",
-  [string]$PayoutAddress = "",
   [string]$Model = "",
   [string]$Owner = "",
   [string]$StakeMax = "",
@@ -192,7 +178,6 @@ function Get-NetworkDeclaration([string]$name) {
   # (dendra/onchain-staging/dendra_network_kit_test.sh holds this table equal to the declarations). A network is
   # declared once both values are written, at its genesis.
   switch -CaseSensitive ($name) {
-    "testnet" { return @{ ChainId = "dendra-testnet"; ConfigUrl = "https://testnet-api.dendranetwork.com/network-info.txt" } }
     "mainnet" { return @{ ChainId = "dendra"; ConfigUrl = "https://api.dendranetwork.com/network-info.txt" } }
     default { return $null }
   }
@@ -201,22 +186,21 @@ function Get-NetworkDeclaration([string]$name) {
 function Test-Declared($d) { return [bool]($d -and $d.ChainId -and $d.ConfigUrl) }
 
 function Resolve-Network($bound, [string]$network, [string]$configUrl) {
-  # The network of this run and what goes with it, or why it is refused. Without -Network: the mainnet once it is
-  # declared, the testnet before. Without -ConfigUrl: the address the network declares.
   $r = New-Object psobject -Property @{ Refusal = ""; Network = ""; ChainId = ""; ConfigUrl = ""; CloneDir = "" }
-  if (-not $bound.ContainsKey("Network")) {
-    $network = "testnet"
-    if (Test-Declared (Get-NetworkDeclaration "mainnet")) { $network = "mainnet" }
+  if (-not $bound.ContainsKey("Network")) { $network = "mainnet" }
+  # Uninstall can still find the original WSL clone without a network declaration.
+  if ($bound["Uninstall"] -and $network -ceq "testnet") {
+    $r.Network = $network
+    $r.CloneDir = "dendra-network"
+    return $r
   }
   $d = Get-NetworkDeclaration $network
-  if (-not $d) { $r.Refusal = "-Network takes testnet or mainnet: this value is not a network this file installs."; return $r }
+  if (-not $d) { $r.Refusal = "-Network takes mainnet: this value is not a network this file installs."; return $r }
   if (-not (Test-Declared $d)) { $r.Refusal = "network $network is not declared yet: its chain id and the address of its network-info file are written at genesis (deploy/networks/$network.conf)."; return $r }
   if ($d.ConfigUrl -cnotmatch '^https://') { $r.Refusal = "the address network $network declares is not an https URL."; return $r }
   if (-not $bound.ContainsKey("ConfigUrl")) { $configUrl = $d.ConfigUrl }
   $r.Network = $network; $r.ChainId = $d.ChainId; $r.ConfigUrl = $configUrl
-  # The directory deploy/install.sh clones into: the testnet's keeps its first name.
-  $r.CloneDir = "dendra-network"
-  if ($network -cne "testnet") { $r.CloneDir = "dendra-network-$network" }
+  $r.CloneDir = "dendra-network-$network"
   return $r
 }
 
@@ -244,16 +228,12 @@ function Test-GpuOptions([bool]$given, [string]$gpus, [bool]$noGpu, [bool]$valid
 function Test-MinerOptions([string]$network, $bound) {
   # "" when the miner's options fit this network, else why not: what deploy/install.sh would refuse, said before
   # anything on Windows changes. The mainnet miner needs the owner's address.
-  # The testnet kit takes neither -Model nor -StakeMax.
   if ($bound["Uninstall"]) { return "" }
-  if ($network -ceq "testnet" -or $bound["Validator"]) {
+  if ($bound["Validator"]) {
     foreach ($name in @("Model", "StakeMax")) {
-      if ($bound[$name]) { return "-$name applies to a miner of another network than the testnet: join.sh chooses the testnet's model itself, and a validator serves none." }
+      if ($bound[$name]) { return "-$name applies to a miner. A validator serves no model." }
     }
     return ""
-  }
-  foreach ($name in @("PayoutAddress", "PayoutLock")) {
-    if ($bound[$name]) { return "-$name is an option of the testnet kit: the miner of network $network does not take it." }
   }
   $missing = @()
   # The signed kit names the model from the card and the judge seat from RAM when neither seat option was passed.
@@ -278,18 +258,6 @@ if ($OptionsRefused) {
   exit 2
 }
 
-# The payout address: -PayoutAddress is relayed to install.sh --payout-address, which relays it to join.sh. It
-# travels inside a command line built as a string, so it is checked here first, as install.sh checks it: letters
-# and digits only, over the whole value (\z: a final line break does not end it, as $ would allow), never printed
-# when refused; a validator is paid nothing by the season. join.sh verifies its checksum before anything changes.
-if ($PayoutAddress -and ($PayoutAddress -cnotmatch '^[A-Za-z0-9]{1,128}\z')) {
-  Refuse "-PayoutAddress holds characters no address has: it is not passed on (the value is not printed). Nothing was changed."
-  exit 2
-}
-if ($PayoutAddress -and $Validator) {
-  Refuse "-PayoutAddress applies to a miner, not to -Validator. Nothing was changed."
-  exit 2
-}
 
 $GpuRefused = Test-GpuOptions ($PSBoundParameters.ContainsKey("Gpus")) $Gpus ([bool]$NoGpu) ([bool]$Validator)
 if ($GpuRefused) {
@@ -398,7 +366,6 @@ function Get-ResumeArguments {
   if ($Judge) { $t += "-Judge" }
   if ($NoJudge) { $t += "-NoJudge" }
   if ($NoAutoUpdate) { $t += "-NoAutoUpdate" }
-  if ($PayoutLock) { $t += "-PayoutLock" }
   if ($NoNode) { $t += "-NoNode" }
   if ($NoUpnp) { $t += "-NoUpnp" }
   if ($NoAutoStake) { $t += "-NoAutoStake" }
@@ -412,7 +379,6 @@ function Get-ResumeArguments {
   $t += @("-RepoUrl", $RepoUrl)
   # Checked at the top of this file, over their whole value: letters, digits, dashes and commas only.
   if ($Gpus) { $t += @("-Gpus", $Gpus) }
-  if ($PayoutAddress) { $t += @("-PayoutAddress", $PayoutAddress) }
   # Checked at the top of this file: one of the names it accepts, and the values of its options.
   if ($script:NetworkGiven) { $t += @("-Network", $Network) }
   if ($Model) { $t += @("-Model", $Model) }
@@ -612,7 +578,7 @@ function Exit-SingleRun {
 # end resume functions
 
 # begin host functions
-# Outside the testnet: the memory the WSL VM needs for a judge, the port other nodes reach the node on, and what
+# The WSL memory needed for a judge, the node port, and what
 # -Uninstall reads inside the distribution.
 # The judge's floor is the one deploy/hw_probe.sh applies (MOE_CPU_MIN_RAM_MB); with the node next to it, 3 GB more.
 $JudgeRamMB = 26000
@@ -769,10 +735,8 @@ function Test-MirroredNetworking {
 }
 
 function Get-PortForwardMode {
-  # What the installer inside WSL is told (DENDRA_WINDOWS_PORT_FORWARD): outside the testnet this file carries the
-  # node's port from Windows, so the miner's kit leaves the router alone; "nat" or "mirrored" names how WSL is
-  # reached. "" on the testnet and for a validator, whose ports are not handled here.
-  if ($Network -ceq "testnet" -or $Validator) { return "" }
+  # Windows forwards the node port for miners only.
+  if ($Validator) { return "" }
   if (Test-MirroredNetworking) { return "mirrored" }
   return "nat"
 }
@@ -1294,9 +1258,11 @@ if ($ConsoleSid -and ($ConsoleSid -ne $MySid)) {
 
 if ($Yes -and -not $Uninstall -and -not $Validator -and $Network -ceq "mainnet" -and $DistroState -eq "ready") {
   $minerProbe = 'd="$HOME/dendra-miner/CHAIN_ID"; if [ -e "$d/.env" ] || [ -L "$d/.env" ] || [ -e "$d/.kit-update.pending" ]; then echo miner=present; else echo miner=absent; fi'
-  $miner = WslRun @("-d", $Distro, "--exec", "sh", "-c", $minerProbe.Replace("CHAIN_ID", $ChainId))
-  if ($script:WslRc -ne 0 -or $miner -notmatch '(?m)^miner=absent\s*$') {
-    if ($script:WslRc -eq 0 -and $miner -match '(?m)^miner=present\s*$') {
+  $minerStatus = WslRun @(
+    "-d", $Distro, "--exec", "sh", "-c", $minerProbe.Replace("CHAIN_ID", $ChainId)
+  )
+  if ($script:WslRc -ne 0 -or $minerStatus -notmatch '(?m)^miner=absent\s*$') {
+    if ($script:WslRc -eq 0 -and $minerStatus -match '(?m)^miner=present\s*$') {
       Refuse "This mainnet miner is already installed. Run the kit updater:"
       Say "  wsl.exe -d $Distro --cd '~' -- bash $CloneDir/deploy/mainnet-miner/kit_update.sh --network mainnet"
     } else {
@@ -1448,11 +1414,6 @@ if ($Uninstall) {
   }
   Summary "uninstalled"; exit 0
 }
-$TestnetMinerKit = "retired"
-if ($TestnetMinerKit -ceq "retired" -and $Network -ceq "testnet" -and -not $Validator) {
-  Refuse "The testnet miner kit has been retired. Use -Network mainnet to install a miner. Nothing was changed."
-  Summary "refused"; exit 2
-}
 if ($DistroState -eq "registered" -and $DistroVersion -ne "2") {
   Refuse "$Distro runs as WSL $DistroVersion. systemd and Docker need WSL 2. Run: wsl --set-version $Distro 2 (this converts the distribution; it can take a while), then run this file again."
   Summary "refused"; exit 2
@@ -1467,18 +1428,10 @@ if ($FreeGB -lt $MinDiskGB -and ($Network -cne "mainnet" -or $Validator)) {
   Summary "refused"; exit 2
 }
 if ($Role -ne "validator") {
-  if ($Network -ceq "testnet") {
-    Say "  [i] role: decided inside $Distro by deploy/hw_probe.sh --role, before deploy/install.sh installs anything there."
-    Say "      A PC whose NVIDIA card WSL can use mines on it. Without one, the testnet runs no mining model on the CPU:"
-    Say "      with enough RAM in the WSL VM (MOE_CPU_MIN_RAM_MB in deploy/hw_probe.sh) the PC joins as a judge on the"
-    Say "      CPU, and -Miner is refused; with less, deploy/install.sh refuses. A judge needs the judge's disk floor"
-    Say "      (DENDRA_MIN_DISK_GB_JUDGE in deploy/install.sh) on ${DriveLetter}:, a miner that cannot judge the miner floor."
-  } else {
-    Say "  [i] mining on $Network requires an NVIDIA card accessible to WSL. The kit selects the model from the card."
-    Say "      Without a usable card, kit v1.0.2 can run a CPU judge if WSL has enough memory."
-    Say "      Give -Owner the address of your wallet. On a GPU rig, the kit selects the judge seat from system memory."
-    Say "      -Judge and -NoJudge set the seat explicitly. -StakeMax caps the stake."
-  }
+  Say "  [i] mining on $Network requires an NVIDIA card accessible to WSL. The kit selects the model from the card."
+  Say "      Without a usable card, kit v1.0.2 can run a CPU judge if WSL has enough memory."
+  Say "      Give -Owner the address of your wallet. On a GPU rig, the kit selects the judge seat from system memory."
+  Say "      -Judge and -NoJudge set the seat explicitly. -StakeMax caps the stake."
 }
 if ("?" -eq $HostRamMB) {
   Refuse "Windows could not read total memory. Linux needs $MinRamMB MB. Check that Windows management services are running."
@@ -1510,24 +1463,17 @@ if ($WslState -eq "missing" -and -not $NoResume) { $Plan += "before that restart
 if ($WslState -eq "inbox") { $Plan += "after the update, this file starts itself again once in the same window" }
 if ($WslState -eq "present" -and $DistroState -ne "ready") { $Plan += "open $Distro once from the Start menu to create its Linux user, then run this file again" }
 if ($DistroState -eq "ready" -and $SystemdState -ne "running") { $Plan += "enable systemd in $Distro (/etc/wsl.conf [boot] systemd=true), then wsl --shutdown" }
-$NeedsMemory = ($Network -cne "testnet" -and $Judge -and -not $Validator)
+$NeedsMemory = ($Judge -and -not $Validator)
 if ($NeedsMemory) { $Plan += "compare the memory the WSL VM sees with what a judge needs; when it is short, write [wsl2] memory= into $WslConfigPath (a copy of the file is kept) and run wsl --shutdown, which stops everything running in WSL" }
 if ($DistroState -eq "ready")          { $Plan += "install git and ssh-keygen in $Distro if missing, clone $RepoUrl into ~/$CloneDir there, with a marker that tells install.sh the clone was made for this run (a clone already there is fetched), and copy deploy/install.sh, with its probe and pins, into the clone's .git (dendra-installer): of main for a first installation, of the newest release tag its recorded signers verify for a kit that recorded them" }
 # begin install flags
 $flags = "--yes"
 if ($Light) { $flags += " --light" }
 if ($Validator) { $flags += " --validator" } elseif ($Miner) { $flags += " --miner" }
-# The kit switches (--judge, --no-judge, --no-auto-update, --payout-lock), relayed as they are to install.sh.
 if ($Judge) { $flags += " --judge" }
 if ($NoJudge) { $flags += " --no-judge" }
 if ($NoAutoUpdate) { $flags += " --no-auto-update" }
-if ($PayoutLock) { $flags += " --payout-lock" }
-# Checked above: letters and digits only, so it can sit in the command string.
-if ($PayoutAddress) { $flags += " --payout-address " + $PayoutAddress }
-# install.sh takes the same default (the mainnet once it is declared, a recorded network kept). Any network but the
-# testnet is still named to it, whether named here or taken by default; the testnet taken by default is not named,
-# so a run stays on the network the clone recorded.
-if ($script:NetworkGiven -or $Network -cne "testnet") { $flags += " --network " + $Network }
+$flags += " --network " + $Network
 # Each of these was checked at the top of this file, over its whole value (Test-NetworkOptions).
 if ($Model) { $flags += " --model " + $Model }
 if ($Owner) { $flags += " --owner " + $Owner }
@@ -1538,9 +1484,6 @@ if ($NoAutoStake) { $flags += " --no-auto-stake" }
 if ($NoGpu) { $flags += " --no-gpu" }
 if ($Gpus) {
   $flags += " --gpus " + $Gpus
-  if ($Network -ceq "testnet") {
-    Warn "-Gpus: one miner identity per card, each with its own stake, faucet drip and 24-word phrase. Under WSL 2 this is not measured on real multi-card hardware: the hourly pinning check (H6 of miner_health.sh) says whether each card held."
-  }
 }
 # end install flags
 $CardNotice = @(Get-CardNotice)
@@ -1550,7 +1493,7 @@ if ($Gpus -and $Network -ceq "mainnet") {
   $Plan += "The kit checks each requested GPU UUID in the engine image before starting any miners."
 }
 if ($DistroState -eq "ready") { $Plan += ("run inside {0}: CONFIG_URL={1} bash {4}/.git/dendra-installer/install.sh {2}  (disk read on {3}:)" -f $Distro, $ConfigUrl, $flags, $DriveLetter, $CloneDir) }
-if ($Network -cne "testnet" -and -not $NoNode -and -not $Validator) {
+if (-not $NoNode -and -not $Validator) {
   $router = "; the router is asked over UPnP to forward it to this PC (-NoUpnp skips that)"; if ($NoUpnp) { $router = "" }
   $Plan += "after install.sh, unless it refuses this PC: let other nodes reach the node on TCP $P2PPort (a Windows firewall rule, and unless WSL uses mirrored networking a logon task with administrator rights that forwards the port into WSL$router)"
 }
@@ -1559,8 +1502,7 @@ if (-not $NoKeepAlive) {
   Say "  Default startup: After a Windows reboot, the miner waits for your next sign-in. See Windows startup in deploy/README.md for the optional boot task."
 }
 if ($Driver -eq "missing") {
-  if ($Network -ceq "testnet") { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, and no mining model runs on the CPU: this PC then joins as a judge on the CPU if the WSL VM has the RAM deploy/hw_probe.sh asks for (MOE_CPU_MIN_RAM_MB), and is refused otherwise. Install the driver from nvidia.com first if this PC has an NVIDIA card." }
-  else { Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, so GPU mining is unavailable. Kit v1.0.1 also requires a usable card for the judge. Kit v1.0.2 can run the judge on the CPU with enough WSL memory. Install the driver from nvidia.com if this PC has an NVIDIA card." }
+  Warn "no nvidia-smi.exe on Windows: without the NVIDIA Windows driver the GPU is invisible from WSL, so GPU mining is unavailable. Kit v1.0.1 also requires a usable card for the judge. Kit v1.0.2 can run the judge on the CPU with enough WSL memory. Install the driver from nvidia.com if this PC has an NVIDIA card."
 }
 Say ""
 Say "== [install] plan =="
@@ -1658,7 +1600,7 @@ fi
 }
 
 # Before anything is installed: install.sh measures the memory the WSL VM has, and refuses a judge below its floor.
-if ($Network -cne "testnet" -and $Judge -and -not $Validator) {
+if ($Judge -and -not $Validator) {
   Step "memory of the WSL VM"
   Invoke-MemoryStep $true
 }
@@ -1693,6 +1635,7 @@ d="$HOME/CLONE_DIR"; m="$d/.git/dendra-fresh-clone"; x="$d/.git/dendra-installer
 if [ -d "$d/.git" ]; then
   echo "clone already present: $d"
   s="$d/docker/RELEASE_SIGNERS"; rec=""; have=""
+  # An older clone can still carry the signers pinned by its installer.
   legacy="$d/deploy/testnet-node"; current="$d/deploy/node-kit"; node="$legacy/.env"
   if { [ -e "$current/.env" ] || [ -L "$current/.env" ]; } &&
      { [ ! -L "$legacy/docker-compose.yml" ] || [ ! -r "$legacy/docker-compose.yml" ]; }; then
@@ -1767,7 +1710,7 @@ for f in install.sh hw_probe.sh kit_pins.txt; do git -C "$d" show "${r}:deploy/$
 echo "installer: deploy/install.sh of $src at $(git -C "$d" rev-parse "$r"), copied to $x"
 case "$r" in refs/*) git -C "$d" update-ref -d "$r" ;; esac
 '@
-$AcceptSigners = "deploy/join.sh"; if ($Network -cne "testnet") { $AcceptSigners = "deploy/mainnet-miner/install.sh" }
+$AcceptSigners = "deploy/mainnet-miner/install.sh"
 $clone = $clone.Replace("REPO_URL", $RepoUrl).Replace("FRESH_TOKEN", $FreshToken).Replace("CLONE_DIR", $CloneDir).Replace("CHAIN_ID", $ChainId).Replace("ACCEPT_SIGNERS", $AcceptSigners)
 $rc = WslSh $null $clone
 if ($rc -ne 0) { Fail "git clone or git fetch of $RepoUrl in $Distro, or the copy of the installer into the clone's .git (main for a first installation; the newest verified release tag for a kit that recorded its signers)" }
@@ -1808,13 +1751,12 @@ $joinedUnmeasured = $false
 $rc = $LASTEXITCODE
 $applied = $rc -eq 0 -or ($rc -eq 3 -and $joinedUnmeasured)
 
-# The node inside WSL is reached from outside through Windows. Opened for a network other than the testnet, whose node
-# the miner's install runs unless -NoNode; never after a refusal, which started nothing.
-if ($applied -and $Network -cne "testnet" -and -not $NoNode -and -not $Validator -and (Test-InstalledNode)) {
+# Only forward the port after the kit confirms that a node was installed.
+if ($applied -and -not $NoNode -and -not $Validator -and (Test-InstalledNode)) {
   Step "letting other nodes reach the node on TCP $P2PPort"
   Open-NodePort
   Write-WanCandidate
-} elseif ($applied -and $Network -cne "testnet" -and -not $Validator -and (Test-InstalledNode "off") -and (Test-NodePort)) {
+} elseif ($applied -and -not $Validator -and (Test-InstalledNode "off") -and (Test-NodePort)) {
   Close-NodePort
 }
 
@@ -1847,10 +1789,9 @@ if ($rc -eq 0 -and $TaskFailed) { Summary "failed"; exit 1 }
 # Health, from Windows. The hourly check runs inside the distribution and writes its alert file there: nothing on
 # the Windows desktop shows it. So the command that reads it, and where the alert lives, are printed here, for
 # every outcome that may have left something running (not on a refusal, which started nothing).
-$HealthScript = "$CloneDir/deploy/testnet-miner/miner_health.sh"
-$HealthAlert = "$CloneDir/deploy/testnet-miner/miner-health.ALERT"
 if ($Validator) {
   $HealthScript = "$CloneDir/deploy/validator_health.sh"
+  # The validator can still write its alert beside the original compose file.
   $HealthKit = "node-kit"
   if ($rc -ne 2) {
     $probe = 'd="$HOME/{0}/deploy"; if [ -r "$d/testnet-node/docker-compose.yml" ] && {{ [ -L "$d/testnet-node/docker-compose.yml" ] || [ ! -r "$d/node-kit/docker-compose.yml" ]; }}; then echo testnet-node; fi' -f $CloneDir
@@ -1858,15 +1799,14 @@ if ($Validator) {
     if ($script:WslRc -eq 0 -and $kit -cmatch "(?m)^testnet-node$") { $HealthKit = "testnet-node" }
   }
   $HealthAlert = "$CloneDir/deploy/$HealthKit/validator-health.ALERT"
-}
-$HealthLines = @(
-  "",
-  "  Health, from Windows (the hourly check runs inside $Distro):",
-  ("    wsl -d {0} --cd ~ -- bash -lc 'bash {1}'" -f $Distro, $HealthScript),
-  ("    its alert file exists only while something is wrong: ~/{0} inside {1}" -f $HealthAlert, $Distro),
-  ("    (in File Explorer: \\wsl.localhost\{0}, then your Linux home folder)" -f $Distro)
-)
-if ($Network -cne "testnet" -and -not $Validator) {
+  $HealthLines = @(
+    "",
+    "  Health, from Windows (the hourly check runs inside $Distro):",
+    ("    wsl -d {0} --cd ~ -- bash -lc 'bash {1}'" -f $Distro, $HealthScript),
+    ("    its alert file exists only while something is wrong: ~/{0} inside {1}" -f $HealthAlert, $Distro),
+    ("    (in File Explorer: \\wsl.localhost\{0}, then your Linux home folder)" -f $Distro)
+  )
+} else {
   $HealthLines = @(
     "",
     "  The miner, from Windows (it runs inside $Distro, open its browser app from the Start menu):",
@@ -1882,8 +1822,6 @@ if ($rc -eq 0 -and -not $Validator -and $Network -ceq "mainnet") {
   Install-AppShortcut
   Open-AppForward $env:DENDRA_APP_LAN
   $HealthLines += "  Open Dendra Miner ($Distro) from the Windows Start menu."
-} elseif (-not $Validator -and $Network -ceq "testnet") {
-  $HealthLines += ('  powershell -ExecutionPolicy Bypass -File "$(wsl -d {0} --cd ~ --exec wslpath -w {1}/deploy/testnet-app/open_windows.ps1)" -AppPath {1}/deploy/testnet-app/dendra_app.py -Distro {0}' -f $Distro,$CloneDir)
 }
 
 if ($rc -ne 0) {
@@ -1894,7 +1832,7 @@ if ($rc -ne 0) {
     3 { Say "  install.sh could not measure (exit 3): the host, or the miner's health once join.sh started it (it keeps running and registering). Read the reason above." }
     default { Say "  install.sh exited with ${rc}: a step failed. Windows is prepared; read the output above, then re-run just it:"; Say ("    wsl -d {0} --cd ~ -- bash -lc 'CONFIG_URL={1} DENDRA_WSL_HOST_MOUNT={2} DENDRA_FRESH_CLONE={4} {3}'" -f $Distro, $ConfigUrl, $env:DENDRA_WSL_HOST_MOUNT, $cmd, $FreshToken) }
   }
-  if ($rc -eq 2 -and $Network -cne "testnet") {
+  if ($rc -eq 2) {
     Say "  From Windows, install.sh's options are given to this file: -Model, -Owner, -Judge or -NoJudge, -StakeMax,"
     Say "  -NoNode, -NoUpnp, -NoAutoStake, -NoGpu and -Gpus."
   }

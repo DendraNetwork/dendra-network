@@ -1,3 +1,4 @@
+// Command dendra-gateway routes chat completions to a committee of miners.
 package main
 
 import (
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,18 +22,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/internal/pseudonym"
 )
 
-// Command dendra-gateway serves the chat-completions API in front of the Dendra network: any
-// chat-completions client pointed at it uses the network without other changes. Every chat
-// request is routed through the network (escrow, committee, confidential inference on GPU,
-// verdict and on-chain payment) and returned in the chat-completions format. The content
-// stays sealed; the chain only sees metadata and a hash.
-//
-// The configuration is read from the environment only, the same variables and defaults the
-// prototype reads; there are no command-line flags. The start is refused, with the variable
-// that must be set named in the message, when a guard would boot disarmed: a non-local bind
-// without a key, a public exposure with a weak key, or a free tier whose counters would die
-// with the process.
-
 const modelID = "dendra-network"
 
 // The host Compose files allow an extra ten seconds before Docker sends SIGKILL.
@@ -42,6 +30,8 @@ const shutdownGrace = 180 * time.Second
 // config is the whole configuration, read once. A value the process cannot read (a port that
 // is not a number) is a start-up refusal, never a silent default.
 type config struct {
+	sealedMode             string
+	sealed                 *sealedChat
 	dayBudget, totalBudget int64
 
 	workloadFloor  int64
@@ -139,11 +129,12 @@ func envInt(env func(string) string, name string, def int64) (int64, error) {
 	return v, nil
 }
 
-// loadConfig reads every variable, with the defaults of the prototype. The chain-read mode is
-// validated here, so a typo refuses the start instead of quietly choosing a path.
 func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) (*config, error) {
 	if len(lookup) != 0 {
-		for _, name := range []string{"DENDRA_GW_PORT", "DENDRA_FEE", "DENDRA_REWARD", "DENDRA_TIMEOUT", "DENDRA_MAX_BODY", "DENDRA_MAX_MESSAGES", "DENDRA_MAX_PROMPT_CHARS", "DENDRA_BASE_FEE", "DENDRA_PER_TOKEN", "DENDRA_OUT_ALLOW", "DENDRA_PAID_OUT_ALLOW", "DENDRA_FREE_TOK_DAY", "DENDRA_FREE_TOK_IP", "DENDRA_COMMITTEE_K", "DENDRA_GUARD_TIMEOUT", "DENDRA_GUARD_MAX_CHARS"} {
+		for _, name := range []string{"DENDRA_GW_PORT", "DENDRA_FEE", "DENDRA_REWARD", "DENDRA_TIMEOUT",
+			"DENDRA_MAX_BODY", "DENDRA_MAX_MESSAGES", "DENDRA_MAX_PROMPT_CHARS", "DENDRA_BASE_FEE",
+			"DENDRA_PER_TOKEN", "DENDRA_OUT_ALLOW", "DENDRA_PAID_OUT_ALLOW", "DENDRA_FREE_TOK_DAY",
+			"DENDRA_FREE_TOK_IP", "DENDRA_COMMITTEE_K", "DENDRA_GUARD_TIMEOUT", "DENDRA_GUARD_MAX_CHARS"} {
 			if value, ok := lookup[0](name); ok && strings.TrimSpace(value) == "" {
 				return nil, fmt.Errorf("%s is empty", name)
 			}
@@ -158,10 +149,14 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 		}
 		return orDefault(env(name), fallback)
 	}
+	mode := withDefault("DENDRA_SEALED_CHAT", "off")
+	if mode == "" {
+		return nil, fmt.Errorf("DENDRA_SEALED_CHAT is empty: unset it or use off")
+	}
 	c := &config{
+		sealedMode:        mode,
 		relay:             withDefault("DENDRA_RELAY", "http://127.0.0.1:8645"),
 		host:              withDefault("DENDRA_GW_HOST", "127.0.0.1"),
-		apiKey:            env("DENDRA_API_KEY"),
 		quotaFile:         env("DENDRA_QUOTA_FILE"),
 		trustProxy:        env("DENDRA_TRUST_PROXY") == "1",
 		sealPad:           env("DENDRA_SEAL_PAD") == "1",
@@ -179,7 +174,6 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 		homeDir:           env("DENDRA_HOME"),
 		requireOnchainPub: env("DENDRA_REQUIRE_ONCHAIN_PUB") != "0",
 		signKey:           strings.TrimSpace(env("DENDRA_SIGN_KEY")),
-		relayToken:        env("DENDRA_RELAY_TOKEN"),
 		guardModel:        env("DENDRA_GUARD_MODEL"),
 		guardEndpoint:     withDefault("OLLAMA_ENDPOINT", "http://localhost:11434"),
 		guardFail:         env("DENDRA_GUARD_FAILCLOSED") == "1",
@@ -198,120 +192,25 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 	default:
 		c.webSearchUnknown = raw
 	}
-	// The key and the relay's token may be files mounted as secrets (G77): a file is read in place of the variable,
-	// and both at once refuse. A refusal names the variable, never the file's path or content.
-	for _, s := range []struct {
-		name string
-		dst  *string
-	}{{"DENDRA_API_KEY", &c.apiKey}, {"DENDRA_RELAY_TOKEN", &c.relayToken}} {
-		value, set, err := credfile.Read(env, s.name)
-		if err != nil {
-			return nil, err
-		}
-		if set {
-			*s.dst = value
-		}
-	}
-	c.ipSalt = make([]byte, 32)
-	if path := env("DENDRA_IP_SALT_FILE"); path != "" {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, fmt.Errorf("cannot read the quota salt")
-		}
-		salt, err := io.ReadAll(io.LimitReader(f, 4096))
-		f.Close()
-		if err != nil || len(salt) < 32 {
-			return nil, fmt.Errorf("invalid quota salt")
-		}
-		c.ipSalt = salt
-	} else {
-		rand.Read(c.ipSalt)
-	}
-	var err error
-	if c.port, err = intFromEnv(env, "DENDRA_GW_PORT", 8651); err != nil {
+	if err := c.loadSecrets(); err != nil {
 		return nil, err
 	}
-	if c.fee, err = envInt(env, "DENDRA_FEE", 4500); err != nil {
-		return nil, err
-	}
-	if c.reward, err = envInt(env, "DENDRA_REWARD", 1500); err != nil {
-		return nil, err
-	}
-	t, err := envInt(env, "DENDRA_TIMEOUT", 240)
-	if err != nil {
-		return nil, err
-	}
-	c.timeout, c.timeoutSet = int(t), env("DENDRA_TIMEOUT") != ""
-	if c.maxBody, err = envInt(env, "DENDRA_MAX_BODY", 256*1024); err != nil {
-		return nil, err
-	}
-	if c.maxMessages, err = intFromEnv(env, "DENDRA_MAX_MESSAGES", 64); err != nil {
-		return nil, err
-	}
-	if c.maxPromptChars, err = intFromEnv(env, "DENDRA_MAX_PROMPT_CHARS", 48000); err != nil {
-		return nil, err
-	}
-	if c.baseFee, err = envInt(env, "DENDRA_BASE_FEE", 500); err != nil {
-		return nil, err
-	}
-	if c.perToken, err = envInt(env, "DENDRA_PER_TOKEN", 10); err != nil {
-		return nil, err
-	}
-	if c.outAllow, err = envInt(env, "DENDRA_OUT_ALLOW", 2048); err != nil {
-		return nil, err
-	}
-	if c.paidOutAllow, err = envInt(env, "DENDRA_PAID_OUT_ALLOW", 8192); err != nil {
-		return nil, err
-	}
-	if c.freeTokDay, err = envInt(env, "DENDRA_FREE_TOK_DAY", 500000); err != nil {
-		return nil, err
-	}
-	if c.freeTokIP, err = envInt(env, "DENDRA_FREE_TOK_IP", 50000); err != nil {
-		return nil, err
-	}
-	if c.committeeK, err = intFromEnv(env, "DENDRA_COMMITTEE_K", 3); err != nil {
+	if err := c.loadLimits(); err != nil {
 		return nil, err
 	}
 	if err := loadFreeBudget(c, env); err != nil {
 		return nil, err
 	}
-	switch env("DENDRA_WORKLOAD_GATE") {
-	case "", "0":
-	case "1":
-		if !net.ParseIP(c.host).IsLoopback() || c.apiKey == "" || c.freeTier || c.freeBudget || c.dynPricing || c.fee <= 0 || c.gasReserve <= 0 {
-			return nil, fmt.Errorf("private workload requires authenticated loopback, paid flat pricing and bounded gas")
-		}
-		if price, err := gasPrice("workload", c.gasPriceRaw); err != nil || price == "" {
-			return nil, fmt.Errorf("private workload requires priced gas and opening simulation")
-		}
-		c.dayBudget, err = envInt(env, "DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", 0)
-		if err != nil || c.dayBudget < 1 || c.dayBudget > workloadbudget.DailyLimit {
-			return nil, fmt.Errorf("invalid workload daily limit")
-		}
-		c.totalBudget, err = envInt(env, "DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", 0)
-		if err != nil || c.totalBudget < 1 || c.totalBudget > workloadbudget.LifetimeLimit {
-			return nil, fmt.Errorf("invalid workload lifetime limit")
-		}
-		c.workloadFloor, err = envInt(env, "DENDRA_WORKLOAD_FLOOR_UDNDR", 0)
-		if err != nil || c.workloadFloor < workloadbudget.MinimumFloor {
-			return nil, fmt.Errorf("invalid workload balance floor")
-		}
-		c.paidOutAllow, err = envInt(env, "DENDRA_WORKLOAD_MAX_TOKENS", 256)
-		if err != nil || c.paidOutAllow < workloadbudget.MinOutputTokens || c.paidOutAllow > workloadbudget.MaxOutputTokens {
-			return nil, fmt.Errorf("invalid workload output limit")
-		}
-		c.workloadGate = true
-	default:
-		return nil, fmt.Errorf("invalid DENDRA_WORKLOAD_GATE")
+	if err := c.loadWorkload(); err != nil {
+		return nil, err
 	}
+	var err error
 	if c.guardTimeoutS, err = floatFromEnv(env, "DENDRA_GUARD_TIMEOUT", 8); err != nil {
 		return nil, err
 	}
 	if c.guardMaxChars, err = intFromEnv(env, "DENDRA_GUARD_MAX_CHARS", 8000); err != nil {
 		return nil, err
 	}
-	// The read path the chain reads take: unset or rest is REST, cli forces the CLI, and
-	// anything else is a refusal, because a typo must not choose a path by falling back.
 	switch mode := strings.ToLower(strings.TrimSpace(env("DENDRA_CHAIN_READ"))); mode {
 	case "", "rest":
 		c.chainRead = "rest"
@@ -334,6 +233,111 @@ func loadConfig(env func(string) string, lookup ...func(string) (string, bool)) 
 		c.filterUnavailable = err != nil
 	}
 	return c, nil
+}
+
+func (c *config) loadSecrets() error {
+	env := c.env
+	for _, s := range []struct {
+		name string
+		dst  *string
+	}{{"DENDRA_API_KEY", &c.apiKey}, {"DENDRA_RELAY_TOKEN", &c.relayToken}} {
+		value, set, err := credfile.Read(env, s.name)
+		if err != nil {
+			return err
+		}
+		if !set {
+			value = env(s.name)
+		}
+		*s.dst = value
+	}
+	c.ipSalt = make([]byte, 32)
+	if path := env("DENDRA_IP_SALT_FILE"); path != "" {
+		f, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("cannot read the quota salt")
+		}
+		salt, err := io.ReadAll(io.LimitReader(f, 4096))
+		f.Close()
+		if err != nil || len(salt) < 32 {
+			return fmt.Errorf("invalid quota salt")
+		}
+		c.ipSalt = salt
+	} else {
+		rand.Read(c.ipSalt)
+	}
+	return nil
+}
+
+func (c *config) loadLimits() error {
+	env := c.env
+	var err error
+	if c.port, err = intFromEnv(env, "DENDRA_GW_PORT", 8651); err != nil {
+		return err
+	}
+	var timeout, maxMessages, maxChars int64
+	for _, setting := range []struct {
+		name     string
+		fallback int64
+		dst      *int64
+	}{
+		{"DENDRA_FEE", 4500, &c.fee},
+		{"DENDRA_REWARD", 1500, &c.reward},
+		{"DENDRA_TIMEOUT", 240, &timeout},
+		{"DENDRA_MAX_BODY", 256 * 1024, &c.maxBody},
+		{"DENDRA_MAX_MESSAGES", 64, &maxMessages},
+		{"DENDRA_MAX_PROMPT_CHARS", 48000, &maxChars},
+		{"DENDRA_BASE_FEE", 500, &c.baseFee},
+		{"DENDRA_PER_TOKEN", 10, &c.perToken},
+		{"DENDRA_OUT_ALLOW", 2048, &c.outAllow},
+		{"DENDRA_PAID_OUT_ALLOW", 8192, &c.paidOutAllow},
+		{"DENDRA_FREE_TOK_DAY", 500000, &c.freeTokDay},
+		{"DENDRA_FREE_TOK_IP", 50000, &c.freeTokIP},
+	} {
+		*setting.dst, err = envInt(env, setting.name, setting.fallback)
+		if err != nil {
+			return err
+		}
+	}
+	c.timeout, c.timeoutSet = int(timeout), env("DENDRA_TIMEOUT") != ""
+	c.maxMessages, c.maxPromptChars = int(maxMessages), int(maxChars)
+	c.committeeK, err = intFromEnv(env, "DENDRA_COMMITTEE_K", 3)
+	return err
+}
+
+func (c *config) loadWorkload() error {
+	env := c.env
+	switch env("DENDRA_WORKLOAD_GATE") {
+	case "", "0":
+		return nil
+	case "1":
+	default:
+		return fmt.Errorf("invalid DENDRA_WORKLOAD_GATE")
+	}
+	var err error
+	if !net.ParseIP(c.host).IsLoopback() || c.apiKey == "" || c.freeTier || c.freeBudget || c.dynPricing || c.fee <= 0 || c.gasReserve <= 0 {
+		return fmt.Errorf("private workload requires authenticated loopback, paid flat pricing and bounded gas")
+	}
+	if price, err := gasPrice("workload", c.gasPriceRaw); err != nil || price == "" {
+		return fmt.Errorf("private workload requires priced gas and opening simulation")
+	}
+	c.dayBudget, err = envInt(env, "DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", 0)
+	if err != nil || c.dayBudget < 1 || c.dayBudget > workloadbudget.DailyLimit {
+		return fmt.Errorf("invalid workload daily limit")
+	}
+	c.totalBudget, err = envInt(env, "DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", 0)
+	if err != nil || c.totalBudget < 1 || c.totalBudget > workloadbudget.LifetimeLimit {
+		return fmt.Errorf("invalid workload lifetime limit")
+	}
+	c.workloadFloor, err = envInt(env, "DENDRA_WORKLOAD_FLOOR_UDNDR", 0)
+	if err != nil || c.workloadFloor < workloadbudget.MinimumFloor {
+		return fmt.Errorf("invalid workload balance floor")
+	}
+	c.paidOutAllow, err = envInt(env, "DENDRA_WORKLOAD_MAX_TOKENS", 256)
+	if err != nil || c.paidOutAllow < workloadbudget.MinOutputTokens || c.paidOutAllow > workloadbudget.MaxOutputTokens {
+		return fmt.Errorf("invalid workload output limit")
+	}
+	c.workloadGate = true
+	return nil
 }
 
 func orDefault(v, def string) string {
@@ -371,6 +375,11 @@ var weakKeys = map[string]bool{
 // exit code and the message of the refusal, or 0. The message names what must be set: a
 // silent refusal gets worked around by disarming the guard.
 func checkBoot(c *config) (int, string) {
+	if c.sealedMode != "" && c.sealedMode != "off" {
+		if msg := c.checkSealedChat(); msg != "" {
+			return 2, msg
+		}
+	}
 	if c.filterUnavailable {
 		get := c.env
 		if get == nil {
@@ -558,20 +567,12 @@ func newGateway(c *config, logf func(string, ...any)) *gateway {
 	return g
 }
 
-// compileBuiltinPatterns compiles the floor, contentfloor.Patterns, with the case-insensitive
-// flag, skipping a pattern that does not compile, and reporting it: a skipped pattern is a
-// silent hole unless a line says so. A miner reads the same floor in the query of a search.
-func compileBuiltinPatterns(extra []compiledPattern, logf func(string, ...any)) []compiledPattern {
-	out := extra
-	for _, p := range contentfloor.Patterns {
-		re, err := regexp.Compile(`(?i)` + strings.ReplaceAll(p.Expr, `\b`, ""))
-		if err != nil {
-			logf("invalid pattern ignored (%s: %v)", p.Category, err)
-			continue
-		}
-		out = append(out, compiledPattern{cat: p.Category, re: re, unicodeBounds: true})
+// Operator patterns keep priority over the shared floor.
+func compileBuiltinPatterns(extra []compiledPattern, _ func(string, ...any)) []compiledPattern {
+	for _, p := range contentfloor.Builtins {
+		extra = append(extra, compiledPattern{cat: p.Category, re: p})
 	}
-	return out
+	return extra
 }
 
 // banner prints what the operator reads while the gateway comes up: where it listens, which

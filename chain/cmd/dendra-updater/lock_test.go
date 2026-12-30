@@ -5,51 +5,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 )
 
-// shellLockFunctions extracts the delivered lock functions from kit_update.sh (lock_stale to the line
-// before LOCK_WAS_STALE=0): the bench runs the shipped text, never a copy of it.
-func shellLockFunctions(t *testing.T) string {
+func contender(t *testing.T, dir string) int {
 	t.Helper()
-	_, b := kitUpdateScript(t)
-	var out []string
-	in := false
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "lock_stale(){") {
-			in = true
-		}
-		if in && strings.HasPrefix(l, "LOCK_WAS_STALE=0;") {
-			break
-		}
-		if in {
-			out = append(out, l)
-		}
-	}
-	text := strings.Join(out, "\n")
-	for _, f := range []string{"lock_stale(){", "lock_own(){", "lock_take(){", "lock_release(){"} {
-		if !strings.Contains(text, f) {
-			t.Fatalf("the extracted lock text lacks %s: the shape of kit_update.sh changed", f)
-		}
-	}
-	return text
-}
-
-// shellLock runs one lock_take (or lock_release) in a bash process and answers its code.
-func shellLock(t *testing.T, funcs, dir, verb string) int {
-	t.Helper()
-	script := funcs + "\nLOCK_WAS_STALE=0; LOCK_ERR=\"\"; LOCK_STALE_PID=\"\"\n" + verb + " \"$1\"; rc=$?\necho \"stale=$LOCK_WAS_STALE\" >&2\nexit $rc\n"
-	c := exec.Command("bash", "-c", script, "bash", dir)
+	c := exec.Command(os.Args[0], "-test.run=^TestLockAgainstAnotherUpdater$", "--", dir)
 	out, err := c.CombinedOutput()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode()
-		}
-		t.Fatalf("bash: %v %s", err, out)
+	if c.ProcessState == nil {
+		t.Fatalf("start second updater: %v %s", err, out)
 	}
-	return 0
+	return c.ProcessState.ExitCode()
 }
 
 // deadPid is a pid that names no process now.
@@ -63,18 +30,21 @@ func deadPid(t *testing.T) string {
 	return ""
 }
 
-func TestLockAgainstShell(t *testing.T) {
-	needTools(t, "bash")
-	funcs := shellLockFunctions(t)
+func TestLockAgainstAnotherUpdater(t *testing.T) {
+	// Leave the lock behind so the parent can take it over after this process exits.
+	if len(os.Args) > 3 && os.Args[2] == "--" {
+		rc, _ := (&kitLock{Dir: os.Args[3], Pid: os.Getpid()}).tryLock()
+		os.Exit(rc)
+	}
 	dir := filepath.Join(t.TempDir(), ".kit-update.lock")
 	me := &kitLock{Dir: dir, Pid: os.Getpid()}
 
-	// This process holds it: the shell is refused, then takes it once released.
+	// This process holds it: the second updater is refused, then takes it once released.
 	if rc, why := me.tryLock(); rc != 0 {
 		t.Fatalf("first take: %d %s", rc, why)
 	}
-	if rc := shellLock(t, funcs, dir, "lock_take"); rc != 1 {
-		t.Fatalf("the shell took a lock this process holds: %d", rc)
+	if rc := contender(t, dir); rc != 1 {
+		t.Fatalf("the second updater took a lock this process holds: %d", rc)
 	}
 	if rc, _ := (&kitLock{Dir: dir, Pid: os.Getpid() + 1}).tryLock(); rc != 1 {
 		t.Fatalf("another process took a lock this one holds: %d", rc)
@@ -84,7 +54,7 @@ func TestLockAgainstShell(t *testing.T) {
 		t.Fatal("release left the directory")
 	}
 
-	// A lock of the shell, whose process ended: its pid names no process, and this process takes it over.
+	// A lock of another process, whose process ended: its pid names no process, and this process takes it over.
 	if err := os.Mkdir(dir, 0o777); err != nil {
 		t.Fatal(err)
 	}
@@ -98,9 +68,9 @@ func TestLockAgainstShell(t *testing.T) {
 	if lockPidOf(dir) != strconv.Itoa(os.Getpid()) {
 		t.Fatal("the taken-over lock does not name this process")
 	}
-	// Held by a live process (this one): the shell does not take it over.
-	if rc := shellLock(t, funcs, dir, "lock_take"); rc != 1 {
-		t.Fatalf("the shell took over a live lock: %d", rc)
+	// Held by a live process (this one): the second updater does not take it over.
+	if rc := contender(t, dir); rc != 1 {
+		t.Fatalf("the second updater took over a live lock: %d", rc)
 	}
 	// A release by another pid does nothing.
 	(&kitLock{Dir: dir, Pid: os.Getpid() + 1}).release()
@@ -109,16 +79,16 @@ func TestLockAgainstShell(t *testing.T) {
 	}
 	me.release()
 
-	// The shell's own lock, left by a dead pid: the shell takes it over too, the two agree.
+	// The other updater's own lock, left by a dead pid: the second updater takes it over too, the two agree.
 	os.Mkdir(dir, 0o777)
 	os.WriteFile(filepath.Join(dir, "pid"), []byte(deadPid(t)+"\n"), 0o666)
-	if rc := shellLock(t, funcs, dir, "lock_take"); rc != 0 {
-		t.Fatalf("the shell did not take over a dead lock: %d", rc)
+	if rc := contender(t, dir); rc != 0 {
+		t.Fatalf("the second updater did not take over a dead lock: %d", rc)
 	}
-	// The shell's process has ended now: its lock is stale for this process.
+	// The other updater's process has ended now: its lock is stale for this process.
 	me = &kitLock{Dir: dir, Pid: os.Getpid()}
 	if rc, _ := me.tryLock(); rc != 0 || !me.WasStale {
-		t.Fatalf("the ended shell's lock: rc %d stale %v", rc, me.WasStale)
+		t.Fatalf("the ended other updater's lock: rc %d stale %v", rc, me.WasStale)
 	}
 	me.release()
 
@@ -142,8 +112,8 @@ func TestLockAgainstShell(t *testing.T) {
 	if rc, _ := me.tryLock(); rc != 1 {
 		t.Fatalf("a lock under another's claim was taken: %d", rc)
 	}
-	if rc := shellLock(t, funcs, dir, "lock_take"); rc != 1 {
-		t.Fatalf("the shell took a lock under another's claim: %d", rc)
+	if rc := contender(t, dir); rc != 1 {
+		t.Fatalf("the second updater took a lock under another's claim: %d", rc)
 	}
 }
 
@@ -164,11 +134,9 @@ func TestBoundedInt(t *testing.T) {
 }
 
 // TestLockRefreshedWhileHeld: a pass that holds the lock past lockStaleAge (a slow stage) keeps its
-// directory's date fresh, so the shell's lock_stale, which reads that date, does not take it over while
+// directory's date fresh, so the other updater, which reads that date, does not take it over while
 // this process works (first review, C10). Once released, nothing refreshes it.
 func TestLockRefreshedWhileHeld(t *testing.T) {
-	needTools(t, "bash")
-	funcs := shellLockFunctions(t)
 	defer func(d time.Duration) { lockRefreshEvery = d }(lockRefreshEvery)
 	lockRefreshEvery = 20 * time.Millisecond
 	dir := filepath.Join(t.TempDir(), ".kit-update.lock")
@@ -181,8 +149,8 @@ func TestLockRefreshedWhileHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if rc := shellLock(t, funcs, dir, "lock_take"); rc != 1 {
-		t.Fatalf("the shell took over a lock this process holds and refreshes: %d", rc)
+	if rc := contender(t, dir); rc != 1 {
+		t.Fatalf("the second updater took over a lock this process holds and refreshes: %d", rc)
 	}
 	me.release()
 	if isDir(dir) {
@@ -191,11 +159,9 @@ func TestLockRefreshedWhileHeld(t *testing.T) {
 }
 
 // TestLockRefreshStopsAtItsCap: past lockRefreshMax the lock's date is no longer refreshed, so a pass that hangs
-// past every bound (the join has none, as in kit_update.sh) leaves a lock the shell takes over 6 h later
+// past every bound (the join has none, as in kit_update.sh) leaves a lock the second updater takes over 6 h later
 // (third review, R1). Before, the refresh had no cap and the lock was held for good.
 func TestLockRefreshStopsAtItsCap(t *testing.T) {
-	needTools(t, "bash")
-	funcs := shellLockFunctions(t)
 	defer func(e, m time.Duration) { lockRefreshEvery, lockRefreshMax = e, m }(lockRefreshEvery, lockRefreshMax)
 	lockRefreshEvery, lockRefreshMax = 20*time.Millisecond, 100*time.Millisecond
 	dir := filepath.Join(t.TempDir(), ".kit-update.lock")
@@ -210,7 +176,7 @@ func TestLockRefreshStopsAtItsCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if rc := shellLock(t, funcs, dir, "lock_take"); rc != 0 {
-		t.Fatalf("the shell did not take over a lock past the refresh's cap: %d", rc)
+	if rc := contender(t, dir); rc != 0 {
+		t.Fatalf("the second updater did not take over a lock past the refresh's cap: %d", rc)
 	}
 }

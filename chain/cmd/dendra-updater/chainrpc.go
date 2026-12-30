@@ -6,10 +6,12 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -42,24 +44,7 @@ func rpcGet(url string) ([]byte, error) {
 	if resp.StatusCode >= 400 {
 		return nil, errors.New(resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-}
-
-func uvarint(b []byte, i int) (uint64, int, error) {
-	var x uint64
-	var s uint
-	for {
-		if i >= len(b) || s > 63 {
-			return 0, 0, errors.New("varint")
-		}
-		c := b[i]
-		i++
-		x |= uint64(c&127) << s
-		s += 7
-		if c < 128 {
-			return x, i, nil
-		}
-	}
+	return io.ReadAll(http.MaxBytesReader(nil, resp.Body, 1<<20))
 }
 
 // appliedHeight answers "?" (unread), "0" (never applied) or the height, in decimal.
@@ -107,25 +92,31 @@ func appliedHeight(rpc, plan string) string {
 	if err != nil {
 		return "?"
 	}
-	var h uint64
-	i := 0
-	if len(b) > 0 {
-		k, j, err := uvarint(b, 0)
-		if err != nil || k != 8 {
-			return "?"
-		}
-		if h, i, err = uvarint(b, j); err != nil {
-			return "?"
-		}
+	if len(b) == 0 {
+		return "0"
 	}
-	if i != len(b) {
+	key, n := binary.Uvarint(b)
+	if n <= 0 || key != 8 {
+		return "?"
+	}
+	h, m := binary.Uvarint(b[n:])
+	if m <= 0 || n+m != len(b) || h > math.MaxInt64 {
 		return "?"
 	}
 	return strconv.FormatUint(h, 10)
 }
 
 // chainHeight is the last block height the RPC answers, or -1 when it is not read.
-func chainHeight(rpc string) int64 {
+func chainHeight(rpc, network string) int64 {
+	var chain string
+	switch network {
+	case "mainnet":
+		chain = "dendra"
+	case "testnet":
+		chain = "dendra-testnet"
+	default:
+		return -1
+	}
 	base := rpcBase(rpc)
 	if base == "" {
 		return -1
@@ -136,12 +127,15 @@ func chainHeight(rpc string) int64 {
 	}
 	var doc struct {
 		Result struct {
+			NodeInfo struct {
+				Network string `json:"network"`
+			} `json:"node_info"`
 			SyncInfo struct {
 				Height string `json:"latest_block_height"`
 			} `json:"sync_info"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(body, &doc) != nil {
+	if json.Unmarshal(body, &doc) != nil || doc.Result.NodeInfo.Network != chain {
 		return -1
 	}
 	n, err := strconv.ParseInt(doc.Result.SyncInfo.Height, 10, 64)

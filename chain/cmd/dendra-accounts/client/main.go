@@ -92,28 +92,9 @@ type config struct {
 
 func loadConfig(env func(string) string) (config, error) {
 	var c config
-	need := func(name string) (string, error) {
-		v := strings.TrimSpace(env(name))
-		if v == "" {
-			return "", fmt.Errorf("%s is required", name)
-		}
-		return v, nil
-	}
-	// whole reads a whole number above zero; an empty value takes the owner's decision (R276), never a zero.
-	whole := func(name string, byDefault int64) (int64, error) {
-		v := strings.TrimSpace(env(name))
-		if v == "" {
-			return byDefault, nil
-		}
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n <= 0 {
-			return 0, fmt.Errorf("%s=%q is not a whole number above zero", name, v)
-		}
-		return n, nil
-	}
-	var err error
+	settings := workloadEnv(env)
 	for _, name := range []string{"DENDRA_WORKLOAD_GATEWAY", "DENDRA_WORKLOAD_REST"} {
-		v, err := need(name)
+		v, err := settings.need(name)
 		if err != nil {
 			return c, err
 		}
@@ -135,86 +116,24 @@ func loadConfig(env func(string) string) (config, error) {
 		return c, errors.New("DENDRA_WORKLOAD_API_KEY_FILE is required: the gateway's key is a file, never an environment variable")
 	}
 	c.apiKey = key
-	if c.address, err = need("DENDRA_WORKLOAD_ADDRESS"); err != nil {
+	if c.address, err = settings.need("DENDRA_WORKLOAD_ADDRESS"); err != nil {
 		return c, err
 	}
 	if hrp, data, err := bech32.DecodeAndConvert(c.address); err != nil || hrp != "dendra" || len(data) != 20 {
 		return c, fmt.Errorf("DENDRA_WORKLOAD_ADDRESS=%q is not an account address", c.address)
 	}
-	secs, err := whole("DENDRA_WORKLOAD_INTERVAL_SECONDS", defaultIntervalSeconds)
-	if err != nil {
+
+	if err := c.loadSchedule(settings); err != nil {
 		return c, err
 	}
-	bounded := func(name string, fallback, lower, limit int64) (int64, error) {
-		n, err := whole(name, fallback)
-		if err != nil || n < lower || n > limit {
-			return 0, fmt.Errorf("%s must be between %d and %d", name, lower, limit)
-		}
-		return n, nil
-	}
-	minimum, err := bounded("DENDRA_WORKLOAD_MIN_INTERVAL_SECONDS", int64(minInterval/time.Second), 1, 86400)
-	if err != nil {
+	if err := c.loadLimits(settings); err != nil {
 		return c, err
 	}
-	if secs < minimum || secs > 86400 {
-		return c, fmt.Errorf("interval must be between %d and 86400 seconds", minimum)
-	}
-	c.interval = time.Duration(secs) * time.Second
-	workers, err := bounded("DENDRA_WORKLOAD_CONCURRENCY", 1, 1, workloadbudget.MaxConcurrency)
-	if err != nil {
-		return c, err
-	}
-	c.concurrency = int(workers)
-	if c.unservedBlocks, err = bounded("DENDRA_WORKLOAD_UNSERVED_BLOCKS", 120, 1, 100000); err != nil {
-		return c, err
-	}
-	if c.declareBlocks, err = bounded("DENDRA_WORKLOAD_DECLARE_BLOCKS", max(4320, c.unservedBlocks), c.unservedBlocks, 100000); err != nil {
-		return c, err
-	}
-	questions, err := bounded("DENDRA_WORKLOAD_MAX_QUESTIONS_PER_DAY", maxQuestionsPerDay, 1, hardQuestionsPerDay)
-	if err != nil {
-		return c, err
-	}
-	c.questionLimit = int(questions)
-	if c.maxTokens, err = bounded("DENDRA_WORKLOAD_MAX_TOKENS", maxTokens, workloadbudget.MinOutputTokens, workloadbudget.MaxOutputTokens); err != nil {
-		return c, err
-	}
-	if c.minTokens, err = bounded("DENDRA_WORKLOAD_MIN_TOKENS", min(maxTokens, c.maxTokens), workloadbudget.MinOutputTokens, c.maxTokens); err != nil {
-		return c, err
-	}
-	if c.targetPercent, err = bounded("DENDRA_WORKLOAD_TARGET_PERCENT", 0, 1, 100); err != nil {
-		return c, err
-	}
-	if c.jobsPerMiner, err = bounded("DENDRA_WORKLOAD_JOBS_PER_MINER", 0, 1, 20000); err != nil {
-		return c, err
-	}
-	if c.dayBudget, err = whole("DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", 0); err != nil {
-		return c, err
-	}
-	if c.total, err = whole("DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", 0); err != nil {
-		return c, err
-	}
-	if c.dayBudget < 1 || c.total < 1 || c.dayBudget > workloadbudget.DailyLimit || c.total > workloadbudget.LifetimeLimit {
-		return c, errors.New("set workload daily and lifetime budgets within the R293 limits")
-	}
-	if c.fee, err = whole("DENDRA_FEE", 0); err != nil || c.fee == 0 {
-		return c, errors.New("set a positive workload escrow ceiling")
-	}
-	if c.gas, err = bounded("DENDRA_GAS_RESERVE_UDNDR", 0, 1000, 50000); err != nil {
-		return c, err
-	}
-	if c.gas > (math.MaxInt64-c.fee)/(1+workloadbudget.PricedSettlements) {
-		return c, errors.New("invalid or overflowing workload gas reserve")
-	}
-	c.jobMax = c.fee + c.gas*(1+workloadbudget.PricedSettlements)
-	if c.floor, err = bounded("DENDRA_WORKLOAD_FLOOR_UDNDR", 0, workloadbudget.MinimumFloor, math.MaxInt64); err != nil {
-		return c, err
-	}
-	if c.dataDir, err = need("DENDRA_WORKLOAD_DATA_DIR"); err != nil {
+	if c.dataDir, err = settings.need("DENDRA_WORKLOAD_DATA_DIR"); err != nil {
 		return c, err
 	}
 	c.approvalPath = "/run/workload-day-budget"
-	if c.approval, err = need("DENDRA_WORKLOAD_APPROVAL"); err != nil {
+	if c.approval, err = settings.need("DENDRA_WORKLOAD_APPROVAL"); err != nil {
 		return c, err
 	}
 	c.relay = strings.TrimRight(strings.TrimSpace(env("DENDRA_WORKLOAD_RELAY")), "/")
@@ -231,7 +150,112 @@ func loadConfig(env func(string) string) (config, error) {
 	return c, nil
 }
 
+type workloadEnv func(string) string
+
+func (env workloadEnv) need(name string) (string, error) {
+	v := strings.TrimSpace(env(name))
+	if v == "" {
+		return "", fmt.Errorf("%s is required", name)
+	}
+	return v, nil
+}
+
+func (env workloadEnv) whole(name string, byDefault int64) (int64, error) {
+	v := strings.TrimSpace(env(name))
+	if v == "" {
+		return byDefault, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s=%q is not a whole number above zero", name, v)
+	}
+	return n, nil
+}
+
+func (env workloadEnv) bounded(name string, fallback, lower, limit int64) (int64, error) {
+	n, err := env.whole(name, fallback)
+	if err != nil || n < lower || n > limit {
+		return 0, fmt.Errorf("%s must be between %d and %d", name, lower, limit)
+	}
+	return n, nil
+}
+
+func (c *config) loadSchedule(env workloadEnv) error {
+	secs, err := env.whole("DENDRA_WORKLOAD_INTERVAL_SECONDS", defaultIntervalSeconds)
+	if err != nil {
+		return err
+	}
+	minimum, err := env.bounded("DENDRA_WORKLOAD_MIN_INTERVAL_SECONDS", int64(minInterval/time.Second), 1, 86400)
+	if err != nil {
+		return err
+	}
+	if secs < minimum || secs > 86400 {
+		return fmt.Errorf("interval must be between %d and 86400 seconds", minimum)
+	}
+	c.interval = time.Duration(secs) * time.Second
+	workers, err := env.bounded("DENDRA_WORKLOAD_CONCURRENCY", 1, 1, workloadbudget.MaxConcurrency)
+	if err != nil {
+		return err
+	}
+	c.concurrency = int(workers)
+	if c.unservedBlocks, err = env.bounded("DENDRA_WORKLOAD_UNSERVED_BLOCKS", 120, 1, 100000); err != nil {
+		return err
+	}
+	if c.declareBlocks, err = env.bounded("DENDRA_WORKLOAD_DECLARE_BLOCKS", max(4320, c.unservedBlocks), c.unservedBlocks, 100000); err != nil {
+		return err
+	}
+	questions, err := env.bounded("DENDRA_WORKLOAD_MAX_QUESTIONS_PER_DAY", maxQuestionsPerDay, 1, hardQuestionsPerDay)
+	if err != nil {
+		return err
+	}
+	c.questionLimit = int(questions)
+	if c.maxTokens, err = env.bounded("DENDRA_WORKLOAD_MAX_TOKENS", maxTokens, workloadbudget.MinOutputTokens, workloadbudget.MaxOutputTokens); err != nil {
+		return err
+	}
+	if c.minTokens, err = env.bounded("DENDRA_WORKLOAD_MIN_TOKENS", min(maxTokens, c.maxTokens), workloadbudget.MinOutputTokens, c.maxTokens); err != nil {
+		return err
+	}
+	if c.targetPercent, err = env.bounded("DENDRA_WORKLOAD_TARGET_PERCENT", 0, 1, 100); err != nil {
+		return err
+	}
+	if c.jobsPerMiner, err = env.bounded("DENDRA_WORKLOAD_JOBS_PER_MINER", 0, 1, 20000); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (c *config) loadLimits(env workloadEnv) error {
+	var err error
+	if c.dayBudget, err = env.whole("DENDRA_WORKLOAD_DAY_BUDGET_UDNDR", 0); err != nil {
+		return err
+	}
+	if c.total, err = env.whole("DENDRA_WORKLOAD_TOTAL_BUDGET_UDNDR", 0); err != nil {
+		return err
+	}
+	if c.dayBudget < 1 || c.total < 1 || c.dayBudget > workloadbudget.DailyLimit || c.total > workloadbudget.LifetimeLimit {
+		return errors.New("set workload daily and lifetime budgets within the R293 limits")
+	}
+	if c.fee, err = env.whole("DENDRA_FEE", 0); err != nil || c.fee == 0 {
+		return errors.New("set a positive workload escrow ceiling")
+	}
+	if c.gas, err = env.bounded("DENDRA_GAS_RESERVE_UDNDR", 0, 1000, 50000); err != nil {
+		return err
+	}
+	if c.gas > (math.MaxInt64-c.fee)/(1+workloadbudget.PricedSettlements) {
+		return errors.New("invalid or overflowing workload gas reserve")
+	}
+	c.jobMax = c.fee + c.gas*(1+workloadbudget.PricedSettlements)
+	if c.floor, err = env.bounded("DENDRA_WORKLOAD_FLOOR_UDNDR", 0, workloadbudget.MinimumFloor, math.MaxInt64); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 type workload struct {
+	/*
+	*/
 	lateRunning   map[string]bool
 	legacyRunning bool
 	detachedAt    int64
@@ -371,50 +395,16 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 		reason := map[string]any{"time": w.now().UTC(), "reason": err.Error()}
 		return false, errors.Join(err, writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), reason))
 	}
+	/*
+	*/
 	if recoveryOnly && s.Active == nil {
 		return false, nil
 	}
-	status := runStatus{Time: w.now().UTC(), DayBudget: w.cfg.dayBudget, TotalBudget: w.cfg.total}
-	status.Pending = s.Pending
-	turnJob := s.Active
+
+	turn := workerTurn{path: path, state: &s, job: s.Active}
+	turn.status = runStatus{Time: w.now().UTC(), DayBudget: w.cfg.dayBudget, TotalBudget: w.cfg.total, Pending: s.Pending}
 	defer func() {
-		status.Time = w.now().UTC()
-		status.Pending = s.Pending
-		status.SettlementReopenings = map[string][]workloadobs.SettlementReopening{}
-		if turnJob != nil && len(turnJob.Reopenings) != 0 {
-			status.SettlementReopenings[turnJob.JobID] = turnJob.Reopenings
-		}
-		status.SettlementHolds = map[string]string{}
-		for _, worker := range s.Slots {
-			if worker.Active != nil && len(worker.Active.Reopenings) != 0 {
-				status.SettlementReopenings[worker.Pending] = worker.Active.Reopenings
-			}
-			if worker.SettlementHold != "" && worker.Pending != "" {
-				status.SettlementHolds[worker.Pending] = worker.SettlementHold
-			}
-		}
-		if s.SettlementHold != "" && s.Pending != "" {
-			status.SettlementHolds[s.Pending] = s.SettlementHold
-		}
-		// Waits are kept in memory only, for the jobs still pending in a slot.
-		pending := map[string]bool{s.Pending: true}
-		for _, worker := range s.Slots {
-			pending[worker.Pending] = true
-		}
-		status.SettlementWaits = map[string]string{}
-		for job, wait := range w.lateWhy {
-			if !pending[job] {
-				delete(w.lateWhy, job)
-				continue
-			}
-			status.SettlementWaits[job] = wait.why
-		}
-		status.Spent = s.Spent
-		status.DaySpent = s.DaySpent
-		if e != nil {
-			status.Reason = e.Error()
-		}
-		if err := writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), status); e == nil && err != nil {
+		if err := w.reportTurn(&turn, e); e == nil {
 			e = err
 		}
 	}()
@@ -432,56 +422,161 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	if s.Unarchived != nil {
 		return false, finishArchive(path, &s)
 	}
-	bctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	bal, err := w.readBalance(bctx)
-	cancel()
+
+	turn.balance, err = w.turnBalance(ctx)
 	if err != nil {
-		status.Reason = err.Error()
-		w.say(status.Reason)
+		turn.status.Reason = err.Error()
+		w.say(turn.status.Reason)
 		return false, nil
 	}
-	day := w.now().UTC().Format(time.DateOnly)
-	if day < s.Day {
-		return false, errors.New("UTC date moved backwards")
-	}
-	h, err := w.debits(ctx, day, s.Pending)
-	if err != nil {
+	if err := w.reconcileTurn(ctx, &turn, recoveryOnly); err != nil {
 		return false, err
 	}
-	if s.LateCutoff == 0 && h.head > 0 {
-		s.LateCutoff = h.head
-		if err = saveState(path, s); err != nil {
-			return false, err
+	if err := w.finishReceipts(ctx, &s, path); err != nil {
+		return false, err
+	}
+	if recoveryOnly {
+		return false, nil
+	}
+	sent, e = w.tryOpening(ctx, &turn)
+	if !sent && e == nil {
+		attempted, err := w.payDetached(ctx, &s, turn.history, turn.balance, path)
+		if !attempted && err == nil {
+			err = w.declareDetached(ctx, &s, turn.history, turn.balance, path)
+		}
+		return false, err
+	}
+	return sent, e
+}
+
+// Keep the original job for the status report even if reconciliation frees its slot.
+type workerTurn struct {
+	path    string
+	state   *state
+	status  runStatus
+	job     *workloadobs.Job
+	balance int64
+	day     string
+	history history
+}
+
+func (w *workload) reportTurn(turn *workerTurn, e error) error {
+	s, status, turnJob := turn.state, turn.status, turn.job
+	status.Time = w.now().UTC()
+	status.Pending = s.Pending
+	status.SettlementReopenings = map[string][]workloadobs.SettlementReopening{}
+	if turnJob != nil && len(turnJob.Reopenings) != 0 {
+		status.SettlementReopenings[turnJob.JobID] = turnJob.Reopenings
+	}
+	status.SettlementHolds = map[string]string{}
+	for _, worker := range s.Slots {
+		if worker.Active != nil && len(worker.Active.Reopenings) != 0 {
+			status.SettlementReopenings[worker.Pending] = worker.Active.Reopenings
+		}
+		if worker.SettlementHold != "" && worker.Pending != "" {
+			status.SettlementHolds[worker.Pending] = worker.SettlementHold
+		}
+	}
+	if s.SettlementHold != "" && s.Pending != "" {
+		status.SettlementHolds[s.Pending] = s.SettlementHold
+	}
+	// Waits are kept in memory only, for the jobs still pending in a slot.
+	pending := map[string]bool{s.Pending: true}
+	for _, worker := range s.Slots {
+		pending[worker.Pending] = true
+	}
+	status.SettlementWaits = map[string]string{}
+	for job, wait := range w.lateWhy {
+		if !pending[job] {
+			delete(w.lateWhy, job)
+			continue
+		}
+		status.SettlementWaits[job] = wait.why
+	}
+	status.Spent = s.Spent
+	status.DaySpent = s.DaySpent
+	if e != nil {
+		status.Reason = e.Error()
+	}
+
+	return writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), status)
+}
+
+func (w *workload) turnBalance(ctx context.Context) (int64, error) {
+	bctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return w.readBalance(bctx)
+}
+
+func (w *workload) refreshDebits(ctx context.Context, turn *workerTurn) error {
+	day := w.now().UTC().Format(time.DateOnly)
+	if day < turn.state.Day {
+		return errors.New("UTC date moved backwards")
+	}
+	h, err := w.debits(ctx, day, turn.state.Pending)
+	if err != nil {
+		return err
+	}
+	turn.day, turn.history = day, h
+	return nil
+}
+
+func (w *workload) reconcileTurn(ctx context.Context, turn *workerTurn, recoveryOnly bool) error {
+	s, path := turn.state, turn.path
+	if err := w.refreshDebits(ctx, turn); err != nil {
+		return err
+	}
+	if s.LateCutoff == 0 && turn.history.head > 0 {
+		s.LateCutoff = turn.history.head
+		if err := saveState(path, *s); err != nil {
+			return err
+		}
+	}
+	pending, err := w.pendingReceipt(ctx, s, path)
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		turn.job = s.Active
+		turn.balance, err = w.turnBalance(ctx)
+		if err != nil {
+			return err
+		}
+		if err := w.refreshDebits(ctx, turn); err != nil {
+			return err
 		}
 	}
 	oldDay := s.Day
-	if err = w.reconcileBudget(ctx, &s, &h, !recoveryOnly); err != nil {
-		return false, err
+	if err := w.reconcileBudget(ctx, s, &turn.history, !recoveryOnly); err != nil {
+		return err
 	}
-	var refusedModel string
 	if s.Active != nil {
-		attempted, err := w.retryPrimary(ctx, &s, h, bal, path)
+		attempted, err := w.retryPrimary(ctx, s, turn.history, turn.balance, path)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if attempted {
-			// Another worker may have checkpointed spend while the gateway waited.
-			day = w.now().UTC().Format(time.DateOnly)
+			// A peer may have checkpointed spend during the gateway call.
 			oldDay = s.Day
-			if day < oldDay {
-				return false, errors.New("UTC date moved backwards")
+			if err := w.refreshDebits(ctx, turn); err != nil {
+				return err
 			}
-			h, err = w.debits(ctx, day, s.Pending)
-			if err != nil {
-				return false, err
-			}
-			if err = w.reconcileBudget(ctx, &s, &h, false); err != nil {
-				return false, err
+			if err := w.reconcileBudget(ctx, s, &turn.history, false); err != nil {
+				return err
 			}
 		}
+	}
+	var refusedModel string
+	h := turn.history
+	if s.Active != nil {
 		j := s.Active
-		if err := w.reconcile(ctx, &s, h); err != nil {
-			return false, err
+		if pending != nil {
+			err = w.applyReconciliation(ctx, s, h, pending)
+		} else {
+			err = w.reconcile(ctx, s, h)
+		}
+		if err != nil {
+			return err
 		}
 		if s.Active == nil {
 			switch {
@@ -492,9 +587,22 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 			}
 		}
 	}
-	if err = s.observe(day, h); err != nil {
-		return false, err
+	if err := w.checkpointTurn(turn, oldDay, refusedModel); err != nil {
+		return err
 	}
+	if recoveryOnly {
+		return nil
+	}
+	return w.declareUnserved(ctx, s, h, turn.balance, path)
+}
+
+func (w *workload) checkpointTurn(turn *workerTurn, oldDay, refusedModel string) error {
+	s, h, day := turn.state, turn.history, turn.day
+	if err := s.observe(day, h); err != nil {
+		return err
+	}
+	/*
+	*/
 	if s.Version >= 3 {
 		s.Version = 5
 	}
@@ -507,64 +615,58 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	if refusedModel != "" {
 		s.coolModel(refusedModel, w.now())
 	}
-	if err = saveState(path, s); err != nil {
-		return false, err
-	}
-	if !recoveryOnly {
-		if err = w.declareUnserved(ctx, &s, h, bal, path); err != nil {
-			return false, err
-		}
-	}
+	return saveState(turn.path, *s)
+}
+
+func (w *workload) finishReceipts(ctx context.Context, s *state, path string) error {
 	if s.Unarchived != nil {
-		if err = finishArchive(path, &s); err != nil {
-			return false, err
+		if err := finishArchive(path, s); err != nil {
+			return err
 		}
 	}
 	// An older checkpoint may have stopped between detachment and acknowledgement.
 	if s.Detached[s.Ack] != nil || s.DetachedAcks[s.Ack] != "" {
 		s.Ack = ""
-		if err = saveState(path, s); err != nil {
-			return false, err
+		if err := saveState(path, *s); err != nil {
+			return err
 		}
 	}
 	if s.Ack != "" {
 		res, err := w.receiptRequest(ctx, "ack", s.Ack, s.Journal)
 		if err != nil {
-			return false, err
+			return err
 		}
 		_ = res.Body.Close() // the status is already read; a close error changes nothing
 		if res.StatusCode != 200 {
-			return false, errors.New("private receipt cleanup needs reconciliation")
+			return errors.New("private receipt cleanup needs reconciliation")
 		}
 		s.Ack = ""
-		if err = saveState(path, s); err != nil {
-			return false, err
+		if err := saveState(path, *s); err != nil {
+			return err
 		}
 	}
-	if err = w.ackDetached(ctx, &s, path); err != nil {
-		return false, err
-	}
-	if recoveryOnly {
+
+	return w.ackDetached(ctx, s, path)
+}
+
+func (w *workload) tryOpening(ctx context.Context, turn *workerTurn) (bool, error) {
+	s, status, bal := turn.state, &turn.status, turn.balance
+	stop := func(why string) (bool, error) {
+		status.Reason = why
+		w.say(why)
 		return false, nil
 	}
-	defer func() {
-		if !sent && e == nil {
-			var attempted bool
-			attempted, e = w.payDetached(ctx, &s, h, bal, path)
-			if !attempted && e == nil {
-				e = w.declareDetached(ctx, &s, h, bal, path)
-			}
-		}
-	}()
-	stop := func(why string) (bool, error) { status.Reason = why; w.say(why); return false, nil }
+	/*
+	*/
 	overhead := w.cfg.jobMax - w.cfg.fee
-	if s.Pending != "" && s.SettlementHold != "" {
-		return stop(fmt.Sprintf("job %s: %s", s.Pending, s.SettlementHold))
-	}
-	if why := w.decide(&s, bal, overhead+1); why != "" {
+	if why := w.decide(s, bal, overhead+1); why != "" {
+		if s.Pending != "" && s.Active != nil && s.SettlementHold == "" {
+			status.Reason = why
+			return false, nil
+		}
 		return stop(why)
 	}
-	if slot >= w.cfg.concurrency {
+	if s.worker >= w.cfg.concurrency {
 		return stop("worker retired")
 	}
 	readCtx, done := context.WithTimeout(ctx, 30*time.Second)
@@ -579,19 +681,8 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 		return stop("cannot verify active miners: " + err.Error())
 	}
 	weights := w.realCounts(keepOnline(models, online))
-	var summary []string
-	for _, m := range models {
-		reason := m.Reason
-		if reason == "" {
-			reason = "available for simulation"
-		}
-		summary = append(summary, fmt.Sprintf("%s/%s: %d online, %s", m.Class, m.ID, len(m.Miners), reason))
-	}
-	inventory := strings.Join(summary, ", ")
-	if w.lastInventory != inventory {
-		w.logf("registry: %s", inventory)
-		w.lastInventory = inventory
-	}
+
+	w.reportInventory(models)
 	var entropy [24]byte
 	if _, err = rand.Read(entropy[:]); err != nil {
 		return false, err
@@ -599,37 +690,13 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	seed := int64(binary.BigEndian.Uint64(entropy[:8]))
 	jobID := "w" + hex.EncodeToString(entropy[8:])
 	limit := w.cfg.minTokens + prng.New(prng.NewPCG(uint64(seed), 2)).Int64N(w.cfg.maxTokens-w.cfg.minTokens+1)
-	questionTime := w.now()
-	questions := map[string]prompt{}
-	for i := range models {
-		if models[i].Reason == "" {
-			m := &models[i]
-			// Two miners that leave a question unanswered point to the question, not to a machine.
-			ps := w.prompts
-			if silent := s.SilentQuestions[m.ID]; len(silent) > 0 {
-				kept := slices.DeleteFunc(slices.Clone(ps), func(p prompt) bool { return len(silent[p.ID]) >= 2 })
-				if len(kept) > 0 {
-					ps = kept
-				}
-			}
-			p, err := selectQuestion(path, &s, drawPrompt(ps, seed), ps, w.prompts, seed, m.Class, jobID, questionTime)
-			if err != nil {
-				return false, err
-			}
-			// The quote is that of the question sent, the one the gateway prices; it is kept in both admission and dispatch.
-			input := workloadbudget.PromptTokens("User: " + p.Prompt + "\nAssistant:")
-			fee, ok := w.cfg.escrow(*m, input, limit)
-			if !ok {
-				m.Reason = "unavailable price or fee above escrow ceiling"
-				continue
-			}
-			questions[m.ID] = p
-			m.Fee = fee
-			models[i].Reason = w.decide(&s, bal, models[i].Fee+overhead)
-		}
+
+	questions, err := w.quotePrompts(turn, models, seed, jobID, limit)
+	if err != nil {
+		return false, err
 	}
-	s.detachedLoad = w.recentDetached(readCtx, &s, h, weights)
-	m, shares := choose(models, weights, &s, w.cfg.jobsPerMiner, w.now())
+	s.detachedLoad = w.recentDetached(readCtx, s, turn.history, weights)
+	m, shares := choose(models, weights, s, w.cfg.jobsPerMiner, w.now())
 	status.Classes = shares
 	if m == nil {
 		return stop("no model is eligible for another opening")
@@ -643,7 +710,7 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	if occupied >= min(w.cfg.concurrency, len(online)) {
 		return stop("all available workers are occupied")
 	}
-	if why := w.decide(&s, bal, m.Fee+overhead); why != "" {
+	if why := w.decide(s, bal, m.Fee+overhead); why != "" {
 		return stop(why)
 	}
 	generation, err := w.journalID(ctx)
@@ -652,24 +719,104 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	}
 	s.Journal = generation
 	p := questions[m.ID]
-	j := &workloadobs.Job{BudgetDay: day, MaxTokens: limit, Time: w.now().UTC(), Corpus: corpusVersion, Journal: generation, JobID: jobID, Class: m.Class, Model: m.ID, Servers: len(m.Miners),
-		ID: p.ID, Family: requestFamily, Seed: seed, Prompt: p.Prompt, PromptChars: utf8.RuneCountInString(p.Prompt), Fee: m.Fee, Stages: map[string]workloadobs.Stage{}}
-	if err = w.cfg.checkApproval(); err != nil {
+	j := &workloadobs.Job{
+		BudgetDay: turn.day, MaxTokens: limit, Time: w.now().UTC(), Corpus: corpusVersion,
+		Journal: generation, JobID: jobID, Class: m.Class, Model: m.ID, Servers: len(m.Miners),
+		ID: p.ID, Family: requestFamily, Seed: seed, Prompt: p.Prompt,
+		PromptChars: utf8.RuneCountInString(p.Prompt), Fee: m.Fee, Stages: map[string]workloadobs.Stage{},
+	}
+	why, err := w.prepareDispatch(ctx, turn, j, height)
+	if err != nil {
 		return false, err
+	}
+	if why != "" {
+		return stop(why)
+	}
+	if err := w.reserveJob(turn, j, m, overhead); err != nil {
+		return false, err
+	}
+	return w.dispatch(ctx, turn, j, m)
+}
+
+// Check approval and the day on both sides of the storage and network calls.
+func (w *workload) prepareDispatch(ctx context.Context, turn *workerTurn, j *workloadobs.Job, height int64) (string, error) {
+	day := turn.day
+	if err := w.cfg.checkApproval(); err != nil {
+		return "", err
 	}
 	if w.now().UTC().Format(time.DateOnly) != day {
-		return stop("UTC day changed during admission")
+		return "UTC day changed during admission", nil
 	}
-	if err = w.put(ctx, j); err != nil {
-		return false, err
+	if err := w.put(ctx, j); err != nil {
+		return "", err
 	}
 	w.measureRPC(ctx, j)
-	if err = w.cfg.checkApproval(); err != nil {
-		return false, err
+	/*
+	*/
+	if err := w.cfg.checkApproval(); err != nil {
+		return "", err
 	}
 	if w.now().UTC().Format(time.DateOnly) != day {
-		return stop("UTC day changed before dispatch")
+		return "UTC day changed before dispatch", nil
 	}
+	return "", nil
+}
+
+func (w *workload) reportInventory(models []candidate) {
+	var summary []string
+	for _, m := range models {
+		reason := m.Reason
+		if reason == "" {
+			reason = "available for simulation"
+		}
+		summary = append(summary, fmt.Sprintf("%s/%s: %d online, %s", m.Class, m.ID, len(m.Miners), reason))
+	}
+	inventory := strings.Join(summary, ", ")
+	if w.lastInventory != inventory {
+		w.logf("registry: %s", inventory)
+		w.lastInventory = inventory
+	}
+}
+
+func (w *workload) quotePrompts(turn *workerTurn, models []candidate, seed int64, jobID string, limit int64) (map[string]prompt, error) {
+	s := turn.state
+	overhead := w.cfg.jobMax - w.cfg.fee
+	questionTime := w.now()
+	questions := map[string]prompt{}
+	for i := range models {
+		m := &models[i]
+		if m.Reason != "" {
+			continue
+		}
+		// Two miners that leave a question unanswered point to the question, not to a machine.
+		ps := w.prompts
+		if silent := s.SilentQuestions[m.ID]; len(silent) > 0 {
+			kept := slices.DeleteFunc(slices.Clone(ps), func(p prompt) bool { return len(silent[p.ID]) >= 2 })
+			if len(kept) > 0 {
+				ps = kept
+			}
+		}
+		p, err := selectQuestion(turn.path, s, drawPrompt(ps, seed), ps, w.prompts, seed, m.Class, jobID, questionTime)
+		if err != nil {
+			return nil, err
+		}
+		// The quote is that of the question sent, the one the gateway prices; it is kept in both admission and dispatch.
+		input := workloadbudget.PromptTokens("User: " + p.Prompt + "\nAssistant:")
+		fee, ok := w.cfg.escrow(*m, input, limit)
+		if !ok {
+			m.Reason = "unavailable price or fee above escrow ceiling"
+			continue
+		}
+		questions[m.ID] = p
+		m.Fee = fee
+		m.Reason = w.decide(s, turn.balance, m.Fee+overhead)
+	}
+	return questions, nil
+}
+
+func (w *workload) reserveJob(turn *workerTurn, j *workloadobs.Job, m *candidate, overhead int64) error {
+	amount := m.Fee + overhead
+	s, status := turn.state, &turn.status
 	if s.Use == nil {
 		s.Use = map[string]usage{}
 	}
@@ -677,20 +824,25 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	s.recordClass(m.ID, m.Class)
 	s.AwaitingReply = true
 	s.QuotaHeld = true
-	u.Reserved += m.Fee + overhead
+	u.Reserved += amount
 	s.Use[m.ID] = u
 	s.Pending = j.JobID
 	s.Active = j
-	s.Reservation = m.Fee + overhead
+	s.Reservation = amount
 	s.Version = 5
 	status.Pending = s.Pending
 	status.Reason = "waiting for the private gateway"
-	if err = writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), status); err != nil {
-		return false, err
+	if err := writeJSON(filepath.Join(w.cfg.dataDir, "status.json"), status); err != nil {
+		return err
 	}
-	if err = saveState(path, s); err != nil {
-		return false, err
-	}
+	/*
+	*/
+
+	return saveState(turn.path, *s)
+}
+
+func (w *workload) dispatch(ctx context.Context, turn *workerTurn, j *workloadobs.Job, m *candidate) (bool, error) {
+	s, status, path := turn.state, &turn.status, turn.path
 	// The reservation is durable. Release the checkpoint while the primary works.
 	reservedAt := j.Time
 	w.mu.Unlock()
@@ -699,7 +851,9 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	cancelJob()
 	w.mu.Lock()
 	line := archivedJob(j, reservedAt, reportedCost)
-	s, err = loadWorker(path, slot)
+
+	current, err := loadWorker(path, s.worker)
+	*s = current
 	if err != nil {
 		return true, errors.Join(err, archiveAnswer(w.cfg.dataDir, *line))
 	}
@@ -715,10 +869,10 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	if j.OpeningRefused == nil || !*j.OpeningRefused {
 		s.countQuestion()
 	}
-	if err = saveState(path, s); err != nil {
+	if err = saveState(path, *s); err != nil {
 		return true, errors.Join(fmt.Errorf("cannot checkpoint the reply: %w", err), archiveAnswer(w.cfg.dataDir, *line))
 	}
-	if err = finishArchive(path, &s); err != nil {
+	if err = finishArchive(path, s); err != nil {
 		return true, err
 	}
 	certified := j.GatewayReceipt && (j.NotBroadcast || j.NoDebit) && len(j.Hashes) == 0 && !j.UnknownBroadcast
@@ -733,17 +887,19 @@ func (w *workload) stepTurn(ctx context.Context, slot int, recoveryOnly bool) (s
 	if certified {
 		s.finishSlot(0, true)
 		s.coolModel(m.ID, w.now())
-		if err = saveState(path, s); err != nil {
+		if err = saveState(path, *s); err != nil {
 			return false, err
 		}
 		status.Reason = j.Error
 	}
-	w.logf("job %s class %s model %s question %s seed %d: %s", j.JobID, j.Class, j.Model, j.ID, seed, status.Reason)
+	w.logf("job %s class %s model %s question %s seed %d: %s", j.JobID, j.Class, j.Model, j.ID, j.Seed, status.Reason)
 	w.said = ""
 	return !certified, nil
 }
 
 type runStatus struct {
+	/*
+	*/
 	SettlementReopenings map[string][]workloadobs.SettlementReopening `json:"settlement_reopenings,omitempty"`
 
 	SettlementHolds map[string]string      `json:"settlement_holds,omitempty"`
@@ -812,29 +968,16 @@ func main() {
 		os.Exit(2)
 	}
 	w := openWorkload(cfg, logger.Printf)
-	scope := telemetry.Scope{Network: os.Getenv("DENDRA_TELEMETRY_NETWORK"), Genesis: os.Getenv("DENDRA_TELEMETRY_GENESIS")}
-	w.cfg.network = scope.Network
-	if !scope.Valid() {
-		logger.Fatal("invalid private telemetry scope")
-	}
-	dsn, set, err := credfile.Read(os.Getenv, "DENDRA_WORKLOAD_DSN")
-	if err != nil || !set {
-		logger.Fatal("private workload database connection file required")
-	}
-	db, err := sql.Open("postgres", dsn)
+	db, scope, err := w.openTelemetry()
 	if err != nil {
-		logger.Fatal("invalid private database connection")
+		logger.Fatal(err)
 	}
 	defer db.Close()
-	w.put = func(ctx context.Context, j *workloadobs.Job) error {
-		write, done := context.WithTimeout(ctx, 10*time.Second)
-		defer done()
-		if err := workloadobs.Save(write, db, scope, j); err != nil {
-			return errors.New("private workload storage unavailable")
-		}
-		return nil
-	}
-	if len(os.Args) > 1 {
+	hasCommand := len(os.Args) > 1
+	minimum := false
+	/*
+	*/
+	if hasCommand {
 		if len(os.Args) != 2 || os.Args[1] != "--init-state" {
 			logger.Fatal("expected --init-state or no arguments")
 		}
@@ -843,56 +986,100 @@ func main() {
 		}
 		return
 	}
-	logger.Printf("client key %s, %d workers at interval %s, daily budget %s, lifetime budget %s, balance floor %s, daily question limit %d", cfg.address, cfg.concurrency, cfg.interval, dndr(cfg.dayBudget), dndr(cfg.total), dndr(cfg.floor), cfg.questionLimit)
+	logger.Printf("client key %s, %d workers at interval %s, daily budget %s, lifetime budget %s, balance floor %s, daily question limit %d",
+		cfg.address, cfg.concurrency, cfg.interval, dndr(cfg.dayBudget), dndr(cfg.total), dndr(cfg.floor), cfg.questionLimit)
 	lock, err := lockData(cfg.dataDir)
 	if err != nil {
 		logger.Fatal(err)
 	}
 	defer lock.Close()
-	if err := os.Remove("/tmp/workload-ready"); err != nil && !os.IsNotExist(err) {
+
+	s, head, err := w.startupState(minimum)
+	if err != nil {
 		logger.Fatal(err)
+	}
+	go w.follow(db, scope, head)
+	w.refreshSpeed(db, scope)
+	go w.followSpeed(db, scope)
+	workers := w.cfg.concurrency
+	for slot := range s.Slots {
+		workers = max(workers, slot+1)
+	}
+
+	w.runWorkers(workers, minimum, logger)
+}
+
+func (w *workload) openTelemetry() (*sql.DB, telemetry.Scope, error) {
+	scope := telemetry.Scope{Network: os.Getenv("DENDRA_TELEMETRY_NETWORK"), Genesis: os.Getenv("DENDRA_TELEMETRY_GENESIS")}
+	w.cfg.network = scope.Network
+	if !scope.Valid() {
+		return nil, scope, errors.New("invalid private telemetry scope")
+	}
+	dsn, set, err := credfile.Read(os.Getenv, "DENDRA_WORKLOAD_DSN")
+	if err != nil || !set {
+		return nil, scope, errors.New("private workload database connection file required")
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return nil, scope, errors.New("invalid private database connection")
+	}
+	w.put = func(ctx context.Context, j *workloadobs.Job) error {
+		write, done := context.WithTimeout(ctx, 10*time.Second)
+		defer done()
+		if err := workloadobs.Save(write, db, scope, j); err != nil {
+			return errors.New("private workload storage unavailable")
+		}
+		return nil
+	}
+	return db, scope, nil
+}
+
+func (w *workload) startupState(minimum bool) (state, int64, error) {
+	cfg := w.cfg
+	if err := os.Remove("/tmp/workload-ready"); err != nil && !os.IsNotExist(err) {
+		return state{}, 0, err
 	}
 	statePath := filepath.Join(cfg.dataDir, "state.json")
 	s, err := loadState(statePath)
 	if err != nil {
-		logger.Fatal(err)
+		return state{}, 0, err
 	}
 	if s.Address != cfg.address {
-		logger.Fatal("budget belongs to a different signer")
+		return state{}, 0, errors.New("budget belongs to a different signer")
 	}
+	/*
+	*/
 	if err := finishWorkerArchives(statePath, s); err != nil {
-		logger.Fatal(err)
+		return state{}, 0, err
 	}
 	if _, err = w.readBalance(context.Background()); err != nil {
-		logger.Fatal(err)
+		return state{}, 0, err
 	}
 	initial, err := w.debits(context.Background(), time.Now().UTC().Format(time.DateOnly), s.Pending)
 	if err != nil || initial.head < 1 {
-		logger.Fatalf("unavailable initial debit history or height: %v", err)
+		return state{}, 0, fmt.Errorf("unavailable initial debit history or height: %v", err)
 	}
 	if err = cfg.checkApproval(); err != nil {
-		logger.Fatal(err)
+		return state{}, 0, err
 	}
 	if s.LateCutoff == 0 {
 		s, err = loadState(statePath)
 		if err != nil {
-			logger.Fatal(err)
+			return state{}, 0, err
 		}
 		s.LateCutoff = initial.head
 		if err = saveState(statePath, s); err != nil {
-			logger.Fatal(err)
+			return state{}, 0, err
 		}
 	}
 	if err = os.WriteFile("/tmp/workload-ready", []byte("ready\n"), 0600); err != nil {
-		logger.Fatal(err)
+		return state{}, 0, err
 	}
-	go w.follow(db, scope, initial.head)
-	w.refreshSpeed(db, scope)
-	go w.followSpeed(db, scope)
-	workers := cfg.concurrency
-	for slot := range s.Slots {
-		workers = max(workers, slot+1)
-	}
+
+	return s, initial.head, nil
+}
+
+func (w *workload) runWorkers(workers int, minimum bool, logger *log.Logger) {
 	var group sync.WaitGroup
 	for slot := 0; slot < workers; slot++ {
 		group.Go(func() {
@@ -900,9 +1087,11 @@ func main() {
 			defer blocks.Stop()
 			for {
 				if _, err := w.stepLocked(context.Background(), slot); err != nil {
+					/*
+					*/
 					logger.Printf("worker %d paused: %v", slot, err)
 				}
-				nextQuestion := time.NewTimer(cfg.interval)
+				nextQuestion := time.NewTimer(w.cfg.interval)
 				_ = w.waitWorker(context.Background(), slot, nextQuestion.C, blocks.C)
 				nextQuestion.Stop()
 			}

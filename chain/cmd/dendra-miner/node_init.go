@@ -25,44 +25,32 @@ import (
 
 func init() { verbs["node-init"] = nodeInitCLI }
 
-// The settings of the full node of the kit (R274). Each is a choice written here once, read by the benches of
-// node_init_test.go.
 const (
 	// nodeBlockSeconds is the chain's cadence (timeout_commit, docker/entrypoint-chain.sh and docker/node-join.sh).
 	nodeBlockSeconds = 5
-	// nodeKeptBlocks is about two weeks of blocks at that cadence (R274 a): 14 * 86400 / 5 = 241920. It is both the
-	// state the node keeps (pruning-keep-recent) and the blocks it keeps (min-retain-blocks), so that every block the
-	// node serves has its state beside it. The nodes of the project keep everything; they are not set up here.
+	// Retain roughly two weeks of blocks at the expected block interval.
 	nodeKeptBlocks = 14 * 24 * 3600 / nodeBlockSeconds
 	// nodePruningInterval is the SDK's own interval for its default strategy (pruning every 10 blocks); the SDK
 	// refuses a smaller one (store/pruning/types/options.go::Validate).
 	nodePruningInterval = 10
-	// nodeSnapshotInterval and nodeSnapshotKeep are the snapshots every node of the kit writes and serves (R274): one
-	// every 500 blocks (about 42 minutes, the interval docker/entrypoint-chain.sh gives the testnet's nodes), half the
-	// trust lag a joiner takes (nodeTrustLag), so that the newest snapshot a peer offers sits above the joiner's trust
-	// point; two kept, so that a joiner restoring the older one when a newer one is written can finish it (a snapshot
-	// then lives about 84 minutes) for the disk of two copies of the state, not five as on the testnet.
+	// Keep two snapshots so a node already restoring one can finish when the next appears.
 	nodeSnapshotInterval = 500
 	nodeSnapshotKeep     = 2
 	// nodeP2PPort is the port the node listens on for its peers, and the one the kit forwards (upnp_cli.go).
 	nodeP2PPort = 26656
-	// nodeRPC is where the node's RPC listens: on the loopback of the namespace it shares with the miner, never
-	// published (R274 d: the RPC stays local).
+	// Keep RPC on loopback in the namespace shared with the miner.
 	nodeRPC = "tcp://127.0.0.1:26657"
 	// nodeMoniker is the name the node gives its peers: the same on every machine, so that it says nothing of one.
-	nodeMoniker = "dendra-kit"
-	// nodeRecordName is the record node-init leaves in the home it prepared (config/), written last.
+	nodeMoniker    = "dendra-kit"
 	nodeRecordName = "dendra-node-init.json"
-	// genesisTimeout bounds the download of the genesis; wire.MaxHTTPBody bounds its size.
 	genesisTimeout = 120 * time.Second
 	// trustTimeout bounds one request of the trust point.
 	trustTimeout = 30 * time.Second
 )
 
-// nodeRecord is what node-init wrote into a home it prepared: the chain and the genesis it is for, and how the node
-// arrives (a state sync from the trust point, or a replay from the genesis). A home with a record is prepared: its
-// genesis and its trust point are never changed again; the values the settings give are applied at every run.
+// Record how the node home was initialized so subsequent starts can verify it.
 type nodeRecord struct {
+	Pending       string      `json:"pending_snapshot,omitempty"`
 	ChainID       string      `json:"chain_id"`
 	GenesisSHA256 string      `json:"genesis_sha256"`
 	Arrival       string      `json:"arrival"`
@@ -72,9 +60,10 @@ type nodeRecord struct {
 
 // nodeHome is one run of node-init: what it reads, and the functions that reach outside, which a bench replaces.
 type nodeHome struct {
-	home    string
-	network *config.Network
-	getenv  func(string) string
+	snapshot *snapshotSource
+	home     string
+	network  *config.Network
+	getenv   func(string) string
 	// get reads one https URL, at most limit bytes of it.
 	get func(url string, limit int64) ([]byte, error)
 	// initHome writes a new home's configuration and keys (`dendrad init`).
@@ -90,11 +79,7 @@ func (h *nodeHome) say(format string, a ...any) { fmt.Fprintf(h.out, "[node-init
 // fact of the settings, the network file or the home, which a restart does not change.
 var errTransient = errors.New("not reached")
 
-// prepareNodeHome prepares the home of this machine's node (R274): once, its genesis checked against the network
-// file's digest and its arrival (a state sync from a trust point read over TLS, or a replay from the genesis); at every
-// run, the values the settings and the environment give (seeds, external address, duplicate addresses, pruning,
-// snapshots, minimum gas price). A run on a prepared home changes nothing else, and writes no file whose content is
-// unchanged.
+// prepareNodeHome initializes a new home and checks the existing chain before reuse.
 func prepareNodeHome(h *nodeHome) error {
 	n := h.network
 	if n.GenesisURL == "" || n.GenesisSHA256 == "" {
@@ -110,9 +95,6 @@ func prepareNodeHome(h *nodeHome) error {
 	price, err := chaincli.GasPrice(n.ChainID, n.MinGasPrice)
 	if err != nil {
 		return fmt.Errorf("the network file of %s: %w", n.Name, err)
-	}
-	if price == "" {
-		price = "0udndr"
 	}
 
 	persistent := n.PersistentPeers
@@ -202,26 +184,35 @@ func prepareNodeHome(h *nodeHome) error {
 		}
 		h.say("home prepared for %s (genesis %s, arrival: %s)", n.ChainID, n.GenesisSHA256, rec.Arrival)
 	}
+	if rec.Pending != "" {
+		return h.finishSnapshot(recordPath, rec)
+	}
 	return nil
 }
 
-// prepareOnce is the preparation of a home without a record: the trust point first (nothing is written when it is
-// refused or not reached), then the configuration (`dendrad init`, when the home has none), then the genesis, read
-// over TLS and checked against the network file's digest and chain id before it is installed.
+// Initialize a home that has no saved setup record.
 func (h *nodeHome) prepareOnce(cfg string) (*nodeRecord, error) {
 	n := h.network
-	if _, err := os.Stat(filepath.Join(h.home, "data", "blockstore.db")); err == nil {
-		return nil, fmt.Errorf("%s holds blocks but no %s: it was not prepared by node-init, and is not changed", h.home, nodeRecordName)
+	for _, name := range snapshotDatabases {
+		path := filepath.Join(h.home, "data", name)
+		if _, err := os.Lstat(path); err == nil {
+			return nil, fmt.Errorf("found %s without %s. Use the original prepared volume or start with an empty volume", path, nodeRecordName)
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("cannot check %s for an existing database: %w. Check the volume permissions", path, err)
+		}
 	}
 	rec := &nodeRecord{ChainID: n.ChainID, GenesisSHA256: n.GenesisSHA256}
 	state, why, tp := deriveTrust(n.StateSyncRPC, n.ChainID, nodeTrustLag, h.get)
+	single := state == trustNone && len(n.StateSyncRPC) == 1 && h.snapshot != nil
 	switch state {
 	case trustAgree:
 		rec.Arrival, rec.Trust = "state sync", tp
 		h.say("state sync from block %d (%s)", tp.Height, why)
 	case trustNone:
 		rec.Arrival = "replay from the genesis"
-		h.say("no state sync: %s", why)
+		if !single {
+			h.say("no state sync: %s", why)
+		}
 	case trustUnknown:
 		return nil, fmt.Errorf("%w: the trust point of the state sync: %s; nothing is written, the next start asks again", errTransient, why)
 	default:
@@ -231,11 +222,11 @@ func (h *nodeHome) prepareOnce(cfg string) (*nodeRecord, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errTransient, err)
 	}
-	if floor > 0 && (tp == nil || tp.Height < floor) {
+	if floor > 0 && !single && (tp == nil || tp.Height < floor) {
 		return nil, fmt.Errorf("%w: this image needs state sync from block %d or later; wait for two declared RPC hosts to agree on a post-upgrade trust point, or replay with the earlier signed release through the halt", errTransient, floor)
 	}
 	rec.SnapshotFloor = floor
-	if floor > 0 {
+	if floor > 0 && !single {
 		if err := h.checkPublishedSnapshot(floor); err != nil {
 			return nil, fmt.Errorf("%w: %v", errTransient, err)
 		}
@@ -249,6 +240,16 @@ func (h *nodeHome) prepareOnce(cfg string) (*nodeRecord, error) {
 	}
 	if id := genesisChainID(genesis); id != n.ChainID {
 		return nil, fmt.Errorf("the genesis served at %s is for the chain %q, not %q", n.GenesisURL, id, n.ChainID)
+	}
+	if single {
+		pending, err := h.stageSnapshot(floor, genesis)
+		if err == nil {
+			rec.Arrival, rec.Pending = "verified snapshot", pending
+		} else if floor > 0 {
+			return nil, fmt.Errorf("%w: snapshot refused (%v). This image needs a verified snapshot at or after %d. Use a newer signed checkpoint or replay through the halt with the earlier release", errTransient, err, floor)
+		} else {
+			h.say("snapshot refused (%v). Expected a verified release snapshot. Replaying from the genesis. Use a newer signed release for a fast start", err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(cfg, "config.toml")); errors.Is(err, os.ErrNotExist) {
 		if err := h.initHome(h.home, n.ChainID); err != nil {
@@ -382,10 +383,6 @@ func dendradInit(home, chainID string) error {
 	return nil
 }
 
-// nodeInitCLI is the verb node-init of the mainnet kit's node (deploy/mainnet-miner/docker-compose.node.yml): it
-// prepares the node's home (prepareNodeHome) and, with --then-start, replaces itself with `dendrad start` on that
-// home, so that the node's container prepares its home at every start, and a refusal there stops the node alone:
-// the miner keeps the network's node (chaincli.NodeChoice).
 func recordStartupRefusal(err error) {
 	if path := os.Getenv("DENDRA_MESH_STATUS"); path != "" {
 		data, _ := json.Marshal(map[string]any{"process": "startup refused", "inbound_status": "not measured", "checked_at": time.Now().Unix(), "reason": err.Error()})
@@ -393,6 +390,7 @@ func recordStartupRefusal(err error) {
 	}
 }
 
+// nodeInitCLI prepares the node home and starts the child monitored by the kit.
 func nodeInitCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner node-init", flag.ContinueOnError)
 	conf := flags.String("config", config.DefaultPath, "settings file")
@@ -435,7 +433,12 @@ func nodeInitCLI(args []string) int {
 			return persistentIDs[id]
 		})
 	}
-	h := &nodeHome{home: *home, network: n, getenv: os.Getenv, get: httpsGet(trustTimeout),
+	source := &snapshotSource{
+		signers: config.SignersFile(*networks),
+		client:  wire.NetworkClient(90*time.Second, nil),
+		restore: restoreSnapshot,
+	}
+	h := &nodeHome{home: *home, network: n, snapshot: source, getenv: os.Getenv, get: httpsGet(trustTimeout),
 		replayFloor: func() (uint64, error) { return imageReplayFloor(n.Node) }, initHome: dendradInit, out: os.Stdout}
 	// The genesis is larger than a status document and may come over a slow line: its own bound in time.
 	genesisGet, trustGet := httpsGet(genesisTimeout), h.get
@@ -474,16 +477,19 @@ func nodeInitCLI(args []string) int {
 	if *upnp != "" {
 		env = append(env, "DENDRA_ROUTER_RESULT="+*upnp)
 	}
-	if err := startNode(r.Bin, argv, env); err != nil {
+	if path := os.Getenv("DENDRA_NODE_PROGRESS"); path != "" {
+		err = superviseNode(r.Bin, argv, env, n.ChainID, n.Node, path)
+	} else {
+		err = startNode(r.Bin, argv, env)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "node-init: dendrad start:", err)
 		return exitFailed
 	}
 	return exitStopped
 }
 
-// nodeEnv is the environment of the node: the closed list of every dendrad the miner starts (chaincli.ChildEnv), and
-// the Go runtime's memory bound when the compose file sets one (GOMEMLIMIT), so that the collector works harder
-// before the container's limit is met.
+// Pass only explicitly allowed environment variables to the node.
 func nodeEnv(getenv func(string) string) []string {
 	env := chaincli.ChildEnv()
 	for _, k := range []string{"GOMEMLIMIT", "GOGC", "DENDRA_LAN_PEERS", "DENDRA_P2P_RELAY"} {

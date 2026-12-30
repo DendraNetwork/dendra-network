@@ -69,6 +69,9 @@ func observeCLI(args []string) int {
 		reader.Versions(ctx, &h)
 		return telemetry.Payload{Inventory: &h}
 	}, Log: func(s string) { fmt.Println(s) }}
+	if path := os.Getenv("DENDRA_NODE_PROGRESS"); path != "" {
+		agent.NodeStatus = func() telemetry.Payload { return telemetry.ReadNodeProgress(path, time.Now()).Payload() }
+	}
 	agent.Run(ctx)
 	return exitStopped
 }

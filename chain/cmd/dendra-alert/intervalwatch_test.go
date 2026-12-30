@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,17 +15,23 @@ import (
 // (chaintime.TargetBlockSeconds). It reports and never judges.
 
 func blockAt(height string, t time.Time) string {
-	return fmt.Sprintf(`{"result":{"block":{"header":{"height":%q,"time":%q}}}}`, height, t.Format(time.RFC3339Nano))
+	return blockFor("dendra", height, t.Format(time.RFC3339Nano))
 }
 
 // chainEvery serves a chain whose latest block is at latest and whose blocks came sec seconds apart.
 func (f *fixture) chainEvery(latest int64, sec float64) {
 	tip := f.clock.Add(-12 * time.Second)
-	f.rpc = func() (int, string) { return 200, rpcJSON(fmt.Sprint(latest), tip.Format(time.RFC3339Nano), false) }
+	const id = "dendra"
+	f.rpc = func() (int, string) {
+		return 200, statusFor(id, fmt.Sprint(latest), tip.Format(time.RFC3339Nano), false)
+	}
 	f.block = func(h string) (int, string) {
-		var n int64
-		fmt.Sscan(h, &n)
-		return 200, blockAt(h, tip.Add(-time.Duration(float64(latest-n)*sec*float64(time.Second))))
+		n, err := strconv.ParseInt(h, 10, 64)
+		if err != nil {
+			return 400, "bad height"
+		}
+		at := tip.Add(-time.Duration(float64(latest-n) * sec * float64(time.Second)))
+		return 200, blockFor(id, h, at.Format(time.RFC3339Nano))
 	}
 }
 
@@ -159,8 +166,8 @@ func TestBoardShowsTheIntervalOnlyWhenTheCheckRuns(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
 	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.intervalOn(map[string]string{setAccepted: "0,1,6"})
+
+	f.intervalOn(nil)
 	f.summaryPostedNow()
 	b := f.enableBoard()
 	f.chainEvery(1000, 5)
@@ -170,7 +177,7 @@ func TestBoardShowsTheIntervalOnlyWhenTheCheckRuns(t *testing.T) {
 	if got := fieldValue(t, e, "Block interval"); got != want {
 		t.Errorf("board field: %q, want %q", got, want)
 	}
-	f.setConfig(map[string]string{setAccepted: "0,1,6"}) // the fixture's default: the check is left out
+	f.setConfig(nil) // the fixture's default: the check is left out
 	f.advance(5 * time.Minute)
 	f.pass(1060)
 	for _, fld := range b.lastLive().Fields {
@@ -199,5 +206,13 @@ func TestIntervalSettingIsRefusedWhenMalformed(t *testing.T) {
 	f.setConfig(map[string]string{})
 	if f.app.cfg.intervalBlocks != 600 {
 		t.Errorf("the default window is 600 blocks: %d", f.app.cfg.intervalBlocks)
+	}
+}
+
+func TestIntervalFixtureRejectsPartialHeight(t *testing.T) {
+	f := newFixture(t)
+	f.chainEvery(12, 5)
+	if code, _ := f.block("11suffix"); code != 400 {
+		t.Errorf("malformed fixture request returned %d", code)
 	}
 }

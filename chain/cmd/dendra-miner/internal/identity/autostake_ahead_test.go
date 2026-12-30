@@ -118,3 +118,44 @@ func TestAutoStakeSaysTheShortfall(t *testing.T) {
 		})
 	}
 }
+
+// No earnings have arrived. A transfer is already in the balance before the ramp starts.
+func TestAutoStakeTransferBeforeRamp(t *testing.T) {
+	for _, c := range []struct {
+		name, balance, want string
+		cap                 uint64
+		enabled             bool
+	}{
+		{"minimum", "1020000", "1000000", 0, true},
+		{"off", "1020000", "", 0, false},
+		{"capped", "1020000", "", 1, true},
+		{"unread balance", "?", "", 0, true},
+		{"bad policy", "1020000", "", 0, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, added, calls, _, log := aheadPass(t, arrivalAt, "1", c.balance, func(r *Registrar) {
+				r.AutoStake, r.StakeAuto, r.StakeMax = c.enabled, c.cap == 0, c.cap
+				if c.name == "bad policy" {
+					r.StakeDir = t.TempDir()
+					if err := os.WriteFile(filepath.Join(r.StakeDir, autoStakeFile), []byte("?"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.payoutAt(1, 20000000)
+			})
+			if added != c.want || (c.name != "bad policy" && !strings.Contains(calls, fmt.Sprintf("--at-time %d ", aheadRamp+ahead48h))) {
+				t.Fatalf("added %q, wanted %q: %s", added, c.want, calls)
+			}
+			if c.name == "bad policy" && (!strings.Contains(log, "paused") || strings.Contains(log, "transfers")) {
+				t.Errorf("misleading payout notice: %s", log)
+			}
+			if c.name == "minimum" {
+				for _, word := range []string{"hour", "transfers", "fee", "48 hours", "ramp"} {
+					if !strings.Contains(log, word) {
+						t.Errorf("missing %q in %s", word, log)
+					}
+				}
+			}
+		})
+	}
+}

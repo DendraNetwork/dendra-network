@@ -1,6 +1,4 @@
-// Package engine is the miner's client of its inference engine (Ollama): generation, the result
-// embedding, the presence probe and the weights blob a commit names (weights.go). Moved from the main
-// package at step 0.
+// Package engine handles inference, embeddings, presence probes and weights identification.
 package engine
 
 import (
@@ -24,10 +22,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
-// Engine is one inference engine and the model it serves. NumCtx is the context every generation asks for
-// (num_ctx), the registry's compute.context_tokens of the model as the serve gate read it
-// (internal/models::Verdict.ContextTokens); 0 asks for none, and the engine keeps its own. An Engine is never
-// encoded; APIKey is kept out of any JSON encoding all the same.
+// Engine binds a model to its endpoint and context size.
 type Engine struct {
 	Name, Endpoint, Model, EmbedMode, EmbedModel string
 	APIKey                                       string `json:"-"`
@@ -87,22 +82,18 @@ func (e *Engine) generate(prompt string, limit int, bound time.Duration, request
 	if err != nil {
 		return "", 0, 0, err
 	}
-	inTok, err := wire.PythonInt(d["prompt_eval_count"])
+	inTok, outTok, err := TokenCounts(d)
 	if err != nil {
 		return "", 0, 0, err
 	}
-	outTok, err := wire.PythonInt(d["eval_count"])
-	if err != nil {
-		return "", 0, 0, err
-	}
-	tokens, tOK := wire.UintValue(d["eval_count"])
-	nanos, dOK := wire.UintValue(d["eval_duration"])
-	if !tOK || !dOK || tokens > 1<<31 || nanos > uint64((24*time.Hour).Nanoseconds()) {
+	tokens := uint64(outTok)
+	nanos, ok := wire.UintValue(d["eval_duration"])
+	if _, present := d["eval_count"]; !present || !ok || tokens > 1<<31 || nanos > uint64((24*time.Hour).Nanoseconds()) {
 		tokens, nanos = 0, 0
 	}
-	if read, ok := wire.UintValue(d["prompt_eval_count"]); ok {
+	if _, present := d["prompt_eval_count"]; present {
 		if spent, ok := wire.UintValue(d["prompt_eval_duration"]); ok && spent <= uint64((24*time.Hour).Nanoseconds()) {
-			e.noteReading(read, time.Duration(spent), time.Now())
+			e.noteReading(uint64(inTok), time.Duration(spent), time.Now())
 		}
 	}
 	model, _ := d["model"].(string)
@@ -114,15 +105,12 @@ func (e *Engine) generate(prompt string, limit int, bound time.Duration, request
 	if outTok == 0 {
 		outTok = max(1, utf8.RuneCountInString(answer)/4)
 	}
-	// The engine's speed for the private hardware report (G109, hwsend.NoteSpeed, modea/inference.py's
-	// engine_speed.note); a note that fails never fails a job.
+	// A failed speed sample must never fail a job.
 	hwsend.NoteSpeed(hwsend.SpeedFile(os.Getenv), e.Model, out, time.Now())
 	return answer, inTok, outTok, nil
 }
 
-// GenerationRequest builds the deterministic request of the presence probes, of the miner's probes, of the load and of a
-// job answered without reasoning (Answer). Every request to the work model carries the same engine options, the
-// installed tuning included, so that the engine keeps one runner of the model (Tuning).
+// GenerationRequest keeps presence probes consistent with served requests.
 func GenerationRequest(model, prompt string, limit, numCtx int) ([]byte, error) {
 	return generationBody(model, prompt, limit, numCtx, true)
 }
@@ -151,8 +139,6 @@ func baseOptions(tokens, numCtx int) wire.Object {
 	return options
 }
 
-// generationOptions are the options of the reasoning request: baseOptions and the tuning of the work model for this
-// context (the model is not known here: see Tuning).
 func generationOptions(tokens, numCtx int) wire.Object {
 	options := baseOptions(tokens, numCtx)
 	applyTuning(options, numCtx)
@@ -161,6 +147,16 @@ func generationOptions(tokens, numCtx int) wire.Object {
 
 // ErrNoFinalAnswer means the engine returned no usable text.
 var ErrNoFinalAnswer = errors.New("inference engine returned no final answer")
+
+// TokenCounts reads optional Ollama metrics. Zero requests an estimate.
+func TokenCounts(d wire.Object) (int, int, error) {
+	in, err := wire.Count(d, "prompt_eval_count")
+	if err != nil {
+		return 0, 0, err
+	}
+	out, err := wire.Count(d, "eval_count")
+	return in, out, err
+}
 
 // FinalResponse reads the model's final answer from a generation result.
 func FinalResponse(d wire.Object) (string, error) {
@@ -211,9 +207,9 @@ func finalAnswer(s string) (string, error) {
 
 var words = regexp.MustCompile(`[a-z0-9\x{00e0}\x{00e2}\x{00e4}\x{00e9}\x{00e8}\x{00ea}\x{00eb}\x{00ee}\x{00ef}\x{00f4}\x{00f6}\x{00f9}\x{00fb}\x{00fc}\x{00e7}]+`)
 
-// FeatureEmbed is the hash embedding of the Python reference.
+// FeatureEmbed maps tokens to a fixed-size vector by hashing them.
 func FeatureEmbed(s string) string {
-	// Python expands this capital letter to two code points before tokenizing.
+	// Lowercase dotted I expands to two code points before tokenization.
 	s = strings.ReplaceAll(s, "\u0130", "i\u0307")
 	v := make([]int, 64)
 	for _, word := range words.FindAllString(strings.ToLower(s), -1) {
@@ -317,7 +313,6 @@ func (e *Engine) pieces(s []rune, budget *int) ([]piece, error) {
 	return append(a, b...), nil
 }
 
-// Embedding is the result commitment of s.
 func (e *Engine) Embedding(s string) (string, error) {
 	if e.EmbedMode != "api" && e.EmbedMode != "backend" {
 		if e.EmbedMode == "st" {

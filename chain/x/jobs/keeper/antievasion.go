@@ -20,7 +20,7 @@ import (
 //
 // Fix: the optimistic primary is the suspect and never keeps an unverified payment. Two levers and a
 // floor:
-//  1. Off-chain (non-forgeable signal): `judge_worker.py` posts a "0" verdict when it cannot obtain a
+//   1. Off chain, the judge posts a "0" verdict when it cannot obtain a
 //     usable reveal after the grace period. A primary that stays silent, or reveals nothing usable, is
 //     turned into a cheat quorum by the committee itself, never by a forgeable on-chain marker.
 //  2. On-chain (runAuditResolveTimeout): at the deadline, above the participation floor, a cheat

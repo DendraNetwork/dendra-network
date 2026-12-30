@@ -25,6 +25,9 @@ import (
 func TestMain(m *testing.M) {
 	switch {
 	case len(os.Args) > 1 && os.Args[1] == Verb:
+		if _, err := os.Stat("/busy"); err == nil && slices.Contains(os.Args, "--inside") {
+			busy()
+		}
 		if err := Run(context.Background(), os.Args[2:], os.Stderr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -40,6 +43,52 @@ func TestMain(m *testing.M) {
 		firstEnds()
 	}
 	os.Exit(m.Run())
+}
+
+// busy makes the threads of this process ask for memory until it becomes the program, as they can at any time: the bench tells it to
+// with a file, since the program that starts this one hands it no variable.
+func busy() {
+	for range 4 {
+		go func() {
+			var held [][]byte
+			for range 2000 {
+				held = append(held, make([]byte, 256<<10))
+				time.Sleep(20 * time.Microsecond)
+			}
+			runtime.KeepAlive(held)
+		}()
+	}
+}
+
+// The shell sets the limit on memory and hands the program its words as they are.
+func TestTheProgramStartsUnderItsLimit(t *testing.T) {
+	show := []string{"/bin/sh", "-c", `echo "$(ulimit -v) $(ulimit -Hv) $1"`, "sh", `two  words; $HOME "x"`}
+	for _, c := range []struct {
+		most uint64
+		want string
+	}{{addressesMax, `1048576 1048576 two  words; $HOME "x"`}, {0, `unlimited unlimited two  words; $HOME "x"`}} {
+		words, err := program{Addresses: c.most, Command: show}.words()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(words[0], words[1:]...).CombinedOutput()
+		if got := strings.TrimSpace(string(out)); err != nil || got != c.want {
+			t.Errorf("limit %d: %v, read %q, wanted %q", c.most, err, got, c.want)
+		}
+	}
+	words, err := program{Addresses: addressesMax, Command: []string{"/usr/bin/env"}}.words()
+	if err != nil {
+		t.Fatal(err)
+	}
+	told := exec.Command(words[0], words[1:]...)
+	told.Env = []string{"HOME=/tmp", "PATH=/usr/bin:/bin"}
+	if out, err := told.CombinedOutput(); err != nil || string(out) != "HOME=/tmp\nPATH=/usr/bin:/bin\n" {
+		t.Errorf("the program is told %q, %v", out, err)
+	}
+	missing := program{Root: "/x", Folder: "/", Addresses: addressesMax, Command: []string{"/nowhere/granian"}}
+	if _, err := missing.words(); !errors.Is(err, unix.ENOENT) {
+		t.Errorf("a program that is not there: %v", err)
+	}
 }
 
 // verdict runs the filter as the kernel does, on one call.
@@ -119,7 +168,7 @@ func tries() {
 	}
 	_, _, no := unix.Syscall(unix.SYS_IO_URING_SETUP, 1, 0, 0)
 	fmt.Println("io_uring", no)
-	for _, what := range []int{unix.RLIMIT_NPROC, unix.RLIMIT_NOFILE, unix.RLIMIT_FSIZE, unix.RLIMIT_AS, unix.RLIMIT_CORE} {
+	for _, what := range []int{unix.RLIMIT_NPROC, unix.RLIMIT_NOFILE, unix.RLIMIT_FSIZE, unix.RLIMIT_CORE} {
 		var l unix.Rlimit
 		_ = unix.Getrlimit(what, &l)
 		fmt.Println("limit", what, l.Cur, l.Max)
@@ -140,7 +189,7 @@ func TestTheKernelKeepsTheLimits(t *testing.T) {
 		}
 		want := []string{
 			"socket 1 <nil>", "socket 2 permission denied", "socket 10 permission denied", "socket 16 permission denied", "io_uring permission denied",
-			"limit 6 1024 1024", c[1], c[2], "limit 9 1073741824 1073741824", "limit 4 0 0",
+			"limit 6 1024 1024", c[1], c[2], "limit 4 0 0",
 		}
 		if got := strings.Split(strings.TrimSpace(string(out)), "\n"); !slices.Equal(got, want) {
 			t.Errorf("%s: got %q\nwanted %q", c[0], got, want)

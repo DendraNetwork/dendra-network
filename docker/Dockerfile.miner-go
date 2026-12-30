@@ -1,10 +1,9 @@
 # The Go miner image (G73): dendra-miner and the dendrad it signs and queries through, on a distroless base with no
-# shell, no Python and no pip. It stands apart from docker/Dockerfile.miner, which stays the image of the testnet kit
-# and of the operator's Python roles until the switch; nothing that image's kit reads changes here.
+# shell, Python or pip.
 # Build context = repository root:
 #   docker build --build-arg VERSION="$(git describe --tags --match 'v[0-9]*' --always)" --build-arg COMMIT="$(git rev-parse HEAD)" -f docker/Dockerfile.miner-go .
 #
-# Hermetic in what it takes from outside the tree, as docker/Dockerfile.miner is: each base is named by the digest of
+# Each base is named by the digest of
 # its multi-platform index (linux/amd64 and linux/arm64), and the compiler is the one chain/go.mod names. To move a
 # base, read the new index digest with
 #   docker buildx imagetools inspect <image>:<tag>

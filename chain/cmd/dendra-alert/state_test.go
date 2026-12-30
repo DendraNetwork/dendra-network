@@ -27,8 +27,8 @@ func TestStateRoundtripKeepsRecordsAndModes(t *testing.T) {
 	dir := t.TempDir()
 	st := newState()
 	st.Blocks = blockState{Height: 42, MovedAt: 1000, Seen: true}
-	st.Unknown["grading"] = 2
-	st.Alerts["grading-ungraded"] = alertRecord{Check: "grading", Fingerprint: "days=3", Since: 5, LastSent: 6}
+	st.Unknown["kit"] = 2
+	st.Alerts["kit-adoption"] = alertRecord{Check: "kit", Fingerprint: "below=1", Since: 5, LastSent: 6}
 	if err := saveState(dir, st); err != nil {
 		t.Fatal(err)
 	}
@@ -40,8 +40,8 @@ func TestStateRoundtripKeepsRecordsAndModes(t *testing.T) {
 		t.Fatalf("a saved state must load back: %v %q", err, note)
 	}
 	if got.Blocks.Height != 42 || !got.Blocks.Seen || got.Blocks.MovedAt != 1000 ||
-		got.Unknown["grading"] != 2 || got.Alerts["grading-ungraded"].Fingerprint != "days=3" ||
-		got.Alerts["grading-ungraded"].Since != 5 {
+		got.Unknown["kit"] != 2 || got.Alerts["kit-adoption"].Fingerprint != "below=1" ||
+		got.Alerts["kit-adoption"].Since != 5 {
 		t.Errorf("the roundtrip lost data: %+v", got)
 	}
 	if fi, err := os.Stat(statePath(dir)); err != nil || fi.Mode().Perm() != 0o600 {

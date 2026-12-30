@@ -197,3 +197,27 @@ func (n *NodeReader) Versions(ctx context.Context, h *Hardware) {
 		}
 	}
 }
+
+// RPCHealth measures latency only for a usable head on the configured network.
+func RPCHealth(ctx context.Context, base, network string) []Metric {
+	out := []Metric{Unavailable("rpc_latency")}
+	start := time.Now()
+	var r struct{ Result json.RawMessage }
+	if ReadJSON(ctx, base, "/status", &r) != nil || len(r.Result) == 0 {
+		return out
+	}
+	var h head
+	switch {
+	case string(r.Result) == "null":
+		return append(out, Measured("rpc_null", 1))
+	case json.Unmarshal(r.Result, &h) != nil || network == "" || h.Node.Network == "":
+		return out
+	case h.Node.Network != network:
+		return append(out, Measured("rpc_wrong", 1))
+	case h.Sync.Height == 0 || h.Sync.Catching == nil || h.Sync.Time.IsZero():
+		return out
+	case *h.Sync.Catching || time.Since(h.Sync.Time) > 2*time.Minute || h.Sync.Time.After(time.Now().Add(ClockSkew)):
+		return append(out, Measured("rpc_stale", 1))
+	}
+	return []Metric{Measured("rpc_latency", float64(time.Since(start).Milliseconds()))}
+}

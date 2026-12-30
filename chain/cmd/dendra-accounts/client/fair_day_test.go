@@ -12,6 +12,12 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
 )
 
+type dayFleet struct {
+	gb, miners, answerPercent int
+	p50, p90                  float64
+	price, floor              int64
+}
+
 func TestPaidJobsAcrossADay(t *testing.T) {
 	const dayBudget = 50_000_000
 	const blockTime = 5040 * time.Millisecond
@@ -19,11 +25,7 @@ func TestPaidJobsAcrossADay(t *testing.T) {
 	const openGas, settleGas = 9480, 477
 	const silence = 440 * blockTime
 	day := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
-	fleet := []struct {
-		gb, miners, answerPercent int
-		p50, p90                  float64
-		price, floor              int64
-	}{
+	fleet := []dayFleet{
 		{8, 8, 89, 14, 28, 500_000, 500},
 		{12, 3, 100, 9, 14, 1_000_000, 1000},
 		{24, 1, 100, 15, 32, 2_000_000, 2000},
@@ -32,24 +34,7 @@ func TestPaidJobsAcrossADay(t *testing.T) {
 	}
 	w := workload{cfg: config{dayBudget: dayBudget, total: 1_529_000_000, fee: 100_000, targetPercent: 50, jobsPerMiner: 168}}
 	s := state{Day: day.Format(time.DateOnly), Use: map[string]usage{}, Slots: map[int]jobSlot{}}
-	var inventory []candidate
-	online := map[string]bool{}
-	rng := map[string]*rand.Rand{}
-	for i, card := range fleet {
-		class := fmt.Sprintf("text-%dgb", card.gb)
-		m := candidate{ID: class, Class: class, Kind: "text", Floor: card.floor, priceIn: card.price, priceOut: card.price}
-		var ok bool
-		if m.Fee, ok = w.cfg.escrow(m, 100, 256); !ok {
-			t.Fatal("invalid simulation quote", class)
-		}
-		for n := range card.miners {
-			id := fmt.Sprintf("%s-%d", class, n)
-			m.Miners = append(m.Miners, id)
-			online[id] = true
-		}
-		inventory = append(inventory, m)
-		rng[class] = rand.New(rand.NewPCG(uint64(i+1), 2))
-	}
+	inventory, online, rng := dailyInventory(t, w.cfg, fleet)
 	type result struct {
 		at   time.Time
 		paid bool
@@ -122,6 +107,35 @@ func TestPaidJobsAcrossADay(t *testing.T) {
 		s.jobSlot = jobSlot{}
 		pending[worker] = result{now.Add(duration), answers}
 	}
+	checkDailyShares(t, fleet, inventory, paid, &s, w.cfg)
+}
+
+func dailyInventory(t *testing.T, cfg config, fleet []dayFleet) ([]candidate, map[string]bool, map[string]*rand.Rand) {
+	t.Helper()
+	var inventory []candidate
+	online := map[string]bool{}
+	rng := map[string]*rand.Rand{}
+	for i, card := range fleet {
+		class := fmt.Sprintf("text-%dgb", card.gb)
+		m := candidate{ID: class, Class: class, Kind: "text", Floor: card.floor, priceIn: card.price, priceOut: card.price}
+		var ok bool
+		if m.Fee, ok = cfg.escrow(m, 100, 256); !ok {
+			t.Fatal("invalid simulation quote", class)
+		}
+		for n := range card.miners {
+			id := fmt.Sprintf("%s-%d", class, n)
+			m.Miners = append(m.Miners, id)
+			online[id] = true
+		}
+		inventory = append(inventory, m)
+		rng[class] = rand.New(rand.NewPCG(uint64(i+1), 2))
+	}
+
+	return inventory, online, rng
+}
+
+func checkDailyShares(t *testing.T, fleet []dayFleet, inventory []candidate, paid map[string]int, s *state, cfg config) {
+	t.Helper()
 	for i, m := range inventory {
 		miners := float64(fleet[i].miners)
 		perMiner, opened := float64(paid[m.Class])/miners, float64(s.Use[m.ID].Turns)/miners
@@ -131,12 +145,12 @@ func TestPaidJobsAcrossADay(t *testing.T) {
 		if m.Class == "text-32gb" {
 			low = 35
 		}
-		if perMiner < low || perMiner > float64(w.cfg.jobsPerMiner) {
+		if perMiner < low || perMiner > float64(cfg.jobsPerMiner) {
 			t.Errorf("%s: %.2f paid jobs per online miner", m.Class, perMiner)
 		}
 	}
 	t.Logf("daily spend: %d udndr", s.DaySpent)
-	if s.DaySpent > dayBudget {
+	if s.DaySpent > cfg.dayBudget {
 		t.Errorf("spent %d", s.DaySpent)
 	}
 }

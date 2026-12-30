@@ -85,3 +85,25 @@ func TestSafeTextStripsTheTerminalControls(t *testing.T) {
 		t.Fatal("clip counts bytes, not characters")
 	}
 }
+
+func TestChooseModelNeedsANameAmongSeveral(t *testing.T) {
+	two := []workModel{{ID: "text-a"}, {ID: "text-b"}}
+	if m, err := chooseModel("", two[:1]); err != nil || m.ID != "text-a" {
+		t.Errorf("one model in force: %q, %v", m.ID, err)
+	}
+	if m, err := chooseModel("text-b", two); err != nil || m.ID != "text-b" {
+		t.Errorf("the model named: %q, %v", m.ID, err)
+	}
+	for _, c := range []struct {
+		named, says string
+		models      []workModel
+	}{
+		{"", "name one with --model", two},
+		{"text-c", "not a priced text model in force", two},
+		{"", "no priced text model", nil},
+	} {
+		if _, err := chooseModel(c.named, c.models); err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%q among %d: %v, want a refusal that says %q", c.named, len(c.models), err, c.says)
+		}
+	}
+}

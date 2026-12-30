@@ -27,7 +27,7 @@ import (
 func TestLyingNodeOccupantProofKeepsTheBudget(t *testing.T) {
 	const jid = "dev0123456789abcdef0123"
 	const maxUdndr, escrow, openFee = 1819, 1000, 500
-	nl := string(rune(10))
+
 	c := newCLI(t)
 	key, err := keyFromPhrase(pinned12)
 	if err != nil {
@@ -37,21 +37,7 @@ func TestLyingNodeOccupantProofKeepsTheBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	openHash := strings.Repeat("A", 64)
-	history := []string{
-		fmt.Sprintf("opening escrow_udndr=%d model=text chain=dendra-local max_udndr=%d client=%s", escrow, maxUdndr, addr),
-		fmt.Sprintf("open-signed tx=%s seq=0 fee_udndr=%d limit=500", openHash, openFee),
-		"opened fee_udndr=1000",
-		"verified miner1",
-	}
-	log := ""
-	for _, line := range history {
-		log += "2026-01-01T00:00:00Z " + jid + " " + line + nl
-	}
-	if err := os.WriteFile(filepath.Join(c.home, "journal.log"), []byte(log), 0600); err != nil {
-		t.Fatal(err)
-	}
-
+	openHash := writeBudgetJournal(t, c.home, jid, addr, escrow, maxUdndr, openFee)
 	chainSeq := uint64(1)        // the real account sequence
 	var realFees uint64          // fees of transactions the node really relayed into blocks
 	cheap := map[uint64][]byte{} // cheap signed transaction per sequence, withheld by the node
@@ -81,21 +67,7 @@ func TestLyingNodeOccupantProofKeepsTheBudget(t *testing.T) {
 			}
 			reply = map[string]any{"gas_info": map[string]string{"gas_used": fmt.Sprint(used)}}
 		case strings.HasSuffix(p, "/txs") && r.Method == "POST":
-			var body map[string]string
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Fatal(err)
-			}
-			raw, err := base64.StdEncoding.DecodeString(body["tx_bytes"])
-			if err != nil {
-				t.Fatal(err)
-			}
-			var tx txtypes.TxRaw
-			var auth txtypes.AuthInfo
-			if proto.Unmarshal(raw, &tx) != nil || proto.Unmarshal(tx.AuthInfoBytes, &auth) != nil {
-				t.Fatal("undecodable transaction")
-			}
-			seq := auth.SignerInfos[0].Sequence
-			fee := auth.Fee.Amount.AmountOf("udndr").Uint64()
+			raw, seq, fee := broadcastTerms(t, r)
 			if seq != chainSeq {
 				t.Fatalf("signed at %d while the account is at %d", seq, chainSeq)
 			}
@@ -160,4 +132,45 @@ func TestLyingNodeOccupantProofKeepsTheBudget(t *testing.T) {
 	if total := escrow + openFee + realFees; total > maxUdndr {
 		t.Fatalf("the chain took %d udndr for this job (escrow %d + opening %d + settlement fees %d), above max_udndr=%d", total, escrow, openFee, realFees, maxUdndr)
 	}
+}
+
+func writeBudgetJournal(t *testing.T, home, jid, addr string, escrow, maxUdndr, openFee uint64) string {
+	t.Helper()
+	openHash := strings.Repeat("A", 64)
+	history := []string{
+		fmt.Sprintf("opening escrow_udndr=%d model=text chain=dendra-local max_udndr=%d client=%s", escrow, maxUdndr, addr),
+		fmt.Sprintf("open-signed tx=%s seq=0 fee_udndr=%d limit=500", openHash, openFee),
+		"opened fee_udndr=1000",
+		"verified miner1",
+	}
+	log := ""
+	for _, line := range history {
+		log += "2026-01-01T00:00:00Z " + jid + " " + line + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(home, "journal.log"), []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	return openHash
+}
+
+func broadcastTerms(t *testing.T, r *http.Request) ([]byte, uint64, uint64) {
+	t.Helper()
+	var body map[string]string
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(body["tx_bytes"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tx txtypes.TxRaw
+	var auth txtypes.AuthInfo
+	if proto.Unmarshal(raw, &tx) != nil || proto.Unmarshal(tx.AuthInfoBytes, &auth) != nil {
+		t.Fatal("undecodable transaction")
+	}
+	seq := auth.SignerInfos[0].Sequence
+	fee := auth.Fee.Amount.AmountOf("udndr").Uint64()
+
+	return raw, seq, fee
 }

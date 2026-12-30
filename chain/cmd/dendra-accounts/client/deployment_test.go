@@ -101,21 +101,7 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 			}
 			fmt.Fprintf(out, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, testAddress, sequence, keyJSON)
 		case strings.HasSuffix(r.URL.Path, "/txs") && strings.HasPrefix(r.URL.Query().Get("query"), "coin_spent"):
-			open := func(hash, height, sequence int, job string) string {
-				return fmt.Sprintf(`{"txhash":"%064X","height":"%d","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"101udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"100"}]}}}`, hash, height, testAddress, keyJSON, sequence, testAddress, job)
-			}
-			opening := open(1, 40, 0, id)
-			if f.settlement {
-				settle := fmt.Sprintf(`{"txhash":"%064X","height":"190","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
-				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, settle)))
-			} else if f.included {
-				declaration := fmt.Sprintf(`{"txhash":"%064X","height":"163","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgDeclareUnserved","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
-				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, declaration)))
-			} else if f.otherOpening != "" {
-				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, open(2, 190, 1, f.otherOpening))))
-			} else {
-				fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"1","tx_responses":[%s]}`, opening)))
-			}
+			f.writeDebits(t, r, out, keyJSON)
 		case strings.HasSuffix(r.URL.Path, "/txs") && strings.Contains(r.URL.Query().Get("query"), "message.action EXISTS"):
 			if f.unreadable || f.commit {
 				out.WriteHeader(503)
@@ -158,6 +144,26 @@ func setupUnservedWorker(t *testing.T) *unservedWorkerFixture {
 	})
 	w.cfg.rpc = w.cfg.rest
 	return f
+}
+
+func (f *unservedWorkerFixture) writeDebits(t *testing.T, r *http.Request, out http.ResponseWriter, keyJSON []byte) {
+	t.Helper()
+	id := f.id
+	open := func(hash, height, sequence int, job string) string {
+		return fmt.Sprintf(`{"txhash":"%064X","height":"%d","timestamp":"2026-12-01T11:00:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"101udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"%d"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgOpenJob","creator":%q,"job_id":%q,"fee":"100"}]}}}`, hash, height, testAddress, keyJSON, sequence, testAddress, job)
+	}
+	opening := open(1, 40, 0, id)
+	if f.settlement {
+		settle := fmt.Sprintf(`{"txhash":"%064X","height":"190","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgSettleSemantic","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
+		fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, settle)))
+	} else if f.included {
+		declaration := fmt.Sprintf(`{"txhash":"%064X","height":"163","timestamp":"2026-12-01T11:30:00Z","code":0,"events":[{"type":"coin_spent","attributes":[{"key":"spender","value":%q},{"key":"amount","value":"1udndr"}]}],"tx":{"auth_info":{"signer_infos":[{"public_key":%s,"sequence":"1"}]},"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgDeclareUnserved","creator":%q,"job_id":%q}]}}}`, 2, testAddress, keyJSON, testAddress, id)
+		fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, declaration)))
+	} else if f.otherOpening != "" {
+		fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"2","tx_responses":[%s,%s]}`, opening, open(2, 190, 1, f.otherOpening))))
+	} else {
+		fmt.Fprint(out, searched(t, r, fmt.Sprintf(`{"total":"1","tx_responses":[%s]}`, opening)))
+	}
 }
 
 func (f *unservedWorkerFixture) turn(t *testing.T, want int) state {
@@ -491,7 +497,15 @@ func TestUnservedJobAfterLongStop(t *testing.T) {
 				f.turn(t, 0)
 			}
 			f.height = tc.height
-			for range tc.turns {
+			puts := 0
+			put := f.w.put
+			f.w.put = func(ctx context.Context, job *workloadobs.Job) error {
+				puts++
+				return put(ctx, job)
+			}
+			leaveAt := tc.height + tc.turns*tc.step
+			const firstTurns = workloadbudget.MaxDeclarationAttempts + workloadbudget.DeclarationWindow
+			for f.height < leaveAt {
 				if _, err := restartDriver(f.w).step(t.Context()); err != nil {
 					t.Fatal(err)
 				}
@@ -503,11 +517,35 @@ func TestUnservedJobAfterLongStop(t *testing.T) {
 					t.Fatalf("height %d: %d committed of a budget of %d", f.height, held, f.w.cfg.dayBudget)
 				}
 				f.height += tc.step
+				// Only the one-block cases have a long idle stretch. Play the restart,
+				// the declaration attempts and the last two turns through the driver.
+				// In between, check every height in memory and persist the age once.
+				if tc.step == 1 && f.height == tc.height+firstTurns {
+					if f.declarations != tc.want || s.Active == nil || s.declarationInFlight(f.height) {
+						t.Fatalf("height %d: expected %d declarations and an idle job, got %d: %+v", f.height, tc.want, f.declarations, s)
+					}
+					for f.height < leaveAt-1 {
+						if (s.Declaration == nil || s.Declaration.CanTry(f.height)) && s.DaySpent+f.w.cfg.gas <= tc.budget {
+							t.Fatalf("height %d: the driver could still declare the job", f.height)
+						}
+						f.w.seeAge(&s.jobSlot, s.Active.Stages["open"].Height, f.height)
+						if f.w.unservedAt(t.Context(), s.Active, f.height, s.SeenBlocks, true) {
+							t.Fatalf("height %d: the job must still hold its worker", f.height)
+						}
+						f.height++
+					}
+					if err := saveState(f.path, s); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			if _, err := restartDriver(f.w).step(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			s, err := loadState(f.path)
+			if tc.step == 1 && puts > firstTurns+2 {
+				t.Fatalf("got %d persisted observations, expected only the attempts, signing window and last two turns; replay idle blocks in memory", puts)
+			}
 			if err != nil || s.Pending == f.id || s.Detached[f.id] == nil || s.Spent != 101 || f.declarations != tc.want {
 				t.Fatalf("height %d: the job must leave its worker after %d declarations, got %d: %+v %v", f.height, tc.want, f.declarations, s, err)
 			}

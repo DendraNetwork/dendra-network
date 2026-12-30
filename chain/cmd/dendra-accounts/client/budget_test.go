@@ -62,15 +62,18 @@ func TestStateRequired(t *testing.T) {
 var fixtureKey = map[string]string{"@type": "/cosmos.crypto.secp256k1.PubKey", "key": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
 
 // Each row describes the committed debits of the same key. Incoming transfers do not change them.
+type admissionCase struct {
+	name, day     string
+	closed, today int64
+	bal           int64
+	locked        bool
+}
+
 func TestBudgetAdmission(t *testing.T) {
 	at := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	const lastDebit = 4000
-	cases := []struct {
-		name, day     string
-		closed, today int64
-		bal           int64
-		locked        bool
-	}{
+
+	cases := []admissionCase{
 		{"remaining_day", "2026-12-02", 0, 4999999, 25000001, false},
 		{"remaining_total", "2026-12-02", 29999999, 0, 30000000, false},
 		{"gas_day", "2026-12-02", 0, 4898001, 25000000, false},
@@ -111,28 +114,7 @@ func TestBudgetAdmission(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var receipts []any
-			amounts := []int64{c.closed, c.today}
-			times := []string{"2026-12-01T10:00:00Z", stateDay + "T00:01:00Z"}
-			if c.name == "last_debit_at_midnight" {
-				amounts = []int64{c.closed - lastDebit, lastDebit}
-				times[1] = "2026-12-01T23:59:59Z"
-			}
-			if c.name == "offset_into_today" {
-				times[1] = "2026-12-01T22:30:00-02:00"
-			}
-			if c.name == "offset_into_yesterday" {
-				times[1] = "2026-12-02T00:30:00+02:00"
-			}
-			for i, amt := range amounts {
-				if amt == 0 {
-					continue
-				}
-				receipts = append(receipts, map[string]any{"height": "40", "tx": map[string]any{"auth_info": map[string]any{"signer_infos": []any{map[string]any{"public_key": fixtureKey, "sequence": fmt.Sprint(len(receipts))}}}}, "txhash": fmt.Sprintf("%064X", i+1), "timestamp": times[i], "events": []any{map[string]any{"type": "coin_spent", "attributes": []any{map[string]string{"key": "spender", "value": testAddress}, map[string]string{"key": "amount", "value": fmt.Sprint(amt) + "udndr"}}}}})
-			}
-			if receipts == nil {
-				receipts = []any{}
-			}
+			receipts := c.debits(stateDay, lastDebit)
 			posts := 0
 			w.put = func(context.Context, *workloadobs.Job) error { return nil }
 			w.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -182,6 +164,30 @@ func TestBudgetAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (c admissionCase) debits(stateDay string, lastDebit int64) []any {
+	receipts := []any{}
+	amounts := []int64{c.closed, c.today}
+	times := []string{"2026-12-01T10:00:00Z", stateDay + "T00:01:00Z"}
+	if c.name == "last_debit_at_midnight" {
+		amounts = []int64{c.closed - lastDebit, lastDebit}
+		times[1] = "2026-12-01T23:59:59Z"
+	}
+	if c.name == "offset_into_today" {
+		times[1] = "2026-12-01T22:30:00-02:00"
+	}
+	if c.name == "offset_into_yesterday" {
+		times[1] = "2026-12-02T00:30:00+02:00"
+	}
+	for i, amt := range amounts {
+		if amt == 0 {
+			continue
+		}
+		receipts = append(receipts, map[string]any{"height": "40", "tx": map[string]any{"auth_info": map[string]any{"signer_infos": []any{map[string]any{"public_key": fixtureKey, "sequence": fmt.Sprint(len(receipts))}}}}, "txhash": fmt.Sprintf("%064X", i+1), "timestamp": times[i], "events": []any{map[string]any{"type": "coin_spent", "attributes": []any{map[string]string{"key": "spender", "value": testAddress}, map[string]string{"key": "amount", "value": fmt.Sprint(amt) + "udndr"}}}}})
+	}
+
+	return receipts
 }
 
 func TestCheckpointWaitsForIndexedSettlement(t *testing.T) {

@@ -17,7 +17,7 @@ func TestRunStopsQuietlyWhenTheLockIsHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unlock()
-	f.status = func() (int, string) {
+	f.rpc = func() (int, string) {
 		t.Error("the checks ran while another pass held the lock")
 		return 500, ""
 	}
@@ -32,7 +32,7 @@ func TestRunStopsQuietlyWhenTheLockIsHeld(t *testing.T) {
 func TestUnreadableCountResetsAfterASuccess(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 500, "" }
+	f.adoption(-1)
 	for i := 0; i < 2; i++ {
 		f.advance(5 * time.Minute)
 		f.run()
@@ -40,10 +40,10 @@ func TestUnreadableCountResetsAfterASuccess(t *testing.T) {
 	if len(f.messages()) != 0 {
 		t.Fatalf("two failed passes must stay quiet: %q", f.messages())
 	}
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[]}` }
+	f.adoption(0)
 	f.advance(5 * time.Minute)
 	f.run()
-	f.status = func() (int, string) { return 500, "" }
+	f.adoption(-1)
 	for i := 0; i < 2; i++ {
 		f.advance(5 * time.Minute)
 		f.run()
@@ -54,7 +54,7 @@ func TestUnreadableCountResetsAfterASuccess(t *testing.T) {
 	f.advance(5 * time.Minute)
 	f.run()
 	m := f.messages()
-	if len(m) != 1 || !strings.Contains(m[0], "firing grading-unreadable") {
+	if len(m) != 1 || !strings.Contains(m[0], "firing kit-unreadable") {
 		t.Fatalf("three failed passes in a row must fire again: %q", m)
 	}
 }
@@ -62,9 +62,9 @@ func TestUnreadableCountResetsAfterASuccess(t *testing.T) {
 func TestFailedDeliveryKeepsTheRecordUntilItIsDelivered(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	f.run()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[]}` }
+	f.adoption(0)
 	f.hookCode = 500
 	f.advance(5 * time.Minute)
 	if c := f.run(); c != 1 {
@@ -83,7 +83,7 @@ func TestFailedDeliveryKeepsTheRecordUntilItIsDelivered(t *testing.T) {
 		t.Fatalf("exit %d", c)
 	}
 	m := f.messages()
-	if len(m) != 2 || !strings.Contains(m[1], "resolved grading-ungraded") {
+	if len(m) != 2 || !strings.Contains(m[1], "resolved kit-adoption") {
 		t.Fatalf("the resolution must go out on the next pass: %q", m)
 	}
 	st, _, _ = loadState(f.dir, f.clock)
@@ -95,21 +95,21 @@ func TestFailedDeliveryKeepsTheRecordUntilItIsDelivered(t *testing.T) {
 func TestChangedAlertKeepsItsSince(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3]}` }
+	f.adoption(1)
 	since := f.clock.Unix()
 	f.run()
 	f.advance(5 * time.Minute)
-	f.status = func() (int, string) { return 200, `{"ungraded_ranked_days":[3,4]}` }
+	f.adoption(2)
 	f.run()
 	st, _, err := loadState(f.dir, f.clock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec, ok := st.Alerts["grading-ungraded"]
+	rec, ok := st.Alerts["kit-adoption"]
 	if !ok {
 		t.Fatalf("the alert must still be on record: %+v", st.Alerts)
 	}
-	if rec.Since != since || rec.LastSent != f.clock.Unix() || rec.Fingerprint != "days=3,4" {
+	if rec.Since != since || rec.LastSent != f.clock.Unix() || rec.Fingerprint != "below=2" {
 		t.Errorf("a change must keep the start and update the rest: %+v", rec)
 	}
 }

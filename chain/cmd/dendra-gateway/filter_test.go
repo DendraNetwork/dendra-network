@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -134,6 +136,16 @@ func Test_screen_output_arms_on_public_exposure(t *testing.T) {
 		}
 		if cfg.screenOutput != c.want {
 			t.Errorf("screenOutput = %v for %v, want %v", cfg.screenOutput, c.values, c.want)
+		}
+	}
+}
+
+func TestGuardTemplatePinned(t *testing.T) {
+	for name, tc := range map[string]struct{ text, sha string }{
+		"guard": {guardTemplate, "4964ecc0254b135f77b04e5c0fcc6002be071d9f4b2ebbcb3a7b57fb9c7440da"},
+	} {
+		if got := fmt.Sprintf("%x", sha256.Sum256([]byte(tc.text))); got != tc.sha {
+			t.Errorf("%s template digest %s", name, got)
 		}
 	}
 }

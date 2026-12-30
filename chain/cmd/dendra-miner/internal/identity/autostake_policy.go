@@ -36,9 +36,7 @@ func (p AutoStakePolicy) Valid() bool {
 	return false
 }
 
-// AutoStakeUnreadable is what a read answers when the settings file exists but cannot be trusted (a read error, broken
-// JSON, an unknown mode, an amount outside 0 < target <= AutoStakeTargetCap). It is never written, and it pauses the
-// automatic staking: a file that said "off" must not turn into "minimum" by being unreadable (the rule of the zero).
+// An unreadable policy must never enable automatic staking.
 const AutoStakeUnreadable = "unreadable"
 
 // ReadAutoStakePolicy reads the settings. An absent file is the zero policy (Effective then says minimum, or off for an
@@ -87,15 +85,7 @@ func WriteAutoStakePolicy(dir string, p AutoStakePolicy) error {
 	return writeStakeFile(dir, autoStakeFile, raw)
 }
 
-// PolicyAfterWithdrawal is the settings an operator's withdrawal leaves, so that the funds it frees are never staked
-// again by the automatic staking (the owner's decision on C2). cur is the effective policy, remaining the stake the
-// withdrawal leaves, roleMin the role's minimum, read whether both were read. It never raises anything:
-//   - off and unreadable stay as they are;
-//   - a stake left under the role's minimum (or a reading that failed) switches the staking off, since the minimum
-//     itself would stake the freed funds again;
-//   - in target mode, a target above the stake left drops to it.
-//
-// The sentence says it in the plan, before the confirmation; it is empty when nothing changes.
+// PolicyAfterWithdrawal lowers the target or disables automatic staking so freed funds stay available.
 func PolicyAfterWithdrawal(cur AutoStakePolicy, remaining, roleMin uint64, read bool) (AutoStakePolicy, string) {
 	if cur.Mode != AutoStakeMinimum && cur.Mode != AutoStakeTarget {
 		return cur, ""

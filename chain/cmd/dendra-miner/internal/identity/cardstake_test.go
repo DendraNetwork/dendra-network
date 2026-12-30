@@ -113,7 +113,7 @@ func (sc stakeChain) start(t *testing.T) string {
 stake=""; seen=0; n=0
 for a in "$@"; do if [ "$seen" = 1 ]; then n=$((n+1)); [ "$n" = 4 ] && stake="$a"; fi; [ "$a" = "--" ] && seen=1; done
 case "$*" in
-  "query jobs get-miner"*) if [ -f "$D/registered" ]; then echo '{"miner":{"miner_id":"dm1x","stake":"'"$(cat "$D/registered")"'"}}'; else echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1; fi ;;
+  "query jobs get-miner"*) if [ -f "$D/registered" ]; then echo '{"miner":{"miner_id":"dm1x","operator":"`+address+`","creator":"`+address+`","stake":"'"$(cat "$D/registered")"'"}}'; else echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1; fi ;;
   "query jobs params"*) `+params+` ;;
   "status"*) `+status+` ;;
   "query bank balances"*) echo '{"balances":[{"denom":"udndr","amount":"100000000"}]}' ;;

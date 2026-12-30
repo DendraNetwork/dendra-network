@@ -13,8 +13,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The daemon and the judge keep their own names for the shared primitives; the bodies live in
-// internal/wire and internal/chaincli since step 0 of G73.
 type object = wire.Object
 
 func parse(b []byte) (object, error)                 { return wire.Parse(b) }
@@ -22,7 +20,6 @@ func obj(v any) object                               { return wire.Obj(v) }
 func text(v any) string                              { return wire.Text(v) }
 func uintValue(v any) (uint64, bool)                 { return wire.UintValue(v) }
 func zeroUint(d object, field string) (uint64, bool) { return wire.ZeroUint(d, field) }
-func pythonInt(v any) (int, error)                   { return wire.PythonInt(v) }
 
 var hashPattern = wire.HashPattern
 

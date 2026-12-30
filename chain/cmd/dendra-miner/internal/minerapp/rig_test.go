@@ -106,7 +106,11 @@ esac
 				}
 				return []byte(strings.Join(lines, "\n")), nil
 			}
-			return os.ReadFile(filepath.Join(dirs[a[len(a)-1]], "inspect"))
+			raw, err := os.ReadFile(filepath.Join(dirs[a[len(a)-1]], "inspect"))
+			if err == nil && strings.Contains(a[2], "StartedAt") {
+				raw = append(raw, "|2000-01-01T00:00:00Z"...)
+			}
+			return raw, err
 		case "logs":
 			return []byte("2026-01-01T10:00:00Z [daemon] starting\n2026-01-01T10:00:01Z job example refused after 3 counted failures: engine busy\n2026-01-01T10:00:03Z [kit-update] current\n"), nil
 		case "exec":
@@ -141,6 +145,29 @@ esac
 		return nil, errUnavailable
 	}
 	return s
+}
+
+func TestCardMemoryAdvice(t *testing.T) {
+	s := sampleRig(t, 2, false)
+	file := filepath.Join(s.install.root, "gpu", "1", "status")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := decode(raw)
+	message := "Card 1 failed twice after reading 123456 bytes. Check cooling."
+	doc["blocks"].(map[string]any)["card_memory"] = map[string]any{"message": message}
+	raw, err = json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Dir(file), "status", string(raw))
+	for _, path := range []string{"/", "/?slot=1", "/?slot=0"} {
+		body := exchange(s, "GET", path, "", "", "", nil).Body.String()
+		if strings.Contains(body, message) != (path != "/?slot=0") {
+			t.Errorf("unexpected memory advice on %s", path)
+		}
+	}
 }
 
 func TestRigOverview(t *testing.T) {
@@ -653,5 +680,24 @@ func TestPageCommandsNameTheKitAndTheDistribution(t *testing.T) {
 	body := exchange(s, "GET", "/?slot=2", "", "", "", nil).Body.String()
 	if want := "<code>wsl.exe -d Ubuntu-24.04 --exec docker start atlas-g2-miner-1</code>"; !strings.Contains(body, want) {
 		t.Errorf("the page lacks %s", want)
+	}
+}
+
+func TestRigShowsNodeDelay(t *testing.T) {
+	s := sampleRig(t, 1, false)
+	root := s.install.root
+	data, err := os.ReadFile(filepath.Join(root, "status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, root, "status", strings.Replace(string(data), `"blocks":{`, `"blocks":{"local_node_sync":{"lag_blocks":"300000","age_seconds":"301","eta_seconds":"?"},`, 1))
+	body := exchange(s, "GET", "/?slot=0", "", "", "", nil).Body.String()
+	if !strings.Contains(body, "300000 blocks behind, last block 5 min old, estimated time left ?") {
+		t.Fatal("node delay missing from the card")
+	}
+	for in, want := range map[string]string{"0": "0 s", "119": "119 s", "7199": "119 min", "7260": "2 h 1 min", "172800": "2 days 0 h", "?": "?", "": "?", "-4": "?"} {
+		if got := readableSeconds(in); got != want {
+			t.Errorf("%q reads %q, want %q", in, got, want)
+		}
 	}
 }

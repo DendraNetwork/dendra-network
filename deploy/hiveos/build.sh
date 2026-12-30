@@ -50,20 +50,12 @@ printf '%s\n' "$TAG" | grep -Ex 'v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0
 VER="${TAG#v}"
 
 SRC="$HERE/dendra"
-# The payout address check is the miner's own, wherever the tree keeps the miner's code.
-SVC=""
-for _d in "$ROOT/services" "$ROOT/services"; do
-  [ -r "$_d/final_season_address.py" ] && { SVC="$_d"; break; }
-done
-for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/mainnet-miner/kit_update.sh" "$ROOT/deploy/mainnet-miner/keep-running.sh" "$ROOT/deploy/mainnet-miner/update-schedule.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
+for _f in "$SRC/payout.py" "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/mainnet-miner/kit_update.sh" "$ROOT/deploy/mainnet-miner/keep-running.sh" "$ROOT/deploy/mainnet-miner/update-schedule.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$ROOT/deploy/shared/upgrade-plans.sh"; do
   [ -r "$_f" ] || refuse "$_f is missing from this tree."
 done
-if [ -z "$SVC" ] || [ ! -r "$SVC/modea/cosmos_addr.py" ] || [ ! -r "$SVC/modea/__init__.py" ]; then
-  refuse "the payout address check (final_season_address.py and modea/cosmos_addr.py) is not in this tree."
-fi
 # Line endings of the sources, before anything is read from them: a manifest checked out with CRLF would
 # otherwise be refused below for a name it does not have ('dendra' followed by a carriage return).
-for _f in "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh"; do
+for _f in "$SRC/payout.py" "$SRC/h-manifest.conf" "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$SRC/hive-slots.sh"; do
   if has_cr "$_f"; then refuse "${_f#"$ROOT"/} carries a carriage return (a Windows checkout?): HiveOS runs these files with bash."; fi
 done
 NAME="$(awk 'index($0, "CUSTOM_NAME=") == 1 { print substr($0, 13); exit }' "$SRC/h-manifest.conf")"
@@ -94,11 +86,10 @@ printf '%s\n' "$EPOCH" | grep -Ex '[0-9]+' >/dev/null || { printf '[hiveos] not 
 STAGE="$(mktemp -d)" || exit 1
 trap 'rm -rf "$STAGE"' EXIT
 P="$STAGE/dendra"
-mkdir -p "$P/lib/modea" || exit 1
+mkdir -p "$P/lib" || exit 1
 cp "$SRC/h-config.sh" "$SRC/h-run.sh" "$SRC/h-stats.sh" "$P/" || exit 1
 cp "$SRC/hive-slots.sh" "$ROOT/deploy/install.sh" "$ROOT/deploy/hw_probe.sh" "$ROOT/deploy/mainnet-miner/hardware-policy.sh" "$ROOT/deploy/mainnet-miner/kit_update.sh" "$ROOT/deploy/mainnet-miner/keep-running.sh" "$ROOT/deploy/mainnet-miner/update-schedule.sh" "$ROOT/deploy/kit_pins.txt" "$ROOT/deploy/shared/backup-keys.sh" "$P/lib/" || exit 1
-cp "$SVC/final_season_address.py" "$P/lib/" || exit 1
-cp "$SVC/modea/__init__.py" "$SVC/modea/cosmos_addr.py" "$P/lib/modea/" || exit 1
+cp "$SRC/payout.py" "$P/lib/" || exit 1
 # The version, the tag and the upgrade plan are written in; every other line of the manifest is copied as it is.
 awk -v ver="$VER" -v tag="$TAG" -v plan="$PLAN" '
   index($0, "CUSTOM_VERSION=") == 1 { print "CUSTOM_VERSION=" ver; next }

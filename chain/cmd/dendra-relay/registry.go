@@ -393,7 +393,7 @@ func sortedKeys[V any](m map[string]V) []string {
 	return out
 }
 
-// b64Strict decodes a header value the way the reference does: padding required, no tolerance.
+// b64Strict requires padded base64 in a header.
 func b64Strict(s string) ([]byte, error) {
 	return base64.StdEncoding.Strict().DecodeString(s)
 }
@@ -454,8 +454,7 @@ func wireRegistries(base string) (MinerRegistry, JobRegistry, func(string) ([]by
 	return miners, jobs, jobDocReader, committeeReader
 }
 
-// pyRepr renders a string the way the reference renders one inside a refusal detail: quoted, and
-// cut to n characters of the quoted form when n is positive.
+// pyRepr quotes a refusal detail before applying any positive character limit.
 func pyRepr(s string, n int) string {
 	if n > 0 && len(s) > n {
 		r := []rune(s)

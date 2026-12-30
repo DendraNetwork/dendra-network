@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -47,7 +48,6 @@ OPERATOR_DOCKERFILES = {
     "docker/Dockerfile.chain",
     "docker/Dockerfile.miner-go",
     "docker/Dockerfile.node",
-    "docker/Dockerfile.services",
 }
 RELEASE_BASE = "docker/Dockerfile.cloud"
 RELEASE_MINER_MANIFESTS = {
@@ -730,9 +730,7 @@ Check-Valid-Until: no""")
                     target = word.split("=", 1)[1] if word.startswith("--") else word[2:]
                 source = copied.get(target) if copied is not None else target
                 if copied is None:
-                    if target == "$MODEA/requirements.txt":
-                        source = "services/requirements.txt"
-                    elif target.startswith("$HOME/dendra/"):
+                    if target.startswith("$HOME/dendra/"):
                         source = target.removeprefix("$HOME/dendra/")
                 file = self.root / source if source else None
                 if file is None or not file.is_file() or not file.resolve().is_relative_to(self.root):
@@ -808,7 +806,7 @@ Check-Valid-Until: no""")
     @staticmethod
     def install_script(path):
         return (
-            path.startswith(("deploy/", "docker/", "prototype/", "services/", "dendra/ops/hote/", "dendra/onchain-staging/"))
+            path.startswith(("deploy/", "docker/", "prototype/", "dendra/ops/hote/", "dendra/onchain-staging/"))
             and not re.search(r"(?:test|gard[e]?|guard|rehearsal)[.]sh$", path)
         )
 
@@ -824,6 +822,21 @@ def utc_date(value):
     return date.astimezone(timezone.utc)
 
 
+def github_wait(url, error):
+    """Wait at most one quota window, and only on a rate limit from the GitHub API."""
+    if error.code != 403 or error.url != url or not url.startswith("https://api.github.com/") or not error.headers:
+        return 0
+    delay = error.headers.get("Retry-After")
+    if delay is None and error.headers.get("X-RateLimit-Remaining") == "0":
+        reset = error.headers.get("X-RateLimit-Reset")
+        if reset and re.fullmatch("[0-9]{1,10}", reset):
+            seconds = int(reset) - int(time.time())
+            return max(1, seconds) if seconds <= 3600 else 0
+    if delay and re.fullmatch("[0-9]{1,4}", delay) and 0 < int(delay) <= 3600:
+        return int(delay)
+    return 0
+
+
 class Index:
     @lru_cache(maxsize=256)  # noqa: B019  # main() builds one Index per audit run, so the cache cannot outlive it
     def read(self, url):
@@ -832,7 +845,16 @@ class Index:
             token = os.environ.get("DENDRA_DEPS_GITHUB_TOKEN")
             if token:
                 request.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urlopen(request, timeout=12) as response:
+        try:
+            opened = urlopen(request, timeout=12)
+        except HTTPError as error:
+            wait = github_wait(url, error)
+            if not wait:
+                raise
+            error.close()
+            time.sleep(wait)
+            opened = urlopen(request, timeout=12)
+        with opened as response:
             payload = response.read(16 * 1024 * 1024 + 1)
         if len(payload) > 16 * 1024 * 1024:
             raise Unverified("index response exceeds the read limit")

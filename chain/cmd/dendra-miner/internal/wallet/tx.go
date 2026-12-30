@@ -23,11 +23,7 @@ import (
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
-// The transactions the wallet signs in memory: the owner's create-miner or update-miner that the daemon prepared, and
-// the transfer that opens the account of this machine's key. They are read and written in the JSON of `dendrad tx
-// --generate-only`, so that `dendrad tx simulate` and `dendrad tx broadcast` take them as they take the owner mode's
-// offline transactions; only the signature is made here, in SIGN_MODE_DIRECT, the bytes the ante handler checks
-// (x/auth/ante/sigverify.go) against the account number, the sequence and the chain id.
+// The wallet signs the owner's transaction in memory using the chain id, account number and sequence.
 
 var (
 	txOnce sync.Once
@@ -57,7 +53,6 @@ func TxConfig() (client.TxConfig, error) {
 	return txConf, txErr
 }
 
-// Messages are the messages of an unsigned transaction in that JSON.
 func Messages(unsigned []byte) ([]sdk.Msg, error) {
 	cfg, err := TxConfig()
 	if err != nil {

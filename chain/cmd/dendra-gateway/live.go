@@ -441,13 +441,16 @@ func (l *liveReply) finish(answer, reason string, use usage, meta *dendraMeta) {
 	l.over = true
 }
 
-// fail ends the reply without an answer. The object is the body the error has when it comes with its own status, and
-// withheld is the sealed answer when there is one that the content check refused.
-func (l *liveReply) fail(object map[string]any, withheld string) {
+// fail ends the reply without an answer. The object is the body the error has when it comes with its own status. refused
+// says that a content check kept the answer, the gateway's or the miner's: the words are taken back from a reader who
+// comes again. withheld is the sealed answer when the check was the gateway's.
+func (l *liveReply) fail(object map[string]any, refused bool, withheld string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if withheld != "" {
 		l.matches(withheld)
+	}
+	if refused {
 		l.keeper.withdraw(l.kept)
 	}
 	l.data(object)

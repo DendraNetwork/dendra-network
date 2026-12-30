@@ -23,12 +23,7 @@ import (
 )
 
 const (
-	// settlementDelayBlocks is how old the miner's commitment must be before the kit settles in the client's
-	// place: one hour at five seconds a block. The chain has no such delay
-	// (x/jobs/keeper/msg_server_settle_semantic.go::SettleSemantic). The private gateway can still sign later
-	// (cmd/dendra-gateway/workload_acknowledged.go::settleAcknowledged and
-	// cmd/dendra-gateway/workload_settlement.go::reserveSettlement). If both simulate before either lands,
-	// the second transaction included can pay its fee even though the escrow has already been settled.
+	// settlementDelayBlocks gives the client time to settle first. Concurrent settlements can both incur fees.
 	settlementDelayBlocks = 720
 	// settlementPoll spaces the turns: at most one broadcast per turn.
 	settlementPoll = 30 * time.Second
@@ -38,7 +33,6 @@ const (
 	settlementHourlyFeeCap = 10000
 )
 
-// settlementScan is the state of the settlement task between its turns.
 type settlementScan struct {
 	// An open job has a retry date after a fee refusal, or a zero date after its marker was reported.
 	deferred          map[string]time.Time
@@ -61,8 +55,6 @@ func (scan *settlementScan) pauseAfterRefusal(now time.Time, err error) error {
 // settlementShares are the three parts of a job's fee that the miner does not receive, in basis points.
 type settlementShares struct{ burn, cut, judges uint64 }
 
-// settlementSharesOf reads them from the params of the chain; the burn and the protocol cut must be there, the
-// judges' share (epoch 16) is zero when the chain does not carry it.
 func settlementSharesOf(params object) (settlementShares, bool) {
 	burn, ok1 := uintValue(firstField(params, "fee_burn_bps", "feeBurnBps"))
 	cut, ok2 := uintValue(firstField(params, "protocol_fee_bps", "protocolFeeBps"))
@@ -79,9 +71,7 @@ func settlementSharesOf(params object) (settlementShares, bool) {
 	return settlementShares{burn, cut, judges}, true
 }
 
-// minerNet is what a settlement of this fee pays the miner before any retention, as settleOptimistic computes it
-// (x/jobs/keeper/msg_server_settle_semantic.go::settleOptimistic): the fee less its burn, protocol cut and judges' share,
-// each an integer division of the fee.
+// minerNet computes the miner's share before retention.
 func (s settlementShares) minerNet(fee uint64) (uint64, bool) {
 	if fee > math.MaxUint64/10000 {
 		return 0, false
@@ -93,8 +83,6 @@ func (s settlementShares) minerNet(fee uint64) (uint64, bool) {
 	return fee - away, true
 }
 
-// settlementTask is the supervised task that settles the answers this miner served and the client left open.
-// The service starts it on the mainnet kit only (run_verb.go::runCLI, miner.mainnetWork).
 func settlementTask(m *miner) supervise.Task {
 	return supervise.Task{Name: "settlement", Run: func(ctx context.Context, beat func()) error {
 		return every(ctx, beat, settlementPoll, func() { m.settleAnswers(time.Now()) })
@@ -175,7 +163,8 @@ func (m *miner) trySettlement(job string, oldHeight uint64, now time.Time) bool 
 	retryAt, reported := scan.deferred[job]
 	if info, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
 		if err == nil && (!reported || !retryAt.IsZero()) {
-			fmt.Fprintf(os.Stderr, "job %s has a settlement marker since %s; check the transaction history and job on chain, then remove %s only if a retry is safe\n", job, info.ModTime().UTC().Format(time.RFC3339Nano), marker)
+			fmt.Fprintf(os.Stderr, "job %s has a settlement marker since %s; check the transaction history and job on "+
+				"chain, then remove %s only if a retry is safe\n", job, info.ModTime().UTC().Format(time.RFC3339Nano), marker)
 			scan.deferred[job] = time.Time{}
 		}
 		return false
@@ -183,40 +172,7 @@ func (m *miner) trySettlement(job string, oldHeight uint64, now time.Time) bool 
 	if now.Before(retryAt) {
 		return false
 	}
-	key := job + "__" + m.id
-	doc, _, err := m.chain.judgeRead("get-commit", key, "--height", strconv.FormatUint(oldHeight, 10))
-	commit := obj(doc["commit"])
-	creator := text(commit["creator"])
-	result := text(firstField(commit, "result_commit", "resultCommit"))
-	if err != nil || text(firstField(commit, "job_id", "jobId")) != key || creator == "" ||
-		!hashPattern.MatchString(result) || result != strings.ToLower(result) {
-		return false
-	}
-	doc, err = m.chain.Query("get-job", job)
-	row := obj(doc["job"])
-	fee, ok := uintValue(row["fee"])
-	if err != nil || text(firstField(row, "job_id", "jobId")) != job || text(row["state"]) != "open" || !ok || fee == 0 {
-		return false
-	}
-	relay := firstField(row, "relay_miner_id", "relayMinerId")
-	if relay == nil || relay == "" {
-		committee, err := m.chain.Query("assigned-committee", job)
-		members, _ := committee["members"].([]any)
-		if err != nil || len(members) == 0 || text(members[0]) != m.id {
-			return false
-		}
-	} else if text(relay) != m.id {
-		return false
-	}
-	if creator != m.address {
-		doc, err := m.chain.Query("get-miner", m.id)
-		miner := obj(doc["miner"])
-		if err != nil || text(firstField(miner, "miner_id", "minerId")) != m.id ||
-			(m.address != text(miner["operator"]) && m.address != text(miner["creator"])) {
-			return false
-		}
-	}
-	net, ok := scan.shares.minerNet(fee)
+	net, ok := m.settlementIncome(job, oldHeight)
 	if !ok {
 		return false
 	}
@@ -229,7 +185,8 @@ func (m *miner) trySettlement(job string, oldHeight uint64, now time.Time) bool 
 		defer func() { approvalRefused = err != nil }()
 		if fee > net {
 			unprofitable = true
-			return fmt.Errorf("a fee of %d udndr is more than the %d udndr this settlement pays the miner, wait for a lower fee", fee, net)
+			return fmt.Errorf("a fee of %d udndr is more than the %d udndr this settlement pays the miner, wait for a "+
+				"lower fee", fee, net)
 		}
 		locked, err := budgetLock.TryLock()
 		if err != nil {
@@ -241,10 +198,12 @@ func (m *miner) trySettlement(job string, oldHeight uint64, now time.Time) bool 
 		// The committed balance excludes other pending transactions from this key.
 		balance, read := identity.Balance(&m.chain.Chain, m.address)
 		if !read {
-			return fmt.Errorf("balance unavailable, need at least %d udndr, check the node's bank query", identity.FeeReserve+fee)
+			return fmt.Errorf("balance unavailable, need at least %d udndr, check the node's bank query",
+				identity.FeeReserve+fee)
 		}
 		if balance < 0 || uint64(balance) < identity.FeeReserve+fee {
-			return fmt.Errorf("balance %d udndr does not cover the %d udndr reserve and a fee of %d, fund the signing account", balance, identity.FeeReserve, fee)
+			return fmt.Errorf("balance %d udndr does not cover the %d udndr reserve and a fee of %d, fund the signing "+
+				"account", balance, identity.FeeReserve, fee)
 		}
 		at := now
 		if current := time.Now(); current.After(at) {
@@ -277,7 +236,8 @@ func (m *miner) trySettlement(job string, oldHeight uint64, now time.Time) bool 
 		}
 	}
 	if attempted && err != nil && !retry {
-		err = fmt.Errorf("%w, expected admission with code 0. Automatic attempts for this job have stopped at %s, check the transaction history and job state on chain before removing the marker for a retry", err, marker)
+		err = fmt.Errorf("%w, expected admission with code 0. Automatic attempts for this job have stopped at %s, "+
+			"check the transaction history and job state on chain before removing the marker for a retry", err, marker)
 	}
 	if approvalRefused || repeatedSimulation || attempted && err != nil {
 		err = scan.pauseAfterRefusal(now, err)
@@ -294,6 +254,44 @@ func (m *miner) trySettlement(job string, oldHeight uint64, now time.Time) bool 
 		fmt.Fprintf(os.Stderr, "job %s settlement: %v\n", job, err)
 	}
 	return attempted || approvalRefused || repeatedSimulation
+}
+
+// Verify the old commit, the current assignment and the signer before reserving any fees.
+func (m *miner) settlementIncome(job string, oldHeight uint64) (uint64, bool) {
+	key := job + "__" + m.id
+	doc, _, err := m.chain.judgeRead("get-commit", key, "--height", strconv.FormatUint(oldHeight, 10))
+	commit := obj(doc["commit"])
+	creator := text(commit["creator"])
+	result := text(firstField(commit, "result_commit", "resultCommit"))
+	if err != nil || text(firstField(commit, "job_id", "jobId")) != key || creator == "" ||
+		!hashPattern.MatchString(result) || result != strings.ToLower(result) {
+		return 0, false
+	}
+	doc, err = m.chain.Query("get-job", job)
+	row := obj(doc["job"])
+	fee, ok := uintValue(row["fee"])
+	if err != nil || text(firstField(row, "job_id", "jobId")) != job || text(row["state"]) != "open" || !ok || fee == 0 {
+		return 0, false
+	}
+	relay := firstField(row, "relay_miner_id", "relayMinerId")
+	if relay == nil || relay == "" {
+		committee, err := m.chain.Query("assigned-committee", job)
+		members, _ := committee["members"].([]any)
+		if err != nil || len(members) == 0 || text(members[0]) != m.id {
+			return 0, false
+		}
+	} else if text(relay) != m.id {
+		return 0, false
+	}
+	if creator != m.address {
+		doc, err := m.chain.Query("get-miner", m.id)
+		miner := obj(doc["miner"])
+		if err != nil || text(firstField(miner, "miner_id", "minerId")) != m.id ||
+			(m.address != text(miner["operator"]) && m.address != text(miner["creator"])) {
+			return 0, false
+		}
+	}
+	return m.settlements.shares.minerNet(fee)
 }
 
 // settlementMarker names the file that records the single attempt for one job of one miner on one chain.
@@ -329,8 +327,7 @@ type settlementReceipt struct {
 	deadline  time.Time
 }
 
-// A turn admits at most one transaction. Look for its receipt on subsequent turns,
-// outside the signing and budget locks, including while new broadcasts are paused.
+// Admit at most one transaction per turn and check its receipt on later turns.
 func (m *miner) readSettlementReceipts(now time.Time) {
 	pending := m.settlements.pending[:0]
 	for _, receipt := range m.settlements.pending {

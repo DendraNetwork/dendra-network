@@ -46,14 +46,11 @@ func (e clockError) Error() string {
 		e.says.Format(time.RFC3339), firstDay.Format(time.DateOnly))
 }
 
-// webEngines are the engines this kit can ask. A later network file can name others: they stay closed here, and leave nothing
-// in the record.
+// The network can enable only web engines supported by this binary.
 var webEngines = []string{"brave", "bing", "duckduckgo"}
 
-// WebEngines gives their names.
 func WebEngines() []string { return slices.Clone(webEngines) }
 
-// OpenSources gives the names of the open sources.
 func OpenSources() []string {
 	var names []string
 	for _, s := range openSources {
@@ -146,9 +143,7 @@ func (r *record) newDay() {
 	}
 }
 
-// tick is the time to count with. The clock may go back a little: the time then passes at half its speed until the clock has
-// caught up. When it went back further, what was counted cannot be placed any more, and the record is given up like one that
-// cannot be read.
+// Keep time monotonic across small changes to the system clock.
 func (p *pace) tick() (time.Time, error) {
 	clock := p.now()
 	now := clock.Round(0).UTC() // as the machine shows it: what Go keeps beside it does not see a clock go back
@@ -556,7 +551,6 @@ func (t *webTurn) figureOf(name string) int {
 	return 0
 }
 
-// answer is what came back from a web engine.
 type answer int
 
 const (

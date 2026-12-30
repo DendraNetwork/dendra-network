@@ -337,6 +337,8 @@ func TestSlashReadingsLeaveTheStateWhenTheCheckIsSkipped(t *testing.T) {
 	f.run()
 	raw, _ = os.ReadFile(statePath(f.dir))
 	var before struct {
+		/*
+		*/
 		Blocks  blockState             `json:"blocks"`
 		Unknown map[string]int         `json:"unknown"`
 		Alerts  map[string]alertRecord `json:"alerts"`

@@ -3148,7 +3148,7 @@ function drawStakeReview(){
     atMost(shown)];
   drawNotes("stakeNotes",notes);
 }
-// The refusals of the chain about a stake or an authorization, in the words of the page (chain/x/jobs/keeper/msg_server_stake.go,
+// The refusals of the chain about a stake or an authorization, in the words of the page (chain-src/x/jobs/keeper/msg_server_stake.go,
 // x/authz). Any other text is shown as the chain wrote it. forOwner: the stake is the one of an account that authorized this one.
 const notCreator=forOwner=>"Only the account that created this miner can move its stake, and "+
   (forOwner ? "the account that authorized you" : "this account")+" did not create it.";

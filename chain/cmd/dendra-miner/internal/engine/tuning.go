@@ -7,31 +7,8 @@ import (
 	"sync/atomic"
 )
 
-// Tuning is the engine options the miner adds to every request it sends to the work model after a measurement on this
-// machine (G140, internal/tune): CPU threads and layers on the card. Its aim is speed. What it keeps of the answer is
-// checked by the measurement only on its sample: a setting is kept when the greedy answers of a few prompts equal, byte
-// for byte and on repeat, the engine's defaults. That is a check on a sample, not a proof that no answer of any
-// prompt can differ.
-//
-// Uniform on purpose. The engine keeps one runner of a model loaded and reloads it when a request names other runner
-// options (num_ctx, num_batch, num_gpu, num_thread and the rest of the runner's options: runnerRef.needsReload in
-// Ollama's server/sched.go, see docs/chantiers/reglages-kit.md for what is and is not verified). A tuning put on the
-// paid inference alone would reload the model at every presence probe and every reference of the judge. So every
-// request the miner sends to the work model on the work engine carries it: the load, the paid inference and its
-// reasoning, the probes, and the judge's reference generation, token count and redo when the judge runs on that
-// engine. The measurement itself (MeasurementRequest) carries none: it sets the options it tries.
-//
-// The prompt batch (num_batch) is not tuned. The judge counts the tokens of an answer with an embedding on this model,
-// and the physical batch bounds what the engine accepts to embed: a batch that differed from one machine to another
-// would make the cap rule reach different answers on each judge.
-//
-// A request takes the tuning when it carries ForContext as its num_ctx and names the model it was measured on. The
-// sampling options, the context and the output limit are never touched: a tuning cannot replace one. The judge's own
-// model, on its own engine, names another model and takes none.
-//
-// The reasoning request builds its options with generationOptions, which is given the context only (reason is not
-// changed by this chantier), so it checks the context alone; reason is reached from Answer only, which the miner
-// calls on the work model alone.
+// Tuning applies the same measured options to all work requests so probes cannot force a model reload.
+// Matching repeat answers on the sample does not guarantee identical answers on other prompts.
 type Tuning struct {
 	Model      string // the model the profile was measured on
 	ForContext int
@@ -68,7 +45,6 @@ func TuningContext() (int, bool) {
 	return t.ForContext, true
 }
 
-// applyTuning adds the tuning to the options of a request for this context.
 func applyTuning(options map[string]any, numCtx int) {
 	t := tuning.Load()
 	if t == nil || numCtx <= 0 || numCtx != t.ForContext {
@@ -87,8 +63,7 @@ func applyTuning(options map[string]any, numCtx int) {
 	}
 }
 
-// ApplyTuning adds the tuning to the options of a request to model at this context: another model takes none. It is
-// what every request to the work model builds its options with, the judge's reference engine included (judge_engine.go).
+// ApplyTuning adds measured options only for the matching model and context.
 func ApplyTuning(options map[string]any, model string, numCtx int) {
 	if t := tuning.Load(); t == nil || t.Model != model {
 		return
@@ -96,9 +71,7 @@ func ApplyTuning(options map[string]any, model string, numCtx int) {
 	applyTuning(options, numCtx)
 }
 
-// checkTuningEngine drops the tuning when the engine at the endpoint is no longer the version it was measured on, or
-// when its version cannot be read: the safe state is the engine's own defaults. It runs at each load of the work
-// model, which is when a runner starts with the options it is given.
+// Drop the measured settings when the engine changes.
 func (e *Engine) checkTuningEngine() {
 	t := tuning.Load()
 	if t == nil || t.EngineVersion == "" || t.Model != e.Model {

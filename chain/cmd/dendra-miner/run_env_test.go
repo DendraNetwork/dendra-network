@@ -15,7 +15,7 @@ import (
 
 // G51: run's environment carries the minimum gas price its network file declares (min_gas_price), which the
 // daemon's paying transactions read (chaincli.GasPrice, through chaincli.GasPriceEnv); without it the mainnet
-// daemon refuses every paying message. A network file that declares none carries none: the running testnet.
+// daemon refuses every paying message.
 func TestRunEnvironmentCarriesTheGasPrice(t *testing.T) {
 	s, err := config.Parse("x.conf", []byte("network=net9\nmodels=m\n"))
 	if err != nil {

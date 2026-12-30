@@ -123,8 +123,7 @@ func (l *judgeLedger) abstain(id, stage string) bool {
 
 func (l *judgeLedger) answered(id string) { delete(l.pending, id) }
 
-// takeLoad takes in what a model load noted on a ledger of its own (judgeEngine.beforeAudit run beside the sealed
-// duties, judgeWorker.whileEngine): the last load and the out-of-memory events.
+// Merge the latest model load and memory failures from the concurrent judgement.
 func (l *judgeLedger) takeLoad(load judgeLedger) {
 	if load.lastLoad != nil {
 		l.lastLoad = load.lastLoad
@@ -181,10 +180,7 @@ func (w *judgeWorker) writeTrace(o judgeObservation, r judgeResult) {
 		doc["n_gen"] = len(refs)
 		doc["refs_sha"] = hashes
 		for _, key := range []string{"prompt", "answer"} {
-			s := ""
-			if v, ok := o.reveal[key]; ok {
-				s = judgeTraceString(v)
-			}
+			s := text(o.reveal[key])
 			doc[key+"_sha"] = hash(s)
 			if w.ledger.plain {
 				doc[key] = o.reveal[key]
@@ -196,18 +192,5 @@ func (w *judgeWorker) writeTrace(o judgeObservation, r judgeResult) {
 	}
 	if err := judgeTraceAppend(w.trace, doc); err != nil {
 		fmt.Fprintln(os.Stderr, "[judge] trace could not be written")
-	}
-}
-
-func judgeTraceString(v any) string {
-	switch v {
-	case nil:
-		return "None"
-	case true:
-		return "True"
-	case false:
-		return "False"
-	default:
-		return fmt.Sprint(v)
 	}
 }

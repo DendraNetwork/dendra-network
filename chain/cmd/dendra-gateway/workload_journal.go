@@ -129,6 +129,8 @@ func claimWorkload(root, dir, id string) error {
 	return syncDirectory(root)
 }
 
+var errReceipt = errors.New("workload receipt unavailable")
+
 // Only the authenticated private listener enters this handler. The result is a
 // crash-recovery spool. Acknowledgement removes the body after the database commit.
 func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
@@ -156,14 +158,7 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dir := filepath.Join(root, id)
-	path := filepath.Join(dir, "reply")
 	failure := func() { g.writeJSON(w, 503, map[string]string{"error": "workload receipt unavailable"}) }
-	// A settle or reconcile refusal keeps its status and error, and adds its cause.
-	refuse := func(step string, err error) {
-		reason := step + ": " + err.Error()
-		g.payer.logf("job %s: %s %s", id, r.URL.Path, reason)
-		g.writeJSON(w, 503, map[string]string{"error": "workload receipt unavailable", "reason": reason})
-	}
 	lock, busy, err := shareWorkloadJournal(root)
 	if err != nil {
 		failure()
@@ -180,7 +175,8 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 		failure()
 		return
 	}
-	if r.URL.Path == "/internal/workload/declare" || r.URL.Path == "/internal/workload/settle" && r.Header.Get("X-Dendra-Legacy-Cutoff") != "" {
+	route := r.URL.Path
+	if route == "/internal/workload/declare" || route == "/internal/workload/settle" && r.Header.Get("X-Dendra-Legacy-Cutoff") != "" {
 		if _, err := os.Stat(dir); err != nil {
 			gate.Close()
 			g.writeJSON(w, http.StatusAccepted, map[string]string{"status": "opening receipt unavailable"})
@@ -204,92 +200,101 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer jobLock.Close()
-	if r.URL.Path == "/internal/workload/ack" {
-		if claimErr == nil {
-			failure()
-			return
-		}
-		if err := acknowledgeWorkload(dir); err != nil {
+	switch route {
+	case "/internal/workload/ack":
+		if claimErr == nil || acknowledgeWorkload(dir) != nil {
 			failure()
 			return
 		}
 		g.writeJSON(w, 200, map[string]string{"status": "acknowledged"})
-		return
-	}
-	if r.URL.Path == "/internal/workload/declare" {
+	case "/internal/workload/declare":
 		g.workloadDeclaration(w, r, root, dir, id)
-		return
-	}
-	if errors.Is(claimErr, os.ErrExist) {
-		raw, err := os.ReadFile(path)
-		if os.IsNotExist(err) {
-			g.writeJSON(w, 410, map[string]any{"workload": workloadReceipt{JobID: id, Interrupted: true, Message: "private gateway interrupted during dispatch"}, "error": map[string]string{"code": "dispatch_interrupted"}})
-			return
+	default:
+		var reply workloadReply
+		if claimErr != nil {
+			reply, err = g.replayWorkload(r, dir, id)
+		} else {
+			reply, err = g.dispatchWorkload(w, r, dir, id)
 		}
-		var prior privateJournalEntry
-		if err != nil || json.Unmarshal(raw, &prior) != nil || prior.Status < 200 || prior.Status > 599 || len(prior.Body) == 0 {
+		if err == errReceipt {
 			failure()
 			return
 		}
-		if prior.Pending == nil && (r.URL.Path == "/internal/workload/reconcile" || r.URL.Path == "/internal/workload/settle") {
-			prior.workloadReply, err = g.recoverSettlement(dir, id, prior.workloadReply)
-			if err != nil {
-				refuse("settlement recovery", err)
-				return
-			}
-		}
-		if r.URL.Path == "/internal/workload/settle" {
-			if r.Header.Get("X-Dendra-Gas") != strconv.FormatInt(g.cfg.gasReserve, 10) {
-				refuse("gas reservation", fmt.Errorf("X-Dendra-Gas %q, required %d", r.Header.Get("X-Dendra-Gas"), g.cfg.gasReserve))
-				return
-			}
-			until, err := strconv.ParseInt(r.Header.Get("X-Dendra-Settlement-Until"), 10, 64)
-			if err != nil || until < 1 {
-				refuse("authorization", fmt.Errorf("X-Dendra-Settlement-Until %q, required a height of 1 or more", r.Header.Get("X-Dendra-Settlement-Until")))
-				return
-			}
-			var reply workloadReply
-			switch {
-			case r.Header.Get("X-Dendra-Legacy-Cutoff") != "":
-				reply, err = g.settleAcknowledged(r, dir, id, prior, until)
-			case prior.Pending != nil:
-				reply, err = g.resumeWorkload(r, dir, id, prior.Pending, until)
-			default:
-				reply, err = g.retrySettlement(dir, id, prior.workloadReply, until)
-			}
-			if errors.Is(err, errJournalMiner) {
-				g.payer.logf("job %s: %s", id, err)
-				g.writeJSON(w, 422, map[string]string{"error": err.Error()})
-				return
-			}
-			if err != nil {
-				refuse("settlement", err)
-				return
-			}
-			g.writeJSON(w, reply.Status, reply.Body)
+		if errors.Is(err, errJournalMiner) {
+			g.payer.logf("job %s: %s", id, err)
+			g.writeJSON(w, 422, map[string]string{"error": errJournalMiner.Error()})
 			return
 		}
-		if prior.Pending != nil {
-			if r.Header.Get("X-Dendra-Read-Only") == "1" {
-				g.writeJSON(w, http.StatusAccepted, waitingReply().Body)
-				return
-			}
-			reply, err := g.resumeWorkload(r, dir, id, prior.Pending, 0)
-			if err != nil {
-				refuse("resume", err)
-				return
-			}
-			g.writeJSON(w, reply.Status, reply.Body)
+		if err != nil {
+			g.payer.logf("job %s: %s %s", id, route, err)
+			g.writeJSON(w, 503, map[string]string{"error": "workload receipt unavailable", "reason": err.Error()})
 			return
 		}
+		g.writeJSON(w, reply.Status, reply.Body)
+	}
+}
 
-		if err := releaseRefusedReservation(root, id, prior.workloadReply); err != nil {
-			failure()
-			return
-		}
-		g.writeJSON(w, prior.Status, prior.Body)
-		return
+func (g *gateway) replayWorkload(r *http.Request, dir, id string) (workloadReply, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "reply"))
+	if os.IsNotExist(err) {
+		body, _ := json.Marshal(map[string]any{"workload": workloadReceipt{JobID: id, Interrupted: true, Message: "private gateway interrupted during dispatch"}, "error": map[string]string{"code": "dispatch_interrupted"}})
+		return workloadReply{410, body}, nil
 	}
+	var prior privateJournalEntry
+	if err != nil || json.Unmarshal(raw, &prior) != nil || prior.Status < 200 || prior.Status > 599 || len(prior.Body) == 0 {
+		return workloadReply{}, errReceipt
+	}
+	settle := r.URL.Path == "/internal/workload/settle"
+	if prior.Pending == nil && (settle || r.URL.Path == "/internal/workload/reconcile") {
+		prior.workloadReply, err = g.recoverSettlement(dir, id, prior.workloadReply)
+		if err != nil {
+			return workloadReply{}, fmt.Errorf("settlement recovery: %w", err)
+		}
+	}
+	if settle {
+		return g.settleWorkload(r, dir, id, prior)
+	}
+	if prior.Pending == nil {
+		if releaseRefusedReservation(filepath.Dir(dir), id, prior.workloadReply) != nil {
+			return workloadReply{}, errReceipt
+		}
+		return prior.workloadReply, nil
+	}
+	if r.Header.Get("X-Dendra-Read-Only") == "1" {
+		return waitingReply(), nil
+	}
+	reply, err := g.resumeWorkload(r, dir, id, prior.Pending, 0)
+	if err != nil {
+		return workloadReply{}, fmt.Errorf("resume: %v", err)
+	}
+	return reply, nil
+}
+
+func (g *gateway) settleWorkload(r *http.Request, dir, id string, prior privateJournalEntry) (workloadReply, error) {
+	if gas := r.Header.Get("X-Dendra-Gas"); gas != strconv.FormatInt(g.cfg.gasReserve, 10) {
+		return workloadReply{}, fmt.Errorf("gas reservation: X-Dendra-Gas %q, required %d", gas, g.cfg.gasReserve)
+	}
+	raw := r.Header.Get("X-Dendra-Settlement-Until")
+	until, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || until < 1 {
+		return workloadReply{}, fmt.Errorf("settlement window: X-Dendra-Settlement-Until %q, required a height of 1 or more", raw)
+	}
+	var reply workloadReply
+	switch {
+	case r.Header.Get("X-Dendra-Legacy-Cutoff") != "":
+		reply, err = g.settleAcknowledged(r, dir, id, prior, until)
+	case prior.Pending != nil:
+		reply, err = g.resumeWorkload(r, dir, id, prior.Pending, until)
+	default:
+		reply, err = g.retrySettlement(dir, id, prior.workloadReply, until)
+	}
+	if err != nil {
+		return workloadReply{}, fmt.Errorf("settlement: %w", err)
+	}
+	return reply, nil
+}
+
+func (g *gateway) dispatchWorkload(w http.ResponseWriter, r *http.Request, dir, id string) (workloadReply, error) {
 	var reply workloadReply
 	if r.URL.Path == "/internal/workload/reconcile" || r.URL.Path == "/internal/workload/settle" {
 		reply = unsentReply(id)
@@ -297,14 +302,11 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 		buf := &replyBuffer{ResponseWriter: w, code: 200}
 		g.handlePost(buf, r, workloadPath)
 		if buf.oversized || !json.Valid(buf.body.Bytes()) {
-			failure()
-			return
+			return workloadReply{}, errReceipt
 		}
 		reply = workloadReply{buf.code, buf.body.Bytes()}
 		if reply.Status == 202 {
-			waiting := waitingReply()
-			g.writeJSON(w, waiting.Status, waiting.Body)
-			return
+			return waitingReply(), nil
 		}
 		if !buf.ran {
 			var detail struct{ Error string }
@@ -317,11 +319,10 @@ func (g *gateway) workloadRequest(w http.ResponseWriter, r *http.Request) {
 			reply.Body, _ = json.Marshal(map[string]any{"workload": workloadReceipt{JobID: id, Refused: true, Unsent: true, Message: reason}, "error": map[string]string{"code": "preflight_refused"}})
 		}
 	}
-	if storeReply(dir, reply) != nil || releaseRefusedReservation(root, id, reply) != nil {
-		failure()
-		return
+	if storeReply(dir, reply) != nil || releaseRefusedReservation(filepath.Dir(dir), id, reply) != nil {
+		return workloadReply{}, errReceipt
 	}
-	g.writeJSON(w, reply.Status, reply.Body)
+	return reply, nil
 }
 
 // A replacement volume cannot certify that an older generation never saw a request.

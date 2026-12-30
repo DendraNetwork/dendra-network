@@ -56,6 +56,7 @@ try:
     age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(written[:19] + "+00:00")
     models = doc["blocks"]["models"]
     active = sys.argv[1]
+    served = doc["blocks"]["jobs"]["served_work"]
     declared = models["declared"]
     if not isinstance(declared, list) or not all(isinstance(name, str) for name in declared):
         raise ValueError("the declaration is not a list of model names")
@@ -65,6 +66,8 @@ try:
         name = name[len("library/"):] if name.startswith("library/") else name
         return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
     ready = (doc["schema"] == 1 and abs(age.total_seconds()) <= 90
+             and served["id"] == active and type(served["at"]) is int
+             and int(sys.argv[2]) <= served["at"] <= int(dt.datetime.now(dt.timezone.utc).timestamp())
              and models["at"] >= int(sys.argv[2])
              and models["state"] in ("agreed", "declared")
              and models["wanted"] == [active]
@@ -129,7 +132,7 @@ ready || exit 0
 for i in "${!models[@]}"; do
   docker exec "$engine" ollama rm "${models[$i]}" || exit 1
   docker exec "$engine" rm -f -- "/ollama/.ollama/.dendra-manifests/${paths[$i]}" || exit 1
-  printf '[ok] removed retired model %s\n' "${models[$i]}"
+  printf '[ok] Removed a retired model.\n'
 done
 for path in "${obsolete[@]}"; do
   docker exec "$engine" rm -f -- "/ollama/.ollama/.dendra-manifests/$path" || exit 1

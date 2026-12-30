@@ -20,15 +20,7 @@ type WaitOutcome struct {
 	Waited      int
 }
 
-// WaitModel is the wait of docker/entrypoint-services.sh before judge_worker.py starts: the juror must not
-// start before its model exists on the judge engine, since `judge-model-init` pulls it in the background
-// while the key is there within seconds. alive is the daemon (`kill -0 "$MPID"`): a wait it ends is neither
-// a model found nor a timeout, and the judge then does not start. The judge starts when the daemon lives,
-// found or not: until the model is there it abstains on its sealed seats, which the lines say. The shell keeps the
-// words of the Python worker, which leaves such a seat mute.
-//
-// The engine's model list must name the model (EngineLists, the reading the judge itself trusts), where the
-// shell probe searched the model's name in the raw text of /api/tags: a named difference of the bench.
+// WaitModel stops waiting for a background model pull if the daemon exits.
 func WaitModel(endpoint, model, id string, alive func() bool, sleep func(time.Duration), log func(string)) WaitOutcome {
 	shown, missing := model, model
 	if model == "" {

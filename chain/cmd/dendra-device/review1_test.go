@@ -92,8 +92,11 @@ func TestRevLostOpenReplyBeforeTheBlockDoublesTheEscrow(t *testing.T) {
 	_, err := r.ask(t, fastOptions("q"))
 	afterFirst := r.f.balance(r.d.addr)
 	t.Logf("first run err=%v spent=%d jobs=%d", err, start-afterFirst, len(r.f.jobs))
-	if err == nil {
-		t.Skip("the client went on")
+	if err == nil { // the client found its job and went on
+		if len(r.f.jobs) != 1 {
+			t.Fatalf("%d jobs hold an escrow for one question", len(r.f.jobs))
+		}
+		return
 	}
 	_, err2 := r.ask(t, fastOptions("q"))
 	t.Logf("second run err=%v jobs on chain=%d total spent=%d", err2, len(r.f.jobs), start-r.f.balance(r.d.addr))

@@ -219,11 +219,11 @@ func TestAskRefusesWhenTooFewMinersAnchorAKey(t *testing.T) {
 	assertNothingSpent(t, r, start)
 }
 
-func TestAskRefusesAGasPriceOfZeroOutsideTheTestnet(t *testing.T) {
+func TestAskRefusesAGasPriceOfZero(t *testing.T) {
 	r := newRig(t, 10, func(f *fakeNet) { f.minGas = "0udndr" })
 	start := r.f.balance(r.d.addr)
 	if _, err := r.ask(t, fastOptions("q")); err == nil {
-		t.Fatal("a zero gas price was accepted on a chain that is not the testnet")
+		t.Fatal("a zero gas price was accepted")
 	}
 	assertNothingSpent(t, r, start)
 }

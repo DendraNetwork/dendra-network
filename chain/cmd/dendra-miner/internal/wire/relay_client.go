@@ -6,9 +6,7 @@ import (
 	"time"
 )
 
-// NewRelayHTTPClient keeps one connection across polls and checks idle HTTP/2 connections for a response. While the relay
-// holds a list, another call opens a second connection: it closes after use, or each miner would keep two on the relay.
-// The relay sets deadlines on individual requests.
+// NewRelayHTTPClient reuses the relay connection across polls.
 func NewRelayHTTPClient() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = tlsOnlyProxy
@@ -18,8 +16,7 @@ func NewRelayHTTPClient() *http.Client {
 	return NetworkClient(0, t)
 }
 
-// relayClients keeps one relay client for the process, built from http.DefaultTransport; a new default transport
-// (a bench that routes every request through its own server, judge_split_test.go) builds a new client.
+// Reuse the relay client until the default transport changes.
 var relayClients struct {
 	sync.Mutex
 	base   http.RoundTripper

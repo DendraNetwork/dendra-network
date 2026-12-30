@@ -5,8 +5,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
-// The relay client and its signer live in internal/relay since step 0 of G73.
-
 func (m *miner) relayClient() *relay.Client {
 	m.relayOnce.Do(func() { m.relayReader = &relay.Client{URL: m.relay, ID: m.id} })
 	return m.relayReader
@@ -19,9 +17,4 @@ func (m *miner) relaySigner() *relay.Signer {
 	return m.signer
 }
 
-func (m *miner) listing() object                 { return m.relayClient().Listing() }
-func onlyListing(d object, suffix string) object { return relay.OnlyListing(d, suffix) }
-func canonicalDigest(kind, key, id string, body []byte) (string, error) {
-	return relay.CanonicalDigest(kind, key, id, body)
-}
 func resolveKeyring(dir string) (string, string, error) { return identity.ResolveKeyring(dir) }

@@ -1,7 +1,6 @@
 package identity
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,26 +8,25 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/jobwalk"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The three states of a registry reading (miner.py::`PRESENT`, `ABSENT`, `UNREAD`).
+// The three states of a registry reading.
 const (
 	RegistryPresent = "present"
 	RegistryAbsent  = "absent"
 	RegistryUnread  = "unread"
 )
 
-// Registration is one miner's registry record as read: the state and, when present, its fields. Inside a
-// record that was read an absent string is "" and an absent number 0 (proto3 omits zeros).
 type Registration struct {
 	State                                           string
 	Creator, Operator, Region, EncPubkey, VRFPubkey string
-	// PayoutAddress is the address the chain pays this miner's income to; "" pays the operator
-	// (x/jobs/keeper/payee.go::PayeeOf).
+	// An empty PayoutAddress sends income to the operator.
 	PayoutAddress string
 	Stake         int64
 	Why           string
@@ -43,58 +41,9 @@ func (r Registration) Payee() string {
 	return r.Operator
 }
 
-// pyInt is Python's int(x or 0) on a field of a JSON record: an integer, or digits in a string, with
-// surrounding whitespace allowed as Python allows it.
-func pyInt(v any) (int64, bool) {
-	var s string
-	switch x := v.(type) {
-	case nil:
-		return 0, true
-	case bool:
-		if x {
-			return 1, true
-		}
-		return 0, true
-	case json.Number:
-		s = string(x)
-	case string:
-		if x == "" {
-			return 0, true
-		}
-		s = strings.TrimSpace(strings.ReplaceAll(x, "_", ""))
-	default:
-		return 0, false
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-func pyStr(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return ""
-	case string:
-		return x
-	case bool:
-		if x {
-			return "True"
-		}
-		return ""
-	}
-	return fmt.Sprint(v)
-}
-
 var notFound = regexp.MustCompile(`^(?:Error: )?rpc error: code = NotFound\b`)
 
-// Registry reads the record of mid in the chain's miner registry, three states, never two
-// (miner.py::registry_record): present with its fields, absent when the chain answers NotFound, its
-// own word for "no such miner", and unread for anything else. The Python lets a query that fails (a node
-// that does not answer) raise out of registry_record, and the daemon stops on it; here it is unread, the
-// state the Python's own documentation gives it ("a node that does not answer is never not registered"):
-// a named difference of the bench.
+// Registry treats only NotFound as absence. A failed query leaves registration unknown.
 func Registry(c *chaincli.Chain, mid string) Registration {
 	return RegistryAt(c, mid, 0)
 }
@@ -133,21 +82,47 @@ func RegistryAt(c *chaincli.Chain, mid string, height uint64) Registration {
 		}
 		return Registration{State: RegistryUnread, Why: why}
 	}
-	m := wire.Obj(d["miner"])
-	if m == nil {
-		return Registration{State: RegistryUnread, Why: "the answer is not a miner record"}
-	}
-	stake, ok := pyInt(m["stake"])
-	if !ok {
-		return Registration{State: RegistryUnread, Why: fmt.Sprintf("stake is not an integer: %v", m["stake"])}
-	}
-	return Registration{State: RegistryPresent, Creator: pyStr(m["creator"]), Operator: pyStr(m["operator"]),
-		Region: pyStr(m["region"]), EncPubkey: pyStr(m["enc_pubkey"]), VRFPubkey: pyStr(m["vrf_pubkey"]),
-		PayoutAddress: pyStr(m["payout_address"]), Stake: stake}
+	return RegistrationOf(wire.Obj(d["miner"]), mid)
 }
 
-// IdentityMismatchText is the notice of a chain that records another key as the operator of mid
-// (miner.py::identity_mismatch_text).
+// RegistrationOf validates the miner record before using its keys or stake.
+func RegistrationOf(m wire.Object, mid string) Registration {
+	if mid == "" || m["miner_id"] != mid {
+		return Registration{State: RegistryUnread, Why: "the answer is not a miner record"}
+	}
+	var r Registration
+	for _, f := range []struct {
+		key string
+		dst *string
+	}{
+		{"creator", &r.Creator}, {"operator", &r.Operator}, {"region", &r.Region},
+		{"enc_pubkey", &r.EncPubkey}, {"vrf_pubkey", &r.VRFPubkey}, {"payout_address", &r.PayoutAddress},
+	} {
+		if v, present := m[f.key]; present {
+			s, ok := v.(string)
+			if !ok {
+				return Registration{State: RegistryUnread, Why: f.key + " is not a string"}
+			}
+			*f.dst = s
+		}
+	}
+	if r.Creator == "" || r.Operator == "" {
+		return Registration{State: RegistryUnread, Why: "missing miner account"}
+	}
+	for _, addr := range []string{r.Creator, r.Operator, r.PayoutAddress} {
+		if strings.ContainsFunc(addr, unicode.IsSpace) || strings.ContainsRune(addr, unicode.ReplacementChar) {
+			return Registration{State: RegistryUnread, Why: "invalid miner account"}
+		}
+	}
+	stake, ok := wire.ZeroUint63(m, "stake")
+	if !ok {
+		return Registration{State: RegistryUnread, Why: "invalid stake"}
+	}
+	r.State, r.Stake = RegistryPresent, stake
+	return r
+}
+
+// IdentityMismatchText is the notice of a chain that records another key as the operator of mid.
 func IdentityMismatchText(mid, operator, addr, slot, creator string) string {
 	s := strings.TrimSpace(slot)
 	var where string
@@ -169,10 +144,7 @@ func IdentityMismatchText(mid, operator, addr, slot, creator string) string {
 		"    dendrad tx jobs update-miner %s %s %s 0 --from <that key>", mid, where, mine, mid, addr, region)
 }
 
-// CheckOperator compares the operator the chain records for mid with this machine's key: "mismatch",
-// "ok", or said unchanged when nothing was read (miner.py::check_operator). The notice is printed
-// once per change; the state goes into the state document as identity_mismatch.
-// read is false when nothing was read, and the state document then keeps what it had.
+// CheckOperator verifies that this machine controls the registered operator key.
 func CheckOperator(r Registration, mid, addr, slot, said string, log io.Writer) (state string, mismatch map[string]string, read bool) {
 	if r.State != RegistryPresent || r.Operator == "" {
 		return said, nil, false
@@ -189,8 +161,7 @@ func CheckOperator(r Registration, mid, addr, slot, said string, log io.Writer) 
 	return "ok", nil, true
 }
 
-// The states of the encryption key compared with the anchored one (miner.py::ENC_OK, ENC_MISMATCH,
-// ENC_UNANCHORED).
+// Compare the local encryption key with its anchor, allowing for a missing anchor.
 const (
 	EncOK         = "ok"
 	EncMismatch   = "mismatch"
@@ -202,9 +173,7 @@ type EncKey struct {
 	State, Anchored, Local string
 }
 
-// CheckEncKey compares the anchored encryption key with this node's: a record read decides, and an empty
-// enc_pubkey in it means no key anchored; no record keeps said, since an unread key is neither a match nor
-// a mismatch (miner.py::check_enc_key). The rotation is never made here.
+// CheckEncKey compares the local encryption key with the one anchored on chain.
 func CheckEncKey(r Registration, mid, local, said, keyringFlags string, log io.Writer) (string, *EncKey) {
 	if r.State != RegistryPresent {
 		return said, nil
@@ -231,9 +200,7 @@ func CheckEncKey(r Registration, mid, local, said, keyringFlags string, log io.W
 	return state, &EncKey{State: state, Anchored: anchored, Local: local}
 }
 
-// VRFKeyNotice is what to say at start about the VRF key, from the key this node holds (vpk, "" when none)
-// and the one the chain anchors (onchain, nil when it was not read); "" when there is nothing to say, and
-// always when nothing was read (miner.py::vrf_key_notice).
+// VRFKeyNotice reports the result of the key check at startup.
 func VRFKeyNotice(mid, vpk string, onchain *string) string {
 	if onchain == nil {
 		return ""
@@ -250,8 +217,7 @@ func VRFKeyNotice(mid, vpk string, onchain *string) string {
 	return ""
 }
 
-// AnchoredVRF is the vrf_pubkey anchored for a record read, or nil when no record was read
-// (miner.py::miner_vrf_onchain).
+// AnchoredVRF is the vrf_pubkey anchored for a record read, or nil when no record was read.
 func AnchoredVRF(r Registration) *string {
 	if r.State != RegistryPresent {
 		return nil
@@ -261,42 +227,83 @@ func AnchoredVRF(r Registration) *string {
 }
 
 // Balance is the udndr held by addr: the amount read, 0 when the answer was read and names no udndr
-// (proto3 omits an empty balance), and ok false when nothing was read (miner.py::bal_token).
+// (proto3 omits an empty balance), and ok false when nothing was read.
 func Balance(c *chaincli.Chain, addr string) (int64, bool) {
-	args := append([]string{"query", "bank", "balances", addr, "--output", "json"}, c.NodeFlags()...)
-	out, _, err := chaincli.Command("", args...)
+	query := func(args ...string) (wire.Object, error) {
+		args = append(args, "--output", "json")
+		out, _, err := chaincli.Command("", append(args, c.NodeFlags()...)...)
+		if err != nil {
+			return nil, err
+		}
+		return wire.Parse([]byte(out))
+	}
+	d, err := query("query", "bank", "balances", addr)
 	if err != nil {
 		return 0, false
 	}
-	d, err := wire.Parse([]byte(out))
+	key, err := jobwalk.NextKey(d)
 	if err != nil {
 		return 0, false
 	}
+	if key == "" {
+		return balanceOf(d)
+	}
+	// A single denomination query avoids combining pages from different blocks.
+	d, err = query("query", "bank", "balance", addr, "udndr")
+	coin := wire.Obj(d["balance"])
+	if err != nil || coin["denom"] != "udndr" {
+		return 0, false
+	}
+	return wire.Uint63(coin["amount"])
+}
+
+var coinDenom = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9/:._-]{2,127}$`)
+
+func balanceOf(d wire.Object) (int64, bool) {
 	coins, present := d["balances"]
-	if !present || coins == nil {
-		return 0, true
-	}
 	list, ok := coins.([]any)
-	if !ok {
-		if s, isStr := coins.(string); isStr && s == "" {
-			return 0, true
-		}
-		if m, isObj := coins.(map[string]any); isObj && len(m) == 0 {
-			return 0, true
-		}
+	if present && !ok {
 		return 0, false
 	}
-	for _, c := range list {
-		if row := wire.Obj(c); row != nil && row["denom"] == "udndr" {
-			n, ok := pyInt(row["amount"])
-			return n, ok
+	// AllBalances omits an empty coin list. Never infer a balance from a partial page.
+	raw, paged := d["pagination"]
+	if paged {
+		page := wire.Obj(raw)
+		total, valid := wire.ZeroUint(page, "total")
+		if page == nil || !valid || total != 0 && total != uint64(len(list)) {
+			return 0, false
+		}
+		for _, key := range []string{"next_key", "nextKey"} {
+			if next := page[key]; next != nil && next != "" {
+				return 0, false
+			}
+		}
+	} else if !present {
+		return 0, false
+	}
+	var balance int64
+	found := false
+	for _, coin := range list {
+		row := wire.Obj(coin)
+		denom := wire.Text(row["denom"])
+		if !coinDenom.MatchString(denom) {
+			return 0, false
+		}
+		if denom == "udndr" {
+			n, ok := wire.Uint63(row["amount"])
+			if !ok || found {
+				return 0, false
+			}
+			balance, found = n, true
+		} else if !digitsOnly.MatchString(wire.Text(row["amount"])) {
+			return 0, false
 		}
 	}
-	return 0, true
+	return balance, true
 }
 
 // MinStake is min_stake read from the chain, never a local constant: the value read, 0 when the params
-// document was read and carries none, and ok false when it was not read (miner.py::chain_min_stake).
+// document was read and carries none, and ok false when it was not read.
 func MinStake(c *chaincli.Chain) (int64, bool) {
 	args := []string{"query", "jobs", "params", "--output", "json"}
 	args = append(append(args, c.NodeFlags()...), "--")
@@ -312,5 +319,5 @@ func MinStake(c *chaincli.Chain) (int64, bool) {
 	if p == nil {
 		return 0, false
 	}
-	return pyInt(p["min_stake"])
+	return wire.ZeroUint63(p, "min_stake")
 }

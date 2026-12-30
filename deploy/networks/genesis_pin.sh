@@ -2,8 +2,7 @@
 # deploy/networks/genesis_pin.sh -- the one reader and writer of the genesis pin, docker/GENESIS_SHA256.
 #
 # The pin holds one line per network, `<chain_id>=<sha256 of its genesis.json>`, and commentary lines that start
-# with `#`. A reader asks for the line of the chain id it joins, never for the first line: a tree that pins the
-# testnet and the mainnet answers each network with its own genesis.
+# with `#`. Always select the pin by chain id because older kits read the first entry.
 #
 #   bash genesis_pin.sh get <chain_id> < docker/GENESIS_SHA256
 #     0  the line exists: its sha256, lowercase, on stdout

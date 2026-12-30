@@ -10,9 +10,11 @@ if not RUNNER.is_file():
     print("the subject of this bench is missing: " + str(RUNNER))
     sys.exit(2)
 SOURCE = '''package fixture
-import "testing"
+import ("testing"; "time")
 func TestPass(t *testing.T) {}
 func TestSkip(t *testing.T) { t.Skip("forced skip") }
+func TestWrong(t *testing.T) { t.Log("setup"); t.Error("got 3, want 4") }
+func TestHang(t *testing.T) { time.Sleep(time.Hour) }
 func FuzzPass(f *testing.F) { f.Add(uint64(1)); f.Fuzz(func(t *testing.T, n uint64) {}) }
 '''
 
@@ -37,9 +39,16 @@ class CheckedGoTest(unittest.TestCase):
         self.assertIn("skipped=1 process_exit=0 exit=1", result.stdout)
 
     def test_mixed_pass_and_skip_is_red(self):
-        result = self.run_go("-run", "^Test")
+        result = self.run_go("-run", "^Test(Pass|Skip)$")
         self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
         self.assertIn("passed=1 failed=0 skipped=1", result.stdout)
+
+    def test_a_red_step_says_why(self):
+        # The events file goes with the working tree of the battery: the reason has to be in what is printed.
+        for flags, reason in (["-run", "^TestWrong$"], "got 3, want 4"), (["-run", "^TestHang$", "-timeout=1s"], "test timed out after 1s"):
+            result = self.run_go("-v", *flags)
+            self.assertEqual(result.returncode, 1, result.stdout+result.stderr)
+            self.assertIn(reason, result.stdout)
 
     def test_empty_selection_is_red(self):
         result = self.run_go("-run", "^Missing$")

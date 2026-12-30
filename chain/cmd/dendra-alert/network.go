@@ -11,11 +11,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/x/chaintime"
 )
 
-// The network command prints the state of a public network, the testnet or the mainnet (DENDRA_ALERT_NETWORK),
-// from public endpoints only: the chain RPC and REST, the capacity registry and the season programme API (the
-// testnet only: the mainnet has neither) and network-info.txt. It needs no webhook and no
+// The network command reads the public mainnet endpoints. It needs no webhook or
 // state directory, reads nothing on the host and writes nothing, so it runs from any machine. Its
 // settings come from the environment, then from the defaults below; the settings file is not read.
 //
@@ -35,52 +35,18 @@ const (
 	setNetVRFKey   = "DENDRA_ALERT_NET_VRF_PUBKEY"
 )
 
-// The two networks the command knows. The testnet is the default.
-const (
-	netTestnet = "testnet"
-	netMainnet = "mainnet"
-)
+const netMainnet = "mainnet"
 
-// netSettingDefs are the settings only the network command reads, with the defaults of the testnet. It also
-// reads DENDRA_ALERT_PROGRAMME_URL and DENDRA_ALERT_READ_TIMEOUT_S, whose entries are in settingDefs. The
-// defaults of the mainnet are in netDefaultsOf.
 var netSettingDefs = []setting{
-	{setNetwork, netTestnet, "network to read: testnet or mainnet; sets the defaults of the addresses and of the stall limit below"},
-	{setNetRPC, "https://testnet-api.dendranetwork.com/rpc", "public RPC of the validator, for the height and the block interval (mainnet: https://api.dendranetwork.com/rpc)"},
-	{setNetREST, "https://testnet-api.dendranetwork.com/rest", "public REST of the validator, for the governance proposals, the seed health and the VRF key (mainnet: https://api.dendranetwork.com/rest)"},
-	{setNetCapacity, "https://testnet-api.dendranetwork.com/capacity", "public capacity registry (mainnet: /hw-report/totals)"},
-	{setNetInfo, "https://testnet-api.dendranetwork.com/network-info.txt", "public network-info file, consensus epoch, kit version and floor (mainnet: https://api.dendranetwork.com/network-info.txt)"},
+	{setNetwork, netMainnet, "public network to monitor"},
+	{setNetRPC, "https://api.dendranetwork.com/rpc", "validator RPC for height and block interval"},
+	{setNetREST, "https://api.dendranetwork.com/rest", "validator REST for governance, seed health and VRF keys"},
+	{setNetCapacity, "https://api.dendranetwork.com/hw-report/totals", "public hardware totals"},
+	{setNetInfo, "https://api.dendranetwork.com/network-info.txt", "consensus epoch and kit requirements"},
 	{setNetWindow, "1000", "blocks back from the latest one over which the block interval is measured"},
-	{setNetStallS, "120", "seconds the latest block may be old before the height line is a defect (mainnet: 60)"},
+	{setNetStallS, "60", "maximum age in seconds of the latest block"},
 	{setNetVRFOp, "", "dendra1 address of the operator of the project validator, whose anchored VRF key is checked; set with DENDRA_ALERT_NET_VRF_PUBKEY or not at all"},
 	{setNetVRFKey, "", "expected VRF public key of that validator, 64 lowercase hex characters; set with DENDRA_ALERT_NET_VRF_OPERATOR or not at all"},
-}
-
-// netDefaults are the defaults that depend on the network. An empty capacity or programme address means the
-// network has no such source.
-type netDefaults struct {
-	rpc, rest, capacity, info, programme string
-	stallS                               string
-}
-
-// netDefaultsOf gives the defaults of a network, and false for a name the command does not know.
-func netDefaultsOf(network string) (netDefaults, bool) {
-	switch network {
-	case netTestnet:
-		return netDefaults{
-			rpc: "https://testnet-api.dendranetwork.com/rpc", rest: "https://testnet-api.dendranetwork.com/rest",
-			capacity: "https://testnet-api.dendranetwork.com/capacity", info: "https://testnet-api.dendranetwork.com/network-info.txt",
-			programme: defaultOf(setProgramme), stallS: "120",
-		}, true
-	case netMainnet:
-		// The mainnet reads hardware totals and has no season programme.
-		return netDefaults{
-			rpc: "https://api.dendranetwork.com/rpc", rest: "https://api.dendranetwork.com/rest",
-			capacity: "https://api.dendranetwork.com/hw-report/totals",
-			info:     "https://api.dendranetwork.com/network-info.txt", stallS: "60",
-		}, true
-	}
-	return netDefaults{}, false
 }
 
 // govVoting is the status the proposals request asks for, and the only one a listed proposal may carry.
@@ -90,12 +56,12 @@ const govVoting = "PROPOSAL_STATUS_VOTING_PERIOD"
 const maxProposals = 100
 
 type netConfig struct {
-	network                              string
-	rpc, rest, capacity, info, programme string // capacity and programme are empty on a network without them
-	window                               int64
-	readS                                int
-	stallS                               int
-	vrfOperator, vrfPubkey               string // both set or both empty
+	network                   string
+	rpc, rest, capacity, info string
+	window                    int64
+	readS                     int
+	stallS                    int
+	vrfOperator, vrfPubkey    string // both set or both empty
 }
 
 func defaultOf(name string) string {
@@ -122,17 +88,11 @@ func loadNetConfig(getenv func(string) string) (netConfig, error) {
 	if c.network == "" {
 		c.network = defaultOf(setNetwork)
 	}
-	nd, ok := netDefaultsOf(c.network)
-	if !ok {
-		return c, fmt.Errorf("%s must be %s or %s (read %q)", setNetwork, netTestnet, netMainnet, clean(c.network, 30))
+	if c.network != netMainnet {
+		return c, fmt.Errorf("%s must be mainnet (read %q)", setNetwork, clean(c.network, 30))
 	}
-	netDef := map[string]string{setNetRPC: nd.rpc, setNetREST: nd.rest, setNetCapacity: nd.capacity,
-		setNetInfo: nd.info, setProgramme: nd.programme, setNetStallS: nd.stallS}
 	get := func(name string) string {
 		if v := getenv(name); v != "" {
-			return v
-		}
-		if v, ok := netDef[name]; ok {
 			return v
 		}
 		return defaultOf(name)
@@ -141,12 +101,11 @@ func loadNetConfig(getenv func(string) string) (netConfig, error) {
 	c.rest = strings.TrimRight(get(setNetREST), "/")
 	c.capacity = get(setNetCapacity)
 	c.info = get(setNetInfo)
-	c.programme = strings.TrimRight(get(setProgramme), "/")
 	for _, p := range []struct {
 		n, v     string
 		optional bool // a network may have no such source; an empty address then means it does not apply
 	}{{setNetRPC, c.rpc, false}, {setNetREST, c.rest, false}, {setNetCapacity, c.capacity, true},
-		{setNetInfo, c.info, false}, {setProgramme, c.programme, true}} {
+		{setNetInfo, c.info, false}} {
 		if p.optional && p.v == "" {
 			continue
 		}
@@ -188,9 +147,9 @@ func loadNetConfig(getenv func(string) string) (netConfig, error) {
 }
 
 // appConfig is the configuration the shared readers (checkBlocks, readFeed) take. They read only the
-// RPC, capacity and programme addresses and the timeout; stallS is a limit these reads never apply.
+// RPC and capacity addresses and the timeout.
 func (c netConfig) appConfig() config {
-	return config{rpcURL: c.rpc, capacity: c.capacity, programme: c.programme, readS: c.readS, stallS: 1}
+	return config{rpcURL: c.rpc, capacity: c.capacity, readS: c.readS, stallS: 1}
 }
 
 // netHelp lists the settings of the network command with their defaults.
@@ -222,6 +181,7 @@ type chainState struct {
 }
 
 type capacityState struct {
+	mainnet bool
 	// NotApplicable is set on a network that has no capacity registry: there is nothing to read, and nothing
 	// is unknown.
 	NotApplicable          bool
@@ -246,16 +206,6 @@ type proposalsState struct {
 	Errs   []error
 }
 
-type seasonState struct {
-	NotApplicable bool // the network has no season programme
-	Day           fig
-	Ended         jbool
-	EndsAt        time.Time // zero when the programme carries no readable end time
-	Ungraded      []int
-	UngradedKnown bool
-	Errs          []error
-}
-
 // infoState holds the lines of network-info.txt the command shows. A kit version or floor of 0 is one the
 // file does not announce (the publisher leaves the line out then); the epoch is always published.
 type infoState struct {
@@ -272,8 +222,18 @@ type infoState struct {
 // jobsParamsState holds the x/jobs parameter the command shows. MinKitVersion is the on-chain floor, set by
 // governance; it is distinct from KIT_MIN of network-info.txt, which the relay and the faucet enforce.
 type jobsParamsState struct {
-	MinKitVersion fig // 0 means no floor is enforced
-	Errs          []error
+	MinKitVersion       fig // 0 means no floor is enforced
+	Next, Start, Height int64
+	Errs                []error
+}
+
+func (s jobsParamsState) notice() string {
+	left := s.Start - s.Height
+	unit := "blocks"
+	if left == 1 {
+		unit = "block"
+	}
+	return fmt.Sprintf("The vote sets minimum kit %d at block %d (%d %s left, about %.0f seconds at %d seconds per block).", s.Next, s.Start, left, unit, float64(left)*float64(chaintime.TargetBlockSeconds), chaintime.TargetBlockSeconds)
 }
 
 // seedState is the committee seed health of x/jobs, from the REST. Read is set when the answer was read in
@@ -307,7 +267,6 @@ type networkState struct {
 	Chain     chainState
 	Capacity  capacityState
 	Proposals proposalsState
-	Season    seasonState
 	Info      infoState
 	Params    jobsParamsState
 	Seed      seedState
@@ -321,7 +280,7 @@ func (n networkState) failures() []sourceErr {
 		name string
 		errs []error
 	}{{"chain", n.Chain.Errs}, {"network-info", n.Info.Errs}, {"jobs-params", n.Params.Errs}, {"seed", n.Seed.Errs},
-		{"vrf-key", n.VRF.Errs}, {"capacity", n.Capacity.Errs}, {"proposals", n.Proposals.Errs}, {"season", n.Season.Errs}} {
+		{"vrf-key", n.VRF.Errs}, {"capacity", n.Capacity.Errs}, {"proposals", n.Proposals.Errs}} {
 		for _, err := range s.errs {
 			out = append(out, sourceErr{s.name, err})
 		}
@@ -334,7 +293,7 @@ func (n networkState) failures() []sourceErr {
 func (a *app) readNetwork(ctx context.Context, nc netConfig) networkState {
 	n := networkState{At: a.now(), Window: nc.window, StallS: nc.stallS}
 	var wg sync.WaitGroup
-	wg.Add(8)
+	wg.Add(7)
 	go func() { defer wg.Done(); n.Chain = a.readChain(ctx, nc.window) }()
 	go func() { defer wg.Done(); n.Info = a.readInfo(ctx, nc.info) }()
 	go func() { defer wg.Done(); n.Params = a.readJobsParams(ctx, nc.rest) }()
@@ -342,7 +301,6 @@ func (a *app) readNetwork(ctx context.Context, nc netConfig) networkState {
 	go func() { defer wg.Done(); n.VRF = a.readVRFKey(ctx, nc) }()
 	go func() { defer wg.Done(); n.Capacity = a.readCapacity(ctx) }()
 	go func() { defer wg.Done(); n.Proposals = a.readProposals(ctx, nc.rest) }()
-	go func() { defer wg.Done(); n.Season = a.readSeason(ctx) }()
 	wg.Wait()
 	return n
 }
@@ -354,6 +312,9 @@ func (a *app) readChain(ctx context.Context, window int64) chainState {
 	r := a.checkBlocks(ctx, &st)
 	if r.Err != nil {
 		return chainState{Errs: []error{r.Err}}
+	}
+	if r.paused {
+		return chainState{Errs: []error{errors.New(r.Note)}}
 	}
 	c := chainState{Height: fig{n: r.fig.height, ok: true}, BlockTime: r.fig.blockTime}
 	if c.BlockTime.IsZero() {
@@ -386,8 +347,9 @@ func (a *app) readBlockTime(ctx context.Context, height int64) (time.Time, error
 		Result *struct {
 			Block *struct {
 				Header *struct {
-					Height *string `json:"height"`
-					Time   *string `json:"time"`
+					ChainID string  `json:"chain_id"`
+					Height  *string `json:"height"`
+					Time    *string `json:"time"`
 				} `json:"header"`
 			} `json:"block"`
 		} `json:"result"`
@@ -400,6 +362,9 @@ func (a *app) readBlockTime(ctx context.Context, height int64) (time.Time, error
 		return time.Time{}, fmt.Errorf("/block?height=%d lacks result.block.header.height or time", height)
 	}
 	h := doc.Result.Block.Header
+	if h.ChainID != chainID {
+		return time.Time{}, fmt.Errorf("/block?height=%d did not identify the configured chain", height)
+	}
 	if *h.Height != strconv.FormatInt(height, 10) {
 		return time.Time{}, fmt.Errorf("/block?height=%d answered the block %q", height, clean(*h.Height, 40))
 	}
@@ -412,10 +377,17 @@ func (a *app) readBlockTime(ctx context.Context, height int64) (time.Time, error
 
 func (a *app) readCapacity(ctx context.Context) capacityState {
 	var s capacityState
+	s.mainnet = a.cfg.telemetryTotals()
 	if a.cfg.capacity == "" {
 		return capacityState{NotApplicable: true}
 	}
-	feed, err := readFeed[capacityFeed](ctx, a, a.cfg.capacity)
+	feed, err := readFeed[struct {
+		capacityFeed
+		At int64 `json:"generated_at"`
+	}](ctx, a, a.cfg.capacity)
+	if err == nil {
+		err = a.totalsAge(feed.At)
+	}
 	if err != nil {
 		s.Errs = append(s.Errs, err)
 		return s
@@ -425,7 +397,7 @@ func (a *app) readCapacity(ctx context.Context) capacityState {
 	if !s.Present.ok {
 		s.Errs = append(s.Errs, errors.New("the registry could not read miner presence"))
 	}
-	if feed.Verified.null || feed.Verified.v.Kits.null {
+	if feed.Verified.null || feed.Verified.v.Kits.null || s.mainnet && !feed.Verified.v.Kits.set {
 		s.Errs = append(s.Errs, errors.New("the registry could not measure verified.kit_versions"))
 	} else if kits, err := feed.kits(); err != nil {
 		s.Errs = append(s.Errs, err)
@@ -496,51 +468,27 @@ func (a *app) readProposals(ctx context.Context, rest string) proposalsState {
 	return s
 }
 
-func (a *app) readSeason(ctx context.Context) seasonState {
-	if a.cfg.programme == "" {
-		return seasonState{NotApplicable: true}
-	}
-	s := seasonState{Ended: jbool{null: true}} // unknown until the status is read
-	feed, err := readFeed[programmeFeed](ctx, a, a.cfg.programme+"/status")
-	if err != nil {
-		s.Errs = append(s.Errs, err)
-		return s
-	}
-	s.Day, s.Ended = feed.Day.fig(), feed.Ended
-	if !s.Day.ok {
-		s.Errs = append(s.Errs, errors.New("the status could not measure day"))
-	}
-	if s.Ended.null {
-		s.Errs = append(s.Errs, errors.New("the status could not measure ended"))
-	}
-	if t, err := time.Parse(time.RFC3339, feed.Rules.v.EndTime); err != nil || feed.Rules.null {
-		s.Errs = append(s.Errs, errors.New("the status carries no readable rules.end_time"))
-	} else {
-		s.EndsAt = t
-	}
-	if feed.Ungraded == nil {
-		s.Errs = append(s.Errs, errors.New("the status lacks ungraded_ranked_days"))
-		return s
-	}
-	if s.Ungraded, err = normalizeDays(*feed.Ungraded); err != nil {
-		s.Errs = append(s.Errs, err)
-		return s
-	}
-	s.UngradedKnown = true
-	return s
-}
-
 // jobsParamsFeed is the answer of the jobs module to Query/Params (GET /dendra/jobs/v1/params, from
 // proto/dendra/jobs/v1/query.proto). min_kit_version is a uint64, which proto3 JSON writes as a string.
 type jobsParamsFeed struct {
-	Params struct {
+	Params *struct {
 		MinKitVersion json.RawMessage `json:"min_kit_version"`
+		Next          wholeNum        `json:"next_min_kit_version"`
+		Start         wholeNum        `json:"next_min_kit_version_height"`
 	} `json:"params"`
 }
 
 func (a *app) readJobsParams(ctx context.Context, rest string) jobsParamsState {
 	var s jobsParamsState
-	feed, err := readFeed[jobsParamsFeed](ctx, a, rest+"/dendra/jobs/v1/params")
+	var height string
+	var feed jobsParamsFeed
+	body, err := a.getBodyAt(ctx, rest+"/dendra/jobs/v1/params", &height)
+	if err == nil {
+		err = json.Unmarshal(body, &feed)
+	}
+	if err == nil && feed.Params == nil {
+		err = errors.New("the jobs response lacks params. Check the REST endpoint")
+	}
 	if err != nil {
 		s.Errs = append(s.Errs, err)
 		return s
@@ -554,6 +502,19 @@ func (a *app) readJobsParams(ctx context.Context, rest string) jobsParamsState {
 	if err != nil {
 		s.Errs = append(s.Errs, fmt.Errorf("params.min_kit_version is not a whole number (read %q)", clean(raw, 30)))
 		return s
+	}
+	if feed.Params.Next != 0 || feed.Params.Start != 0 {
+		h, err := strconv.ParseUint(height, 10, 63)
+		if err != nil || h == 0 || feed.Params.Next == 0 || feed.Params.Start == 0 {
+			s.Errs = append(s.Errs, fmt.Errorf("read height %q, next kit %d and activation block %d. All three must be positive. Check the REST response", clean(height, 30), feed.Params.Next, feed.Params.Start))
+			return s
+		}
+		s.Height, s.Start = int64(h), int64(feed.Params.Start)
+		if s.Height >= s.Start {
+			n = uint64(feed.Params.Next)
+		} else {
+			s.Next = int64(feed.Params.Next)
+		}
 	}
 	s.MinKitVersion = fig{n: int64(n), ok: true}
 	return s
@@ -629,13 +590,12 @@ func (a *app) readVRFKey(ctx context.Context, nc netConfig) vrfState {
 		s.Errs = append(s.Errs, err)
 		return s
 	}
-	if !feed.Anchored {
-		s.Read = true
-		return s
-	}
-	// An anchored answer must be about the operator asked for and carry a key that reads as one.
 	if feed.Operator != nc.vrfOperator {
 		s.Errs = append(s.Errs, fmt.Errorf("the key answer is for the operator %q, not the one asked for", clean(feed.Operator, 60)))
+		return s
+	}
+	if !feed.Anchored {
+		s.Read = true
 		return s
 	}
 	key := strings.ToLower(feed.PubkeyHex)
@@ -673,6 +633,10 @@ func (a *app) readInfo(ctx context.Context, url string) infoState {
 		return s
 	}
 	kv := parseNetworkInfo(string(b))
+	if id, ok := kv["CHAIN_ID"]; ok && id != chainID {
+		s.Errs = append(s.Errs, errors.New("network-info.txt identifies a different chain"))
+		return s
+	}
 	if raw, ok := kv["CONSENSUS_EPOCH"]; !ok || !epochRE.MatchString(raw) {
 		s.Errs = append(s.Errs, fmt.Errorf("network-info.txt has no CONSENSUS_EPOCH made of digits (read %q)", clean(raw, 30)))
 	} else {
@@ -855,6 +819,10 @@ func (n networkState) rows() []row {
 	switch pm := n.Params.MinKitVersion; {
 	case !pm.ok:
 		add("min kit", "jobs-params", true, "?")
+	case n.Params.Next > 0:
+		add("min kit", "jobs-params", false, pm.String()+". "+n.Params.notice())
+	case n.Params.Start > 0:
+		add("min kit", "jobs-params", false, fmt.Sprintf("%s (in force since block %d)", pm.String(), n.Params.Start))
 	case pm.n == 0:
 		add("min kit", "jobs-params", false, "0 (no floor enforced on chain; params.min_kit_version of x/jobs)")
 	default:
@@ -894,32 +862,6 @@ func (n networkState) rows() []row {
 		}
 	}
 
-	s := n.Season
-	if s.NotApplicable {
-		add("season", "season", false, notApplicable)
-		add("ungraded", "season", false, notApplicable)
-		return out
-	}
-	switch {
-	case s.Ended.null:
-		add("season", "season", true, "?")
-	case s.Ended.v:
-		add("season", "season", !s.Day.ok, "ended (day "+s.Day.String()+")")
-	default:
-		end := "?"
-		if !s.EndsAt.IsZero() {
-			end = utcMinute(s.EndsAt) + " (" + relTime(s.EndsAt, n.At) + ")"
-		}
-		add("season", "season", !s.Day.ok || s.EndsAt.IsZero(), "day "+s.Day.String()+", ends "+end)
-	}
-	switch {
-	case !s.UngradedKnown:
-		add("ungraded", "season", true, "?")
-	case len(s.Ungraded) == 0:
-		add("ungraded", "season", false, "no ranked day without a grade")
-	default:
-		add("ungraded", "season", false, "ranked days "+joinDays(s.Ungraded))
-	}
 	return out
 }
 
@@ -959,16 +901,37 @@ func (n networkState) capacityRows() []row {
 	}
 	k := n.Capacity
 	add("active miners", !k.Present.ok, k.Present.String())
-	add("nodes", !k.LiveNodes.ok || !k.ProvenNodes.ok, k.LiveNodes.String()+" live, "+k.ProvenNodes.String()+" proven")
+	unit := "proven nodes"
+	if k.mainnet {
+		add("nodes", !k.LiveNodes.ok, k.LiveNodes.String()+" reporting installations")
+		unit = "miner identities with presence proofs"
+	} else {
+		add("nodes", !k.LiveNodes.ok || !k.ProvenNodes.ok, k.LiveNodes.String()+" live, "+k.ProvenNodes.String()+" proven")
+	}
 	if k.KitsKnown {
 		known := true
 		for _, kc := range k.Kits {
 			known = known && kc.n.ok
 		}
-		add("kits", !known, kitsText(k.Kits)+" (proven nodes)")
+		add("kits", !known, kitsText(k.Kits)+" ("+unit+")")
 	} else {
 		add("kits", true, "?")
 	}
 	add("judges", !k.JudgesActive.ok, k.JudgesActive.String()+" active, declared")
 	return out
+}
+
+func (c config) telemetryTotals() bool {
+	return strings.HasSuffix(strings.TrimRight(c.capacity, "/"), "/hw-report/totals")
+}
+
+func (a *app) totalsAge(at int64) error {
+	if !a.cfg.telemetryTotals() {
+		return nil
+	}
+	now := a.now().Unix()
+	if at > now || at < now-1800 {
+		return fmt.Errorf("hardware totals dated %d, expected %d to %d. Check the collector clock and refresh", at, now-1800, now)
+	}
+	return nil
 }

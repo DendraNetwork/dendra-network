@@ -52,23 +52,7 @@ func TestParseOnly(t *testing.T) {
 	}
 }
 
-func TestPythonIntegerReaders(t *testing.T) {
-	for in, want := range map[string]int64{" 10 ": 10, "1_0": 10, "+5": 5, "-3": -3} {
-		if n, ok := pyIntText(in); !ok || n != want {
-			t.Fatalf("%q: %d %v", in, n, ok)
-		}
-	}
-	for _, in := range []string{"1__0", "_1", "1_", "--5", "", "1.0", "ten", "+-1"} {
-		if _, ok := pyIntText(in); ok {
-			t.Fatalf("%q read as an integer", in)
-		}
-	}
-	if n, err := pyInt(json.Number("12.7")); err != nil || n != 12 {
-		t.Fatal("int() of a float truncates:", n, err)
-	}
-	if _, err := pyInt(nil); err == nil {
-		t.Fatal("int(None) read")
-	}
+func TestLocalCountsAndOmittedParams(t *testing.T) {
 	if _, ok := whole(json.Number("12.0")); ok {
 		t.Fatal("a float literal is not a whole number")
 	}
@@ -259,35 +243,10 @@ func TestC9RefusesAnOldDocument(t *testing.T) {
 	}
 }
 
-// json.loads reads NaN, Infinity and -Infinity, and so does decode; each is a number no integer reader takes.
-func TestDecodeReadsAsJSONLoads(t *testing.T) {
-	v, err := decode([]byte(` {"a": NaN, "b": [-Infinity,Infinity ], "NaN": "NaN", "c": 0.000000000001e-1}`))
-	d, _ := v.(map[string]any)
-	b, _ := d["b"].([]any)
-	if err != nil || d["a"] != json.Number("NaN") || len(b) != 2 || b[0] != json.Number("-Infinity") ||
-		b[1] != json.Number("Infinity") || d["NaN"] != "NaN" || d["c"] != json.Number("0.000000000001e-1") {
-		t.Fatal(v, err)
-	}
-	for _, bad := range []string{`-NaN`, `NaN5`, `[1 NaN]`, `NaNa`, `{"a": Infinityy}`, `nan`, `- Infinity`, `"x" NaN`} {
-		if _, err := decode([]byte(bad)); err == nil {
-			t.Fatalf("%s read", bad)
-		}
-	}
-	if _, ok := whole(json.Number("NaN")); ok {
-		t.Fatal("NaN read as a whole number")
-	}
-	if _, err := pyInt(json.Number("Infinity")); err == nil {
-		t.Fatal("int(inf) read")
-	}
-	if h, _ := statusFields(d); h != nil {
-		t.Fatal(h)
-	}
-	if h, _ := statusFields(map[string]any{"sync_info": map[string]any{"latest_block_height": json.Number("NaN")}}); h != nil {
-		t.Fatal("a NaN height read:", *h)
-	}
+func TestDocumentEncoding(t *testing.T) {
 	bom := []byte("\xef\xbb\xbf{\"req\": []}")
 	if _, err := decode(bom); err == nil {
-		t.Fatal("a byte order mark read in a str")
+		t.Fatal("file with a byte order mark accepted")
 	}
 	if v, err := decodeBody(bom); err != nil || v == nil {
 		t.Fatal("a byte order mark refused in bytes:", err)
@@ -304,17 +263,15 @@ func TestDecodeReadsAsJSONLoads(t *testing.T) {
 	}
 }
 
-// A transaction, a tx, a body, messages or a message that is not of its shape fail the reading; an empty one
-// is the Python's `or {}` and reads as nothing.
 func TestMessagesShape(t *testing.T) {
 	obj := func(s string) map[string]any { v, _ := decode([]byte(s)); return v.(map[string]any) }
-	for _, s := range []string{`{"tx": "abc"}`, `{"tx": {"body": [1]}}`, `{"tx": {"body": {"messages": "x"}}}`,
+	for _, s := range []string{`{"tx": "abc"}`, `{"tx": ""}`, `{"tx": {"body": 0}}`, `{"tx": {"body": [1]}}`, `{"tx": {"body": {"messages": "x"}}}`,
 		`{"tx": {"body": {"messages": {"a": 1}}}}`, `{"tx": {"body": {"messages": ["x"]}}}`, `{"tx": {"body": {"messages": [{}, null]}}}`} {
 		if _, err := messages(obj(s)); err == nil {
 			t.Fatalf("%s read", s)
 		}
 	}
-	for _, s := range []string{`{}`, `{"tx": ""}`, `{"tx": {}}`, `{"tx": {"body": 0}}`, `{"tx": {"body": {"messages": []}}}`} {
+	for _, s := range []string{`{}`, `{"tx": {}}`, `{"tx": {"body": {"messages": []}}}`} {
 		if m, err := messages(obj(s)); err != nil || len(m) != 0 {
 			t.Fatalf("%s: %v %v", s, m, err)
 		}
@@ -324,7 +281,7 @@ func TestMessagesShape(t *testing.T) {
 	}
 }
 
-// (opts.node_id or env).strip(): a --node-id of spaces does not fall back to DENDRA_SIGN_KEY.
+// A whitespace-only --node-id must not select DENDRA_SIGN_KEY.
 func TestC8NodeIDOfSpaces(t *testing.T) {
 	c := newCtx(Options{NodeID: " \t", CapacityURL: "https://registry.example/capacity"}, Env{"DENDRA_SIGN_KEY": "dm1x"}, time.Now)
 	if got := c8Capacity(context.Background(), c); got.State != Unmeasured || !strings.Contains(got.Measured, "no node name") {
@@ -456,6 +413,48 @@ func TestLockOneAtATime(t *testing.T) {
 		if again, r2 := OneAtATime(Env{}, dir); again != Busy {
 			r2()
 			t.Fatal("a second self-test ran beside the first")
+		}
+	}
+}
+
+func TestProbeRejectsMalformedNumbers(t *testing.T) {
+	for _, raw := range []string{`{"x":NaN}`, `-NaN`, `[Infinity]`, `-Infinity`, `{}{}`} {
+		if _, err := decode([]byte(raw)); err == nil {
+			t.Errorf("decoded %s", raw)
+		}
+	}
+	for _, v := range []any{true, "", "-1", json.Number("0.5"), "1_0", "9223372036854775808"} {
+		if _, err := paramInt(map[string]any{"avail_epoch_blocks": v}, "avail_epoch_blocks"); err == nil {
+			t.Errorf("accepted epoch length %v", v)
+		}
+	}
+	if _, err := MaxAgeS(Env{"OLLAMA_TIMEOUT": "4611686018427387904"}); err == nil {
+		t.Fatal("heartbeat age overflow")
+	}
+}
+
+func TestPlacementNeedsTextAndByteCounts(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"models":[{"name":123,"size":8,"size_vram":2}]}`, ""},
+		{`{"models":[{"name":"123","size":8,"size_vram":true}]}`, ""},
+		{`{"models":[{"name":"123","size":8,"size_vram":null}]}`, ""},
+		{`{"models":[{"model":"123","size":8,"size_vram":1.5}]}`, ""},
+		{`{"models":[{"model":"123","size":8,"size_vram":"1"}]}`, ""},
+		{`{"models":[{"model":"123","size":18446744073709551618,"size_vram":18446744073709551617}]}`, "18446744073709551617"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/ps" {
+				w.Write([]byte(tc.body))
+			}
+		}))
+		_, vram, why := Placement(srv.URL, "123", 0)
+		srv.Close()
+		if tc.want == "" {
+			if vram != nil || why == "" {
+				t.Errorf("accepted %s", tc.body)
+			}
+		} else if vram == nil || vram.String() != tc.want || why != "" {
+			t.Errorf("GPU bytes = %v, %s", vram, why)
 		}
 	}
 }

@@ -61,8 +61,7 @@ type walletVectors struct {
 }
 
 // TestWalletBytes holds the vectors of the wallet page to the chain's own encoding: the messages, the two halves of the
-// transaction, and what is signed, directly and in amino JSON. wallet/tests/wallet.test.mjs holds the page to the same
-// file. This test never writes it: a file that one side writes proves nothing about that side.
+// transaction, and what is signed, directly and in amino JSON. The wallet suite reads the same fixed vectors.
 func TestWalletBytes(t *testing.T) {
 	folder := filepath.Join("..", "..", "wallet")
 	if _, err := os.Stat(folder); errors.Is(err, fs.ErrNotExist) {

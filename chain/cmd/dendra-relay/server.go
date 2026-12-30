@@ -196,8 +196,7 @@ func (s *relay) bootStore() (map[string]int, error) {
 	return stats, nil
 }
 
-// refusalBody is the bytes of a refusal: error, the extra fields, and help last when a link is
-// given. The order is the reference's, so a byte bench reads the same document.
+// refusalBody keeps a stable field order on the wire. Put the error first and any help link last.
 func refusalBody(errorWord string, fields ...string) []byte {
 	m := newOrderedMap()
 	m.set("error", errorWord)
@@ -581,13 +580,8 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 		s.refreshJobs()
 	}
 
-	// head=nil: the relay has no chain head, so the replay guard runs in its degraded mode, since
-	// a halted chain must not destroy audit evidence.
-	var head *uint64
-	var kitFloor int64
-	if kf, _ := floorInForce(s.cfg.kit.floor, s.cfg.kit.deadlineTS, s.now()); kf != 0 {
-		kitFloor = kf
-	}
+	// Without a chain head, the replay guard uses its degraded mode.
+	kitFloor, _ := floorInForce(s.cfg.kit.floor, s.cfg.kit.deadlineTS, s.now())
 	var guard replayGuard = s.antireplay
 	if kind == "req" {
 		guard = &preReplayGuard{relay: s, antireplay: s.antireplay, key: key}
@@ -600,7 +594,7 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			return writeResult{reason: reasonMalformed, detail: "canonical message impossible: height out of U64 range: " + heightRange}
 		}
 		return s.verifyWrite(kind, key, body, miner, height, pub, sig, verif,
-			s.registry, s.jobs, head, kitFloor, kind == "admission", guard)
+			s.registry, s.jobs, nil, kitFloor, kind == "admission", guard)
 	}
 	res := doVerify()
 	// A miner the copy does not know may have registered since the last read: one re-read, under
@@ -610,6 +604,10 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 		res = doVerify()
 	}
 
+	return s.recordWriteResult(kind, key, body, res)
+}
+
+func (s *relay) recordWriteResult(kind, key string, body []byte, res writeResult) (string, string, []byte) {
 	if res.accepted {
 		address := res.attributedTo()
 		s.bumpSign(func(st *signStatSet) { st.signedOK++ })
@@ -633,8 +631,18 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			return address, whyHeld, nil
 		}
 	}
-	s.addRefusal(res.reason)
-	switch res.reason {
+	s.countWriteRefusal(kind, res.reason)
+	detail := res.detail
+	if runes := []rune(detail); len(runes) > 120 {
+		// Count characters so truncation cannot split a UTF-8 sequence.
+		detail = string(runes[:120])
+	}
+	return "", fmt.Sprintf("%s (%s)", res.reason, detail), nil
+}
+
+func (s *relay) countWriteRefusal(kind, reason string) {
+	s.addRefusal(reason)
+	switch reason {
 	case reasonMalformed, reasonInvalidSignature, reasonUnreadableHeight:
 		s.bumpSign(func(st *signStatSet) { st.signedKO++ })
 	case reasonStaleKit:
@@ -642,11 +650,11 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 		// naming writes filed under a name that is not the writer's.
 		s.bumpSign(func(st *signStatSet) { st.signedOK++; st.staleKit++ })
 	default:
-		if kind == "req" && requestRefusals[res.reason] {
+		if kind == "req" && requestRefusals[reason] {
 			// Verified and attributed to the payer, refused on what the job paid or where it is
 			// filed.
 			s.bumpSign(func(st *signStatSet) { st.signedOK++; st.requestRefused++ })
-		} else if kind == "admission" && res.reason == reasonNotAttested {
+		} else if kind == "admission" && reason == reasonNotAttested {
 			// A refused measurement still belongs to the operator who signed it.
 			s.bumpSign(func(st *signStatSet) { st.signedOK++; st.attributed++ })
 		} else {
@@ -656,12 +664,6 @@ func (s *relay) verifyWriteRequest(r *http.Request, kind, key string, body []byt
 			s.bumpSign(func(st *signStatSet) { st.signedOK++; st.unattributed++ })
 		}
 	}
-	detail := res.detail
-	if runes := []rune(detail); len(runes) > 120 {
-		// The reference truncates by characters, so a multi-byte detail cuts at the same place.
-		detail = string(runes[:120])
-	}
-	return "", fmt.Sprintf("%s (%s)", res.reason, detail), nil
 }
 
 // put is a deposit: disk first, then RAM. If the disk write fails, nothing lands in RAM and the
@@ -911,31 +913,18 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		s.send(w, http.StatusBadRequest, []byte(`{"error":"a write takes no query parameter"}`))
 		return
 	}
-	// The declared length is the bound, read the way the reference reads it: an absent or broken
-	// header is a body of nothing, and a negative or oversized one is refused before any read.
-	n, err := strconv.Atoi(r.Header.Get("Content-Length"))
-	if err != nil {
-		n = 0
-	}
-	if n < 0 || n > maxBody {
-		s.send(w, http.StatusRequestEntityTooLarge, []byte(`{"error":"body too large"}`))
+	data, ok := s.readDeposit(w, r)
+	if !ok {
 		return
-	}
-	var data []byte
-	if n > 0 {
-		data = make([]byte, n)
-		if _, err := io.ReadFull(r.Body, data); err != nil {
-			s.send(w, http.StatusBadRequest, []byte(`{"error":"body"}`))
-			return
-		}
 	}
 	if len(parts) != 2 {
 		s.send(w, http.StatusNotFound, []byte(`{"error":"route"}`))
 		return
 	}
-	if parts[0] == "admission" {
-		writer, why, _ := s.verifyWriteRequest(r, parts[0], parts[1], data)
-		fmt.Printf("[relay] binary admission mode=%s miner=%.128q proof=%.256q\n", s.cfg.binary.mode, parts[1], why)
+	kind, key := parts[0], parts[1]
+	if kind == "admission" {
+		writer, why, _ := s.verifyWriteRequest(r, kind, key, data)
+		fmt.Printf("[relay] binary admission mode=%s miner=%.128q proof=%.256q\n", s.cfg.binary.mode, key, why)
 		if writer == "" {
 			s.send(w, http.StatusForbidden, mustJSON(map[string]string{"error": why}))
 			return
@@ -943,78 +932,31 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		s.send(w, http.StatusOK, []byte(`{"ok":true}`))
 		return
 	}
-	if _, ok := s.store.kinds[parts[0]]; !ok {
+	if _, ok := s.store.kinds[kind]; !ok {
 		s.send(w, http.StatusNotFound, []byte(`{"error":"route"}`))
 		return
 	}
-	writer, sigWhy, digest := s.verifyWriteRequest(r, parts[0], parts[1], data)
+	writer, sigWhy, digest := s.verifyWriteRequest(r, kind, key, data)
 	if writer != "" && sigWhy == whyHeld {
 		// Nothing is written: the age of what is held does not restart.
 		s.send(w, http.StatusOK, []byte(`{"ok":true,"held":true}`))
 		return
 	}
-	if pol == policySignedOrToken {
-		// An attributed write is stronger than the shared token, so it stands alone: a signature
-		// only proves that someone holds a private key, and what names a writer is the registry
-		// comparison. Under enforce the fallback needs a token configured and presented, which a
-		// relay without a token would otherwise never refuse. req keeps the reading it had as a
-		// token route in every mode, so adding the signature path changes nothing for the gateway.
-		tokenFallback := false
-		if s.cfg.signMode == "enforce" && parts[0] != "req" {
-			tokenFallback = s.cfg.token != "" && s.authed(r)
-		} else {
-			tokenFallback = s.authed(r)
-		}
-		if writer == "" && !tokenFallback {
-			how := "sign this deposit with the key of the operator this miner is " +
-				"registered under, or send X-Dendra-Token"
-			if parts[0] == "req" {
-				how = "sign this deposit with the key that paid for the job, over an open job " +
-					"that escrowed at least the relay's request price, under a miner of the " +
-					"job's assigned committee, or send X-Dendra-Token"
-			}
-			body := newOrderedMap()
-			body.set("error", "unauthorized")
-			body.set("why", sigWhy)
-			body.set("how", how)
-			if link := s.helpForWhy(sigWhy); link != "" {
-				body.set(helpField, link)
-			}
-			var buf strings.Builder
-			body.marshal(&buf)
-			s.send(w, http.StatusUnauthorized, []byte(buf.String()))
-			return
-		}
-	}
-	// The attestation gate runs after the authorisation, so a caller who may not write cannot
-	// read from a 403 whether a miner is attested.
-	if parts[0] == "req" && writer == "" && !s.binaryAssignment(minerNamedByKey("req", parts[1])) {
-		s.send(w, http.StatusForbidden, refusalBody("binary admission required", helpField, helpRelayRefusals))
+	if pol == policySignedOrToken && !s.authorizeDeposit(w, r, kind, writer, sigWhy) {
 		return
 	}
-	if s.cfg.attestRequire && parts[0] == "req" {
-		mid := ""
-		if i := strings.Index(parts[1], "__"); i >= 0 {
-			mid = parts[1][i+2:]
-		}
-		if mid == "" || !s.attestOK(mid) {
-			s.send(w, http.StatusForbidden, refusalBody("miner not attested (DENDRA_ATTEST_REQUIRE)",
-				helpField, helpRelayRefusals))
-			return
-		}
+	if kind == "req" && !s.allowAssignment(w, key, writer) {
+		return
 	}
-	// A kind under the token policy refuses nothing on the signature: the guard already required
-	// the token, which is that route's policy. The verification still ran and counted, so the
-	// signed path is exercised on real traffic before anything depends on it.
 	var pieces *stream
-	if parts[0] == "req" {
-		pieces = s.openPieces(parts[1], data, writer, s.carriesToken(r))
+	if kind == "req" {
+		pieces = s.openPieces(key, data, writer, s.carriesToken(r))
 	}
-	if err := s.put(parts[0], parts[1], data); err != nil {
-		s.live.drop(parts[1], pieces)
+	if err := s.put(kind, key, data); err != nil {
+		s.live.drop(key, pieces)
 		var conflict conflictErr
 		var full storeFullErr
-		if digest != nil && forgetKinds[parts[0]] && !asErr(err, &conflict) {
+		if digest != nil && forgetKinds[kind] && !asErr(err, &conflict) {
 			s.antireplay.forget(digest)
 		}
 		switch {
@@ -1033,8 +975,85 @@ func (s *relay) doPost(w http.ResponseWriter, r *http.Request, parts []string, q
 		}
 		return
 	}
-	s.announce(parts[0], parts[1])
+	s.announce(kind, key)
 	s.send(w, http.StatusOK, []byte(`{"ok":true}`))
+}
+
+func (s *relay) readDeposit(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	// Use the declared length as the read bound. Missing or malformed lengths give an empty body.
+	// Reject negative or oversized lengths before reading.
+	n, err := strconv.Atoi(r.Header.Get("Content-Length"))
+	if err != nil {
+		n = 0
+	}
+	if n < 0 || n > maxBody {
+		s.send(w, http.StatusRequestEntityTooLarge, []byte(`{"error":"body too large"}`))
+		return nil, false
+	}
+	var data []byte
+	if n > 0 {
+		data = make([]byte, n)
+		if _, err := io.ReadFull(r.Body, data); err != nil {
+			s.send(w, http.StatusBadRequest, []byte(`{"error":"body"}`))
+			return nil, false
+		}
+	}
+
+	return data, true
+}
+
+// Check the token even for signed writes so previous-token usage is counted.
+func (s *relay) authorizeDeposit(w http.ResponseWriter, r *http.Request, kind, writer, sigWhy string) bool {
+	var tokenFallback bool
+	if s.cfg.signMode == "enforce" && kind != "req" {
+		tokenFallback = s.cfg.token != "" && s.authed(r)
+	} else {
+		tokenFallback = s.authed(r)
+	}
+
+	if writer != "" || tokenFallback {
+		return true
+	}
+	how := "sign this deposit with the key of the operator this miner is " +
+		"registered under, or send X-Dendra-Token"
+	if kind == "req" {
+		how = "sign this deposit with the key that paid for the job, over an open job " +
+			"that escrowed at least the relay's request price, under a miner of the " +
+			"job's assigned committee, or send X-Dendra-Token"
+	}
+	body := newOrderedMap()
+	body.set("error", "unauthorized")
+	body.set("why", sigWhy)
+	body.set("how", how)
+	if link := s.helpForWhy(sigWhy); link != "" {
+		body.set(helpField, link)
+	}
+	var buf strings.Builder
+	body.marshal(&buf)
+	s.send(w, http.StatusUnauthorized, []byte(buf.String()))
+
+	return false
+}
+
+// Check assignment only after authorization to keep attestation private.
+func (s *relay) allowAssignment(w http.ResponseWriter, key, writer string) bool {
+	if writer == "" && !s.binaryAssignment(minerNamedByKey("req", key)) {
+		s.send(w, http.StatusForbidden, refusalBody("binary admission required", helpField, helpRelayRefusals))
+		return false
+	}
+	if s.cfg.attestRequire {
+		mid := ""
+		if i := strings.Index(key, "__"); i >= 0 {
+			mid = key[i+2:]
+		}
+		if mid == "" || !s.attestOK(mid) {
+			s.send(w, http.StatusForbidden, refusalBody("miner not attested (DENDRA_ATTEST_REQUIRE)",
+				helpField, helpRelayRefusals))
+			return false
+		}
+	}
+
+	return true
 }
 
 // doGet carries every read. Only /list reads a parameter; anywhere else one is refused rather
@@ -1101,8 +1120,7 @@ func asErr(err error, target any) bool {
 	return false
 }
 
-// errTypeName names the class of a store error, the way the reference names the exception class
-// in its 503 body.
+// errTypeName identifies the store error class in a 503 response.
 func errTypeName(err error) string {
 	if errors.Is(err, errStoreUnavailable) {
 		return "StoreUnavailable"

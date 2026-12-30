@@ -30,8 +30,7 @@ var nameRE = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
 var cardRE = regexp.MustCompile("^GPU-[a-f0-9-]+$")
 var errUnavailable = errors.New("the selected container could not be verified. Check Docker and the installed settings")
 
-// sentence is the text the page and the action reply show for an error: a Go error string starts in lower case and
-// has no closing period, and the operator reads a sentence.
+// sentence prepares an error for display.
 func sentence(err error) string {
 	text := err.Error()
 	first, size := utf8.DecodeRuneInString(text)
@@ -63,8 +62,6 @@ func docker(ctx context.Context, args ...string) ([]byte, error) {
 	case time.Duration:
 		limit = wait
 	case bool:
-		// A signed message waits for its block, so its reply comes later than a reading: it waits for longer than the
-		// verb's own budget, so the verb always answers first.
 		limit = stakeDockerLimit
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
@@ -124,9 +121,9 @@ type installation struct {
 	actions [64]slotAction
 }
 type target struct {
-	Slot                                               int
-	Name, Project, Dir, CID, State, Container, Started string
-	Env, Conf                                          map[string]string
+	Slot                                                      int
+	Name, Project, Dir, CID, State, Container, Started, Pause string
+	Env, Conf                                                 map[string]string
 }
 
 func (i *installation) cards() ([]string, error) {
@@ -199,11 +196,14 @@ func (i *installation) checkedTarget(ctx context.Context, slot int, batch invent
 		if err != nil {
 			return t, err
 		}
-		raw, err := i.run(ctx, "inspect", "--format", inspectFields, id)
+		raw, err := i.run(ctx, "inspect", "--format", inspectFields+"|{{.State.StartedAt}}", id)
 		if err != nil {
 			return t, errUnavailable
 		}
 		pieces = strings.Split(strings.TrimSpace(string(raw)), "|")
+		if len(pieces) == 4 {
+			t.Started, pieces = pieces[3], pieces[:3]
+		}
 	}
 	var mounts []struct{ Source, Destination string }
 	var argv []string
@@ -248,15 +248,13 @@ func lock(path string, how int) (*os.File, error) {
 	return f, nil
 }
 
-// A stop cancels the preceding start and waits for it to leave the installer locks.
-// Restart is stop followed by start, so cancellation cannot leave a queued Docker restart.
+// Stop cancels a start and waits for it to leave the installation lock.
 type slotAction struct {
 	mu       sync.Mutex
 	done     chan struct{}
 	cancel   context.CancelFunc
 	stopping bool
-	// sending is true while a stake message of this slot is in flight; unresolved is true from a send that ended
-	// without a proof until the Stake page has read the stake again.
+	// A send with unknown outcome blocks another until the stake page resolves it.
 	sending, unresolved bool
 }
 
@@ -279,52 +277,11 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 			return "", errUnavailable
 		}
 	}
-	s := &i.actions[slot]
-	s.mu.Lock()
-	stopping := stopAction(verb)
-	send := isStakeSend(verb)
-	if s.stopping || (s.done != nil && !stopping) || (slot == 0 && i.judgePending()) {
-		s.mu.Unlock()
-		return "", errors.New("an action is already running")
+	ctx, finish, err := i.beginAction(ctx, slot, verb)
+	if err != nil {
+		return "", err
 	}
-	if stopping && s.sending {
-		s.mu.Unlock()
-		return "", errors.New("a stake change is being sent: wait for its answer before you stop the miner")
-	}
-	if send && s.unresolved {
-		s.mu.Unlock()
-		return "", errStakeUnresolved
-	}
-	previous := s.done
-	if previous != nil {
-		s.cancel()
-	}
-	limit := 50 * time.Second
-	if send {
-		limit = stakeActionLimit
-	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
-	done := make(chan struct{})
-	s.done, s.cancel, s.stopping, s.sending = done, cancel, stopping, send
-	s.mu.Unlock()
-	defer func() {
-		cancel()
-		s.mu.Lock()
-		close(done)
-		if s.done == done {
-			s.done = nil
-			s.stopping = false
-			s.sending = false
-		}
-		s.mu.Unlock()
-	}()
-	if previous != nil {
-		select {
-		case <-previous:
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
+	defer finish()
 	u, err := lock(filepath.Join(i.root, ".kit-update.lock"), syscall.LOCK_SH)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -355,6 +312,7 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 		out, err := i.stakeAct(ctx, t, verb, amount)
 		var unknown outcomeUnknown
 		if errors.As(err, &unknown) {
+			s := &i.actions[slot]
 			s.mu.Lock()
 			s.unresolved = true
 			s.mu.Unlock()
@@ -366,49 +324,107 @@ func (i *installation) actAmount(ctx context.Context, slot int, id, name, verb, 
 		return i.selfTest(ctx, t, verb)
 	case "reachability-test":
 		return i.reachability(ctx, t)
+	}
+	return "", i.changeContainer(ctx, slot, t, verb)
+}
+
+func (i *installation) beginAction(ctx context.Context, slot int, verb string) (context.Context, func(), error) {
+	s := &i.actions[slot]
+	s.mu.Lock()
+	stopping := stopAction(verb)
+	send := isStakeSend(verb)
+	if s.stopping || (s.done != nil && !stopping) || (slot == 0 && i.judgePending()) {
+		s.mu.Unlock()
+		return nil, nil, errors.New("an action is already running")
+	}
+	if stopping && s.sending {
+		s.mu.Unlock()
+		return nil, nil, errors.New("a stake change is being sent: wait for its answer before you stop the miner")
+	}
+	if send && s.unresolved {
+		s.mu.Unlock()
+		return nil, nil, errStakeUnresolved
+	}
+	previous := s.done
+	if previous != nil {
+		s.cancel()
+	}
+	limit := 50 * time.Second
+	if send {
+		limit = stakeActionLimit
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	done := make(chan struct{})
+	s.done, s.cancel, s.stopping, s.sending = done, cancel, stopping, send
+	s.mu.Unlock()
+	finish := func() {
+		cancel()
+		s.mu.Lock()
+		close(done)
+		if s.done == done {
+			s.done = nil
+			s.stopping = false
+			s.sending = false
+		}
+		s.mu.Unlock()
+	}
+	if previous != nil {
+		select {
+		case <-previous:
+		case <-ctx.Done():
+			finish()
+			return nil, nil, ctx.Err()
+		}
+	}
+	return ctx, finish, nil
+}
+
+func (i *installation) changeContainer(ctx context.Context, slot int, t target, verb string) error {
+	id := t.CID
+	switch verb {
 	case "gpu-on", "gpu-off":
 		if !t.gpuInstalled() {
-			return "", errors.New("this slot has no verified graphics card setting")
+			return errors.New("this slot has no verified graphics card setting")
 		}
 		if t.Conf["judge"] != "off" {
-			return "", errors.New("turn the judge off before changing GPU mining on this slot")
+			return errors.New("turn the judge off before changing GPU mining on this slot")
 		}
 		verb = map[string]string{"gpu-on": "start", "gpu-off": "stop"}[verb]
 		if verb == "start" && t.State == "running" {
-			return "", i.keepStopped(slot, false)
+			return i.keepStopped(slot, false)
 		}
 		if verb == "stop" && t.State == "exited" {
-			return "", i.keepStopped(slot, true)
+			return i.keepStopped(slot, true)
 		}
 	}
 	if verb == "restart" {
-		if _, err = i.run(ctx, "stop", id); err != nil {
-			return "", errors.New("docker could not stop the miner")
+		if _, err := i.run(ctx, "stop", id); err != nil {
+			return errors.New("docker could not stop the miner")
 		}
 		verb = "start"
 	}
-	if err = ctx.Err(); err != nil {
-		return "", err
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var kept error
 	if verb == "stop" {
 		kept = i.keepStopped(slot, true)
 	}
-	if _, err = i.run(ctx, verb, id); err != nil {
-		return "", fmt.Errorf("docker could not %s the miner", verb)
+	if _, err := i.run(ctx, verb, id); err != nil {
+		return fmt.Errorf("docker could not %s the miner", verb)
 	}
-	t, err = i.target(ctx, slot)
-	if err != nil || t.CID != id || ((verb == "stop") != (t.State == "exited")) || (verb == "start" && t.State != "running") {
-		return "", errors.New("docker has not confirmed the requested state")
+	t, err := i.target(ctx, slot)
+	if err != nil || t.CID != id || ((verb == "stop") != (t.State == "exited")) ||
+		(verb == "start" && t.State != "running") {
+		return errors.New("docker has not confirmed the requested state")
 	}
 	if verb == "start" {
 		kept = i.keepStopped(slot, false)
 	}
-	return "", kept
+	return kept
 }
 
-// keepStopped writes or removes the owner's stop request for a slot. The kit's recovery after a Docker restart
-// (network-boot.sh) leaves a slot that has one alone, like after control.sh stop.
+// keepStopped persists the operator's choice across container restarts.
 func (i *installation) keepStopped(slot int, stopped bool) error {
 	mark := filepath.Join(i.root, "app", "stopped-"+strconv.Itoa(slot))
 	if stopped {

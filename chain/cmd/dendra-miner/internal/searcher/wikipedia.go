@@ -132,8 +132,6 @@ func (s *Searcher) currentEvents(ctx context.Context, q question) ([]websearch.R
 	return out, nil
 }
 
-// eventLines are the plain sentences of a day's page: the lines of its lists that say what happened, not the subjects above
-// them.
 func eventLines(text string) (out []string) {
 	for line := range strings.SplitSeq(withoutTemplates(wikiComment.ReplaceAllString(text, "")), "\n") {
 		if !strings.HasPrefix(line, "*") {

@@ -14,18 +14,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The `reading` verb (G106): the readings the host's scripts made with the container's python3 on the Python
-// heartbeat, made here on the Go miner's state document and judge state, so that a Go image, which has no
-// Python, answers them through `docker exec`. One word or one JSON line each, in the words of the Python
-// readers they stand for:
-//
-//	reading registration [--file F]       slots.sh::slot_registration: registered | refused | deferred:<reason> |
-//	                                       mismatch | pending | unread
-//	reading drain [--file F]              exit-miner.sh::drain_state: confirmed | pending | unread
-//	reading kit [--file F]                miner_health.sh's reading of the daemon's kit: "<true|false|null> <latest>";
-//	                                       exit 3 when the document was not read
-//	reading judge-ledger [--judge-state F] dendra_app.py::_JUDGE_READER's counters: one JSON object
-//	                                       {"abstentions", "since", "last_load"}; exit 3 when the judge state was not read
+// Host scripts parse these lines and exit codes to read daemon and judge state.
 func init() { verbs["reading"] = readingCLI }
 
 func readingCLI(args []string) int {
@@ -65,11 +54,7 @@ func readingUsage() int {
 	return exitRefused
 }
 
-// readDocument is the state document, nil when it was not read. With fresh, the document lives in the data
-// volume and outlives the process that wrote it, where the Python heartbeat lives in the container's /tmp and
-// dies with it: one written more than status.MaxAge ago, or as far ahead, is not a reading of now (the rule of
-// selftest.Ctx's heartbeat). The kit reading keeps the rule of the host's adapter (miner_health.sh::
-// GO_STATUS_VIEW), which reads the document whatever its age.
+// readDocument returns nil when the state is unreadable or fails a required freshness check.
 func readDocument(path string, fresh bool) *status.Document {
 	d, err := status.Read(path)
 	if err != nil {
@@ -81,8 +66,7 @@ func readDocument(path string, fresh bool) *status.Document {
 	return d
 }
 
-// kitLine is the line miner_health.sh reads of the daemon's kit reading (its python3 reader on the flat
-// heartbeat): true, false or null for kit_behind, then kit_latest kept to letters, digits and "._-", at most 32.
+// kitLine reports kit_behind as true, false or null. Limit kit_latest to 32 letters, digits or ._-.
 func kitLine(d *status.Document) string {
 	st := wire.Obj(docBlock(d, "kit")["status"])
 	w := "null"
@@ -92,10 +76,7 @@ func kitLine(d *status.Document) string {
 	case false:
 		w = "false"
 	}
-	latest := ""
-	if truthyValue(st["kit_latest"]) {
-		latest = pyText(st["kit_latest"])
-	}
+	latest := statusText(st["kit_latest"])
 	var keep []rune
 	for _, r := range latest {
 		if unicode.IsLetter(r) || unicode.IsNumber(r) || strings.ContainsRune("._-", r) {
@@ -125,15 +106,19 @@ func docBlock(d *status.Document, name string) wire.Object {
 	return b
 }
 
-// registrationWord is slots.sh::slot_registration on the state document: the registration block the
-// registration task publishes (state, reason), and an identity_mismatch the identity block carries, read first.
-// A document that was read and carries no registration yet is pending, as a heartbeat without one is.
+// Preserve the registration words parsed by slots.sh.
 func registrationWord(d *status.Document) string {
 	if d == nil {
 		return "unread"
 	}
-	if m := wire.Obj(docBlock(d, "identity")["identity_mismatch"]); m != nil && truthyValue(m["operator"]) {
-		return "mismatch"
+	if mismatch := docBlock(d, "identity")["identity_mismatch"]; mismatch != nil {
+		operator, ok := wire.Obj(mismatch)["operator"].(string)
+		if !ok {
+			return "unread"
+		}
+		if operator != "" {
+			return "mismatch"
+		}
 	}
 	raw, published := d.Blocks["registration"]
 	if !published {
@@ -150,10 +135,7 @@ func registrationWord(d *status.Document) string {
 	case "registered", "refused":
 		return s.(string)
 	case "deferred":
-		why := ""
-		if truthyValue(r["reason"]) {
-			why = pyText(r["reason"])
-		}
+		why := statusText(r["reason"])
 		if why == "" {
 			why = "unknown"
 		}
@@ -162,10 +144,7 @@ func registrationWord(d *status.Document) string {
 	return "unread"
 }
 
-// drainWord is exit-miner.sh::drain_state on the state document: the presence block's `draining`, true
-// confirmed, false pending. A Go daemon knows the drain from its first pass (presence.DrainHold), so a document
-// without the field is a reading not published, unread, where the Python reader says not-draining of a
-// heartbeat written by a daemon of an earlier kit.
+// Preserve the drain states parsed by the exit script.
 func drainWord(d *status.Document) string {
 	if d == nil {
 		return "unread"
@@ -179,9 +158,7 @@ func drainWord(d *status.Document) string {
 	return "unread"
 }
 
-// judgeLedgerLine is what dendra_app.py::_JUDGE_READER reads of the judge state: the counters' abstentions,
-// since and last_load, each null when the counters are not an object. Exit 0 when the judge state was read,
-// 3 when it was not (the three fields are then null, as the Python reader prints them).
+// Report the judge's abstention counters from its ledger.
 func judgeLedgerLine(path string) ([]byte, int) {
 	state, _ := selftest.ReadJudgeState(path)
 	c := wire.Obj(state["counters"])
@@ -199,41 +176,10 @@ func judgeLedgerLine(path string) ([]byte, int) {
 	return b, exitStopped
 }
 
-// truthyValue is Python's bool() of a value decoded from JSON.
-func truthyValue(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return false
-	case bool:
-		return x
-	case string:
-		return x != ""
-	case json.Number:
-		f, err := x.Float64()
-		return err != nil || f != 0
-	case []any:
-		return len(x) > 0
-	case map[string]any:
-		return len(x) > 0
+// Kit versions and reason codes can be strings or JSON numbers.
+func statusText(v any) string {
+	if n, ok := v.(json.Number); ok {
+		return n.String()
 	}
-	return true
-}
-
-// pyText is Python's str() of a value decoded from JSON, for the few shapes a reason takes.
-func pyText(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case bool:
-		if x {
-			return "True"
-		}
-		return "False"
-	case json.Number:
-		return x.String()
-	case nil:
-		return "None"
-	}
-	b, _ := json.Marshal(v)
-	return string(b)
+	return wire.Text(v)
 }

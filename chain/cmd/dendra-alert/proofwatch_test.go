@@ -126,13 +126,17 @@ func TestProofUnreadableRaisesItsAlertAndEnds(t *testing.T) {
 	f.advance(5 * time.Minute)
 	f.run()
 	m := f.messages()
-	if len(m) != 1 || !strings.Contains(m[0], "proof-unreadable") || !strings.Contains(m[0], "HTTP 503") {
+	posts := 1
+	/*
+	*/
+	if len(m) != posts || !strings.Contains(m[posts-1], "proof-unreadable") || !strings.Contains(m[posts-1], "HTTP 503") {
 		t.Fatalf("the third failed pass must post the unreadable alert: %q", m)
 	}
 	f.proof = func() (int, string) { return 200, proofServed(f, 10*time.Second, nil, "") }
 	f.advance(5 * time.Minute)
 	f.run()
-	if m := f.messages(); len(m) != 2 || !strings.Contains(m[1], "resolved proof-unreadable") {
+	m = f.messages()
+	if len(m) != posts+1 || !strings.Contains(m[posts], "resolved proof-unreadable") {
 		t.Fatalf("a feed that answers must resolve it: %q", m)
 	}
 }
@@ -255,8 +259,8 @@ func TestBoardNamesTheProofCheckAndFeedOnce(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
 	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.proofOn(map[string]string{setAccepted: "0,1,6"})
+
+	f.proofOn(nil)
 	f.summaryPostedNow()
 	b := f.enableBoard()
 	f.proof = func() (int, string) { return 500, "" }

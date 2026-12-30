@@ -3,7 +3,6 @@ package main
 import (
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -35,7 +34,6 @@ func imagePinRevocations(kit string, set *signerSet) (revocationSet, map[string]
 		return rev, from, pinUnmeasured("the revocation tags of %s cannot be listed: %s", kit, firstLines(list.both(), 1))
 	}
 	type revTag struct {
-		n         uint64
 		name, typ string
 	}
 	var tags []revTag
@@ -44,13 +42,9 @@ func imagePinRevocations(kit string, set *signerSet) (revocationSet, map[string]
 		if !ok || !revocationTagRE.MatchString(name) {
 			continue
 		}
-		n, err := strconv.ParseUint(strings.TrimPrefix(name, "revoke-"), 10, 64)
-		if err != nil {
-			continue
-		}
-		tags = append(tags, revTag{n, name, typ})
+		tags = append(tags, revTag{name, typ})
 	}
-	sort.Slice(tags, func(i, j int) bool { return tags[i].n < tags[j].n })
+	sort.Slice(tags, func(i, j int) bool { return earlierRevocation(tags[i].name, tags[j].name) })
 	for _, t := range tags {
 		// A revocation name on a lightweight tag carries no signature and revokes nothing.
 		if t.typ != "tag" {
@@ -61,7 +55,7 @@ func imagePinRevocations(kit string, set *signerSet) (revocationSet, map[string]
 			return rev, from, pinUnmeasured("the revocation %s of %s cannot be read: %s", t.name, kit, firstLines(raw.both(), 1))
 		}
 		obj, err := parseTagObject(raw.Out)
-		if err != nil || !hasHeader(obj, "tag", t.name) {
+		if err != nil || obj.one("tag") != t.name {
 			continue
 		}
 		rv, _, ref := revocationTrust(obj, t.name, set, rev)

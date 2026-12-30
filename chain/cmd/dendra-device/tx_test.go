@@ -20,26 +20,23 @@ func TestGasPriceGrammar(t *testing.T) {
 	}
 	for _, bad := range []string{"0.0025", "udndr", "0.0025uatom", "-1udndr", "1.0000000000000000001udndr", "0udndr", "0.000udndr", " 1udndr"} {
 		if _, err := validGasPrice("dendra", bad); err == nil {
-			t.Errorf("%q was accepted outside the testnet", bad)
+			t.Errorf("%q was accepted", bad)
 		}
 	}
 	if _, err := validGasPrice("dendra", ""); err == nil {
-		t.Error("no price was accepted outside the testnet")
-	}
-	// On the testnet, and only there, none or zero is a price of zero.
-	for _, in := range []string{"", "0udndr"} {
-		if got, err := validGasPrice(testnetChainID, in); err != nil || got != "" {
-			t.Errorf("testnet %q: %q %v", in, got, err)
-		}
+		t.Error("a missing price was accepted")
 	}
 }
 
 func TestGasFeeRoundsUp(t *testing.T) {
+	if _, err := gasFee(5, ""); err == nil {
+		t.Error("computed a fee without a price")
+	}
 	cases := []struct {
 		gas   uint64
 		price string
 		want  uint64
-	}{{100_000, "0.0025udndr", 250}, {1, "0.0025udndr", 1}, {401, "0.0025udndr", 2}, {7, "2udndr", 14}, {5, "", 0}}
+	}{{100_000, "0.0025udndr", 250}, {1, "0.0025udndr", 1}, {401, "0.0025udndr", 2}, {7, "2udndr", 14}}
 	for _, c := range cases {
 		if got, err := gasFee(c.gas, c.price); err != nil || got != c.want {
 			t.Errorf("gasFee(%d, %q) = %d, %v, want %d", c.gas, c.price, got, err, c.want)

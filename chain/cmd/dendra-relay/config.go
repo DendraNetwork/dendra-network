@@ -44,9 +44,8 @@ const (
 	maxTokenFile = 4096
 )
 
-// config is everything the relay read from its environment at start. startErr holds a value the
-// reference dies on at import (an unreadable rate or window): held here and refused at startup,
-// never folded onto a default that would silently throttle or unthrottle every route.
+// config holds startup settings. Preserve invalid rates or windows in startErr so startup fails
+// before a fallback can silently change throttling on every route.
 type config struct {
 	token             string
 	tokenPrev         string

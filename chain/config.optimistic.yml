@@ -10,7 +10,7 @@
 # The default config.yml stays on redundant k=3: this separate file changes
 # neither the default nor any other launcher. Run the demo with:
 #   ignite chain serve -c config.optimistic.yml   (from chain/)
-# (this genesis enables optimistic verification; the published slash proof is deploy/launch/cheat_public.sh).
+# (this genesis enables optimistic verification).
 #
 # Keep this in sync with config.yml whenever that file changes: jobs.params is
 # the only block that legitimately differs. The activation values follow the

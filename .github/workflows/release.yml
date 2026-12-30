@@ -116,8 +116,7 @@ jobs:
       # The tag's signature. The annotated tag must verify, under git's own
       # namespace, with the signers file of the tagged tree, docker/RELEASE_SIGNERS (the allowed_signers format
       # ssh-keygen -Y verify reads). This proves that the tag was made by a key the tree names, not that the tree
-      # is the project's: a kit verifies with the file it already holds (deploy/join.sh, deploy/install.sh,
-      # deploy/testnet-miner/kit_update.sh). No key is on this runner; the release key signs elsewhere (publish_release.sh).
+      # is the project's: a kit verifies with the file it already holds (deploy/mainnet-miner/install.sh).
       # A tree without the file, a lightweight tag, a signature that is not an SSH one, or a signature that does not
       # verify fails the run here, before anything is built. Only an SSH signature is verified: git runs with
       # gpg.program pointed at /bin/false, so a tag signed with gpg is never checked against the runner's gpg keyring.
@@ -248,6 +247,15 @@ jobs:
       - name: go test
         working-directory: chain
         run: go test -timeout 40m ./...
+
+      - name: Build and check the proof image
+        env:
+          VERSION: ${{ steps.run.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker build --build-arg VERSION="$VERSION" -f dendra/ops/hote/mainnet-host/proof/Dockerfile -t "dendra-proof:$VERSION" .
+          id="$(docker image inspect --format '{{.Id}}' "dendra-proof:$VERSION")"
+          python3 -B .github/check_image.py dendra-proof "$id"
 
       - name: Generated protobuf code matches the .proto sources
         working-directory: chain
@@ -1198,7 +1206,7 @@ jobs:
   # The release waits for the node image: `sums` lists node-image.txt in SHA256SUMS and `draft` attaches it, so a
   # failure of any node image job stops the release before a draft exists. The gate is therefore a condition of
   # the release itself, not of a file added to it afterwards.
-  # The digest reaches joiners only once it is committed to docker/NODE_IMAGE, and deploy/join.sh applies it to
+  # The digest reaches joiners only once it is committed to docker/NODE_IMAGE, and the node kit uses it for
   # a new node only; an existing node keeps the binary that produced its state.
   node-image-build:
     name: Build the node image (linux/${{ matrix.arch }})
@@ -1236,7 +1244,6 @@ jobs:
           mapfile -t meta <<< "$meta_out"
           docker build "${meta[@]}" --build-arg VERSION="$VERSION" --build-arg COMMIT="$COMMIT" \
             -f docker/Dockerfile.node -t "$image:$VERSION-$ARCH" .
-          # The platform the image declares is the one deploy/join.sh compares with the engine's.
           plat="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image:$VERSION-$ARCH")"
           [ "$plat" = "linux/$ARCH" ] || { echo "the $ARCH runner built an image for $plat"; exit 1; }
           id="$(docker image inspect --format '{{.Id}}' "$image:$VERSION-$ARCH")"
@@ -1451,7 +1458,6 @@ jobs:
             echo "# built-for: kit_version=$kv consensus_epoch=$ce release=$VERSION"
             echo "DENDRA_NODE_IMAGE=$image@$list"
           } | tee node-image.txt
-          echo "Commit both lines above to docker/NODE_IMAGE: join.sh pins the node image from the clone only, for a new node."
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

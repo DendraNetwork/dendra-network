@@ -14,9 +14,7 @@ import (
 // Request is the HTTP exchange of the runner: the engine client's own (wire.HTTPJSON), or a bench's.
 type Request func(method, url string, body []byte, headers map[string]string, timeout time.Duration) ([]byte, int, error)
 
-// OllamaRunner runs the bench prompts against an Ollama endpoint, with the request the miner itself sends for a job
-// answered without reasoning (engine.MeasurementRequest: the request of the miner, greedy and at the registry's context, without any tuning) and the setting's options on
-// top. Ollama reloads the model when the options of its runner change, so a setting takes effect with its first call.
+// OllamaRunner adds the candidate options to the miner's greedy generation request.
 type OllamaRunner struct {
 	Endpoint string
 	Model    string
@@ -24,6 +22,7 @@ type OllamaRunner struct {
 	Limit    int           // tokens an answer may take; 0 asks for AnswerTokens
 	Timeout  time.Duration // per call; 0 asks for ten minutes
 	Do       Request       // nil: wire.HTTPJSON
+	CardOnly bool          // the kit needs a complete answer and a model fully on the card
 }
 
 func (o OllamaRunner) do() Request {
@@ -68,7 +67,6 @@ func (o OllamaRunner) Body(s Settings, prompt string) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-// Run implements Runner.
 func (o OllamaRunner) Run(s Settings, prompt string) (Sample, error) {
 	body, err := o.Body(s, prompt)
 	if err != nil {
@@ -90,12 +88,18 @@ func (o OllamaRunner) Run(s Settings, prompt string) (Sample, error) {
 	if err != nil {
 		return Sample{}, err
 	}
+	if o.CardOnly {
+		if d["done"] != true {
+			return Sample{}, errors.New("incomplete generation")
+		}
+		answer = d["response"].(string)
+	}
 	tokens, tOK := wire.UintValue(d["eval_count"])
 	nanos, dOK := wire.UintValue(d["eval_duration"])
 	if !tOK || !dOK || tokens == 0 || nanos == 0 || tokens > 1<<31 || nanos > uint64(24*time.Hour) {
 		return Sample{}, errors.New("the engine reported no generation speed")
 	}
-	peak, err := o.peakMB(base)
+	peak, err := o.LoadedMB()
 	if err != nil {
 		return Sample{}, err
 	}
@@ -103,9 +107,10 @@ func (o OllamaRunner) Run(s Settings, prompt string) (Sample, error) {
 		Duration: time.Duration(nanos), PeakMB: peak}, nil
 }
 
-// peakMB is what the engine says the loaded model takes (/api/ps): the part on the card when there is one, else the
+// LoadedMB is what the engine says the loaded model takes (/api/ps): the part on the card when there is one, else the
 // whole. A model the engine does not list is an error, never a zero.
-func (o OllamaRunner) peakMB(base string) (uint64, error) {
+func (o OllamaRunner) LoadedMB() (uint64, error) {
+	base := strings.TrimRight(o.Endpoint, "/")
 	raw, status, err := o.do()("GET", base+"/api/ps", nil, nil, o.timeout())
 	if err != nil {
 		return 0, err
@@ -120,11 +125,16 @@ func (o OllamaRunner) peakMB(base string) (uint64, error) {
 	list, _ := d["models"].([]any)
 	for _, x := range list {
 		m, _ := x.(map[string]any)
-		if name, _ := m["name"].(string); name != o.Model && m["model"] != o.Model {
+		name, _ := m["name"].(string)
+		model, _ := m["model"].(string)
+		if engine.ModelRef(name) != engine.ModelRef(o.Model) && engine.ModelRef(model) != engine.ModelRef(o.Model) {
 			continue
 		}
 		vram, _ := wire.UintValue(m["size_vram"])
 		size, _ := wire.UintValue(m["size"])
+		if o.CardOnly && (vram == 0 || vram != size || vram > 1<<44) {
+			return 0, fmt.Errorf("the card holds %d of %d bytes, expected the full model", vram, size)
+		}
 		n := vram
 		if n == 0 {
 			n = size

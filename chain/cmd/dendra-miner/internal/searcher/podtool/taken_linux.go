@@ -14,7 +14,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// tooMuch says what the program took beyond its limits, or nothing, and how many processes it has.
 func (p program) tooMuch(proc string) (why string, running int, err error) {
 	all, err := processesOf(proc, p.User)
 	if err != nil {
@@ -57,7 +56,6 @@ func (p program) tooMuch(proc string) (why string, running int, err error) {
 
 type fileID struct{ dev, ino uint64 }
 
-// takes is the room of a file, the larger of what it says and what it has on the disk.
 func takes(info fs.FileInfo) (fileID, int64) {
 	size := int64(0)
 	if info.Mode().IsRegular() {
@@ -87,9 +85,7 @@ func folderSize(folder string) (total int64, err error) {
 	return total, err
 }
 
-// nameless adds up the files that processes hold open and that no folder shows: those they removed, and those made without a name,
-// on the disk or in memory. The kernel shows that list to the owner of the process, or to rights that a pod does not give its root. So
-// this thread takes the owner's number for a moment, for files only: the program gets no hold on this process by it.
+// Count unlinked files that still occupy disk space through open descriptors.
 func nameless(proc string, owner int, all []process) (total int64, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

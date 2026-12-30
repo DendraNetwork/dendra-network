@@ -51,8 +51,7 @@ type forecastNext struct {
 	} `json:"details"`
 }
 
-// weather looks the place up in the kit's own list, then asks the Norwegian Meteorological Institute for its forecast. The service sees coordinates with
-// four decimals, and not a word of the question.
+// Resolve the place locally before requesting its forecast.
 func (s *Searcher) weather(ctx context.Context, q question) ([]websearch.Result, error) {
 	place, ok := FindPlace(q.text)
 	if !ok {

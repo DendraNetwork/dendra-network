@@ -1,6 +1,19 @@
 package main
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+func (c *chainClient) onNetwork(network string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	want := c.chainIDv
+	if want == "" {
+		want = strings.TrimSpace(c.cfg.chainIDEnv)
+	}
+	return want == "" || network == want
+}
 
 // A settlement of the public gateway is an unordered transaction (cosmos-sdk 0.53 and later, enabled in
 // app/app_config.go): it carries no account sequence, so an opening signed by the same key goes in the
@@ -35,9 +48,15 @@ func (c *chainClient) passed(t time.Time) bool {
 	if c.useREST() {
 		block, _ := c.restJSON("/cosmos/base/tendermint/v1beta1/blocks/latest", 10)["block"].(map[string]any)
 		header, _ := block["header"].(map[string]any)
+		if !c.onNetwork(strField(header, "chain_id")) {
+			return false
+		}
 		at, _ = header["time"].(string)
 	} else {
 		at = statusField(c.cfg, func(doc map[string]any) string {
+			if !c.onNetwork(networkOfStatus(doc)) {
+				return ""
+			}
 			sync, _ := doc["sync_info"].(map[string]any)
 			head, _ := sync["latest_block_time"].(string)
 			return head

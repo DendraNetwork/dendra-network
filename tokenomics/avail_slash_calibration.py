@@ -93,7 +93,7 @@ def report(k, w):
 
 def main():
     art = os.environ.get("ART", os.path.join(os.path.dirname(__file__),
-                                             "..", "services", "bench-results", "avail-slash-calibration.json"))
+                                             "..", "mode-a", "bench-results", "avail-slash-calibration.json"))
     # 1) (k, window) grid: look for chronic tolerance <= 10 % and about 0 false slashes/year at the target uptime
     grid = []
     for w in (10, 12, 16, 20, 24, 30, 40):

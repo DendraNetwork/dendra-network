@@ -116,7 +116,7 @@ func TestViewOfReadsTheStateTheBlocksCheckUpdated(t *testing.T) {
 func TestPlannedHaltGraceSurvivesMarkerRewrite(t *testing.T) {
 	dir := t.TempDir()
 	clock := time.Date(2026, 12, 7, 18, 30, 0, 0, time.UTC)
-	a := app{cfg: config{mainnet: true, planHeight: 5000, planGraceH: 1, upgradeInfo: filepath.Join(dir, "upgrade-info.json")},
+	a := app{cfg: config{planHeight: 5000, planGraceH: 1, upgradeInfo: filepath.Join(dir, "upgrade-info.json")},
 		now: func() time.Time { return clock }}
 	st := newState()
 	st.Blocks = blockState{Seen: true, Height: 4997, MovedAt: clock.Unix()}
@@ -151,7 +151,7 @@ func TestPlannedHaltGraceSurvivesMarkerRewrite(t *testing.T) {
 func TestPlannedHaltRequiresConfiguredMarkerAtBoundary(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
-	a := app{cfg: config{mainnet: true, planHeight: 5000, planGraceH: 1,
+	a := app{cfg: config{planHeight: 5000, planGraceH: 1,
 		planName: "epoch-17-dispute-rewards", upgradeInfo: filepath.Join(dir, "marker")},
 		now: func() time.Time { return now }}
 	st := newState()
@@ -172,7 +172,7 @@ func TestPlannedHaltRequiresConfiguredMarkerAtBoundary(t *testing.T) {
 
 func TestHaltViewAtReportedBoundary(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	a := app{cfg: config{mainnet: true, planHeight: 5000, planGraceH: 1,
+	a := app{cfg: config{planHeight: 5000, planGraceH: 1,
 		planName: "epoch-17-dispute-rewards", upgradeInfo: filepath.Join(t.TempDir(), "marker")},
 		now: func() time.Time { return now }}
 	st := newState()
@@ -208,7 +208,7 @@ func TestHaltViewAtReportedBoundary(t *testing.T) {
 func TestPlannedHaltPausesPairGateOnly(t *testing.T) {
 	now := time.Now()
 	a := app{
-		cfg: config{mainnet: true, planHeight: 5000, planGraceH: 1, readS: 1,
+		cfg: config{planHeight: 5000, planGraceH: 1, readS: 1,
 			services: []string{"dendra-node/gate", "dendra-relay/relay"}},
 		now:    func() time.Time { return now },
 		runCmd: func(context.Context, string, ...string) ([]byte, error) { return nil, nil },

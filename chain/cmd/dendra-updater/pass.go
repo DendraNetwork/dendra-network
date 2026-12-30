@@ -1,6 +1,6 @@
 package main
 
-// One pass: the order of deploy/testnet-miner/kit_update.sh, refusal for refusal, with three changes
+// One pass: the order of deploy/mainnet-miner/kit_update.sh, refusal for refusal, with three changes
 // that are the point of this tool. A release needs minSigners signatures (trust.go); the newest release tag
 // that passes every bound is taken, and the higher ones refused are recorded and shown instead of
 // freezing the kit (finding M1 of the kit security audit); a release of a higher epoch is staged and the
@@ -8,6 +8,7 @@ package main
 // and its offset (schedule.go) before it moves the clone.
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -175,7 +176,7 @@ func (r *runner) underLock() *outcome {
 		return r.refuse(ref.Key, ref.Why)
 	}
 	if r.k.project() == "" {
-		return r.refuse("network", "the kit must record one DENDRA_NETWORK in its .env (mainnet or testnet).")
+		return r.refuse("network", "the kit must record one DENDRA_NETWORK in its .env.")
 	}
 	r.rr = rr
 	if rr.Note != "" {
@@ -324,7 +325,31 @@ func orQ(s string) string {
 // remoteTag is one release tag origin publishes.
 type remoteTag struct {
 	Name, Obj string
-	v         [3]uint64
+}
+
+// Tag numbers have no leading zeros or upper bound. Compare digits without narrowing them.
+func compareDecimal(a, b string) int {
+	if order := cmp.Compare(len(a), len(b)); order != 0 {
+		return order
+	}
+	return strings.Compare(a, b)
+}
+
+func compareRelease(a, b string) int {
+	a, b = a[1:], b[1:]
+	for range 3 {
+		x, restA, _ := strings.Cut(a, ".")
+		y, restB, _ := strings.Cut(b, ".")
+		if order := compareDecimal(x, y); order != 0 {
+			return order
+		}
+		a, b = restA, restB
+	}
+	return 0
+}
+
+func earlierRevocation(a, b string) bool {
+	return compareDecimal(strings.TrimPrefix(a, "revoke-"), strings.TrimPrefix(b, "revoke-")) < 0
 }
 
 func parseRemoteTags(lsr string) (releases, revokes []remoteTag) {
@@ -334,27 +359,14 @@ func parseRemoteTags(lsr string) (releases, revokes []remoteTag) {
 			continue
 		}
 		name := strings.TrimPrefix(f[1], "refs/tags/")
-		if strings.HasSuffix(name, "{}") {
-			continue
-		}
-		if m := releaseTagRE.FindStringSubmatch(name); m != nil {
-			t := remoteTag{Name: name, Obj: f[0]}
-			for i := 0; i < 3; i++ {
-				t.v[i], _ = strconv.ParseUint(m[i+1], 10, 64)
-			}
-			releases = append(releases, t)
+		if releaseTagRE.MatchString(name) {
+			releases = append(releases, remoteTag{Name: name, Obj: f[0]})
 		} else if revocationTagRE.MatchString(name) {
 			revokes = append(revokes, remoteTag{Name: name, Obj: f[0]})
 		}
 	}
 	sort.Slice(releases, func(i, j int) bool {
-		a, b := releases[i].v, releases[j].v
-		for k := 0; k < 3; k++ {
-			if a[k] != b[k] {
-				return a[k] > b[k]
-			}
-		}
-		return releases[i].Name > releases[j].Name
+		return compareRelease(releases[i].Name, releases[j].Name) > 0
 	})
 	return releases, revokes
 }
@@ -451,20 +463,11 @@ func (r *runner) remoteUpgrade(name, ref string) (string, string, *refusal, int)
 	return "", "", refuse("remote", "%s changes the network rules, and the chain at %s has applied none of its plans (%s) yet. This kit runs no node of its own, so nothing is staged: it moves at the first pass after the network's upgrade.", name, rpc, pr.Plans), codeRefused
 }
 
-func hasHeader(t *tagObject, k, v string) bool {
-	for _, x := range t.Header[k] {
-		if f := strings.Fields(x); len(f) > 0 && f[0] == v {
-			return true
-		}
-	}
-	return false
-}
-
 // readiness of a candidate on this machine, the first sight recorded.
 func (r *runner) readinessOf(c *candidate) (readiness, bool) {
 	urgent := effectiveUrgency(c.Trust.Statement, c.Rot)
 	s, ok := r.st.Seen[c.Obj]
-	height := chainHeight(r.k.val("DENDRA_NODE"))
+	height := chainHeight(r.k.val("DENDRA_NODE"), r.k.val("DENDRA_NETWORK"))
 	if !ok {
 		s = &seenRelease{Tag: c.Tag, FirstSeen: r.now().UTC(), FirstHeight: -1}
 		r.st.Seen[c.Obj] = s

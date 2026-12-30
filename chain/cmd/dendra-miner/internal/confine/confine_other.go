@@ -2,7 +2,7 @@
 
 package confine
 
-// Outside Linux the prctl controls do not exist and are reported as not applied, as modea/confine.py does.
+// Platforms without prctl report its controls as inactive.
 func setNonDumpable() bool          { return false }
 func setNoNewPrivs() (bool, string) { return false, "not Linux" }
 func disableCoreDumps() bool        { return false }

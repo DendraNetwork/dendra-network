@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -342,7 +343,7 @@ func TestQueuedOpeningRequotesAtSigner(t *testing.T) {
 				}
 				return
 			}
-			if out.Code != 200 || strings.Count(string(raw), "--timeout-height 47") != 2 || !strings.Contains(out.Body.String(), `"open_until_height":47`) {
+			if out.Code != 200 || len(regexp.MustCompile(`(?m)^tx jobs open-job .* --timeout-height 48 `).FindAll(raw, -1)) != 2 || !strings.Contains(out.Body.String(), `"open_until_height":48`) {
 				t.Fatalf("queued opening used an old price deadline: HTTP %d %s %s", out.Code, raw, out.Body)
 			}
 		})

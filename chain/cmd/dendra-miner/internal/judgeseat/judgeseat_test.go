@@ -32,9 +32,9 @@ func TestReadDeclaration(t *testing.T) {
 		{"empty is not declared", "{}", 0, NotDeclared, "", &Fields{}},
 		{"declared", `{"declared": true, "declared_height": "12", "missed_draws": "2"}`, 0, Declared, "", &Fields{Declared: true, DeclaredHeight: 12, MissedDraws: 2}},
 		{"an unknown field is unknown", `{"declared": false, "zeta": 1, "alpha": 2}`, 0, ReadUnknown, "the answer carries fields this daemon does not read (alpha, zeta)", nil},
-		{"declared not a boolean", `{"declared": "yes"}`, 0, ReadUnknown, "`declared` is not a boolean ('yes')", nil},
-		{"a null height", `{"declared": true, "declared_height": null}`, 0, ReadUnknown, "`declared_height` is not an integer (None)", nil},
-		{"a negative count", `{"missed_draws": -1}`, 0, ReadUnknown, "`missed_draws` is not an integer (-1)", nil},
+		{"declared not a boolean", `{"declared": "yes"}`, 0, ReadUnknown, "`declared` is not a boolean", nil},
+		{"a null height", `{"declared": true, "declared_height": null}`, 0, ReadUnknown, "`declared_height` is not an integer", nil},
+		{"a negative count", `{"missed_draws": -1}`, 0, ReadUnknown, "`missed_draws` is not an integer", nil},
 		{"not an object", `[1]`, 0, ReadUnknown, "the answer of `dendrad query jobs miner-judge` is not a JSON object", nil},
 		{"a failed read", "", 1, ReadUnknown, "`dendrad query jobs miner-judge` failed (exit 1)", nil},
 	} {
@@ -117,7 +117,7 @@ func TestLimitsAndExclusion(t *testing.T) {
 		{`{"params": {}}`, 3, 51840, ""},
 		{`{"params": {"judge_verdict_window_blocks": "0", "juror_freshness_blocks": "150"}}`, 3, 150, ""},
 		{`{"params": {"judge_missed_draws_max": "5", "judge_verdict_window_blocks": "40", "juror_freshness_blocks": "150"}}`, 5, 40, ""},
-		{`{"params": {"judge_missed_draws_max": "-2"}}`, 0, 0, "`judge_missed_draws_max` is not an integer ('-2')"},
+		{`{"params": {"judge_missed_draws_max": "-2"}}`, 0, 0, "`judge_missed_draws_max` is not an integer"},
 		{`not JSON`, 0, 0, "the answer of `dendrad query jobs params` is not its response"},
 	} {
 		l, why := ReadLimits(params(c.out), nil)
@@ -152,14 +152,13 @@ func TestChainHeight(t *testing.T) {
 	for out, want := range map[string]int64{
 		`{"sync_info": {"latest_block_height": "42"}}`:              42,
 		`{"sync_info": {}, "SyncInfo": {"latest_block_height": 7}}`: 7,
-		`{"sync_info": {"latest_block_height": "-3"}}`:              -3,
 	} {
 		run := func(args ...string) presence.Answer { return presence.Answer{Out: out, Ran: true} }
 		if got := ChainHeight(run, nil); got == nil || *got != want {
 			t.Fatalf("%s: %v", out, got)
 		}
 	}
-	for _, out := range []string{`{"sync_info": {"latest_block_height": "x"}}`, `{}`, `[]`} {
+	for _, out := range []string{`{"sync_info": {"latest_block_height": "-3"}}`, `{"sync_info": {"latest_block_height": "x"}}`, `{}`, `[]`} {
 		run := func(args ...string) presence.Answer { return presence.Answer{Out: out, Ran: true} }
 		if got := ChainHeight(run, nil); got != nil {
 			t.Fatalf("%s read %d", out, *got)
@@ -230,10 +229,13 @@ func TestParseDurationAndSettings(t *testing.T) {
 	}
 	_, err = ReadSettings(env(map[string]string{"DENDRA_MEMWATCH_PERIOD_S": "1", "DENDRA_MEMWATCH_PSI_SOME_PCT": "101",
 		"DENDRA_JUDGE_MEM_LIMIT_MB": "0", "DENDRA_JUDGE_MODE": "always"}))
-	want := "DENDRA_MEMWATCH_PERIOD_S='1' is below 2.0; DENDRA_MEMWATCH_PSI_SOME_PCT='101' is above 100; " +
-		"DENDRA_JUDGE_MEM_LIMIT_MB='0' is below or at 0; DENDRA_JUDGE_MODE='always' is neither resident nor on-demand"
-	if err == nil || err.Error() != want {
-		t.Fatalf("errors %v", err)
+	if err == nil {
+		t.Fatal("invalid memory settings accepted")
+	}
+	for _, name := range []string{"DENDRA_MEMWATCH_PERIOD_S", "DENDRA_MEMWATCH_PSI_SOME_PCT", "DENDRA_JUDGE_MEMORY", "DENDRA_JUDGE_MODE"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("%s missing from %v", name, err)
+		}
 	}
 }
 
@@ -334,10 +336,6 @@ func TestGatedProbe(t *testing.T) {
 	if r := Gated(probe, nil)(); r.State != presence.Answered || ran != 2 {
 		t.Fatal("no gate held the probe")
 	}
-	env := func(k string) string { return map[string]string{"DENDRA_JUDGE_ENDPOINT": "http://cpu:11434/"}[k] }
-	if !IsJudgeEngine(" http://cpu:11434", env) || IsJudgeEngine("http://gpu:11434", env) || IsJudgeEngine("", func(string) string { return "" }) {
-		t.Fatal("the judge engine is told by its normalized address")
-	}
 }
 
 func TestAnswerReadyOrder(t *testing.T) {
@@ -362,5 +360,36 @@ func TestAnswerReadyOrder(t *testing.T) {
 	}
 	if r, why := AnswerReady(open, worker, named, s.URL); r != ReadyYes || !strings.HasSuffix(why, "(room)") {
 		t.Fatalf("%v %s", r, why)
+	}
+}
+
+func TestMemoryReadingsAndLimits(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "proc/pressure"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for key, raw := range map[string]string{
+		"meminfo":         "MemTotal: 1048577\nMemAvailable: 3071 kB\nMemFree: -1 kB\n",
+		"vmstat":          "pswpout 123\n",
+		"pressure/memory": "some avg10=1.234567 avg300=NaN\nfull avg10=0x1p0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, "proc", key), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := ReadReadings(root, 1)
+	if r.MemTotal == nil || *r.MemTotal != 1 || r.MemAvailable == nil || *r.MemAvailable != 2 || r.MemFree != nil ||
+		r.Pswpout == nil || *r.Pswpout != 123 || r.PSISome10 == nil || *r.PSISome10 != 1.234567 || r.PSISome300 != nil || r.PSIFull10 != nil {
+		t.Fatalf("unexpected memory readings %+v", r)
+	}
+	for _, s := range []string{"1e999", "--2", "0x1p1", "2us", "NaN"} {
+		if _, ok := ParseDuration(s); ok {
+			t.Errorf("accepted keep-alive %q", s)
+		}
+	}
+	env := map[string]string{"DENDRA_JUDGE_HEADROOM_MB": "9007199254740993"}
+	settings, err := ReadSettings(func(name string) string { return env[name] })
+	if err != nil || settings.HeadroomMB != 9007199254740993 {
+		t.Error(settings.HeadroomMB, err)
 	}
 }

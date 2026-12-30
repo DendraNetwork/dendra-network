@@ -185,7 +185,6 @@ func TestInstallerAndMinerAgreeOnTheWallet(t *testing.T) {
 func TestInstallerWritesTheWallet(t *testing.T) {
 	installerNeedBash(t)
 	tr := newInstallerTree(t, validDeclaration("dendra-guard-test"))
-	image := "registry.example.invalid/dendra/miner-go@sha256:" + installerDigest
 	key := encodeAddr(t, "dendra", bytes.Repeat([]byte{7}, 20))
 	other := encodeAddr(t, "dendra", bytes.Repeat([]byte{8}, 20))
 	cases := []struct {
@@ -208,7 +207,7 @@ func TestInstallerWritesTheWallet(t *testing.T) {
 	}
 	for _, c := range cases {
 		dir := filepath.Join(t.TempDir(), "inst")
-		args := append([]string{"--network", "testnet", "--image", image, "--model", "testmodel:1b", "--judge", "off", "--dir", dir, "--yes"}, c.args...)
+		args := append([]string{"--network", "mainnet", "--model", "testmodel:1b", "--judge", "off", "--dir", dir, "--yes"}, c.args...)
 		rc, stdout, stderr := runEnv(t, tr, c.env, args...)
 		if rc != 0 {
 			t.Fatalf("%s: install.sh exit %d: %s", c.name, rc, stderr)

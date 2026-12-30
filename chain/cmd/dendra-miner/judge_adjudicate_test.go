@@ -49,9 +49,9 @@ func TestAdjudicationBroadcastLog(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			chaincli.Use(nil)
 			fakeCLI(t, tc.script)
-			t.Setenv(chaincli.GasPriceEnv, "")
+			t.Setenv(chaincli.GasPriceEnv, "0.0025udndr")
 			w := judgeWorker{chain: chain{chaincli.Chain{
-				ID: "v102-txretry", ChainID: "dendra-testnet", Backend: "test", Pass: passphrase,
+				ID: "v102-txretry", ChainID: "dendra", Backend: "test", Pass: passphrase,
 			}}}
 			w.options.adjudicate = true
 			o := sealedObservation(0, 9)

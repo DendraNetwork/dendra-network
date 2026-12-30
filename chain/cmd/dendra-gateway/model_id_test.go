@@ -11,8 +11,7 @@ import (
 // Bench of the model id the gateway passes to open-job. The chain refuses an open-job without a
 // model id when its model registry is enforced, and refuses one with a model id when it is not
 // (x/jobs/keeper/job_models.go::jobModelsAt), so the gateway reads enforce_model_registry before
-// any escrow and acts on it. The Python client holds the same cases
-// (services/tests/test_open_job_model_id.py).
+// any escrow and acts on it.
 
 // fakeChain is a dendrad on the PATH that logs each argv, answers `query jobs params` with the
 // given text and `query modelregistry current-models` with GW_MODELS (either one fails when it

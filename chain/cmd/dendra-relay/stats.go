@@ -55,9 +55,7 @@ func minerNamedByKey(kind, key string) string {
 	return key[i+2:]
 }
 
-// counterSet is the aggregate counters of the responses. Only numbers live here. The insertion
-// order is kept, so the /stats document renders the counters in the order they first appeared,
-// the way the reference's mapping does.
+// counterSet stores numeric counts in order of first appearance for /stats.
 type counterSet struct {
 	mu    sync.Mutex
 	m     map[string]int64
@@ -361,7 +359,7 @@ func legacyEntryCap(occupation map[string]int, used map[string]int64, budget int
 	return cap
 }
 
-// pyRound rounds like the reference rounds for /stats, to n decimals.
+// pyRound rounds a /stats reading to n decimal places.
 func pyRound(f float64, n int) float64 {
 	v, err := strconv.ParseFloat(strconv.FormatFloat(f, 'f', n, 64), 64)
 	if err != nil {
@@ -370,7 +368,7 @@ func pyRound(f float64, n int) float64 {
 	return v
 }
 
-// pyFloat renders a float the way the reference's JSON writer does: integral values keep a .0.
+// pyFloat keeps the decimal suffix on integral values in /stats.
 func pyFloat(f float64) string {
 	if math.IsNaN(f) {
 		return "NaN"
@@ -390,7 +388,7 @@ func pyFloat(f float64) string {
 // jsonRaw is a value emitted into the document exactly as written.
 type jsonRaw string
 
-// jsonOrNull is a string or the null the reference emits for an absent one.
+// jsonOrNull encodes a missing string as null.
 func jsonOrNull(s string) any {
 	if s == "" {
 		return jsonRaw("null")
@@ -398,8 +396,7 @@ func jsonOrNull(s string) any {
 	return s
 }
 
-// orderedMap is a JSON object in the key order the document is read in. The reference builds its
-// documents as ordered mappings; an equivalence bench that compares bytes needs the same order.
+// orderedMap preserves the order of the fields in the original JSON document.
 type orderedMap struct {
 	keys []string
 	vals map[string]any

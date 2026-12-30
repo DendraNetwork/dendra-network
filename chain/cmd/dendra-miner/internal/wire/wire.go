@@ -1,8 +1,5 @@
 // Package wire holds the byte-level primitives every part of the miner shares: strict JSON objects, the
-// integer readers that follow the Python reference, bounded HTTP, and the private atomic file write.
-//
-// Moved unchanged from the single main package at step 0 of G73, so that the later packages (reveal,
-// identity, status, presence) can use them without importing the daemon.
+// integer readers for JSON fields, bounded HTTP and private atomic file writes.
 package wire
 
 import (
@@ -14,12 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -46,10 +43,13 @@ func Parse(b []byte) (Object, error) {
 // Obj is v as an object, or nil.
 func Obj(v any) Object { d, _ := v.(map[string]any); return d }
 
-// Text is v as a string, or "".
 func Text(v any) string { s, _ := v.(string); return s }
 
-var digits = regexp.MustCompile(`^[0-9]+$`)
+// Clip keeps up to n Unicode code points and replaces malformed input with the replacement character.
+func Clip(s string, n int) string {
+	r := []rune(s)
+	return string(r[:min(len(r), n)])
+}
 
 // HashPattern is a transaction hash: 64 hexadecimal characters.
 var HashPattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
@@ -66,13 +66,10 @@ func UintValue(v any) (uint64, bool) {
 		if x < 0 {
 			return 0, false
 		}
-		s = strconv.Itoa(x)
+		return uint64(x), true
 	case uint64:
 		return x, true
 	default:
-		return 0, false
-	}
-	if !digits.MatchString(s) {
 		return 0, false
 	}
 	n, err := strconv.ParseUint(s, 10, 64)
@@ -88,38 +85,65 @@ func ZeroUint(d Object, field string) (uint64, bool) {
 	return UintValue(v)
 }
 
-// PythonInt follows Python's int() on the values the reference reads.
-func PythonInt(v any) (int, error) {
-	if v == nil {
+// Count reads a nonnegative counter or limit. Only an omitted field means zero.
+func Count(d Object, key string) (int, error) {
+	n, ok := ZeroUint(d, key)
+	if !ok || n > math.MaxInt {
+		return 0, fmt.Errorf("invalid %s", key)
+	}
+	return int(n), nil
+}
+
+// OutputCap reads the client's limit on an answer. The job is already paid for, so a number written as 200.0 or
+// -1 is read as every earlier kit read it; the miner and its jurors must find the same limit.
+func OutputCap(d Object) (int, error) {
+	if d["max_out"] == nil {
 		return 0, nil
 	}
-	if b, ok := v.(bool); ok {
-		if b {
-			return 1, nil
-		}
-		return 0, nil
-	}
-	s := fmt.Sprint(v)
-	if s == "" {
-		return 0, errors.New("empty integer")
-	}
-	if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
-		return int(n), nil
-	}
-	if _, ok := v.(json.Number); ok {
-		f, e := strconv.ParseFloat(s, 64)
-		if e == nil && f < 1<<63 && f >= -1<<63 {
+	if n, ok := d["max_out"].(json.Number); ok {
+		if f, err := n.Float64(); err == nil && math.Abs(f) < 1<<53 {
 			return int(f), nil
 		}
 	}
-	return 0, errors.New("invalid integer")
+	return Count(d, "max_out")
+}
+
+// Uint63 reads a required unsigned quantity that must fit in an int64.
+func Uint63(v any) (int64, bool) {
+	n, ok := UintValue(v)
+	if !ok || n > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(n), true
+}
+
+// ZeroUint63 reads a proto3 quantity stored locally as an int64.
+func ZeroUint63(d Object, key string) (int64, bool) {
+	v, present := d[key]
+	if !present {
+		return 0, true
+	}
+	return Uint63(v)
+}
+
+// StatusHeight accepts both spellings of the node status and requires a positive block height.
+func StatusHeight(d Object) *int64 {
+	si, present := d["sync_info"]
+	info := Obj(si)
+	if !present || info != nil && len(info) == 0 {
+		info = Obj(d["SyncInfo"])
+	}
+	h, ok := Uint63(info["latest_block_height"])
+	if !ok || h == 0 {
+		return nil
+	}
+	return &h
 }
 
 // Digest is the hexadecimal SHA-256 of b.
 func Digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
-// MaxHTTPBody bounds an engine's answer and a relay listing, whose size the relay does not bound
-// (internal/relay/relay.go::Listing); a relay item has its own bound (internal/relay/relay.go::MaxItem).
+// MaxHTTPBody bounds engine replies and relay listings.
 const MaxHTTPBody = 64 << 20
 
 // ErrBodyBound is the answer of a request whose body exceeds its bound: refused, never read truncated.

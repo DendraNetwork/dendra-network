@@ -1,13 +1,5 @@
-// Package chaincli runs the chain CLI, `dendrad`, for the miner: reads, queries and the transactions of
-// one identity. It is step A of the signature plan (G73 section 1.5 and section 7): the CLI signs, behind guards that the
-// security review asked for at step 0.
-//
-//   - The child environment is built from a closed list (ChildEnv), never inherited: before step 0 every
-//     `dendrad` inherited the whole miner environment, the keyring passphrase and the relay token included
-//     when they were set (chain.go::command had no c.Env).
-//   - The binary is resolved once to an absolute path (NewRunner), so a later change of PATH cannot swap it.
-//   - Output is bounded (MaxOutput) and the wait after a timeout is bounded (WaitDelay).
-//   - The passphrase travels on stdin only.
+// Package chaincli runs a pinned dendrad executable with bounded output and wait times.
+// Passphrases travel only through standard input.
 package chaincli
 
 import (
@@ -43,14 +35,10 @@ const MaxOutput = 8 << 20
 // maxChildGoProcs is the scheduler budget used by the mainnet miner kit.
 const maxChildGoProcs = 4
 
-// childEnvNames is the closed list of variables a child receives. The MINER_* names are the equivalence
-// bench's own world (miner_equivalence/double_cli.py reads them); production sets none of them, and no
-// name here carries a secret.
-var childEnvNames = []string{"PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL",
-	"MINER_WORLD", "MINER_PYTHON_SOURCE", "MINER_VRF", "PYTHONDONTWRITEBYTECODE"}
+// childEnvNames limits what a child receives. MINER_WORLD belongs to test fixtures.
+var childEnvNames = []string{"PATH", "HOME", "TMPDIR", "TZ", "LANG", "LC_ALL", "MINER_WORLD"}
 
-// ChildEnv builds the environment of every dendrad the miner starts. A smaller
-// positive parent setting lowers the child's Go scheduler budget as well.
+// ChildEnv bounds child concurrency without raising a lower parent limit.
 func ChildEnv() []string {
 	procs, err := strconv.Atoi(os.Getenv("GOMAXPROCS"))
 	if err != nil || procs < 1 || procs > maxChildGoProcs {
@@ -105,9 +93,7 @@ func command(input string, checkSync bool, args ...string) (string, string, erro
 	if slices.Equal(args, routed) || len(args) == 0 || (args[0] != "query" && args[0] != "status") {
 		return r.Run(input, routed...)
 	}
-	// A status reading is a probe and stays short. A query gets the time of any call: a page of 500 jobs from this
-	// machine's node, on a CPU the judge's model keeps busy, takes more than the probe's bound, and a query cut short
-	// moved the whole process to the network's node (audit of the judges, kit.md section 0.4).
+	// Keep status probes short. Queries and transactions may need longer.
 	timeout := Timeout
 	if args[0] == "status" {
 		timeout = NodeStatusTimeout
@@ -132,7 +118,6 @@ func command(input string, checkSync bool, args ...string) (string, string, erro
 // ErrOutputBound is the answer of a child that printed more than MaxOutput on one stream.
 var ErrOutputBound = errors.New("dendrad output exceeds its bound")
 
-// causeBound bounds the cause of a failed call that goes into a log line.
 const causeBound = 300
 
 // Cause says why one call failed, for a log line: the exit code or the run error, then the last line the child
@@ -186,8 +171,7 @@ func (b *bounded) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-// nodeArgs holds the node of a call to the transport rule (G76, wire.CheckTransport), before the child starts:
-// every --node the miner passes, from the settings, the declaration or the environment, comes through here.
+// Check every node argument before starting the child process.
 func nodeArgs(args []string) error {
 	for i, a := range args {
 		v, ok := strings.CutPrefix(a, "--node=")
@@ -211,7 +195,26 @@ func (r *Runner) Run(input string, args ...string) (string, string, error) {
 	return r.run(input, Timeout, args...)
 }
 
+// A node names a block in its status before the state of that block is written, and refuses a question about that height until then:
+// up to 750 ms on a busy machine (28 December). Such a question is asked again for stateWait. A transaction never is.
+const (
+	stateBehind = "cannot query with height in the future"
+	stateWait   = 3 * time.Second
+	statePause  = 100 * time.Millisecond
+)
+
 func (r *Runner) run(input string, timeout time.Duration, args ...string) (string, string, error) {
+	until := time.Now().Add(stateWait)
+	for {
+		out, stderr, err := r.once(input, timeout, args...)
+		if err == nil || len(args) == 0 || args[0] != "query" || !strings.Contains(stderr, stateBehind) || time.Now().After(until) {
+			return out, stderr, err
+		}
+		time.Sleep(statePause)
+	}
+}
+
+func (r *Runner) once(input string, timeout time.Duration, args ...string) (string, string, error) {
 	if err := nodeArgs(args); err != nil {
 		return "", "", err
 	}

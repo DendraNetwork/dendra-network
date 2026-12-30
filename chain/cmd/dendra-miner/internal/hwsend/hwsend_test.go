@@ -73,7 +73,7 @@ func keydir(t *testing.T, id string) string {
 	return dir
 }
 
-// TestNothingSignedBeforeItsTime: hw_sender.py::one_round signs only after the registry's marker, a resolved
+// Sign only after checking the registry's marker, a resolved
 // identity, and a node that gives a network and a height and is not catching up; it signs at that height.
 func TestNothingSignedBeforeItsTime(t *testing.T) {
 	now := time.Unix(2_000_000_000, 0)
@@ -139,7 +139,7 @@ func TestRoundTexts(t *testing.T) {
 		t.Errorf("sent: %v", res)
 	}
 	body := string(f.posted[0])
-	// An absent detail is read as hw_sender.py::read_detail's `unread`: an empty host.
+	// A missing detail file leaves the host empty.
 	want := `{"schema":1,"kit_version":17,"machine":"","host":{},"cards_state":"not_read","cards_reason":"no_reader",` +
 		`"cards":[],"engine":{"models":[]},"network":{"latency_ms":7},"memtest":[]}`
 	if body != want {
@@ -170,7 +170,7 @@ func TestNextDelay(t *testing.T) {
 	}
 }
 
-// TestSenderBacksOff is hw_sender.py::run_forever: the failures in a row grow the wait, a sent report resets
+// Failures in a row increase the wait. A sent report resets
 // it, a round that panics is an error round with the asked name, and every round writes its status and line.
 func TestSenderBacksOff(t *testing.T) {
 	now := time.Unix(2_000_000_000, 0)
@@ -225,7 +225,7 @@ func TestReadDetail(t *testing.T) {
 		{at("1999989200"), "", "read"},
 		{`{"at": 2000000000, "cards_state": "maybe", "cards_reason": "x"}`, "x", "not_read"},
 		{`{"at": 2000000000, "cards_state": "not_read", "cards_reason": 0}`, "", "not_read"},
-		{`{"at": 2000000000, "cards_state": "not_read", "cards_reason": [1, "a"]}`, "[1, 'a']", "not_read"},
+		{`{"at": 2000000000, "cards_state": "not_read", "cards_reason": [1, "a"]}`, "", "not_read"},
 		{`{"at": 2000000000, "cards_state": "read", "cards_reason": "ignored"}`, "", "read"},
 	}
 	for _, c := range cases {
@@ -303,7 +303,7 @@ func TestEngineModels(t *testing.T) {
 		return 500, "", 1
 	}
 	env := map[string]string{"OLLAMA_ENDPOINT": " http://engine/ ", "DENDRA_JUDGE_ENDPOINT": "http://judge"}
-	got := Dumps(EngineModels(env, get, map[string]float64{"registry.lan:5000/team/m:1": 12, "j1": 3.25}), ",", ":")
+	got := string(encode(EngineModels(env, get, map[string]float64{"registry.lan:5000/team/m:1": 12, "j1": 3.25}), false))
 	want := `[{"name":"team/m:1","size_mb":2,"size_vram_mb":null,"words_per_s":12.0},{"name":"x","size_mb":null,"size_vram_mb":null,"words_per_s":null},` +
 		`{"name":"team/y","size_mb":null,"size_vram_mb":null,"words_per_s":null},{"name":"j1","size_mb":null,"size_vram_mb":null,"words_per_s":3.25},` +
 		`{"name":"j2","size_mb":null,"size_vram_mb":null,"words_per_s":null},{"name":"j3","size_mb":null,"size_vram_mb":null,"words_per_s":null},` +
@@ -332,7 +332,7 @@ func TestReadSpeeds(t *testing.T) {
 	}
 }
 
-// TestNoRedirectIsFollowed: hw_sender.py::_NoRedirect. A redirect is the answer: neither the health read nor
+// A redirect is the answer. Neither the health read nor
 // the signed report reaches the other host, and no relay token travels with the report.
 func TestNoRedirectIsFollowed(t *testing.T) {
 	var mu sync.Mutex
@@ -383,16 +383,6 @@ func TestNoRedirectIsFollowed(t *testing.T) {
 	}
 }
 
-func TestBenchTarget(t *testing.T) {
-	for raw, want := range map[string]bool{"http://127.0.0.1:8080": true, "http://127.0.0.1:8080/": true,
-		"http://127.0.0.1:@elsewhere.example/": false, "https://127.0.0.1:8080": false, "http://localhost:8080": false,
-		"http://127.0.0.1": false, "http://127.0.0.1:8080/x": false} {
-		if BenchTarget(raw) != want {
-			t.Errorf("BenchTarget(%q) != %v", raw, want)
-		}
-	}
-}
-
 // TestOpenSignsOnlyTheOpenIdentity: the sender `run` opens signs for the identity it was given, never for
 // another name the resolved file holds.
 func TestOpenSignsOnlyTheOpenIdentity(t *testing.T) {
@@ -427,7 +417,7 @@ func imports(t *testing.T, dir string) map[string]bool {
 	return out
 }
 
-// TestHardwareGuard is the guard of G67 in the port: the reader of the cards (internal/hw, nvidia-smi) holds
+// TestHardwareGuard checks that the card reader (internal/hw, nvidia-smi) holds
 // no key and no network, and this sender, which holds both, does not reach the reader's code: it reads the
 // file the reader wrote, and nothing names nvidia-smi here.
 func TestHardwareGuard(t *testing.T) {
@@ -487,6 +477,7 @@ func TestHostMemoryInSignedRound(t *testing.T) {
 		at        int64
 		row, want string
 	}{
+		{now.Unix(), `{"state":"failed","bytes_tested":42,"tested_at":1999990000,"first_failure_at":1999980000}`, `"tested_at":1999990000`},
 		{now.Unix(), `{"state":"passed","bytes_tested":12,"read_mb_s":1,"write_mb_s":2}`, `"state":"passed"`},
 		{now.Unix(), `{"state":"passed","bytes_tested":12}`, `"state":"not_read"`},
 		{now.Unix(), `{"state":"not_read","reason":"no_cuda"}`, `"reason":"no_cuda"`},

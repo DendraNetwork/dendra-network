@@ -182,8 +182,9 @@ func witnessFamily(address string) string {
 	return "tcp6"
 }
 
-func witnessClient(network string) *http.Client {
+func witnessClient(network string, pub ed25519.PubKey) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = identityTLS(pub)
 	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}
 	transport.DialContext = func(ctx context.Context, _ string, address string) (net.Conn, error) {
 		return dialer.DialContext(ctx, network, address)
@@ -194,9 +195,16 @@ func witnessClient(network string) *http.Client {
 // Run keeps RPC peer management inside the process. The HTTP RPC keeps its unsafe methods disabled.
 func Run(ctx context.Context, node LocalNode, key *p2p.NodeKey, witnesses, privateIDs []string, path string, limit int, routes map[string]netip.AddrPort, manual string, log func(string)) {
 	clients := map[string]*http.Client{}
-	for _, family := range []string{"tcp", "tcp4", "tcp6"} {
-		clients[family] = witnessClient(family)
-		defer clients[family].CloseIdleConnections()
+	for _, endpoint := range witnesses {
+		_, pub, err := Endpoint(endpoint)
+		if err != nil {
+			continue
+		}
+		for _, family := range []string{"tcp", "tcp4", "tcp6"} {
+			client := witnessClient(family, pub)
+			clients[family+" "+endpoint] = client
+			defer client.CloseIdleConnections()
+		}
 	}
 	cache := readProofs(path + ".proofs")
 
@@ -230,7 +238,7 @@ func Run(ctx context.Context, node LocalNode, key *p2p.NodeKey, witnesses, priva
 				if e != nil {
 					continue
 				}
-				response, e := ask(ctx, clients[witnessFamily(o.Address)], endpoint, key, o)
+				response, e := ask(ctx, clients[witnessFamily(o.Address)+" "+endpoint], endpoint, key, o)
 				if e == nil {
 					cache[endpoint] = response
 					result.Witnesses[uri] = response.Reply.State

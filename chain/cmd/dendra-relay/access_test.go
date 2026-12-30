@@ -1,11 +1,10 @@
 package main
 
-// Translated from test_relay_access.py: the write policy of the relay, who may write, and what may
+// The relay's write policy determines who may write and what may
 // be destroyed. Part 1 calls the policy table itself; part 2 runs a real relay on loopback with
 // real signatures and an injected registry; part 3 holds the re-read on an unknown miner, the kit
 // floor over HTTP, and the price of a signed request (C37). The plaintext section (S6) belongs to
 // the client's sealing code, which is outside this command; the mutant section tests the bench.
-// The equivalence runner's README records that boundary.
 
 import (
 	"encoding/json"
@@ -32,7 +31,7 @@ func newAccessKeys(t *testing.T) accessKeySet {
 }
 
 func TestAccessPolicyTable(t *testing.T) {
-	// test_relay_access.py part 1: the policy is the server's own function, not a copy of it.
+	// The policy is the server's own function, not a copy of it.
 	r := newTestRelay(t, nil)
 	J := "job1785643115494__dm1teqlpyx9sctv4d954eejvz"
 	for _, c := range []struct {
@@ -104,7 +103,7 @@ func accessRelay(t *testing.T, mode string, reg MinerRegistry, token string,
 }
 
 func TestAccessGreenPathAndAttacks(t *testing.T) {
-	// test_relay_access.py part 2: the joiner's path and the legitimate deposit keep working; a
+	// The joiner's path and the legitimate deposit keep working; a
 	// stranger signing over someone else's reveal is refused; a replay changes nothing; a second,
 	// different content on a sealed artifact is refused whoever writes; an identical retry passes.
 	keys := newAccessKeys(t)
@@ -170,7 +169,7 @@ func TestAccessGreenPathAndAttacks(t *testing.T) {
 }
 
 func TestAccessMuteRegistryAndTokenFallback(t *testing.T) {
-	// test_relay_access.py part 2 (d) and the token blocks: a signature that names nobody
+	// A signature that names nobody
 	// authorises nobody; the token remains the fallback, and the only one while the registry is
 	// silent; enforce does not cut off the gateway; identity kinds stay replaceable.
 	keys := newAccessKeys(t)
@@ -228,7 +227,7 @@ func TestAccessMuteRegistryAndTokenFallback(t *testing.T) {
 }
 
 func TestAccessOffAndObserveLetUnsignedThrough(t *testing.T) {
-	// test_relay_access.py part 2: nothing is armed by surprise; a self-signed deposit under
+	// Nothing is armed by surprise; a self-signed deposit under
 	// observe does not skip the token; an older client without signatures needs the token.
 	keys := newAccessKeys(t)
 	for _, mode := range []string{"off", "observe"} {
@@ -359,16 +358,16 @@ FEE=$(signed_request_fee) && printf 'Escrow %s\n' "$FEE"
 }
 
 func TestAccessJoinerLoop(t *testing.T) {
-	// test_relay_access.py part 2, the joiner's actual loop: a token is configured on the relay
+	// A token is configured on the relay
 	// and never sent by the caller. The queue opens, its write does not, stats does not, the slice
 	// opens, and a query opens nothing.
 	keys := newAccessKeys(t)
 	_, srv := accessRelay(t, "observe", newFakeRegistry(map[string]string{
 		"dm1victim": keys.victim.address, "dm1honest": keys.miner.address}), strings.Repeat("t", 32), nil)
-	if code, _, _ := getBody(t, srv.URL, "list", nil); code != http.StatusOK {
+	code, body, _ := getBody(t, srv.URL, "list", nil)
+	if code != http.StatusOK {
 		t.Fatalf("GET /list with no token: %d", code)
 	}
-	code, body, _ := getBody(t, srv.URL, "list", nil)
 	var queue map[string]json.RawMessage
 	if err := json.Unmarshal(body, &queue); err != nil {
 		t.Fatalf("the body does not carry the queue: %v", err)
@@ -418,7 +417,7 @@ func TestAccessJoinerLoop(t *testing.T) {
 }
 
 func TestAccessRegistryRereadOnUnknownMiner(t *testing.T) {
-	// test_relay_access.py part 3 (R1): a miner registered after the last read is accepted at its
+	// A miner registered after the last read is accepted at its
 	// first deposit, one re-read under the retry floor; an identifier the chain does not know stays
 	// refused, and the re-read is bounded; without a registry URL nothing is re-read.
 	keys := newAccessKeys(t)
@@ -507,7 +506,7 @@ func whyOf(t *testing.T, body []byte) string {
 }
 
 func TestAccessKitFloorOverHTTP(t *testing.T) {
-	// test_relay_access.py part 3 (D1): dormant before the deadline, armed after it, refused by
+	// Dormant before the deadline, armed after it, refused by
 	// name, pointing at the update page, counted under its own counter; reads stay open.
 	keys := newAccessKeys(t)
 	reg := newFakeRegistry(map[string]string{"dm1victim": keys.victim.address})
@@ -668,7 +667,7 @@ type c37Ask struct {
 }
 
 func TestAccessRequestPriceC37(t *testing.T) {
-	// test_relay_access.py part 4 (C37): the payer's signature alone, the token alone, and nothing
+	// The payer's signature alone, the token alone, and nothing
 	// else. The price is compared with the fee the chain holds; the job must still wait for its
 	// request; the key must name a miner of the assigned committee; a refused deposit records no
 	// digest, so the same signed message is accepted once the obstacle is gone.
@@ -684,51 +683,106 @@ func TestAccessRequestPriceC37(t *testing.T) {
 	token := strings.Repeat("t", 32)
 	body := []byte(`{"client_eph_pk":"aa","nonce":"bb","ct":"p"}`)
 
-	r, srv := accessRelay(t, "enforce", reg, token, func(r *relay) {
-		r.cfg.requestPrice = 1000
+	configure := func(r *relay) {
 		r.jobs = jobs
 		r.jobDocReader = c37.readJob
 		r.committeeReader = c37.readCommittee
-	})
+	}
+	priced := func(r *relay) {
+		r.cfg.requestPrice = 1000
+		configure(r)
+	}
 	height := uint64(0)
 	clientSigned := func(key, miner string) map[string]string {
 		height++
 		return swHeaders(t, keys.client, "req", key, body, miner, height)
 	}
-	ask := func(name, key string, hdrs map[string]string, withToken bool) c37Ask {
-		h := map[string]string{}
-		for k, v := range hdrs {
-			h[k] = v
+
+	r, srv := accessRelay(t, "enforce", reg, token, priced)
+	checkPricedRequests(t, r, srv.URL, keys, token, body, clientSigned)
+	// The price unset: the signed path refuses by name, and the token path is what it was.
+	_, srv2 := accessRelay(t, "enforce", reg, token, configure)
+	h4 := clientSigned("jobPaid4__dm1honest", "dm1honest")
+	if code, respBody, _ := postBody(t, srv2.URL, "req/jobPaid4__dm1honest", body, h4); code != http.StatusUnauthorized ||
+		whyOf(t, respBody) != "PRICE_UNSET" {
+		t.Fatalf("price unset, signed: %d %s", code, respBody)
+	}
+	if code, _, _ := postBody(t, srv2.URL, "req/jobPaid4__dm1honest", body, map[string]string{"X-Dendra-Token": token}); code != http.StatusOK {
+		t.Fatalf("price unset, token: %d", code)
+	}
+	// enforce on a relay with no token configured: req keeps its old reading, other kinds refuse.
+	_, srv3 := accessRelay(t, "enforce", reg, "", priced)
+	if code, _, _ := postBody(t, srv3.URL, "req/jobPaid4__dm1honest", body, nil); code != http.StatusOK {
+		t.Fatalf("enforce with no token, unsigned req: %d", code)
+	}
+	if code, respBody, _ := postBody(t, srv3.URL, "res/jobPaid4__dm1honest", body, nil); code != http.StatusUnauthorized ||
+		whyOf(t, respBody) != "unsigned" {
+		t.Fatalf("enforce with no token, unsigned res: %d %s", code, respBody)
+	}
+	// The joiner's path: the relay holds the operator's token, and this loop never sends it.
+	_, srv4 := accessRelay(t, "enforce", reg, token, priced)
+	kj := "jobPaid3__dm1victim"
+	if code, _, _ := getBody(t, srv4.URL, "list", nil); code != http.StatusOK {
+		t.Fatalf("GET /list: %d", code)
+	}
+	if code, _, _ := postBody(t, srv4.URL, "req/"+kj, body, clientSigned(kj, "dm1victim")); code != http.StatusOK {
+		t.Fatalf("the client deposits its signed request: %d", code)
+	}
+	_, listBody, _ := getBody(t, srv4.URL, "list?suffix=__dm1victim", nil)
+	var slice map[string][]string
+	json.Unmarshal(listBody, &slice)
+	found := false
+	for _, k := range slice["req"] {
+		if k == kj {
+			found = true
 		}
+	}
+	if !found {
+		t.Fatalf("the miner does not see the request in its slice")
+	}
+	ans := []byte(`{"nonce":"ee","ct":"the sealed answer"}`)
+	if code, _, _ := postBody(t, srv4.URL, "res/"+kj, ans,
+		swHeaders(t, keys.victim, "res", kj, ans, "dm1victim", 9500)); code != http.StatusOK {
+		t.Fatalf("the operator deposits the sealed answer: %d", code)
+	}
+	if code, got, _ := getBody(t, srv4.URL, "res/"+kj, nil); code != http.StatusOK || string(got) != string(ans) {
+		t.Fatalf("the client reads the sealed answer with no secret: %d", code)
+	}
+}
+
+func checkPricedRequests(t *testing.T, r *relay, url string, keys accessKeySet, token string, body []byte, clientSigned func(string, string) map[string]string) {
+	t.Helper()
+	ask := func(key string, hdrs map[string]string, withToken bool) c37Ask {
+		h := copyHeaders(hdrs)
 		if withToken {
 			h["X-Dendra-Token"] = token
 		}
-		code, respBody, _ := postBody(t, srv.URL, "req/"+key, body, h)
+		code, respBody, _ := postBody(t, url, "req/"+key, body, h)
 		return c37Ask{code, whyOf(t, respBody)}
 	}
 	out := map[string]c37Ask{}
 	k1 := "jobPaid1__dm1honest"
 	h1 := clientSigned(k1, "dm1honest")
-	out["signed"] = ask("signed", k1, h1, false)
-	if code, respBody, _ := getBody(t, srv.URL, "req/"+k1, nil); code != http.StatusOK {
+	out["signed"] = ask(k1, h1, false)
+	if code, respBody, _ := getBody(t, url, "req/"+k1, nil); code != http.StatusOK {
 		t.Fatalf("the sealed request must read back with no secret: %d %s; deposit: %+v", code, respBody, out["signed"])
 	}
-	out["exact_replay"] = ask("exact_replay", k1, h1, false)
+	out["exact_replay"] = ask(k1, h1, false)
 	for i := 0; i < 3; i++ {
 		k := fmt.Sprintf("jobPaid5__dm1invented%d", i)
-		out["invented_miner"] = ask("invented_miner", k, clientSigned(k, fmt.Sprintf("dm1invented%d", i)), false)
-		if code, _, _ := getBody(t, srv.URL, "req/"+k, nil); code != http.StatusNotFound {
+		out["invented_miner"] = ask(k, clientSigned(k, fmt.Sprintf("dm1invented%d", i)), false)
+		if code, _, _ := getBody(t, url, "req/"+k, nil); code != http.StatusNotFound {
 			t.Fatalf("nothing is stored under an invented miner: %d", code)
 		}
 	}
-	out["other_member"] = ask("other_member", "jobPaid5__dm1third", clientSigned("jobPaid5__dm1third", "dm1third"), false)
-	out["committee_absent"] = ask("committee_absent", "jobNoMembers__dm1honest", clientSigned("jobNoMembers__dm1honest", "dm1honest"), false)
-	out["committee_unreadable"] = ask("committee_unreadable", "jobNoSeed__dm1honest", clientSigned("jobNoSeed__dm1honest", "dm1honest"), false)
+	out["other_member"] = ask("jobPaid5__dm1third", clientSigned("jobPaid5__dm1third", "dm1third"), false)
+	out["committee_absent"] = ask("jobNoMembers__dm1honest", clientSigned("jobNoMembers__dm1honest", "dm1honest"), false)
+	out["committee_unreadable"] = ask("jobNoSeed__dm1honest", clientSigned("jobNoSeed__dm1honest", "dm1honest"), false)
 	kf := "jobFlaky__dm1honest"
 	hf := clientSigned(kf, "dm1honest")
-	out["flaky_first"] = ask("flaky_first", kf, hf, false)
-	out["flaky_retry_same_message"] = ask("flaky_retry_same_message", kf, hf, false)
-	if code, _, _ := getBody(t, srv.URL, "req/"+kf, nil); code != http.StatusOK {
+	out["flaky_first"] = ask(kf, hf, false)
+	out["flaky_retry_same_message"] = ask(kf, hf, false)
+	if code, _, _ := getBody(t, url, "req/"+kf, nil); code != http.StatusOK {
 		t.Fatalf("the flaky request was not stored by its retry: %d", code)
 	}
 	// No attestation was deposited, so requiring it refuses before the digest is recorded.
@@ -736,43 +790,48 @@ func TestAccessRequestPriceC37(t *testing.T) {
 	r.cfg.attestRequire = true
 	ka := "jobAttest__dm1honest"
 	ha := clientSigned(ka, "dm1honest")
-	out["not_attested"] = ask("not_attested", ka, ha, false)
+	out["not_attested"] = ask(ka, ha, false)
 	r.cfg.attestRequire = false
-	out["attest_lifted_same_message"] = ask("attest_lifted_same_message", ka, ha, false)
-	out["token"] = ask("token", "jobPaid2__dm1honest", nil, true)
-	out["neither"] = ask("neither", "jobPaid3__dm1honest", nil, false)
-	out["stranger_key"] = ask("stranger_key", "jobPaid3__dm1honest",
+	out["attest_lifted_same_message"] = ask(ka, ha, false)
+	out["token"] = ask("jobPaid2__dm1honest", nil, true)
+	out["neither"] = ask("jobPaid3__dm1honest", nil, false)
+	out["stranger_key"] = ask("jobPaid3__dm1honest",
 		swHeaders(t, keys.stranger, "req", "jobPaid3__dm1honest", body, "dm1honest", 9000), false)
-	out["operator_key"] = ask("operator_key", "jobPaid3__dm1honest",
+	out["operator_key"] = ask("jobPaid3__dm1honest",
 		swHeaders(t, keys.miner, "req", "jobPaid3__dm1honest", body, "dm1honest", 9001), false)
-	out["header_names_another_miner"] = ask("header_names_another_miner", "jobPaid3__dm1honest",
+	out["header_names_another_miner"] = ask("jobPaid3__dm1honest",
 		clientSigned("jobPaid3__dm1honest", "dm1victim"), false)
-	out["underpaid"] = ask("underpaid", "jobLow__dm1honest", clientSigned("jobLow__dm1honest", "dm1honest"), false)
-	out["fee_absent"] = ask("fee_absent", "jobZero__dm1honest", clientSigned("jobZero__dm1honest", "dm1honest"), false)
-	out["fee_unreadable"] = ask("fee_unreadable", "jobDark__dm1honest", clientSigned("jobDark__dm1honest", "dm1honest"), false)
-	out["underpaid_with_token"] = ask("underpaid_with_token", "jobLow__dm1victim",
+	out["underpaid"] = ask("jobLow__dm1honest", clientSigned("jobLow__dm1honest", "dm1honest"), false)
+	out["fee_absent"] = ask("jobZero__dm1honest", clientSigned("jobZero__dm1honest", "dm1honest"), false)
+	out["fee_unreadable"] = ask("jobDark__dm1honest", clientSigned("jobDark__dm1honest", "dm1honest"), false)
+	out["underpaid_with_token"] = ask("jobLow__dm1victim",
 		clientSigned("jobLow__dm1victim", "dm1victim"), true)
-	out["settled"] = ask("settled", "jobSettled__dm1honest", clientSigned("jobSettled__dm1honest", "dm1honest"), false)
-	out["refunded"] = ask("refunded", "jobRefunded__dm1honest", clientSigned("jobRefunded__dm1honest", "dm1honest"), false)
-	out["state_absent"] = ask("state_absent", "jobNoState__dm1honest", clientSigned("jobNoState__dm1honest", "dm1honest"), false)
-	out["state_unreadable"] = ask("state_unreadable", "jobBadState__dm1honest", clientSigned("jobBadState__dm1honest", "dm1honest"), false)
-	if code, _, _ := getBody(t, srv.URL, "req/jobSettled__dm1honest", nil); code != http.StatusNotFound {
+	out["settled"] = ask("jobSettled__dm1honest", clientSigned("jobSettled__dm1honest", "dm1honest"), false)
+	out["refunded"] = ask("jobRefunded__dm1honest", clientSigned("jobRefunded__dm1honest", "dm1honest"), false)
+	out["state_absent"] = ask("jobNoState__dm1honest", clientSigned("jobNoState__dm1honest", "dm1honest"), false)
+	out["state_unreadable"] = ask("jobBadState__dm1honest", clientSigned("jobBadState__dm1honest", "dm1honest"), false)
+	if code, _, _ := getBody(t, url, "req/jobSettled__dm1honest", nil); code != http.StatusNotFound {
 		t.Fatalf("nothing is stored under the settled job: %d", code)
 	}
-	out["settled_with_token"] = ask("settled_with_token", "jobSettled__dm1victim",
+	out["settled_with_token"] = ask("jobSettled__dm1victim",
 		clientSigned("jobSettled__dm1victim", "dm1victim"), true)
 	// An unknown route stays strict, signed or not.
 	for name, path := range map[string]string{
 		"route_req_one_segment": "req", "route_req_three_segments": "req/jobPaid4/dm1honest/x",
 	} {
-		if code, _, _ := postBody(t, srv.URL, path, body, clientSigned("jobPaid4__dm1honest", "dm1honest")); code != http.StatusUnauthorized {
+		if code, _, _ := postBody(t, url, path, body, clientSigned("jobPaid4__dm1honest", "dm1honest")); code != http.StatusUnauthorized {
 			t.Fatalf("%s: %d, want 401 (an unknown route is strict)", name, code)
 		}
 	}
-	if code, _, _ := postBody(t, srv.URL, "admin", body, nil); code != http.StatusUnauthorized {
+	if code, _, _ := postBody(t, url, "admin", body, nil); code != http.StatusUnauthorized {
 		t.Fatalf("route_unknown: %d, want 401", code)
 	}
-	// The refusal codes of the scenarios, sorted, are the reference's table.
+
+	checkRequestRefusals(t, r, out)
+}
+
+func checkRequestRefusals(t *testing.T, r *relay, out map[string]c37Ask) {
+	t.Helper()
 	var codes []string
 	for code := range r.signRefusalsSnapshot() {
 		codes = append(codes, code)
@@ -818,69 +877,5 @@ func TestAccessRequestPriceC37(t *testing.T) {
 		if got := out[name]; got != want {
 			t.Fatalf("%s: got %+v, want %+v", name, got, want)
 		}
-	}
-
-	// The price unset: the signed path refuses by name, and the token path is what it was.
-	_, srv2 := accessRelay(t, "enforce", reg, token, func(r *relay) {
-		r.jobs = jobs
-		r.jobDocReader = c37.readJob
-		r.committeeReader = c37.readCommittee
-	})
-	h4 := clientSigned("jobPaid4__dm1honest", "dm1honest")
-	if code, respBody, _ := postBody(t, srv2.URL, "req/jobPaid4__dm1honest", body, h4); code != http.StatusUnauthorized ||
-		whyOf(t, respBody) != "PRICE_UNSET" {
-		t.Fatalf("price unset, signed: %d %s", code, respBody)
-	}
-	if code, _, _ := postBody(t, srv2.URL, "req/jobPaid4__dm1honest", body, map[string]string{"X-Dendra-Token": token}); code != http.StatusOK {
-		t.Fatalf("price unset, token: %d", code)
-	}
-	// enforce on a relay with no token configured: req keeps its old reading, other kinds refuse.
-	r3, srv3 := accessRelay(t, "enforce", reg, "", func(r *relay) {
-		r.cfg.requestPrice = 1000
-		r.jobs = jobs
-		r.jobDocReader = c37.readJob
-		r.committeeReader = c37.readCommittee
-	})
-	_ = r3
-	if code, _, _ := postBody(t, srv3.URL, "req/jobPaid4__dm1honest", body, nil); code != http.StatusOK {
-		t.Fatalf("enforce with no token, unsigned req: %d", code)
-	}
-	if code, respBody, _ := postBody(t, srv3.URL, "res/jobPaid4__dm1honest", body, nil); code != http.StatusUnauthorized ||
-		whyOf(t, respBody) != "unsigned" {
-		t.Fatalf("enforce with no token, unsigned res: %d %s", code, respBody)
-	}
-	// The joiner's path: the relay holds the operator's token, and this loop never sends it.
-	_, srv4 := accessRelay(t, "enforce", reg, token, func(r *relay) {
-		r.cfg.requestPrice = 1000
-		r.jobs = jobs
-		r.jobDocReader = c37.readJob
-		r.committeeReader = c37.readCommittee
-	})
-	kj := "jobPaid3__dm1victim"
-	if code, _, _ := getBody(t, srv4.URL, "list", nil); code != http.StatusOK {
-		t.Fatalf("GET /list: %d", code)
-	}
-	if code, _, _ := postBody(t, srv4.URL, "req/"+kj, body, clientSigned(kj, "dm1victim")); code != http.StatusOK {
-		t.Fatalf("the client deposits its signed request: %d", code)
-	}
-	_, listBody, _ := getBody(t, srv4.URL, "list?suffix=__dm1victim", nil)
-	var slice map[string][]string
-	json.Unmarshal(listBody, &slice)
-	found := false
-	for _, k := range slice["req"] {
-		if k == kj {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("the miner does not see the request in its slice")
-	}
-	ans := []byte(`{"nonce":"ee","ct":"the sealed answer"}`)
-	if code, _, _ := postBody(t, srv4.URL, "res/"+kj, ans,
-		swHeaders(t, keys.victim, "res", kj, ans, "dm1victim", 9500)); code != http.StatusOK {
-		t.Fatalf("the operator deposits the sealed answer: %d", code)
-	}
-	if code, got, _ := getBody(t, srv4.URL, "res/"+kj, nil); code != http.StatusOK || string(got) != string(ans) {
-		t.Fatalf("the client reads the sealed answer with no secret: %d", code)
 	}
 }

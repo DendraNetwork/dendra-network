@@ -47,7 +47,7 @@ echo "$*" >> "$D/calls.log"
 stake=""; seen=0; n=0
 for a in "$@"; do if [ "$seen" = 1 ]; then n=$((n+1)); [ "$n" = 4 ] && stake="$a"; fi; [ "$a" = "--" ] && seen=1; done
 case "$*" in
-  "query jobs get-miner"*) if [ -f "$D/registered" ]; then echo '{"miner":{"miner_id":"dm1x","stake":"'"$(cat "$D/registered")"'"}}'; else echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1; fi ;;
+  "query jobs get-miner"*) if [ -f "$D/registered" ]; then echo '{"miner":{"miner_id":"dm1x","creator":"` + kitAddress + `","operator":"` + kitAddress + `","stake":"'"$(cat "$D/registered")"'"}}'; else echo "Error: rpc error: code = NotFound desc = not found" >&2; exit 1; fi ;;
   "query jobs params"*) echo '{"params":{"min_stake":"` + minStake + `","open_phase":` + phase + `}}' ;;
   "status"*) h=$(cat "$D/height" 2>/dev/null || echo 40); h=$((h+1)); echo "$h" > "$D/height"; echo '{"sync_info":{"latest_block_height":"'"$h"'","latest_block_time":"` + at + `","catching_up":false}}' ;;
   "query tx ` + attestHash + `"*) if [ -f "$D/statement.json" ]; then cat "$D/statement.json"; else echo "Error: tx not found" >&2; exit 1; fi ;;

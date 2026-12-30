@@ -8,38 +8,16 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/sealbox"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
-// The redo jury in the open.
-//
-// A human dispute anchors a re-adjudication jury under `<job>__redo` (x/jobs/keeper/redo_committee.go). When
-// `sealed_verdicts` was not armed at its anchor, on a chain from before G154 (jobs below 5), that jury does not
-// vote: each juror re-executes the job and
-// anchors the vector of its own answer under `<job>__redo__<juror>`, and AdjudicateDispute compares the primary's
-// vector with the fresh stake majority (msg_server_adjudicate.go, cosineGE at semanticThresholdBps). Nothing
-// concludes such a jury on its own before the dispute's deadline: the adjudication is a transaction anyone sends
-// once the window has passed (judge --adjudicate sends it after the re-commit).
-//
-// The vector is computed as the primary computed its own (crypto.go::miner.handle): one generation of the prompt
-// at the request's max_out on the work engine, then Embedding, with the work model's flags (loop.go::journalFlags,
-// DENDRA_MODEL_ID). The prompt comes from the primary's reveal through the relay, which is not trusted: it is
-// re-executed only when it opens the question commitment the primary anchored (judgeQuestion: the question alone,
-// never the revealed answer, which the re-execution does not read), since a forged prompt
-// would make an honest juror disagree with an honest primary; and only on a job whose primary declared the juror's
-// own work model, its vector anchored only at the primary's dimension (redoPrimaryModel). The output cap is the one
-// the relay serves, as for the audit judge's reference generations: nothing on the chain binds it (suite s7).
-//
-// G154: on a chain whose primary commits anchor the hash of their embedding (x/jobs/types/embedding_hash.go), none
-// of this runs. The chain refuses the re-commit and computes no cosine; the open redo jury votes as the audit jury
-// does, by `<job>__redo__verdict__<juror>`, "0" or "1", with the vote of the same judgement (postRedoVerdict), and
-// AdjudicateDispute tallies it like a sealed jury (x/jobs/keeper/antievasion.go::juryTally).
+// An open redo jury before jobs version 5 commits each juror's answer vector.
+// Later juries use the verdict from the same judgement. The anchor determines which rule applies.
 
 func (w *judgeWorker) redoKey(id string) string { return id + "__redo__" + w.chain.ID }
 
-// redoInTheOpen moves this judge's seat on a job's redo jury when that jury is in the open. open: it is (a sealed
-// redo jury votes through judge_sealed.go). settled: nothing more is owed on that seat, its vector being on the
-// chain or its reveal not opening the primary's commitment. An error is a read that failed: the seat is tried again.
+// An open redo jury can progress independently of the audit seat.
 func (w *judgeWorker) redoInTheOpen(o judgeObservation) (open, settled bool, err error) {
 	if !o.audit.onRedo || o.audit.redoAt == 0 {
 		return false, false, nil
@@ -58,9 +36,7 @@ func (w *judgeWorker) redoInTheOpen(o judgeObservation) (open, settled bool, err
 	if c.sealed {
 		return false, false, nil
 	}
-	// G154: on a chain whose primary anchored the hash of its embedding, there is no vector to compare and the
-	// re-commit is refused; the seat votes by verdict, with the judgement of the audit (judgeWorker.send posts it).
-	// Nothing is re-executed here: the seat is settled once its verdict is on the chain.
+	// A hash cannot be compared as a vector. Use the audit judgement for a verdict instead.
 	if votes, err := w.redoVotesByVerdict(o); err != nil {
 		return true, false, err
 	} else if votes {
@@ -108,7 +84,7 @@ func (w *judgeWorker) redoInTheOpen(o judgeObservation) (open, settled bool, err
 	}
 	prompt, _ := o.reveal["prompt"].(string)
 	req := w.relayGet("req", o.id+"__"+o.primary)
-	limit, err := pythonInt(req["max_out"])
+	limit, err := wire.OutputCap(req)
 	if req == nil || err != nil {
 		return true, false, errors.New("the request's output cap is unreadable")
 	}
@@ -155,9 +131,7 @@ func (w *judgeWorker) redoInTheOpen(o judgeObservation) (open, settled bool, err
 
 func (w *judgeWorker) redoVerdictKey(id string) string { return id + "__redo__verdict__" + w.chain.ID }
 
-// redoVotesByVerdict reports whether the primary's commit carries an embedding hash (G154,
-// x/jobs/types/embedding_hash.go) rather than a vector: its form decides, as the chain's rule does
-// (x/jobs/types/commit_result.go::ValidateCommitResult), so no version is read for it.
+// Use the primary's commitment to determine how this redo jury votes.
 func (w *judgeWorker) redoVotesByVerdict(o judgeObservation) (bool, error) {
 	d, absent, err := w.chain.judgeRead("get-commit", o.id+"__"+o.primary)
 	if err != nil {
@@ -175,9 +149,7 @@ func (w *judgeWorker) redoVotesByVerdict(o judgeObservation) (bool, error) {
 	return false, nil
 }
 
-// postRedoVerdict posts this judge's verdict on its seat of an open redo jury that votes by verdict (G154), the vote
-// its audit judgement gave, as a sealed redo jury seals the same vote as the audit (judge_sealed.go::sendSealedVote).
-// The commit names the judge model, as an audit verdict does (x/jobs/keeper/job_models.go::commitModelAllowed).
+// Post the judgement under the redo seat's own key.
 func (w *judgeWorker) postRedoVerdict(o judgeObservation, vote judgeTruth) {
 	if !o.audit.onRedo || !o.audit.redoVotes || o.audit.redoVector {
 		return
@@ -209,9 +181,7 @@ func (w *judgeWorker) postRedoVerdict(o judgeObservation, vote judgeTruth) {
 	fmt.Printf("[judge] %s redo verdict %s for %s: %s\n", w.chain.ID, status, o.id, detail)
 }
 
-// redoModelFlags are the flags of the primary's commit (loop.go::journalFlags): the work model it declares, and
-// the SHA-256 of that model's weights on the work engine, the one the serve gate checked (without a gate, the one
-// the engine names when it reads).
+// Bind the redo to the work model and weights used by the primary.
 func (w *judgeWorker) redoModelFlags() []string {
 	model := strings.TrimSpace(os.Getenv("DENDRA_MODEL_ID"))
 	if model == "" {
@@ -224,12 +194,7 @@ func (w *judgeWorker) redoModelFlags() []string {
 	return append(f, commitConfigFlags(w.serving.work.verdict.ConfigHash)...)
 }
 
-// redoStep is this judge's part on an open redo jury of a job, before its verdict: it re-executes, then, with
-// --adjudicate, asks for the adjudication until one is included (the chain refuses it until the dispute window has
-// passed and the fresh committee reaches its quorum; once the job is resolved it leaves the dispute list and no pass
-// comes back). open: the judge sits on an open redo jury of the job (a sealed one votes through judge_sealed.go).
-// waits: its part there is not done (a read that failed, a refused adjudication); judge schedules the retry, and
-// judges an audit seat of the same job meanwhile.
+// redoStep can defer an open redo without blocking an audit of the same job.
 func (w *judgeWorker) redoStep(o judgeObservation) (open, waits bool) {
 	if !o.audit.onRedo {
 		return false, false
@@ -266,10 +231,7 @@ func (w *judgeWorker) finishRedoOnly(o judgeObservation) {
 	o.audit.vote = judgeUnknown
 }
 
-// redoPrimaryModel reads the primary's commit: its vector, and why this juror's work would not compare with it. With
-// the model registry off the redo draw takes jurors of any model (x/jobs/keeper/job_models.go::jobModelsAt), and the
-// vectors of two models read as a divergence under cosineGE, which slashes the primary: the juror re-executes only a
-// job whose primary declared the juror's own work model, and the same weights when the primary declared them.
+// Compare vectors only for matching models and declared weights. A mismatch could wrongly slash the primary.
 func (w *judgeWorker) redoPrimaryModel(o judgeObservation) (vector, why string, err error) {
 	d, absent, err := w.chain.judgeRead("get-commit", o.id+"__"+o.primary)
 	if err != nil {

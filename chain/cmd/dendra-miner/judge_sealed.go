@@ -24,32 +24,14 @@ import (
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
-// Sealed verdicts (consensus epoch 16).
-//
-// A jury anchored while `sealed_verdicts` is armed votes in two phases (x/jobs/keeper/audit_round.go): a seat
-// sends a seal, sha256 of its vote and a secret salt, while `a < h <= commit_end`, then opens it while
-// `commit_end < h <= reveal_end`. A verdict in the open is refused on such a jury
-// (x/jobs/keeper/msg_server_commit.go, "this jury votes sealed"), and only the reveals are tallied.
-//
-// The chain has no query for the clock of a jury; its events carry it. The anchoring block holds
-// `audit_requested` (audit jury) or `redo_committee_anchored` (redo jury) with `commit_end` and `reveal_end`,
-// and the block `commit_end` of a round holds `audit_round_opened` when replacements open the next round
-// (audit_round.go::closeCommitPhase). An anchoring event without `commit_end` is a jury in the open. The
-// anchoring height is the one `query jobs audit-committee` reports (`anchored_height`), which a replacement
-// does not rewrite.
-//
-// The vote and the salt of a seat are written to disk before its seal is broadcast (internal/sealbox), and
-// the reveal reads them back: a judge that restarts between its seal and its reveal still reveals, and it
-// never reveals another vote than the one it sealed.
+// Persist the vote and salt before sealing so a restart can reveal exactly what the judge committed.
 
 // juryClock is the phase clock of one jury as its events give it.
 type juryClock struct {
 	sealed               bool
 	round                uint64
 	commitEnd, revealEnd int64
-	// commitBlocks: the length of this round's commit phase, the jury's verdict_commit_blocks copied at its anchor
-	// (audit_round.go::openSealedRound), read on its clock: commit_end less the anchoring height, then less the
-	// previous round's commit_end. 0 when it could not be read.
+	// Use the commit phase length of the current round.
 	commitBlocks int64
 	// final: the block commit_end of this round was read and no further round opened in it.
 	final bool
@@ -156,9 +138,7 @@ func clockOf(e blockEvent, defaultRound uint64) (juryClock, bool) {
 	return juryClock{sealed: true, round: round, commitEnd: ce, revealEnd: re}, true
 }
 
-// anchorClock finds the anchoring event of a job's jury in the events of its anchoring block. found=false: no
-// such event (the judge does not act on a jury it cannot place); an event without a clock is a jury in the
-// open; a clock that does not read is an error.
+// Look up the event that anchored the jury to recover its clock.
 func anchorClock(events []blockEvent, job string, redo bool) (juryClock, bool, error) {
 	kind := "audit_requested"
 	if redo {
@@ -213,14 +193,8 @@ const (
 	sealedConflict
 )
 
-// sealedNext decides what one seat does now, `latest` being the last committed height. A transaction is
-// simulated (`--gas auto`) on the state of that height, the check state that baseapp's Commit sets with the
-// header of the block it committed, and lands at latest+1 at the earliest; the chain checks the phase at both
-// (x/jobs/keeper/msg_server_verdict.go: SealVerdict refuses h > commit_end, RevealVerdict h <= commit_end and
-// h > reveal_end). A seal goes while latest+1 is in the commit phase and no seal of the seat is confirmed. A
-// reveal goes once the clock is final (no further round can open), latest is past the commit phase and latest+1
-// is in the reveal phase: a reveal phase of one block leaves no such height, which
-// x/jobs/types/params_judges.go::validateJudges refuses.
+// sealedNext allows for simulation at the latest height and inclusion at least one block later.
+// Both heights must fall inside the permitted phase.
 func sealedNext(r sealbox.Record, c juryClock, latest int64) (sealedStep, uint64) {
 	switch {
 	case r.Revealed:
@@ -249,7 +223,6 @@ func juryName(j int32) string {
 	return "audit"
 }
 
-// voteName is a vote as the CLI reads it (autocli: the enum name less its VERDICT_VOTE_ prefix, in kebab case).
 func voteName(v int32) string {
 	switch v {
 	case sealbox.VoteValid:
@@ -284,14 +257,11 @@ func sealedVote(v judgeTruth) (int32, bool) {
 	return 0, false
 }
 
-// sealedState is what the judge keeps in memory for the seats of this process.
 type sealedState struct {
 	box    *sealbox.Box
 	clocks map[sealbox.Seat]sealedClockCache
 	said   map[sealbox.Seat]sealedStep
-	// passing: a pass's relay reads or judgements are under way on its job list jobs, which the duties run between
-	// those reads and during an engine call read (judgeWorker.sealedPass, sealedTick). every: their turn (0:
-	// sealedEvery); last: when the last turn ended.
+	// Service sealed duties while relay reads or judgements are in progress.
 	passing      bool
 	jobs         []judgeJob
 	every        time.Duration
@@ -303,7 +273,6 @@ type sealedState struct {
 	read   *listRead // the reading of the job list under way (relist)
 }
 
-// listRead is a reading of the job list that runs beside the duties. over: the pass that started it has ended.
 type listRead struct {
 	done chan jobList
 	over bool
@@ -362,6 +331,20 @@ func (c *chain) jurySeal(s sealbox.Seat, height int64) (*jobstypes.VerdictSeal, 
 	if err != nil {
 		return nil, unreadable
 	}
+	b, err := c.jobsValue(key, height, unreadable)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	var seal jobstypes.VerdictSeal
+	if seal.Unmarshal(b) != nil || seal.JuryKey != jury || seal.MinerId != s.MinerID ||
+		seal.Round == 0 || seal.ChainId == "" || !jobstypes.IsLowerHex(seal.Seal, jobstypes.VerdictSealHexLen) {
+		return nil, unreadable
+	}
+	return &seal, nil
+}
+
+// jobsValue checks that the store returned this key at the requested block.
+func (c *chain) jobsValue(key []byte, height int64, unreadable error) ([]byte, error) {
 	u, err := url.Parse(c.Node)
 	if err != nil || u.Host == "" {
 		return nil, unreadable
@@ -401,12 +384,10 @@ func (c *chain) jurySeal(s sealbox.Seat, height int64) (*jobstypes.VerdictSeal, 
 		return nil, nil
 	}
 	b, err := base64.StdEncoding.DecodeString(text(value))
-	var seal jobstypes.VerdictSeal
-	if err != nil || seal.Unmarshal(b) != nil || seal.JuryKey != jury || seal.MinerId != s.MinerID ||
-		seal.Round == 0 || seal.ChainId == "" || !jobstypes.IsLowerHex(seal.Seal, jobstypes.VerdictSealHexLen) {
+	if err != nil {
 		return nil, unreadable
 	}
-	return &seal, nil
+	return b, nil
 }
 
 // reconcileSeal checks an attempted seal before it can be retried, revealed or discarded. A false result means
@@ -490,9 +471,7 @@ func (c *chain) latestHeight() (int64, error) {
 	return c.LiveHeight()
 }
 
-// blockResultsRefused is a node's refusal of the block_results method itself: the public gate answers 403 with the
-// JSON-RPC error -32601 "method not allowed: block_results" (dendra/ops/hote/mainnet-host/rpc-gate/rpcgate.go), and
-// a node without the route answers -32601 "Method not found".
+// Distinguish a node that refuses block results from an empty block.
 var blockResultsRefused = regexp.MustCompile(`(?i)method not allowed|method not found|RPC error -32601|Status: 403`)
 
 func (c *chain) blockEvents(h int64) ([]blockEvent, error) {
@@ -515,9 +494,7 @@ func (c *chain) blockEvents(h int64) ([]blockEvent, error) {
 	return blockEventsOf(d)
 }
 
-// juryClockAt reads the clock of a jury anchored at `anchored`, following the replacement rounds of an
-// audit jury through the blocks already committed. A clock is kept, and read on only once its commit phase is over:
-// no round opens before.
+// Recover the jury's deadlines from the block that anchored it.
 func (w *judgeWorker) juryClockAt(s sealbox.Seat, anchored, latest int64) (juryClock, error) {
 	redo := s.Jury == sealbox.JuryRedo
 	cached, known := w.sealed.clocks[s]
@@ -569,9 +546,7 @@ func (w *judgeWorker) juryClockAt(s sealbox.Seat, anchored, latest int64) (juryC
 	return c, nil
 }
 
-// sealedTx sends one seal or reveal and reads its fate: "included" (executed with code 0), "already" (the
-// chain says the seat already holds what was sent), or another status with its detail. A message the chain
-// refuses fails at the simulation of `--gas auto`, before any broadcast, and costs nothing.
+// Check the fate of a seal or reveal after broadcast.
 func (w *judgeWorker) sealedTx(sub string, pos []string, already string) (string, string) {
 	out, err := w.chain.judgeTx(sub, pos, nil)
 	if err != nil {
@@ -611,11 +586,7 @@ func sealedClip(s string, n int) string {
 	return s
 }
 
-// sealedStepOne moves one seat one step: a seal, a reveal, or nothing. Every seal and every reveal of this judge
-// leaves from here. A record that holds an invalid vote moves only with the divergence guard armed: unarmed, the seal
-// an earlier release left on the chain stays closed. That seat then counts as unanswered for this juror
-// (x/jobs/keeper/judge.go::seatAnswered), a bounded cost, where the reveal could take the primary's stake for good. An
-// ABSTAIN_ANSWER already sealed is revealed: it can only take the half pay of one job, and the unanswered seat is certain.
+// sealedStepOne advances one seat using the vote and salt saved before broadcast.
 func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 	if w.sealed.said[r.Seat] == sealedConflict {
 		return nil
@@ -680,9 +651,7 @@ func (w *judgeWorker) sealedStepOne(r *sealbox.Record) error {
 			return nil // the chain read found no seal to open
 		}
 		for _, n := range r.RevealRounds() {
-			// The reveal sends the vote and the salt the record holds, those its seal was computed from
-			// (Record.Seal). The record does not keep the seal it sent: the chain recomputes it from the pair and
-			// refuses, at the simulation, a pair that does not open the seal it holds.
+			// Reveal the saved vote and salt so the chain can reconstruct the seal.
 			status, detail := w.sealedTx("reveal-verdict", []string{r.Seat.JobID, r.Seat.MinerID, juryName(r.Seat.Jury),
 				strconv.FormatUint(n, 10), voteName(r.Vote), r.Salt}, "this seat has already revealed its verdict")
 			if status == "included" || status == "already" {
@@ -779,9 +748,7 @@ func (w *judgeWorker) resumeRecord(r *sealbox.Record) {
 	}
 }
 
-// sendSealed fixes the verdict of every sealed jury this judge sits on for one job and moves those seats at
-// once. open: the audit jury votes in the open, so the verdict also goes by create-commit. An error is a
-// clock or a record that could not be read: nothing is fixed for a jury the judge cannot place.
+// Apply the same judgement to all sealed seats held on this job.
 func (w *judgeWorker) sendSealed(o judgeObservation, vote judgeTruth) (open bool, err error) {
 	v, ok := sealedVote(vote)
 	if !ok {
@@ -794,9 +761,7 @@ func (w *judgeWorker) sendSealed(o judgeObservation, vote judgeTruth) (open bool
 	return open, err
 }
 
-// sendSealedVote fixes vote v on every sealed jury this judge sits on for one job, where due (nil: everywhere)
-// says the time has come, and moves those seats at once. A seat that already holds a record keeps it: the first
-// vote written is the seat's vote. pending: a sealed seat was left for later because it was not due yet.
+// Persist the vote before sending any seal.
 func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryClock, int64) bool) (open, pending bool, err error) {
 	box, err := w.sealedBox()
 	if err != nil {
@@ -874,22 +839,12 @@ func (w *judgeWorker) sendSealedVote(o judgeObservation, v int32, due func(juryC
 	return open, pending, nil
 }
 
-// Sealed abstentions (R226). A judge that abstains on a sealed jury seals its abstention, so that it answers and is
-// not billed a missed draw (x/jobs/keeper/judge.go::seatAnswered): a final abstention at once; an abstention it will try
-// again (an engine that failed, an absent reveal) only once a verdict can no longer be expected in time, in the last
-// share of the jury's commit phase. A seal is never replaced, so an early `ABSTAIN` would forfeit the vote a later
-// attempt could have found. On a jury in the open nothing is posted, as before.
+// Seal a final abstention so the seat counts as answered. Leave retryable votes open until their last chance.
 
-// judgeAbstainVote is the vote of every abstention, whatever its stage. One ABSTAIN_ANSWER among the reveals takes the
-// half of the pay that the unwind would return to the primary (x/jobs/keeper/judge_pay.go::unwoundHonestDue), and this
-// judge can prove neither of the two faults it could name. A missing answer: the relay may have lost it. An answer that
-// does not open its commitment: a reveal is sealed to the judge's public key and signed by nobody, so the relay can
-// forge one. The rest is the reading of a model.
+// Missing or unauthenticated evidence can reflect relay failure. It cannot establish miner misconduct.
 const judgeAbstainVote = sealbox.VoteAbstain
 
-// The late seal of a retried abstention: the last sealedAbstainShare-th of the jury's own commit phase, and never
-// fewer than sealedAbstainFloor blocks, the time a seal needs to be simulated, broadcast and included. Both are
-// written here only (sealedAbstainMargin); the phase's length is the jury's, read on its clock (juryClock.commitBlocks).
+// Leave a final opportunity to seal an abstention when a retry cannot finish.
 const (
 	sealedAbstainShare = 4
 	sealedAbstainFloor = 3
@@ -977,11 +932,7 @@ func (w *judgeWorker) sealedHeld(o judgeObservation) bool {
 	return true
 }
 
-// sealHeldVote seals at once, on the placed seats of a job that hold no record yet, the verdict this judge has
-// already fixed on another jury of the job (judgeWorker.watchSeats calls it when a seat is placed): the same judge,
-// job and answer give the same verdict, and the new jury's commit phase may end before the pass that would judge the
-// job again. An abstention is not carried over, since a later attempt may find a verdict; nor is an invalid vote while
-// the divergence guard is not armed.
+// sealHeldVote can reuse a verdict on a newly assigned seat. Retry abstentions while time remains.
 func (w *judgeWorker) sealHeldVote(o judgeObservation) {
 	box, err := w.sealedBox()
 	if err != nil {
@@ -1037,10 +988,7 @@ func (w *judgeWorker) sealedBare(o judgeObservation) bool {
 	return false
 }
 
-// auditGainsSeats says whether this judge, read not seated on a job's audit jury anchored at `at`, may still be
-// drawn on it. A sealed jury replaces its mute seats by a fresh draw at the end of a commit phase
-// (x/jobs/keeper/audit_round.go::closeCommitPhase) until its clock is final; a jury in the open has no round. A
-// jury the judge cannot place may.
+// An absent judge may still gain an audit seat in a replacement round.
 func (w *judgeWorker) auditGainsSeats(id string, at int64) bool {
 	if at == 0 {
 		return true
@@ -1056,14 +1004,10 @@ func (w *judgeWorker) auditGainsSeats(id string, at int64) bool {
 	return err != nil || (c.sealed && !c.final)
 }
 
-// sealedEvery is the turn of the sealed duties while an engine call runs (judgeWorker.whileEngine): a block at the
-// mainnet's interval (5 s, the block_interval hypothesis of dendra/onchain-staging/mainnet-genesis-table.json), well
-// inside its reveal phase (verdict_reveal_blocks, 60 blocks in that table).
+// Keep servicing sealed seats during long judgements.
 const sealedEvery = 5 * time.Second
 
-// sealedPass opens the sealed duties of a pass's relay reads (judgeWorker.pass) or judgements (judgeWorker.judgeEach)
-// on the pass's job list, which sealedTick reads; the function it returns closes them. The first turn is due
-// sealedEvery after the opening: the pass's own duties have just run, or will at its end.
+// Start servicing the current jobs immediately and stop when the pass ends.
 func (w *judgeWorker) sealedPass(jobs []judgeJob) func() {
 	w.sealed.passing, w.sealed.jobs, w.sealed.last = true, jobs, time.Now()
 	return func() {
@@ -1090,10 +1034,7 @@ func (w *judgeWorker) sealedTickDue(now time.Time) {
 	}
 }
 
-// sealedTick is one turn of the sealed duties of the pass under way: the abstentions due (sealedAbstentions), every
-// seat that holds a record (sealedDuties), then the seats of its disputed jobs read again where due (watchSeats) and the
-// job list (relist). The known deadlines come first, since a slow node can make the seat reads of many jobs last. Outside
-// a pass it does nothing: it has no job list to forget seats by.
+// sealedTick services pending duties during a pass.
 func (w *judgeWorker) sealedTick() {
 	if !w.sealed.passing {
 		return
@@ -1115,12 +1056,7 @@ func (w *judgeWorker) sealedTick() {
 	w.sealed.last = time.Now()
 }
 
-// relist reads the dispute list again during a pass that lasts, at the pace of the seats (judgeSeatRecheck). The reading
-// runs on a goroutine of its own and a later turn takes its answer: a node can take minutes to give the list, and the
-// seats already known have their deadlines meanwhile. One reading runs at a time, and one that outlives its pass is dropped.
-// The next turn finds this judge's seats on the jobs it adds, so a jury drawn during a long judgement is answered in time.
-// The next pass judges the new jobs; until then their seats hold a retried abstention. A job the new list leaves out
-// stays, as a node that is catching up may omit one.
+// relist refreshes disputes during long passes so new seats can meet their deadlines.
 func (w *judgeWorker) relist(now time.Time) {
 	if w.sealed.read == nil {
 		if now.Sub(w.listed) < judgeSeatRecheck(w.options.pause) {
@@ -1161,11 +1097,7 @@ func (w *judgeWorker) relist(now time.Time) {
 	w.sealed.jobs = jobs
 }
 
-// boundJudgement gives the engine calls of a judgement one time bound, the deadline of the job's seats: they are cut once
-// every seat holds its vote, the late abstention included, and in any case when the last commit phase would end by the
-// clock, should the height no longer read. Once that phase is over the time is spent at once, and the engine is asked
-// nothing. A seat on a jury in the open, or whose clock does not read, sets no bound. A seat placed meanwhile has its own
-// deadline, so the bound is set again.
+// boundJudgement gives every engine call for this judgement the same deadline.
 func (w *judgeWorker) boundJudgement(o judgeObservation) (ctx context.Context, done func()) {
 	block := sealedEvery // one block, as the turn of the duties
 	if w.sealed.block > 0 {
@@ -1235,11 +1167,7 @@ func (w *judgeWorker) commitBlocksLeft(o judgeObservation) (left int64, known bo
 	return left, known
 }
 
-// whileEngine runs one engine call on a goroutine of its own and, until it returns, the sealed duties of the pass
-// under way on this one, every sealedEvery. A judgement can outlast a sealed jury's reveal phase: one generation
-// alone may take judgeReferenceTimeout (600 s by default), the mainnet's reveal phase lasts 60 blocks. The call
-// touches only the engine, the memo and the chain's reads, which the duties do not write; everything else stays on
-// this goroutine. A panic of the call is raised again here, where the judge's supervisor recovers it.
+// whileEngine keeps servicing sealed seats during a slow engine call.
 func (w *judgeWorker) whileEngine(call func()) {
 	done := make(chan any, 1)
 	go func() {

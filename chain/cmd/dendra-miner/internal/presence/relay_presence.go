@@ -24,7 +24,7 @@ func (p *Prover) ReadPresenceWindow() (height, blocks uint64) {
 	if err != nil {
 		return 0, 0
 	}
-	n, ok := windowNumber(d, "avail_epoch_blocks")
+	n, ok := wire.ZeroUint63(d, "avail_epoch_blocks")
 	if !ok || n <= 0 {
 		return 0, 0
 	}

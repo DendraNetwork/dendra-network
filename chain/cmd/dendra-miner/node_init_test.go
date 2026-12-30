@@ -227,7 +227,7 @@ func TestNodeInitTrustPoint(t *testing.T) {
 		enable    string
 	}{
 		{"the servers disagree", func(w *niWorld) { w.answers[niSrvB+"/block?height=49000"] = niBlock(49000, niHashB) }, false, true, ""},
-		{"a server of another network", func(w *niWorld) { w.answers[niSrvB+"/status"] = niStatus("dendra-testnet", 50010) }, false, true, ""},
+		{"a server of another network", func(w *niWorld) { w.answers[niSrvB+"/status"] = niStatus("dendra-other", 50010) }, false, true, ""},
 		{"a server that does not answer", func(w *niWorld) { delete(w.answers, niSrvB+"/status") }, true, false, ""},
 		{"a block without block_id", func(w *niWorld) {
 			w.answers[niSrvA+"/block?height=49000"] = strings.Replace(niBlock(49000, niHashA), `,"block_id":{"hash":"`+strings.ToLower(niHashA)+`"}`, "", 1)
@@ -410,8 +410,8 @@ func TestNodeInitRefusesAnUndeclaredNode(t *testing.T) {
 	}{
 		{"no genesis", func(w *niWorld) { w.net.GenesisURL, w.net.GenesisSHA256 = "", "" }},
 		{"no seeds", func(w *niWorld) { w.net.Seeds = nil }},
-		{"no gas price outside the testnet", func(w *niWorld) { w.net.MinGasPrice = "" }},
-		{"a zero gas price outside the testnet", func(w *niWorld) { w.net.MinGasPrice = "0udndr" }},
+		{"no gas price", func(w *niWorld) { w.net.MinGasPrice = "" }},
+		{"a zero gas price", func(w *niWorld) { w.net.MinGasPrice = "0udndr" }},
 		{"a home TOML cannot take", func(w *niWorld) { w.home += " x" }},
 	} {
 		w := newNIWorld(t)
@@ -420,16 +420,6 @@ func TestNodeInitRefusesAnUndeclaredNode(t *testing.T) {
 			t.Fatalf("%s: %v, asked %v", c.name, err, w.gets)
 		}
 	}
-	w := newNIWorld(t)
-	w.net.ChainID, w.net.MinGasPrice = "dendra-testnet", ""
-	w.answers = map[string]string{}
-	w.net.StateSyncRPC = nil
-	g := strings.Replace(niGenesis, niChain, "dendra-testnet", 1)
-	w.answers[niGenURL], w.net.GenesisSHA256 = g, sha(g)
-	if err := w.run(); err != nil {
-		t.Fatal(err)
-	}
-	has(t, w.read("app.toml"), `minimum-gas-prices = "0udndr"`)
 }
 
 // Candidates are available to the witness client while the prepared home has no public address.

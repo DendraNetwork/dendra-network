@@ -20,9 +20,7 @@ type record struct {
 	At  int64 // the last time it was written: the clock never goes back before it
 	Day int64 // days since 1970, UTC
 
-	// When counts were lost, no web engine is asked for 24 hours from the moment of the loss. When they were given up because
-	// the clock went back, none is asked either for 24 hours from the time they were of: if that clock was the right one,
-	// the time comes again.
+	// After losing counts, wait a full day before using a web engine again.
 	Lost []int64
 
 	Searches []int64 // of the last hour

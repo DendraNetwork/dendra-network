@@ -18,13 +18,8 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The `keys` verb (G73 section 1.2): what modea/keyring.py::main answers, read from the keyring itself,
-// never from a log, plus `add-second` (the explicit creation the M3 guard asks for) and `provision`, the
-// identity resolution and one registration pass of the socle, run once.
 func init() { verbs["keys"] = keysCLI }
 
-// splitArgs separates the flags (with a value, or in bool) from the positionals, in any order, as
-// argparse reads them.
 func splitArgs(args []string, valued, bools map[string]bool) (map[string]string, []string, error) {
 	flags, pos := map[string]string{}, []string{}
 	for i := 0; i < len(args); i++ {
@@ -77,8 +72,6 @@ var (
 	keysBools  = map[string]bool{"yes": true}
 )
 
-// keysKeyDir is the identity keys directory of add-second and provision: --keydir, else the kit's
-// (identity.DefaultKeyDir, the default of run_verb.go), so that the command a refusal hints at runs as given.
 func keysKeyDir(flags map[string]string) string {
 	if d := flags["keydir"]; d != "" {
 		return d
@@ -103,24 +96,11 @@ func keysCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return keysUsage()
 	}
-	one := func() (string, bool) { return strings.Join(pos, ""), len(pos) == 1 }
 	runner, rerr := chaincli.NewRunner()
 	if rerr == nil {
 		chaincli.Use(runner)
 	}
 	switch args[0] {
-	case "address":
-		keydir, ok := one()
-		if !ok {
-			return keysUsage()
-		}
-		return keysAddress(keydir)
-	case "status":
-		keydir, ok := one()
-		if !ok {
-			return keysUsage()
-		}
-		return keysStatus(keydir)
 	case "list":
 		if len(pos) != 0 {
 			return keysUsage()
@@ -134,34 +114,6 @@ func keysCLI(args []string) int {
 			return keysFail(err, exitFailed)
 		}
 		printJSON(keys)
-		return exitStopped
-	case "recovery", "forget-recovery":
-		file, ok := one()
-		if !ok {
-			return keysUsage()
-		}
-		return keysRecovery(args[0], file, flags)
-	case "vrf-pubkey":
-		file, ok := one()
-		if !ok {
-			return keysUsage()
-		}
-		pass, err := passphraseOnly()
-		if err != nil {
-			return keysFail(err, exitFailed)
-		}
-		raw, err := identity.LoadSecret(file, pass, identity.AADVRF, "")
-		if err != nil {
-			return keysFail(err, exitFailed)
-		}
-		sk, err := hex.DecodeString(strings.TrimSpace(string(raw)))
-		clear(raw)
-		if err != nil || len(sk) != 64 {
-			fmt.Fprintln(os.Stderr, "dendra-vrf: invalid sk")
-			return exitFailed
-		}
-		fmt.Println(hex.EncodeToString(sk[32:]))
-		clear(sk)
 		return exitStopped
 	case "add-second":
 		keydir, name, ok := addSecondTarget(flags, pos)
@@ -189,13 +141,21 @@ func keysCLI(args []string) int {
 			return keysUsage()
 		}
 		return keysProvision(flags)
+	}
+	if len(pos) != 1 {
+		return keysUsage()
+	}
+	path := pos[0]
+	switch args[0] {
+	case "address":
+		return keysAddress(path)
+	case "status":
+		return keysStatus(path)
+	case "recovery", "forget-recovery":
+		return keysRecovery(args[0], path, flags)
+	case "vrf-pubkey":
+		return printVRFPublicKey(path)
 	case "plan":
-		keydir, ok := one()
-		if !ok {
-			return keysUsage()
-		}
-		// `--app-settings -` reads the application's app.json on stdin; any other value gives none
-		// (modea/keyring.py::main).
 		var settings *string
 		if v, given := flags["app-settings"]; given && v == "-" {
 			b, err := io.ReadAll(os.Stdin)
@@ -205,30 +165,43 @@ func keysCLI(args []string) int {
 			s := string(b)
 			settings = &s
 		}
-		identity.Plan(keydir, settings, os.Stdout)
+		identity.Plan(path, settings, os.Stdout)
 		return exitStopped
 	case "migrate":
-		keydir, ok := one()
-		if !ok {
-			return keysUsage()
-		}
 		if flags["yes"] != "true" {
 			return identity.MigrateRefusedWithoutYes(os.Stdout)
 		}
-		return identity.Migrate(keydir, os.Stdout)
+		return identity.Migrate(path, os.Stdout)
 	}
 	return keysUsage()
 }
 
-// passphraseOnly is the passphrase, from its file or the environment, without a keyring
-// (modea/keyring.py::read_passphrase): no length floor, which only an encrypted keyring applies.
+func printVRFPublicKey(file string) int {
+	pass, err := passphraseOnly()
+	if err != nil {
+		return keysFail(err, exitFailed)
+	}
+	raw, err := identity.LoadSecret(file, pass, identity.AADVRF, "")
+	if err != nil {
+		return keysFail(err, exitFailed)
+	}
+	sk, err := hex.DecodeString(strings.TrimSpace(string(raw)))
+	clear(raw)
+	if err != nil || len(sk) != 64 {
+		fmt.Fprintln(os.Stderr, "dendra-vrf: invalid sk")
+		return exitFailed
+	}
+	fmt.Println(hex.EncodeToString(sk[32:]))
+	clear(sk)
+	return exitStopped
+}
+
+// passphraseOnly reads the configured passphrase without opening a keyring.
 func passphraseOnly() (string, error) {
 	v, _, _, err := identity.ReadPassphrase()
 	return v, err
 }
 
-// keysAddress is modea/keyring.py::address_report: identity=, at_rest=, address=, why=; 0 when the address
-// was read, 3 when it was not, never an empty success.
 func keysAddress(keydir string) int {
 	d := identity.KeyringDirFor(keydir)
 	mid := identity.ResolvedIdentity(keydir)
@@ -268,8 +241,6 @@ func keysAddress(keydir string) int {
 	return exitUnproven
 }
 
-// keysStatus is modea/keyring.py::main `status`: keyring, identity, recovery phrase head, key files, payout
-// record, as one JSON document.
 func keysStatus(keydir string) int {
 	d := identity.KeyringDirFor(keydir)
 	ring := map[string]any{"dir": d}
@@ -296,7 +267,6 @@ func keysStatus(keydir string) int {
 	return exitStopped
 }
 
-// keysRecovery is modea/keyring.py::main `recovery` and `forget-recovery`.
 func keysRecovery(cmd, file string, flags map[string]string) int {
 	pass, err := passphraseOnly()
 	if err != nil {
@@ -334,9 +304,7 @@ func keysRecovery(cmd, file string, flags map[string]string) int {
 	return exitFailed
 }
 
-// provisionChain pins the chain id: the configured one, which the node only confirms (chaincli.PinChainID).
-// The node and the chain id are the ones main.go::applyNetwork set from the network file the settings name,
-// as `run` sets them (run_verb.go::legacyEnv); nothing else names them on an operator's machine.
+// provisionChain requires a configured chain ID and compares it with any readable node ID.
 func provisionChain() (string, string, error) {
 	node := os.Getenv(config.NodeEnv)
 	c := &chaincli.Chain{Node: node}
@@ -353,9 +321,7 @@ func provisionChain() (string, string, error) {
 	return node, id, err
 }
 
-// keysProvision runs the socle's identity resolution and one registration pass, then writes the state
-// document's identity and registration blocks to --state: what miner.py::main does before its loop
-// (identity, keys, owner mode, registration, operator, encryption and VRF keys compared with the chain).
+// keysProvision opens the identity, attempts one registration pass and records the outcome.
 func keysProvision(flags map[string]string) int {
 	given, keydir := flags["id"], keysKeyDir(flags)
 	if !safeKey.MatchString(given) {
@@ -373,11 +339,12 @@ func keysProvision(flags map[string]string) int {
 	wallet := flags["wallet"]
 	if wallet != "" {
 		if why := config.PayoutAddressWhy(wallet); why != "" {
-			fmt.Fprintf(os.Stderr, "provision refused: --wallet %s is %s; nothing was opened or sent\n", config.ShownWallet(wallet), why)
+			fmt.Fprintf(os.Stderr, "provision refused: --wallet %s is %s; nothing was opened or sent\n",
+				config.ShownWallet(wallet), why)
 			return exitRefused
 		}
 	}
-	// DENDRA_SLOT as compose hands it, "0" when it is not set, as the Python miner reads it (identity_mismatch_text).
+	// DENDRA_SLOT as compose supplies it, or "0" when unset.
 	slot := flags["slot"]
 	if slot == "" {
 		slot = "0"
@@ -386,69 +353,37 @@ func keysProvision(flags map[string]string) int {
 		}
 	}
 	doc := map[string]any{"schema": 1}
-	write := func() {
-		if flags["state"] == "" {
-			return
+	finish := func(code int) int {
+		if path := flags["state"]; path != "" {
+			b, _ := json.Marshal(doc)
+			_ = wire.PrivateWrite(path, b)
 		}
-		b, _ := json.Marshal(doc)
-		_ = wire.PrivateWrite(flags["state"], b)
+		return code
 	}
 	node, chainID, err := provisionChain()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "provision refused:", err)
 		doc["phase"], doc["chain_error"] = "chain not pinned", err.Error()
-		write()
-		return exitRefused
+		return finish(exitRefused)
 	}
 	owner := flags["owner"]
 	if owner == "" {
 		owner = os.Getenv("DENDRA_MINER_OWNER")
 	}
-	op, err := identity.Open(identity.Options{KeyDir: keydir, KeyringDir: identity.DefaultDir(), Given: given, Owner: owner,
-		Node: node, ChainID: chainID, Log: os.Stdout})
+	op, err := identity.Open(identity.Options{KeyDir: keydir, KeyringDir: identity.DefaultDir(), Given: given,
+		Owner: owner, Node: node, ChainID: chainID, Log: os.Stdout})
 	if err != nil {
-		if op != nil && op.ID != "" {
-			doc["miner_id"], doc["owner"], doc["address"] = op.ID, op.Owner, op.Address
-		}
-		var r *identity.Refusal
-		errors.As(err, &r)
-		kind := "keyring"
-		if r != nil {
-			kind = r.Kind
-		}
-		switch kind {
-		case "owner":
-			fmt.Printf("[daemon] OWNER MODE NOT STARTED -- %v\n", r.Err)
-			doc["phase"], doc["owner_error"] = "owner mode not started", trimTo(r.Err.Error(), 300)
-		case "vrf":
-			fmt.Printf("[daemon] vrf key not opened -- %v\n", r.Err)
-			doc["phase"], doc["vrf_error"] = "vrf key not opened", trimTo(r.Err.Error(), 300)
-		default:
-			inner := err
-			if r != nil {
-				inner = r.Err
-			}
-			hint := ""
-			var ke *identity.KeyringError
-			if errors.As(inner, &ke) {
-				hint = ke.Hint()
-			}
-			fmt.Printf("[daemon] KEYS NOT OPENED -- %v\n         The miner stops here and creates no new key: a new key would be a new identity, with no\n         funds and no registration, while the stake stays on chain under the one it cannot open.\n", inner)
-			if hint != "" {
-				fmt.Printf("         %s\n", hint)
-			}
-			doc["phase"], doc["keys_error"] = "keys not opened", trimTo(inner.Error(), 300)
-		}
-		write()
-		return exitRefused
+		provisionError(doc, op, err)
+		return finish(exitRefused)
 	}
 	defer op.Clear()
 	doc["miner_id"], doc["owner"], doc["address"] = op.ID, op.Owner, op.Address
 	reg := identity.Registration{}
 	payout := payoutOf(wallet, op.Owner, os.Stdout)
 	if op.Owner != "" {
-		w := &identity.OwnerWait{Chain: op.Chain, KeyDir: keydir, ID: op.ID, Addr: op.Address, Owner: op.Owner, PayoutNamed: wallet != "",
-			EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub, Payout: payout, StakeMax: stakeMax, Log: os.Stdout}
+		w := &identity.OwnerWait{Chain: op.Chain, KeyDir: keydir, ID: op.ID, Addr: op.Address, Owner: op.Owner,
+			PayoutNamed: wallet != "", EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub,
+			Payout: payout, StakeMax: stakeMax, Log: os.Stdout}
 		mining, r, phase := w.Pass(time.Now())
 		doc["phase"] = phase
 		if !mining {
@@ -458,8 +393,7 @@ func keysProvision(flags map[string]string) int {
 				doc["prepared"] = *w.Prepared
 			}
 			fmt.Printf("[daemon] %s: %s. Mining is paused.\n", op.ID, phase)
-			write()
-			return exitStopped
+			return finish(exitStopped)
 		}
 		doc["owner"] = r.Creator
 		reg = r
@@ -467,28 +401,23 @@ func keysProvision(flags map[string]string) int {
 	if reg.State == "" {
 		reg = identity.Registry(op.Chain, op.ID)
 	}
-	if st, mismatch, read := identity.CheckOperator(reg, op.ID, op.Address, slot, "", os.Stdout); read {
-		_ = st
-		if mismatch != nil {
-			doc["identity_mismatch"] = mismatch
-		} else {
-			doc["identity_mismatch"] = nil
-		}
+	if _, mismatch, read := identity.CheckOperator(reg, op.ID, op.Address, slot, "", os.Stdout); read {
+		doc["identity_mismatch"] = mismatch
 	}
-	draining := false
-	if _, err := os.Lstat(filepath.Join(keydir, "drain")); err == nil {
-		draining = true
-	}
+	_, drainErr := os.Lstat(filepath.Join(keydir, "drain"))
+	draining := drainErr == nil
 	var rd identity.RegistrationDoc
 	if op.Owner != "" {
 		rd = identity.RegistrationDoc{State: identity.Registered, Reason: "owner"}
 	} else {
-		r := &identity.Registrar{Chain: op.Chain, ID: op.ID, Addr: op.Address, EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub, Payout: payout, StakeMax: stakeMax, Log: os.Stdout}
+		r := &identity.Registrar{Chain: op.Chain, ID: op.ID, Addr: op.Address, EncPub: op.Enc.Pub, VRFPub: op.VRF.Pub,
+			Payout: payout, StakeMax: stakeMax, Log: os.Stdout}
 		rd = r.Step(time.Now(), draining)
 	}
 	doc["registration"] = rd
 	after := identity.Registry(op.Chain, op.ID)
-	if _, enc := identity.CheckEncKey(after, op.ID, op.Enc.Pub, "", strings.Join(op.Keyring.Flags(), " "), os.Stdout); enc != nil {
+	if _, enc := identity.CheckEncKey(after, op.ID, op.Enc.Pub, "", strings.Join(op.Keyring.Flags(), " "),
+		os.Stdout); enc != nil {
 		doc["enc_key"] = map[string]string{"state": enc.State, "anchored": enc.Anchored, "local": enc.Local}
 	}
 	if notice := identity.VRFKeyNotice(op.ID, op.VRF.Pub, identity.AnchoredVRF(after)); notice != "" {
@@ -497,8 +426,44 @@ func keysProvision(flags map[string]string) int {
 	if rd.State != identity.Registered {
 		fmt.Println(identity.NotRegisteredLine(op.ID, rd.Reason, time.Until(time.Unix(rd.RetryAt, 0))))
 	}
-	write()
-	return exitStopped
+	return finish(exitStopped)
+}
+
+func provisionError(doc map[string]any, op *identity.Opened, err error) {
+	if op != nil && op.ID != "" {
+		doc["miner_id"], doc["owner"], doc["address"] = op.ID, op.Owner, op.Address
+	}
+	var r *identity.Refusal
+	errors.As(err, &r)
+	kind := "keyring"
+	if r != nil {
+		kind = r.Kind
+	}
+	switch kind {
+	case "owner":
+		fmt.Printf("[daemon] OWNER MODE NOT STARTED -- %v\n", r.Err)
+		doc["phase"], doc["owner_error"] = "owner mode not started", trimTo(r.Err.Error(), 300)
+	case "vrf":
+		fmt.Printf("[daemon] vrf key not opened -- %v\n", r.Err)
+		doc["phase"], doc["vrf_error"] = "vrf key not opened", trimTo(r.Err.Error(), 300)
+	default:
+		inner := err
+		if r != nil {
+			inner = r.Err
+		}
+		hint := ""
+		var ke *identity.KeyringError
+		if errors.As(inner, &ke) {
+			hint = ke.Hint()
+		}
+		fmt.Printf("[daemon] KEYS NOT OPENED -- %v\n         The miner stops here and creates no new key: a new key "+
+			"would be a new identity, with no\n         funds and no registration, while the stake stays on chain under "+
+			"the one it cannot open.\n", inner)
+		if hint != "" {
+			fmt.Printf("         %s\n", hint)
+		}
+		doc["phase"], doc["keys_error"] = "keys not opened", trimTo(inner.Error(), 300)
+	}
 }
 
 func trimTo(s string, n int) string {

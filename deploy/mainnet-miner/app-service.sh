@@ -66,8 +66,14 @@ UNIT
      { [ ! -f "/etc/systemd/system/$unit" ] && unprivileged; }; then
     cron_mode=1
     source "$REPO/deploy/mainnet-miner/app-cron.sh"
-    : > "$app/cron-managed"
-    app_cron_entry "$root" install
+    if command -v crontab >/dev/null 2>&1; then
+      app_cron_entry "$root" install
+      : > "$app/cron-managed"
+      rm -f -- "$app/session-only"
+    else
+      : > "$app/session-only"
+      say "[!] No crontab or systemd service is available. The app and background visits end when the machine restarts. Install and start cron, then run the installer again."
+    fi
     nohup /usr/bin/flock -w 8 -F "$app/run.lock" "$app/dendra-miner" app --installation "$root" </dev/null >/dev/null 2>&1 7<&- 8<&- 9<&- &
   else
     app_changed=0

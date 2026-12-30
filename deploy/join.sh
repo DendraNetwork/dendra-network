@@ -1,77 +1,16 @@
 #!/usr/bin/env bash
-# join.sh: join the Dendra testnet in one command (canonical path).
-# Wraps the existing building blocks (docker/node-join.sh, deploy/testnet-miner, deploy/testnet-node,
-# deploy/testnet/anchor_vrf_key.sh, miner.py); it does not reimplement them.
-#
-#   Miner (default):
-#     CONFIG_URL=<URL of network-info.txt> bash deploy/join.sh
-#     # or explicit:
-#     DENDRA_NODE=tcp://HOST:26657 DENDRA_RELAY=http://HOST:8645 FAUCET=http://HOST:4500 bash deploy/join.sh
-#   Miner-judge (audit committee):        ... bash deploy/join.sh --judge   (the default on a machine that can
-#                                         judge, deploy/hw_probe.sh --can-judge: true; --no-judge declines it)
-#   One identity per NVIDIA card:         ... bash deploy/join.sh --gpus all   (--plan shows it, changes nothing)
-#   Validator (sync + guided bond + VRF): CONFIG_URL=... bash deploy/join.sh --validator
-#   No usable NVIDIA GPU: no mining model runs on the CPU. With MOE_CPU_MIN_RAM_MB of RAM the machine joins as a
-#   judge on the CPU (--judge implied), below it is refused: deploy/hw_probe.sh --role decides, and says why.
-#
-# Canonical defaults (the one place they are set; never the 'hash' backend on a real network):
-#   DENDRA_MODEL_ID=llama3.1:8b-instruct-q4_K_M, DENDRA_EMBED_MODE=backend, DENDRA_EMBED_API_MODEL=nomic-embed-text
-# Status: research / testnet. The validator bond is a deliberate action (confirmation required, never silent).
-set -u
+# Start a mainnet validator node and print the steps for bonding it.
+# Usage: bash deploy/join.sh --network mainnet --validator [--statesync]
 
-# The options of this run, kept before they are parsed away: the update instruction (kit_update_hint) tells the
-# operator to re-run join.sh with the same options, and prints them rather than asking anyone to remember them.
+set -u
 JOIN_ARGS_ORIG=("$@")
-ROLE=miner; JUDGE=0; MINER_ID="${MINER_ID:-}"
-# How a new node reaches the head: --replay (every block from the genesis) or --statesync (a snapshot,
-# verified against a trust point derived over TLS from docker/STATESYNC_RPC). Empty = the role decides,
-# see node_sync_plan. Initialised here so that nothing inherited from the environment chooses it.
+ROLE=miner; DRY_RUN=0; OWN_NODE=1
+JUDGE=0; NO_JUDGE=0; AUTO_UPDATE="${DENDRA_AUTO_UPDATE:-}"
+GPUS_SPEC=""; REASSIGN=""; PLAN_ONLY=0; PLAIN_KEYS=0; PAYOUT_ADDRESS=""; OWNER_ADDRESS=""
 SYNC_CHOICE=""
-# OWN_NODE: a miner runs its own full node unless it explicitly opts out. See the note in run_miner:
-# the opt-out trades away the ability to verify the chain for itself, so it is a decision the operator
-# makes on purpose, never a default.
-OWN_NODE=1
-# Keys at rest. A new miner's keyring is created encrypted, under a passphrase this script generates
-# outside the volume and outside the clone; --plain-keys refuses that, explicitly. An existing installation
-# whose keys are unencrypted is migrated by deploy/testnet-miner/encrypt-keys.sh only, never in passing.
-PLAIN_KEYS=0
-# The Final Testnet Season payout address (--payout-address): checked here, before anything changes.
-PAYOUT_ADDRESS=""
-# Owner mode (--owner): the address of the key that registers the miner and holds its stake, kept off this
-# machine. Checked here, before anything changes, with the same checksum as the payout address.
-OWNER_ADDRESS=""
-# One identity per card (--gpus), opt-in: without it nothing below changes, to the byte. GPUS_SPEC is the
-# operator's list, PLAN_ONLY prints the plan and changes nothing, REASSIGN binds an existing slot to another
-# card on purpose (a slot never changes card in silence). See plan_gpu_slots.
-GPUS_SPEC=""; PLAN_ONLY=0; REASSIGN=""; ID_GIVEN=0; RESET_JUDGE_SETTINGS=0
-# The judge is on by default on a machine that can judge: --no-judge declines the seat and
-# is recorded in the kit's .env (DENDRA_NO_JUDGE), so a re-run and the automatic update keep the refusal; --judge
-# asks for it and clears a recorded refusal. JUDGE_DEFAULTED says the seat comes from the default, not from
-# --judge: that seat is checked against the disk floor before anything is pulled, an explicit --judge is warned.
-NO_JUDGE=0; JUDGE_DEFAULTED=0
-# The automatic update: on unless DENDRA_AUTO_UPDATE=0, carried in the kit's .env.
-# --no-auto-update writes 0, --auto-update writes 1; empty here means "not given", and a kept .env then decides.
-AUTO_UPDATE="${DENDRA_AUTO_UPDATE:-}"
-# --payout-lock: the payout address is declared locked with the first declaration (extended
-# to the HiveOS rig). Empty = not given; the kept .env then decides, else 0.
-PAYOUT_LOCK=""
-# --accept-new-signers: the one way past a docker/RELEASE_SIGNERS that differs from the one this kit recorded
-# (verify_release_signers): it prints the fingerprints of the new file and records it.
 ACCEPT_NEW_SIGNERS=0
-# --after-upgrade <plan>: the join that follows a governed upgrade (deploy/testnet-miner/node_upgrade_watch.sh runs it).
-# network-info.txt may still declare the epoch before the upgrade; verify_consensus_epoch then accepts this tree's
-# higher epoch only when this kit's node answers that plan applied (after_upgrade_applied). The recorded re-run keeps
-# it only while network-info.txt declares an epoch below this tree's (kit_update_hint, AFTER_UPGRADE_ACCEPTED=1 once
-# verify_consensus_epoch accepted this tree on that plan). AFTER_UPGRADE_SWITCH=1 once this run starts the node on this tree's image
-# at the plan's halt (node_halt_confirmed), which is how a kit whose watch is off crosses the upgrade.
-# AFTER_UPGRADE_WOKEN=1 once this run started a stopped node container again on its own image (node_wake).
 AFTER_UPGRADE=""; AFTER_UPGRADE_SWITCH=0; AFTER_UPGRADE_HALT_WHY=""; AFTER_UPGRADE_WOKEN=0; AFTER_UPGRADE_ACCEPTED=0
-# --network <name>: the network this clone joins (resolve_network). Empty = not given.
 NETWORK_OPT=""
-# A refusal of this kit names the section of the site that settles it. site_topic reads what the message names and
-# answers a topic; site_url answers the section of that topic. Both live in this file, since it also runs from a
-# package that carries nothing else of the kit. That every topic is a section of the site, and that every refusal of
-# the kit has a topic, is checked by dendra/onchain-staging/dendra_kit_site_links_test.py.
 SITE_BASE="https://dendranetwork.com"
 site_url(){
   case "$1" in
@@ -94,67 +33,64 @@ site_topic(){
     *"state-sync"*|*"state sync"*|*STATESYNC*|*"Consensus fork"*|*"waiting for the sync"*|*"sync wait"*) printf sync ;;
     *"compose up failed for the node"*) printf node ;;
     *"compose up"*) printf help ;;
+    *"a node"*|*"node kit"*|*"the node"*|*NODE_*|*GENESIS_URL*) printf node ;;
     *[Jj]udge*) printf judge ;;
     *GPU*|*gpu*|*NVIDIA*|*nvidia*|*[Cc]ard*|*"--reassign"*|*[Ss]lot*|*RAM*|*disk*|*hw_probe*) printf need ;;
-    *"a node"*|*"node kit"*|*"the node"*|*NODE_*|*GENESIS_URL*) printf node ;;
     *docker*|*Docker*|*compose*|*sudo*) printf install ;;
     *) printf help ;;
   esac
 }
-refusal_link(){ printf '[join] More: %s\n' "$(site_url "$1")" >&2; }
-# The section that explains the faucet's caps (ip_quota, addr_cooldown, global_cap). It is written whole, so that
-# dendra_kit_site_links_test.py reads it like every other link of the kit.
-FAUCET_LIMITS_URL="https://dendranetwork.com/docs/#faucet-limits"
+refusal_link(){
+  if [ "$#" = 2 ]; then
+    printf '[join] %s (%s).\n' "$2" "$(site_url "$1")" >&2
+    return
+  fi
+  printf '[join] More: %s\n' "$(site_url "$1")" >&2
+}
 while [ $# -gt 0 ]; do case "$1" in
+  --dry-run) DRY_RUN=1; shift;;
   --validator) ROLE=validator; shift;;
   --miner) ROLE=miner; shift;;
-  --judge) JUDGE=1; shift;;
-  --no-judge) NO_JUDGE=1; shift;;
-  --reset-judge-settings) RESET_JUDGE_SETTINGS=1; shift;;
-  --auto-update) AUTO_UPDATE=1; shift;;
-  --no-auto-update) AUTO_UPDATE=0; shift;;
-  --payout-lock) PAYOUT_LOCK=1; shift;;
-  --accept-new-signers) ACCEPT_NEW_SIGNERS=1; shift;;
-  --after-upgrade) AFTER_UPGRADE="${2:-}"; [ -n "$AFTER_UPGRADE" ] || { echo "[join] --after-upgrade needs the name of the upgrade plan. Nothing was changed."; refusal_link upgrade; exit 2; }; shift 2;;
   --own-node) OWN_NODE=1; shift;;
   --remote-rpc|--no-node) OWN_NODE=0; shift;;
-  --replay) SYNC_CHOICE=replay; shift;;
-  # --replay wins in either order: a later --statesync does not undo it (a replay needs no trust point).
-  --statesync) [ "$SYNC_CHOICE" = replay ] || SYNC_CHOICE=statesync; shift;;
-  --id) MINER_ID="${2:-}"; ID_GIVEN=1; shift 2;;
+  --reset-judge-settings|--payout-lock) shift;;
+  --id) [ "$#" -ge 2 ] || { echo "[join] --id needs a name"; refusal_link help; exit 2; }; shift 2;;
+  --judge) JUDGE=1; shift;;
+  --no-judge) NO_JUDGE=1; shift;;
+  --auto-update) AUTO_UPDATE=1; shift;;
+  --no-auto-update) AUTO_UPDATE=0; shift;;
   --gpus) GPUS_SPEC="${2:-}"; [ -n "$GPUS_SPEC" ] || { echo "[join] --gpus needs a value: all, card indices (0,2) or card UUIDs. Nothing was changed."; refusal_link need; exit 2; }; shift 2;;
   --plan) PLAN_ONLY=1; shift;;
   --reassign) REASSIGN="${2:-}"; [ -n "$REASSIGN" ] || { echo "[join] --reassign needs <slot>=<card index or UUID>. Nothing was changed."; refusal_link need; exit 2; }; shift 2;;
   --plain-keys) PLAIN_KEYS=1; shift;;
   --payout-address) PAYOUT_ADDRESS="${2:-}"; [ -n "$PAYOUT_ADDRESS" ] || { echo "[join] --payout-address needs an address (dendra1...)"; refusal_link help; exit 2; }; shift 2;;
   --owner) OWNER_ADDRESS="${2:-}"; [ -n "$OWNER_ADDRESS" ] || { echo "[join] --owner needs an address (dendra1...)"; refusal_link help; exit 2; }; shift 2;;
-  --network) NETWORK_OPT="${2:-}"; [ -n "$NETWORK_OPT" ] || { echo "[join] --network needs the name of a network declared in deploy/networks/ (testnet, mainnet). Nothing was changed."; refusal_link install; exit 2; }; shift 2;;
+  --network)
+    NETWORK_OPT="${2:-}"
+    [ -n "$NETWORK_OPT" ] || { echo "[join] --network needs the name of a network: mainnet. Nothing was changed."; refusal_link install; exit 2; }
+    if [ "$NETWORK_OPT" != mainnet ]; then
+      refusal_link node "The value given to --network (${#NETWORK_OPT} characters) is not mainnet, the only network this file joins. Nothing was changed. Run bash deploy/join.sh --network mainnet --validator"
+      exit 2
+    fi
+    shift 2;;
+  --accept-new-signers) ACCEPT_NEW_SIGNERS=1; shift;;
+  --after-upgrade) AFTER_UPGRADE="${2:-}"; [ -n "$AFTER_UPGRADE" ] || { echo "[join] --after-upgrade needs the name of the upgrade plan. Nothing was changed."; refusal_link upgrade; exit 2; }; shift 2;;
+  --replay) SYNC_CHOICE=replay; shift;;
+  # --replay wins in either order: a later --statesync does not undo it (a replay needs no trust point).
+  --statesync) [ "$SYNC_CHOICE" = replay ] || SYNC_CHOICE=statesync; shift;;
   -h|--help)
-    sed -n '2,18p' "$0" 2>/dev/null || true
-    echo "Modes: (default) miner+own node | --judge miner+audit committee | --validator node+guided bond+VRF | --id NAME"
-    echo "       --remote-rpc  read the chain from the operator's public RPC instead of running a node"
+    echo "Usage: bash deploy/join.sh --network mainnet --validator [--dry-run]"
+    echo "       --validator   start a full node and print the steps for bonding and anchoring a VRF key"
+    echo "       --dry-run     show the steps without contacting the network or changing any files"
     echo "       --replay      a new node replays every block from the genesis instead of starting from a snapshot"
-    echo "       --statesync   a new validator node is configured to state-sync, as a miner's new node is by default:"
-    echo "                     it starts from a snapshot when a peer offers one (--replay wins over it)."
+    echo "       --statesync   start a new validator node from a snapshot when a peer offers one (--replay wins)"
     echo "                     A new node of this tree replays nothing below the height where the network applied one of"
     echo "                     its upgrade plans: there a replay is refused, and a state sync needs network-info.txt to"
     echo "                     publish a snapshot past that height (STATESYNC_TRUST_HEIGHT)"
-    echo "       --payout-address dendra1...  where the Final Testnet Season pays this miner (a key not on this machine)"
-    echo "       --owner dendra1...  owner mode: that key (not on this machine) registers the miner and holds its stake;"
-    echo "                           the miner prints the commands its owner signs, and mines once registered"
-    echo "       --plain-keys  keep a new miner's keys unencrypted (by default they are encrypted under a generated passphrase)"
-    echo "       --gpus all|0,2|GPU-<uuid>,...  one miner identity per NVIDIA card (each with its own stake and keys);"
-    echo "                                      without it the kit runs one identity, as before"
-    echo "       --plan  print what --gpus would do (cards, slots, judge, faucet, RAM) and change nothing"
-    echo "       --no-judge    decline the judge seat on a machine that can judge (the seat is on by default there);"
-    echo "                     recorded in the kit's .env, so a re-run and the automatic update keep the refusal"
-    echo "       --reset-judge-settings  drop the judge's settings the kit's .env keeps (DENDRA_JUDGE_CPU_PCT, DENDRA_JUDGE_HEADROOM_MB,"
-    echo "                     DENDRA_JUDGE_MODE_CHOICE and the run-time ones): the measure decides again; never kept in the re-run"
-    echo "       --no-auto-update | --auto-update   the daily automatic update of this kit (on by default; DENDRA_AUTO_UPDATE)"
     echo "       --network <name>  the network this clone joins, declared in deploy/networks/<name>.conf; without it, the"
-    echo "                     one this clone recorded, else the mainnet once it is declared (the testnet before);"
+    echo "                     one this clone recorded, else the declared mainnet;"
     echo "                     one clone joins one network"
-    echo "       --payout-lock  declare the payout address locked with its first declaration (cannot be corrected later)"
+    echo "       --remote-rpc  check the upgrade plan through the chain RPC (DENDRA_NODE). Requires a verified genesis."
     echo "       --accept-new-signers  accept a docker/RELEASE_SIGNERS that differs from the one this kit recorded (prints its fingerprints);"
     echo "                             a gesture of this run only, never written into the recorded re-run the automatic update replays"
     echo "       --after-upgrade <plan>  the join after the governed upgrade <plan> (node_upgrade_watch.sh runs it): a tree one upgrade"
@@ -170,12 +106,6 @@ if [ "$JUDGE" = 1 ] && [ "$NO_JUDGE" = 1 ]; then
   printf '[join] --judge and --no-judge together: pick one. Nothing was changed.\n' >&2; refusal_link judge; exit 2
 fi
 case "$AUTO_UPDATE" in ""|0|1) : ;; *) printf '[join] DENDRA_AUTO_UPDATE=%s is neither 0 nor 1. Nothing was changed.\n' "$AUTO_UPDATE" >&2; refusal_link update; exit 2 ;; esac
-# The card list is validated before anything else: it ends up in file names and on compose command lines,
-# and install.sh hands it over through a shell. One form or a refusal, never a repair. install.sh and
-# install.ps1 apply this same expression before they relay it (GPUS_SPEC_RE, the same text in each file).
-# The expression judges the whole value (bash's own `=~`, where ^ and $ are the ends of the string), never
-# one line of it: `grep -q` succeeds as soon as one line matches, so a value carrying a newline would pass
-# the gate with any second line, and install.sh runs that line in a shell.
 GPUS_SPEC_RE='^(all|[0-9]+(,[0-9]+)*|GPU-[0-9a-f-]+(,GPU-[0-9a-f-]+)*)$'
 REASSIGN_RE='^(0|[1-9][0-9]*)=([0-9]+|GPU-[0-9a-f-]+)$'
 if [ -n "$GPUS_SPEC" ]; then
@@ -193,11 +123,16 @@ fi
 if [ "$PLAN_ONLY" = 1 ] && [ "$ROLE" != miner ]; then
   printf '[join] --plan describes a miner'"'"'s cards and identities, not --%s. Nothing was changed.\n' "$ROLE" >&2; refusal_link need; exit 2
 fi
-
+if [ "${DENDRA_JOIN_LIB:-0}" != 1 ] && [ "$ROLE" != validator ]; then
+  option=--miner
+  [ "$JUDGE" != 1 ] || option=--judge
+  refusal_link install "To install a miner, run bash deploy/install.sh --network mainnet --owner ADDRESS $option with your wallet address"
+  exit 2
+fi
 SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 REPO="$(cd "$SELF/.." 2>/dev/null && pwd)"
 # A piped command has no script path. Search upward from its working directory in that case.
-join_repo_root(){ [ -r "$1/deploy/join.sh" ] || [ -d "$1/deploy/testnet-node" ]; }
+join_repo_root(){ [ -r "$1/deploy/join.sh" ] || [ -d "$1/deploy/node-kit" ]; }
 if [ -n "${DENDRA_REPO:-}" ] && join_repo_root "$DENDRA_REPO"; then
   REPO="$DENDRA_REPO"
 elif ! join_repo_root "$REPO"; then
@@ -208,19 +143,9 @@ elif ! join_repo_root "$REPO"; then
   done
 fi
 join_repo_root "$REPO" || { echo "[join] FATAL: repository root not found (try: export DENDRA_REPO=/path/to/Dendra)"; refusal_link install; exit 1; }
+NODE_KIT="$REPO/deploy/node-kit"
+# A clone can carry settings and cron jobs written by an earlier installer.
 MINER_KIT="$REPO/deploy/testnet-miner"
-NODE_KIT="$REPO/deploy/testnet-node"
-if [ -r "$REPO/deploy/node-kit/docker-compose.yml" ] &&
-   { [ ! -L "$NODE_KIT/docker-compose.yml" ] || [ ! -r "$NODE_KIT/docker-compose.yml" ]; }; then
-  NODE_KIT="$REPO/deploy/node-kit"
-fi
-if [ "${DENDRA_JOIN_LIB:-0}" != 1 ] && [ "$ROLE" != validator ] &&
-   { [ ! -r "$MINER_KIT/docker-compose.yml" ] || [ ! -r "$MINER_KIT/kit_update.sh" ]; }; then
-  printf '[join] The testnet miner kit has been retired. Use deploy/install.sh for mainnet mining.\n' >&2
-  refusal_link install
-  exit 2
-fi
-
 say(){ printf '%s\n' "$*"; }
 die(){ printf '[join] FATAL: %s\n' "$*" >&2; refusal_link "$(site_topic "$*")"; exit 1; }
 warn(){ printf '[join] WARN: %s\n' "$*"; }
@@ -249,13 +174,6 @@ migrate_node_settings(){
   rm -f -- "$draft"
   say "  [i] Copied node settings from $source to $target."
 }
-
-# ---------------------------------------------------------------- the network this clone joins
-# One clone joins one network: its kits' .env files, its compose projects and its node volume are that network's.
-# A second network runs from a second clone (install.sh --network <name> puts it in a directory of its own).
-# recorded_network -> the network the kits of this clone were set up for: the DENDRA_NETWORK line of the node
-# kit's .env; `testnet` for kits set up before networks were named (a node kit's .env without that line, or a
-# miner kit's .env, which only the testnet ever wrote); empty for a clone that joined nothing yet.
 recorded_network(){
   local v settings
   settings="$(node_settings_file)"
@@ -265,18 +183,14 @@ recorded_network(){
     v="$(printf '%s\n' "$v" | tail -1 | tr -d '\r[:space:]')"
     printf '%s' "${v:-testnet}"; return 0
   fi
-  [ -f "$MINER_KIT/.env" ] && printf testnet
+  if [ -e "$REPO/deploy/testnet-miner/.env" ] || [ -L "$REPO/deploy/testnet-miner/.env" ]; then
+    printf testnet
+  fi
   return 0
 }
-# resolve_network -> NETWORK (the name), NETWORK_FROM (option | recorded | default) and JOIN_CHAIN_ID (the chain
-# id its declaration names, the key of the genesis pin read by verify_genesis_info). Every refusal exits 2 before
-# anything changes.
-# Without --network, a clone that recorded its network keeps it: every re-run of an installed kit (its recorded re-run,
-# its automatic update) names no network and stays on the one it joined. A clone that joined nothing takes the mainnet
-# once its declaration holds a chain id and a config_url (declaration.sh::network_declared), the testnet before, as
-# deploy/install.ps1 and deploy/install.sh do.
+
 resolve_network(){
-  local rec why drc=0 lib="$REPO/deploy/networks/declaration.sh"
+  local rec why record lib="$REPO/deploy/networks/declaration.sh"
   rec="$(recorded_network)" || {
     printf '[join] Cannot read node settings in %s. Nothing was changed.\n' "$(node_settings_file)" >&2
     refusal_link install; exit 2
@@ -285,8 +199,10 @@ resolve_network(){
   if [ -n "$NETWORK_OPT" ]; then
     NETWORK="$NETWORK_OPT"; NETWORK_FROM=option
     if [ -n "$rec" ] && [ "$rec" != "$NETWORK" ]; then
+      record="$(node_settings_file)"
+      [ -e "$record" ] || record="$REPO/deploy/testnet-miner/.env"
       printf '[join] --network %s refused: the kits of this clone joined network %s (%s). One clone joins one network: its .env files, its compose projects and its node volume are that network'"'"'s. Join %s from another clone (bash deploy/install.sh --network %s puts it in a directory of its own). Nothing was changed.\n' \
-        "$NETWORK" "$rec" "$(node_settings_file)" "$NETWORK" "$NETWORK" >&2
+        "$NETWORK" "$rec" "$record" "$NETWORK" "$NETWORK" >&2
       refusal_link install; exit 2
     fi
   elif [ -n "$rec" ]; then
@@ -300,15 +216,9 @@ resolve_network(){
   . "$lib"
   if [ -z "$NETWORK" ]; then
     NETWORK_FROM=default
-    why="$(network_declared "$REPO/deploy/networks" mainnet)" || drc=$?
-    case "$drc" in
-      0) NETWORK=mainnet ;;
-      1) NETWORK=testnet ;;
-      *) printf '[join] no --network given, and whether the mainnet is declared could not be read: %s. Name the network with --network. Nothing was changed.
-' "$why" >&2
-         refusal_link install; exit 2 ;;
-    esac
+    NETWORK=mainnet
   fi
+  [ "$NETWORK" = mainnet ] || { refusal_link node "The network is $NETWORK (read from: $NETWORK_FROM), and only mainnet can be joined. Nothing was changed. Use a separate mainnet clone and run bash deploy/join.sh --network mainnet --validator"; exit 2; }
   why="$(network_declaration "$REPO/deploy/networks" "$NETWORK")" \
     || { printf '[join] network %s refused: %s. Nothing was changed.\n' "$NETWORK" "$why" >&2; refusal_link install; exit 2; }
   # Read again in this shell: the subshell above only judged.
@@ -317,22 +227,7 @@ resolve_network(){
   # shellcheck disable=SC2154
   JOIN_CHAIN_ID="$D_chain_id"
   say "[join] network $NETWORK ($NETWORK_FROM): chain id $JOIN_CHAIN_ID, declared in deploy/networks/$NETWORK.conf"
-  # The miner kit of this clone (deploy/testnet-miner) is the testnet's: one compose project (dendra-miner) and one
-  # keys volume, named for no network, which a miner of a second network would share with the testnet's. Every
-  # other network mines with the Go miner, whose project and volumes carry the network's name.
-  if [ "$ROLE" = miner ] && [ "$NETWORK" != testnet ]; then
-    printf '[join] To install a miner on %s, run bash deploy/mainnet-miner/install.sh --network %s with your wallet and installation options.\n' \
-      "$NETWORK" "$NETWORK" >&2
-    printf '[join] To join %s as a validator, add --validator to this script. Nothing was changed.\n' \
-      "$NETWORK" >&2
-    refusal_link install; exit 2
-  fi
-  # The node of another network than the testnet gets a compose project of its own, hence a volume of its own
-  # (<project>_node-data): two nodes on one host never share a chain home. The testnet keeps dendra-node, the
-  # project every testnet node already runs under. A DENDRA_PROJECT already chosen (the environment, then this
-  # kit's .env) is kept. Exported before anything reads the project, so that every compose call of this run,
-  # node_volume_state's included, answers for this network's node.
-  if [ "$NETWORK" != testnet ] && [ -z "${DENDRA_PROJECT:-}" ]; then
+  if [ -z "${DENDRA_PROJECT:-}" ]; then
     DENDRA_PROJECT="$(sed -n 's/^DENDRA_PROJECT=//p' "$(node_settings_file)" 2>/dev/null | tail -1 | tr -d '\r[:space:]')"
     DENDRA_PROJECT="${DENDRA_PROJECT:-dendra-node-$NETWORK}"
     export DENDRA_PROJECT
@@ -358,25 +253,16 @@ check_network_chain_id(){
     "$CHAIN_ID" "$NETWORK" "$JOIN_CHAIN_ID" "$NETWORK" >&2
   refusal_link install; exit 2
 }
-
-# ---------------------------------------------------------------- keys at rest and the payout address
-# payout_address_check <address> -> 0 payable | 1 refused | 3 not verifiable here; the reason on stdout.
-# The check is the programme's own (final_season_address.py::payable_address, in this clone): the bech32
-# checksum (an address one character off is refused, not paid to nobody) and the module accounts the
-# chain refuses to credit. No second implementation here: two checks that drift apart accept what one of
-# them refuses. Without python3 nothing is verified, and an unverified address is not written.
+# Older validator commands can carry miner flags. Keep the checks before any node action.
 payout_address_check(){
-  local svc="" c
-  for c in "$REPO/services" "$REPO/services"; do
-    [ -r "$c/final_season_address.py" ] && { svc="$c"; break; }
-  done
-  [ -n "$svc" ] || { echo "the address check (final_season_address.py) is not in this clone"; return 3; }
+  local svc="$REPO/deploy/hiveos/dendra"
+  [ -r "$svc/payout.py" ] || { echo "the address check (payout.py) is not in this clone"; return 3; }
   command -v python3 >/dev/null 2>&1 || { echo "python3 is required to verify the address checksum, and this host has none"; return 3; }
-  ( cd "$svc" && python3 -I -c '
+  ( cd "$svc" && python3 -IB -c '
 import sys
 sys.path.insert(0, ".")
 try:
-    from final_season_address import payable_address
+    from payout import payable_address
 except Exception as e:
     print("the address check could not be loaded: " + type(e).__name__)
     sys.exit(3)
@@ -384,10 +270,6 @@ why = payable_address(sys.argv[1])
 print(why)
 sys.exit(1 if why else 0)' "$1" 2>/dev/null )
 }
-
-# miner_secrets_dir -> the directory of the keyring passphrase: DENDRA_SECRETS_DIR from the environment,
-# else the one the kit's .env names, else ~/.config/dendra/miner-secrets. Outside the miner-keys volume and
-# outside this clone, which is published: a passphrase next to what it protects protects nothing.
 miner_secrets_dir(){
   local d="${DENDRA_SECRETS_DIR:-}"
   if [ -z "$d" ] && [ -f "$MINER_KIT/.env" ]; then
@@ -395,115 +277,6 @@ miner_secrets_dir(){
   fi
   printf '%s' "${d:-${XDG_CONFIG_HOME:-$HOME/.config}/dendra/miner-secrets}"
 }
-
-# secrets_dir_ok <dir> -> 0 when <dir> may hold the passphrase; otherwise prints why and returns 1. The check
-# is deploy/shared/passphrase-dir.sh, the one copy encrypt-keys.sh and uninstall.sh source too: an
-# absolute plain path compose reads as written, outside this clone, and a directory of its own -- never /,
-# $HOME or a directory above it, nor one that already holds something else, since the kit sets it 0700 and
-# uninstall --delete-keys removes the passphrase from it. A check that cannot be loaded refuses: no default.
-secrets_dir_ok(){
-  local lib="$REPO/deploy/shared/passphrase-dir.sh"
-  if ! declare -F dendra_secrets_dir_check >/dev/null 2>&1; then
-    [ -r "$lib" ] || { echo "the check of that directory ($lib) is missing from this clone"; return 1; }
-    . "$lib" || { echo "the check of that directory ($lib) could not be loaded"; return 1; }
-  fi
-  dendra_secrets_dir_check "$1" "$REPO"
-}
-
-# ensure_miner_passphrase <dir> -> the passphrase file <dir>/keyring-passphrase, created when absent: the
-# directory 0700, the file 0600 from its creation (umask 077), 32 random bytes written as 64 hex digits.
-# An existing file is never replaced: it is what an encrypted keyring opens with, and a new one would
-# lock that keyring for good. The new file is linked into place (`ln` refuses an existing name) and only
-# then is it there. Sets MINER_PASSPHRASE_STATE=created|kept; 1 on failure.
-ensure_miner_passphrase(){
-  local d="$1" f t n
-  f="$d/keyring-passphrase"
-  if [ -e "$f" ] || [ -L "$f" ]; then
-    if [ ! -f "$f" ] || [ ! -s "$f" ]; then warn "$f exists and is not a non-empty file: it is left as it is"; return 1; fi
-    chmod 700 "$d" 2>/dev/null; chmod 600 "$f" 2>/dev/null
-    MINER_PASSPHRASE_STATE=kept; return 0
-  fi
-  ( umask 077; mkdir -p "$d" ) || { warn "cannot create $d"; return 1; }
-  chmod 700 "$d" || return 1
-  t="$(umask 077; mktemp "$d/.keyring-passphrase.XXXXXX")" || { warn "cannot write in $d"; return 1; }
-  ( umask 077; head -c 32 /dev/urandom | od -An -vtx1 | tr -dc '0-9a-f' > "$t" ) || { rm -f "$t"; return 1; }
-  n="$(wc -c < "$t" | tr -dc '0-9')"
-  if [ "${n:-0}" != 64 ]; then rm -f "$t"; warn "the generated passphrase is not 64 hex digits (${n:-?})"; return 1; fi
-  chmod 600 "$t" || { rm -f "$t"; return 1; }
-  if ! ln "$t" "$f" 2>/dev/null; then
-    rm -f "$t"; warn "$f appeared while it was being written: the existing one is kept"
-    [ -s "$f" ] && { MINER_PASSPHRASE_STATE=kept; return 0; }
-    return 1
-  fi
-  rm -f "$t"
-  MINER_PASSPHRASE_STATE=created
-  return 0
-}
-
-# miner_keys_at_rest -> sets KEYS_AT_REST (encrypted | plain) and SECRETS_VALUE (the directory written into
-# the kit's .env, empty for plain). Encrypted by default: the passphrase file is created when absent and the
-# directory is written into the .env, so a new keyring is born encrypted. Plain when --plain-keys is given,
-# or when the kit's .env already says so (an empty DENDRA_SECRETS_DIR= line, written by an earlier
-# --plain-keys): a choice is remembered, not silently overridden. Keys that already exist keep their form
-# either way (the miner reads it from its volume) until deploy/testnet-miner/encrypt-keys.sh is run.
-miner_keys_at_rest(){
-  local why
-  SECRETS_VALUE=""
-  if [ "$PLAIN_KEYS" = 1 ]; then
-    KEYS_AT_REST=plain
-    say "  [!] --plain-keys: a new keyring of this miner is created unencrypted in the miner-keys volume (and in every backup of it)."
-    return 0
-  fi
-  if [ -z "${DENDRA_SECRETS_DIR:-}" ] && [ -f "$MINER_KIT/.env" ] && grep -q '^DENDRA_SECRETS_DIR=$' "$MINER_KIT/.env" 2>/dev/null; then
-    KEYS_AT_REST=plain
-    say "  [i] keys at rest: unencrypted, as chosen at an earlier run (--plain-keys). To encrypt them: bash $MINER_KIT/encrypt-keys.sh"
-    return 0
-  fi
-  SECRETS_VALUE="$(miner_secrets_dir)"
-  why="$(secrets_dir_ok "$SECRETS_VALUE")" || die "the passphrase directory $SECRETS_VALUE cannot be used: $why. Set DENDRA_SECRETS_DIR=<an absolute path of its own, outside the clone> (moving keyring-passphrase there if it exists), or pass --plain-keys to keep the keys unencrypted."
-  ensure_miner_passphrase "$SECRETS_VALUE" || die "the keyring passphrase could not be prepared in $SECRETS_VALUE (see above). Nothing was started with it."
-  KEYS_AT_REST=encrypted
-  if [ "$MINER_PASSPHRASE_STATE" = created ]; then
-    say "  [OK] keyring passphrase created: $SECRETS_VALUE/keyring-passphrase (directory 0700, file 0600, outside the volume and the clone)"
-  else
-    say "  [OK] keyring passphrase kept: $SECRETS_VALUE/keyring-passphrase"
-  fi
-  say "      A new keyring is created encrypted with it. Keys that are already unencrypted stay so until: bash $MINER_KIT/encrypt-keys.sh"
-  say "      Back up this file with the miner-keys volume: without it an encrypted keyring is lost, unless its 24 words were written down."
-}
-
-# keys_banner_line -> one line of the final banner: where the keys are, and what to back up, read on the
-# volume by the running miner's own keyring module (python3 -m modea.keyring address: at_rest=). KEYS_AT_REST
-# says what a new keyring would be: a volume that already holds an unencrypted keyring keeps it until
-# encrypt-keys.sh runs, so this line reads the volume instead of announcing "(encrypted keyring)". A value it cannot read is reported, never guessed.
-keys_banner_line(){
-  local out st pf kr_cmd="python3 -m modea.keyring address /data/keys"
-  # The Go miner (G73) reads the same keyring through its own verb (dendra-miner keys address, the same lines) and its
-  # image has no python3: the verb is asked first, the Python module where the container has no such binary.
-  out="$( cd "$MINER_KIT" 2>/dev/null && docker compose exec -T miner /usr/local/bin/dendra-miner keys address /data/keys 2>/dev/null )"
-  st="$(printf '%s\n' "$out" | sed -n 's/^at_rest=//p' | head -1 | tr -d '\r')"
-  if [ -n "$st" ]; then kr_cmd="/usr/local/bin/dendra-miner keys address /data/keys"; else
-  out="$( cd "$MINER_KIT" 2>/dev/null && docker compose exec -T miner python3 -m modea.keyring address /data/keys 2>/dev/null )"
-  st="$(printf '%s\n' "$out" | sed -n 's/^at_rest=//p' | head -1 | tr -d '\r')"
-  fi
-  pf="${SECRETS_VALUE:-$(miner_secrets_dir)}/keyring-passphrase"
-  case "$st" in
-    encrypted)
-      printf '%s' "Docker volume 'miner-keys', keyring encrypted (read on the volume) + $pf -> back up both; losing the passphrase without the 24 words loses the account" ;;
-    clear)
-      printf '%s' "Docker volume 'miner-keys' = your miner identity, keys unencrypted (read on the volume) -> back it up; to encrypt: bash $MINER_KIT/encrypt-keys.sh"
-      [ "${KEYS_AT_REST:-}" = encrypted ] && printf '%s' " ($pf encrypts a new keyring only: the existing one stays unencrypted until then)" ;;
-    none)
-      printf '%s' "Docker volume 'miner-keys' holds no key yet: the miner creates it at its first start$( [ "${KEYS_AT_REST:-}" = encrypted ] && printf ' encrypted with %s' "$pf" || printf ' unencrypted')" ;;
-    both)
-      printf '%s' "Docker volume 'miner-keys' holds two keyrings (one unencrypted, one encrypted): the miner refuses to choose; bash $MINER_KIT/encrypt-keys.sh says which is which" ;;
-    *)
-      printf '%s' "Docker volume 'miner-keys' = your miner identity; whether its keys are encrypted was not read (the running miner did not answer): docker compose -p dendra-miner exec -T miner $kr_cmd" ;;
-  esac
-}
-
-# Both checks run before anything changes: a refused address or a contradictory --plain-keys stops the
-# run here, with no .env written, no container started, no file created.
 if [ -n "$PAYOUT_ADDRESS" ]; then
   _pwhy="$(payout_address_check "$PAYOUT_ADDRESS")"; _prc=$?
   case "$_prc" in
@@ -516,69 +289,42 @@ if [ -n "$PAYOUT_ADDRESS" ]; then
   esac
 fi
 if [ -n "$OWNER_ADDRESS" ]; then
-  [ "$ROLE" = miner ] || { printf '[join] --owner applies to a miner, not to --%s. Nothing was changed.\n' "$ROLE" >&2; refusal_link help; exit 2; }
-  _owhy="$(payout_address_check "$OWNER_ADDRESS")"; _orc=$?
-  case "$_orc" in
-    0) OWNER_ADDRESS="$(printf '%s' "$OWNER_ADDRESS" | tr 'A-Z' 'a-z')"
-       say "[join] owner $OWNER_ADDRESS: checksum verified. The miner's identity derives from it, and only its key registers, updates or deletes the miner." ;;
-    1) printf '[join] --owner %s is refused: %s. Nothing was changed.\n' "$OWNER_ADDRESS" "${_owhy:-not an account address}" >&2
-       refusal_link help; exit 2 ;;
-    *) printf '[join] --owner %s cannot be verified on this host: %s. Nothing was changed. A wrong owner is another identity: install python3 and run this again.\n' "$OWNER_ADDRESS" "${_owhy:-unknown}" >&2
-       refusal_link help; exit 2 ;;
-  esac
+  printf '[join] --owner applies to a miner, not to --%s. Nothing was changed.\n' "$ROLE" >&2; refusal_link help; exit 2
 fi
 if [ "$PLAIN_KEYS" = 1 ] && [ -e "$(miner_secrets_dir)/keyring-passphrase" ]; then
   printf '[join] --plain-keys refused: %s exists, so the keyring of this miner may already be encrypted with it, and unencrypted keys would be a keyring it cannot open. Nothing was changed. To keep a miner unencrypted, start from a new volume.\n' "$(miner_secrets_dir)/keyring-passphrase" >&2
   refusal_link help; exit 2
 fi
+if [ "${DENDRA_JOIN_LIB:-0}" != 1 ]; then
+  resolve_network
+  gas_price_form "$D_min_gas_price" || die "Restore min_gas_price in deploy/networks/$NETWORK.conf."
+  export DENDRA_MIN_GAS_PRICES="$D_min_gas_price"
+  CONFIG_URL=${CONFIG_URL:-$D_config_url}
+  if [ "$DRY_RUN" = 1 ]; then
+    say "Check the genesis, network rules and release signers, then sync the node in $NODE_KIT (${SYNC_CHOICE:-replay})."
+    say "Show the bond instructions for bash deploy/bond_validator.sh and schedule the validator health watch."
+    exit 0
+  fi
+fi
 
-# The network, after the checks of the options above and before the config is read (resolve_network).
-# Library mode (DENDRA_JOIN_LIB=1, the benches' seam at the end of this file) loads the functions on a fabricated
-# tree and runs no role: it resolves no network, and a bench that drives a function of the network sets NETWORK and
-# JOIN_CHAIN_ID itself. Every other run resolves it here, or stops.
-[ "${DENDRA_JOIN_LIB:-0}" = 1 ] || resolve_network
-
-# ---------------------------------------------------------------- (0) config
-# CONFIG_URL -> network-info.txt is parsed, never `source`d: downloaded text is not executed. Only the
-# expected keys are accepted, in strict KEY=VALUE format, and each value is validated against a safe
-# character set before assignment. This closes command injection over a plaintext CONFIG_URL: a value is
-# assigned literally (no eval), and any value containing shell metacharacters is rejected.
-# NET_INFO_LOADED=1 once a network-info.txt was read in this run; NET_SNAPSHOT_HEIGHT is the STATESYNC_TRUST_HEIGHT
-# it carries, empty when it carries none. Both are read by snapshot_past_upgrade only, never as a trust point.
 NET_INFO_LOADED=0; NET_SNAPSHOT_HEIGHT=""
-_load_config_url(){ # _load_config_url <url> [soft] -- soft: an unreachable URL warns and returns 1
+_load_config_url(){ # _load_config_url <url>
   local url="$1" tmp; tmp="$(mktemp)"
   if ! curl -fsSL "$url" -o "$tmp"; then
     rm -f "$tmp"
-    [ "${2:-}" = soft ] || die "CONFIG_URL unreachable: $url"
-    warn "CONFIG_URL unreachable: $url -- continuing with the settings already in the kits' .env files"
-    return 1
+    die "CONFIG_URL unreachable: $url"
   fi
   local k v line
   while IFS= read -r line; do
     case "$line" in \#*|"") continue;; esac
     k="${line%%=*}"; v="${line#*=}"
     case "$k" in
-      # DENDRA_CAPACITY_URL is listed deliberately: this allow-list drops any unknown key (that is its
-      # purpose, against injection), the derivation below cannot produce a usable value on this network,
-      # and without a way for the operator to publish the right one the joiner has no remedy at all.
-      # KIT_MIN and KIT_DEADLINE: the kit number below which the network's services refuse a
-      # kit, and the UTC instant from which they do. Read here for verify_kit_version; absent until the operator
-      # publishes them.
       CHAIN_ID|GENESIS_URL|GENESIS_SHA256|SEEDS|PERSISTENT_PEERS|DENDRA_NODE|DENDRA_RELAY|FAUCET|EXPLORER_URL|DENDRA_CAPACITY_URL|DENDRA_FINAL_SEASON_URL|CONSENSUS_EPOCH|CONSENSUS_EPOCH_PROVEN|KIT_VERSION|KIT_MIN|KIT_DEADLINE)
         # value must be a plain URL / host:port / node-id / hex: no shell metacharacters, no spaces
         case "$v" in
           *[!A-Za-z0-9:/._@,-]*) warn "config: value for $k rejected (invalid characters) — ignored"; continue;;
         esac
         export "$k=$v";;
-      # The miner image is code, not a network setting, and this file arrives over plain HTTP.
-      # It stays off the allow-list above: whoever can rewrite network-info.txt in transit would choose
-      # the image this script pulls and runs, next to the volume that holds the miner's keys. A digest
-      # pins bytes, not their author: an attacker's digest is just as well-formed. The pin is read from
-      # the clone instead (docker/MINER_IMAGE, see miner_image_pin), which arrives over HTTPS git like
-      # docker/GENESIS_SHA256. It is reported rather than silently dropped, so an operator who still
-      # publishes the key learns that it no longer does anything.
-      DENDRA_MINER_IMAGE) say "  [i] config: DENDRA_MINER_IMAGE served by CONFIG_URL is ignored: the miner image is pinned by docker/MINER_IMAGE in your clone";;
       # The state-sync trust point, where a new node's trust begins, does not come from this file either.
       # A light client starts from the trusted hash, not from the genesis, so a trust point read from this
       # plain-HTTP file let whoever sits on the path hand a new node their own chain, bypassing the
@@ -591,7 +337,7 @@ _load_config_url(){ # _load_config_url <url> [soft] -- soft: an unreachable URL 
       STATESYNC_RPC|STATESYNC_TRUST_HEIGHT|STATESYNC_TRUST_HASH)
         [ "$k" = STATESYNC_TRUST_HEIGHT ] && NET_SNAPSHOT_HEIGHT="$v"
         [ -z "$v" ] || say "  [i] config: $k served by CONFIG_URL is ignored: the state-sync trust point is derived over TLS from docker/STATESYNC_RPC in your clone";;
-      # The node image is code, like the miner image: pinned by docker/NODE_IMAGE in the clone only.
+
       DENDRA_NODE_IMAGE) say "  [i] config: DENDRA_NODE_IMAGE served by CONFIG_URL is ignored: the node image is pinned by docker/NODE_IMAGE in your clone";;
       *) : ;;  # unknown key = ignored (no execution of remote content)
     esac
@@ -600,40 +346,16 @@ _load_config_url(){ # _load_config_url <url> [soft] -- soft: an unreachable URL 
   NET_INFO_LOADED=1
   say "[join] config loaded from CONFIG_URL (${DENDRA_NODE:-?} / ${DENDRA_RELAY:-?} / ${FAUCET:-?})"
 }
-# A re-run without CONFIG_URL reads the one this kit was set up from. The miner kit's .env names it
-# (run_miner writes it there), and without it a plain `bash deploy/join.sh` reaches run_miner with no
-# network settings in the shell: the node kit is rewritten (its RPC moved to loopback) while the miner
-# kit's .env is not, and a miner written by an older join.sh keeps dialling host.docker.internal, where
-# nothing answers any more. Only when the shell names none of the three settings: an explicit one wins.
-# Read softly: a network-info that does not answer today leaves the kit as it is (run_miner still points
-# the miner at its own node, in place), rather than stopping a re-run that worked without it.
-_CU_SOFT=""
-if [ -z "${CONFIG_URL:-}" ] && [ "$ROLE" = miner ] && [ -f "$MINER_KIT/.env" ] \
-   && [ -z "${DENDRA_NODE:-}${DENDRA_RELAY:-}${FAUCET:-}" ]; then
-  _cu="$(sed -n 's/^CONFIG_URL=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-  case "$_cu" in
-    ""|*[!A-Za-z0-9:/._~%?=+@,-]*) : ;;
-    *) CONFIG_URL="$_cu"; _CU_SOFT=soft; say "[join] CONFIG_URL read from $MINER_KIT/.env ($_cu)" ;;
-  esac
-fi
-if [ -n "${CONFIG_URL:-}" ] && _load_config_url "$CONFIG_URL" $_CU_SOFT; then
-  :
-elif [ -f "$MINER_KIT/.env" ] && [ "$ROLE" = miner ]; then
-  say "[join] config from $MINER_KIT/.env"
-elif [ "$ROLE" = validator ] && [ -f "$(node_settings_file)" ]; then
+if [ -n "${CONFIG_URL:-}" ]; then
+  _load_config_url "$CONFIG_URL"
+elif [ -f "$(node_settings_file)" ]; then
   say "[join] config from $(node_settings_file)"
 fi
 # The chain the config names is the chain the network's declaration names (check_network_chain_id), before
 # anything below reads the config. Library mode resolves no network (see resolve_network).
 [ "${DENDRA_JOIN_LIB:-0}" = 1 ] || check_network_chain_id
-# A re-run without DENDRA_UPDATE_HINT reads the one this copy was set up with. A package pinned to a release tag
-# (HiveOS, install.sh --ref) names how its copy updates in DENDRA_UPDATE_HINT, and persist_kit_update keeps it in
-# the miner kit's .env (DENDRA_KIT_UPDATE_HINT). The recorded re-run (DENDRA_KIT_RERUN), a hand-run
-# `bash deploy/join.sh` and a HiveOS miner started again without re-installing name none: without this read, such
-# a re-run would write the git instruction of a clone that follows main over the package's own, and the hourly watch
-# would then send a copy pinned to a tag to main. A run that names one wins. Only the characters
-# persist_kit_update writes are read; anything else is ignored, and reported. A copy that stops updating that way
-# drops the line from its .env by hand.
+
+# A pinned installation can have recorded its own update instructions in the old kit.
 if [ -z "${DENDRA_UPDATE_HINT:-}" ] && [ -f "$MINER_KIT/.env" ]; then
   _uh="$(sed -n 's/^DENDRA_KIT_UPDATE_HINT=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
   if [ -n "$_uh" ] && [ -z "$(printf '%s' "$_uh" | LC_ALL=C tr -d 'A-Za-z0-9 :/._~%?=+@,;&()-')" ]; then
@@ -642,319 +364,7 @@ if [ -z "${DENDRA_UPDATE_HINT:-}" ] && [ -f "$MINER_KIT/.env" ]; then
     warn "DENDRA_KIT_UPDATE_HINT in $MINER_KIT/.env holds a character join.sh does not write: ignored (the update instruction is the git one of a clone)."
   fi
 fi
-# The GPU mining switch of the Dendra application (deploy/app/dendra_app.py::GPU_OFF_KEYS): while GPU mining is off,
-# the kit's .env names the CPU engine in DENDRA_SERVE_ENDPOINT, and the miner answers on the CPU with the judge model,
-# which it may do only as a judge (serve_guard.py). --no-judge is then refused before anything changes: the card is
-# turned on first. No line, or an empty one, is the switch on (deploy/app/dendra_app.py::_gpu_on removes the lines).
-if [ "$ROLE" = miner ] && [ "$NO_JUDGE" = 1 ] && [ -f "$MINER_KIT/.env" ]; then
-  _se="$(awk -v k=DENDRA_SERVE_ENDPOINT '{ sub(/[[:cntrl:]]+$/, "") } index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { print v }' "$MINER_KIT/.env" 2>/dev/null)"
-  if [ -n "$_se" ]; then
-    echo "[join] refused: --no-judge while GPU mining is off on this kit (DENDRA_SERVE_ENDPOINT=$_se in $MINER_KIT/.env): the miner then answers on the CPU with the judge model, which it may do only as a judge, and serve_guard.py would refuse it. Turn GPU mining on first, in the Dendra application, then run this command again. Nothing was changed." >&2
-    refusal_link judge; exit 2
-  fi
-fi
-# Three settings a re-run keeps unless the command line names them: the recorded refusal of the judge
-# seat (DENDRA_NO_JUDGE=1, cleared by --judge), the automatic update switch (DENDRA_AUTO_UPDATE) and the payout
-# lock (DENDRA_PAYOUT_LOCK). Read, never sourced; a value outside its two words is ignored and said.
-if [ "$ROLE" = miner ] && [ -f "$MINER_KIT/.env" ]; then
-  _nj="$(sed -n 's/^DENDRA_NO_JUDGE=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-  if [ "$JUDGE" != 1 ] && [ "$NO_JUDGE" != 1 ] && [ "$_nj" = 1 ]; then
-    NO_JUDGE=1; say "[join] the judge seat was declined on this kit (DENDRA_NO_JUDGE=1 in $MINER_KIT/.env): kept. --judge asks for it again."
-  fi
-  if [ -z "$AUTO_UPDATE" ]; then
-    _au="$(sed -n 's/^DENDRA_AUTO_UPDATE=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-    case "$_au" in 0|1) AUTO_UPDATE="$_au" ;; "") : ;; *) warn "DENDRA_AUTO_UPDATE=$_au in $MINER_KIT/.env is neither 0 nor 1: ignored (the update stays on)." ;; esac
-  fi
-  if [ -z "$PAYOUT_LOCK" ]; then
-    _pl="$(sed -n 's/^DENDRA_PAYOUT_LOCK=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-    case "$_pl" in 0|1) PAYOUT_LOCK="$_pl" ;; "") : ;; *) warn "DENDRA_PAYOUT_LOCK=$_pl in $MINER_KIT/.env is neither 0 nor 1: ignored (no lock is asked for)." ;; esac
-  fi
-fi
-[ -n "$AUTO_UPDATE" ] || AUTO_UPDATE=1
-[ -n "$PAYOUT_LOCK" ] || PAYOUT_LOCK=0
 
-# Canonical defaults. DENDRA_EMBED_MODE=backend is fixed for the network (the 'hash' bag-of-words
-# measures words, not meaning, so a mixed committee would misverify). Judge model is RAM-based (see below).
-# The operator's explicit choice, captured before any default is applied.
-# Without this capture, `DENDRA_MODEL_ID=... bash join.sh` would be set here and silently overwritten
-# further down: an operator who asks for a precise model (because the on-chain registry requires it, or
-# to stay homogeneous with the rest of the network) would get something else and never find out. A
-# script may propose a default; it must not silently cancel an instruction.
-DENDRA_MODEL_ID_EXPLICIT="${DENDRA_MODEL_ID:-}"
-export DENDRA_MODEL_ID="${DENDRA_MODEL_ID:-llama3.1:8b-instruct-q4_K_M}"
-export DENDRA_EMBED_MODE=backend
-export DENDRA_EMBED_API_MODEL="${DENDRA_EMBED_API_MODEL:-nomic-embed-text}"
-# Stable identity across runs.
-# A `$RANDOM` suffix would mint a new miner on every run: new key, new address, previous stake lost,
-# and the on-chain registration to redo (from an empty account, hence impossible). The `miner-keys`
-# volume is not enough to preserve the identity: MINER_ID is what designates it, so a re-run that drew a
-# new one would lose everything. The identity already written in the kit's .env is reused;
-# `--id` still takes precedence.
-# Carry-over is only valid while the chain accepts chosen identifiers. From consensus epoch 3 the
-# chain derives the miner id from the signing address and refuses anything else, so an id inherited
-# from a previous genesis is rejected at registration, and the daemon would keep retrying against a
-# rule it cannot satisfy, which reads as "the network is broken" rather than "this id is stale".
-if [ -z "$MINER_ID" ] && [ -f "$MINER_KIT/.env" ]; then
-  MINER_ID="$(grep -E '^MINER_ID=' "$MINER_KIT/.env" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r' | tr -d '[:space:]')"
-  case "$MINER_ID" in
-    dm1*) [ -n "$MINER_ID" ] && say "[join] miner identity reused from .env: $MINER_ID (stake preserved)" ;;
-    "")   : ;;
-    # This branch does not `exit 2`: that would lock every newcomer out on their second run, on an
-    # identifier this script wrote on the first (it derives `m-<hash>` below and puts it in the
-    # .env, while the chain accepts only an id derived from the address).
-    # The daemon resolves and persists the accepted identity in its own volume
-    # (`miner.py`, `resolved-identity`), so a stale name here is not fatal: the next start
-    # resumes the identity that actually holds the stake instead of minting a new one. What is left is
-    # worth a note, not a refusal.
-    *)    say "  [i] '$MINER_ID' in $MINER_KIT/.env is not a derived identifier (dm1...)."
-          say "      The chain derives the miner id from your address and refuses any other value, so"
-          say "      this name is not what will be registered. The daemon resolves the right one at"
-          say "      startup and remembers it, so your registration and stake survive restarts."
-          say "      Nothing to do. If you want the file to match what runs, read the dm1... value"
-          say "      from the miner's first log line and put it here."
-          say "      Note: an identity from an earlier genesis carries no balance — a fresh genesis"
-          say "      starts every account at zero, whatever the identifier says." ;;
-  esac
-fi
-# Identity default: never the hostname. Whatever lands here is written into the on-chain miner
-# registry, world-readable and permanent. A registry entry cannot be edited or withdrawn, so a
-# hostname reaching this variable is a leak that no later fix repairs.
-# The pseudonym is derived from the machine id, like `_PSEUDO` in deploy/hw_probe.sh: stable across
-# restarts (so the stake and the track record survive), reproducible by its owner alone (run the same
-# sha256 locally to find yourself in a list), and meaningless to anyone else.
-# Naming yourself stays possible with --id, as a deliberate act, never something a script inherits
-# from a forgotten $(hostname).
-# The braces matter. `a || b || c | sha256sum` parses as `a || b || (c | sha256sum)`: the pipeline
-# binds to the last alternative only, so a successful fallback would emit its value unhashed.
-PSEUDO_ID="m-$( { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo machine; } | tr -d '\n' | head -c 64 | sha256sum | cut -c1-10)"
-[ -n "$MINER_ID" ] || MINER_ID="$PSEUDO_ID"
-# Anti-deanonymization guard: same rule, same floor and same remedy as the one in deploy/hw_probe.sh
-# (its `_HOSTNAME` 4-character floor and the inclusion test that follows it).
-# The test is inclusion, not equality, because callers build identifiers by concatenation: a name that
-# merely contains the hostname leaks it just as completely as one that equals it.
-# The 4-character floor is part of the rule. Hostnames like `pc`, `vm` or `dev` are substrings of
-# ordinary text and identify nobody, so without the floor the guard fires on identifiers that leak
-# nothing, including the pseudonym it hands out.
-# The identifier is replaced, not refused. Refusing would cost the operator their whole join over a
-# name the script can simply fix, with the same privacy outcome. Publishing the machine name stays
-# possible, as a deliberate act.
-_HOSTNAME="$(hostname 2>/dev/null || echo '')"
-[ "${#_HOSTNAME}" -ge 4 ] || _HOSTNAME='__too_short_to_identify__'
-case "$MINER_ID" in
-  *"$_HOSTNAME"*)
-    if [ "${DENDRA_ACCEPT_PUBLIC_NAME:-0}" = "1" ]; then
-      say "  [!] the identity '$MINER_ID' contains this machine's hostname, kept because"
-      say "      DENDRA_ACCEPT_PUBLIC_NAME=1. It goes into the on-chain miner registry: world-readable,"
-      say "      and never editable nor withdrawable."
-    else
-      say "  [!] the identity '$MINER_ID' contains this machine's hostname. It would be written on-chain,"
-      say "      publicly and permanently -> replaced by the pseudonym '$PSEUDO_ID'."
-      say "      To publish the machine name instead, set DENDRA_ACCEPT_PUBLIC_NAME=1: a choice, never"
-      say "      something a script inherits from a forgotten hostname."
-      MINER_ID="$PSEUDO_ID"
-    fi ;;
-esac
-
-# Judge model. The probe seats a judge only on the CPU, with the MoE qwen3:30b-a3b, from MOE_CPU_MIN_RAM_MB
-# of system RAM, with or without a GPU (deploy/hw_probe.sh says why no judge sits on the GPU). Never qwen3:4b (removed:
-# false-slashes in a distributed setting). Every judge the kit seats runs the model the chain names
-# (the JUDGE model in force, `dendrad query modelregistry current-models`, field judge.model.id) unless
-# DENDRA_JUDGE_MODEL overrides it, so this kit brings no judge-model
-# diversity of its own (that diversity is not decided yet). The on-chain verdict carries the model that
-# judged (judge_worker.py::main declares judge_model, never DENDRA_JUDGE_MODEL_ID as such), so judge-model
-# diversity stays measurable.
-# The single source of truth for both the served model and the judge eligibility is deploy/hw_probe.sh:
-# it measures the real VRAM/RAM, sizes the model to the card, and gates the judge seat behind an
-# allow-list of validated judge models. A second, RAM-only heuristic here would diverge from
-# it: it could seat a judge on a 4 GB card (RAM says yes, VRAM says no) and hand the miner a model bigger
-# than its card. One probe, one answer.
-HW_PROBE="$REPO/deploy/hw_probe.sh"
-# The judge gate has three answers and is read as such. `--can-judge` prints true or false (a reading,
-# exit 0) or unknown (exit 3: the RAM was not read, nothing was decided). It is asked directly rather than
-# picked out of the JSON with a pattern: a gate is never a text match, and an unread probe is never `false`.
-HW_JSON=""; HW_CAN_JUDGE="unknown"; HW_MODEL=""; HW_JUDGE_MODEL=""; HW_TIER=""
-# --plan asks the engine nothing: the probe's one docker call (where Docker keeps the weights) is skipped and
-# that disk figure reads unread -- the plan prints no disk figure.
-_HW_ND=""; [ "$PLAN_ONLY" = 1 ] && _HW_ND="--no-docker"
-if [ -r "$HW_PROBE" ]; then
-  HW_JSON="$(tr -d '\r' < "$HW_PROBE" | bash -s -- --json $_HW_ND 2>/dev/null || true)"
-  HW_CAN_JUDGE="$(tr -d '\r' < "$HW_PROBE" | bash -s -- --can-judge $_HW_ND 2>/dev/null | tail -1)"
-  case "$HW_CAN_JUDGE" in true|false) : ;; *) HW_CAN_JUDGE="unknown" ;; esac
-  HW_MODEL="$(printf '%s' "$HW_JSON" | grep -o '"model":"[^"]*"' | cut -d'"' -f4)"
-  HW_JUDGE_MODEL="$(printf '%s' "$HW_JSON" | grep -o '"judge_model":"[^"]*"' | cut -d'"' -f4)"
-  HW_TIER="$(printf '%s' "$HW_JSON" | grep -o '"tier":[0-9]*' | cut -d: -f2)"
-  # The probe decides only when the operator imposed nothing, and when it decides, it says so: on a
-  # large card it returns a top tier (qwen3:30b-a3b, ~19 GB) instead of the 8B announced at the top of
-  # this file, which changes both what is downloaded and the model served to the network. A choice of
-  # that reach must not be discovered by reading a generated .env.
-  if [ -n "${DENDRA_MODEL_ID_EXPLICIT:-}" ]; then
-    export DENDRA_MODEL_ID="$DENDRA_MODEL_ID_EXPLICIT"
-    [ -n "$HW_MODEL" ] && [ "$HW_MODEL" != "$DENDRA_MODEL_ID" ] && \
-      say "  [i] model imposed by you: $DENDRA_MODEL_ID (the probe would have picked $HW_MODEL for this hardware)"
-  elif [ -n "$HW_MODEL" ]; then
-    export DENDRA_MODEL_ID="$HW_MODEL"
-    say "  [i] model chosen by the probe: $HW_MODEL (tier ${HW_TIER:-?}, sized from the GPU's memory; without a usable GPU, the judge model)."
-    say "      To impose your own:  DENDRA_MODEL_ID=<model> bash deploy/join.sh ..."
-  fi
-fi
-# The judge by default, decided on the probe's three answers and nothing else. `true` seats
-# the judge unless the operator declined it (--no-judge, or the refusal recorded in the kit's .env); `false`
-# seats nothing; `unknown` seats nothing and says why, since an unread gate is not a pass. The seat decided
-# here is the default one (JUDGE_DEFAULTED=1): check_prereqs holds it to the disk floor before anything is
-# pulled, and run_miner says what it downloads. A machine without a usable card is decided by engine_decide,
-# which implies the seat or refuses the machine; --no-judge is refused there (run_miner).
-if [ "$ROLE" = miner ] && [ "$JUDGE" != 1 ] && [ "$NO_JUDGE" != 1 ]; then
-  case "$HW_CAN_JUDGE" in
-    true) JUDGE=1; JUDGE_DEFAULTED=1
-          say "  [i] judge: on by default, this machine can judge (deploy/hw_probe.sh --can-judge: true). --no-judge declines the seat." ;;
-    false) say "  [i] judge: none, this machine cannot judge (deploy/hw_probe.sh --can-judge: false; the judge needs MOE_CPU_MIN_RAM_MB of system RAM)." ;;
-    *) say "  [i] judge: none, whether this machine can judge is unknown (deploy/hw_probe.sh --can-judge gave no reading: its RAM was not read). An unread gate seats no judge; run bash deploy/hw_probe.sh to see what it reads." ;;
-  esac
-elif [ "$ROLE" = miner ] && [ "$NO_JUDGE" = 1 ]; then
-  say "  [i] judge: declined (--no-judge). This miner declares no judge, and its daemon withdraws one an earlier run left (it reads the chain once every ten minutes at most), so the chain stops drawing it into new juries; the refusal is recorded in the kit's .env (DENDRA_NO_JUDGE=1), and --judge lifts it."
-fi
-
-# The role of this machine on the testnet, decided by the probe and nowhere else (deploy/hw_probe.sh --role):
-# miner (a usable card) | judge (no usable card, at least MOE_CPU_MIN_RAM_MB of RAM) | refused (below it) |
-# unknown (RAM unread, or no reading at all). Line 1 of the probe's answer is the word, the rest says why.
-# hw_role [--no-gpu] -> HW_ROLE, HW_ROLE_WHY. A word that is none of the three readings, or a code that does not
-# go with it, is unknown: a gate is never read from a text that merely looks like an answer.
-HW_ROLE="unknown"; HW_ROLE_WHY=""
-hw_role(){
-  local out rc w
-  HW_ROLE=unknown; HW_ROLE_WHY="the hardware probe ($HW_PROBE) is not readable in this clone, so nothing decided this machine's role"
-  [ -r "$HW_PROBE" ] || return 0
-  out="$(tr -d '\r' < "$HW_PROBE" | bash -s -- --role "$@" 2>/dev/null)"; rc=$?
-  w="$(printf '%s\n' "$out" | head -1 | tr -d '[:space:]')"
-  HW_ROLE_WHY="$(printf '%s\n' "$out" | tail -n +2)"
-  case "$rc:$w" in
-    0:miner|0:judge|0:refused) HW_ROLE="$w" ;;
-    3:unknown) HW_ROLE=unknown ;;
-    *) HW_ROLE=unknown; HW_ROLE_WHY="deploy/hw_probe.sh --role gave no reading (exit $rc, answer '${w:-<empty>}'): nothing decided this machine's role" ;;
-  esac
-  return 0
-}
-hw_role
-
-# DENDRA_JUDGE_MODEL is a judge model or nothing. Taken as given, on a machine without a usable GPU it would
-# become the model served on the CPU instance (engine_decide compares only DENDRA_MODEL_ID), so
-# DENDRA_JUDGE_MODEL=llama3.2:1b would put a mining model back on the CPU under the name "no mining model"; and on
-# every machine it is written at rank 1 of the judge's precedence, above the model the chain pins: an unvalidated
-# judge votes against correct answers worded differently and costs honest miners their stake. So the value is
-# asked of the probe's allow-list (deploy/hw_probe.sh --judge-allowed: the hard list, which the environment may
-# only narrow), before anything is written. An allow-list that cannot be read seats nothing.
-if [ "$ROLE" = miner ] && [ -n "${DENDRA_JUDGE_MODEL:-}" ]; then
-  _ja=""
-  [ -r "$HW_PROBE" ] && _ja="$(tr -d '\r' < "$HW_PROBE" | bash -s -- --judge-allowed "$DENDRA_JUDGE_MODEL" 2>/dev/null | head -1)"
-  case "$_ja" in
-    true) say "  [i] DENDRA_JUDGE_MODEL=$DENDRA_JUDGE_MODEL is on the judge allow-list of deploy/hw_probe.sh." ;;
-    false)
-      printf '[join] refused: DENDRA_JUDGE_MODEL=%s is not on the judge allow-list of deploy/hw_probe.sh (bash deploy/hw_probe.sh --judge-allowed <model> answers it). It would sit above the model the chain pins and, on a machine without a usable GPU, be the model served on the CPU. Unset it: the judge then runs the model the chain pins. Nothing was changed.\n' "$DENDRA_JUDGE_MODEL" >&2
-      refusal_link judge; exit 2 ;;
-    *)
-      printf '[join] refused: whether DENDRA_JUDGE_MODEL=%s is a judge model could not be read (%s --judge-allowed gave no reading): an unread allow-list seats nothing. Nothing was changed.\n' "$DENDRA_JUDGE_MODEL" "$HW_PROBE" >&2
-      refusal_link judge; exit 2 ;;
-  esac
-fi
-
-_pick_judge_model(){
-  [ -n "${DENDRA_JUDGE_MODEL:-}" ] && { echo "$DENDRA_JUDGE_MODEL"; return; }
-  [ -n "$HW_JUDGE_MODEL" ] && { echo "$HW_JUDGE_MODEL"; return; }
-  # The judge model the network names on chain (the JUDGE model in force, `query modelregistry current-models`,
-  # field judge.model.id), which the probe seats on the CPU. A different fallback would be downloaded and never
-  # used (the worker runs the on-chain model first), leaving a mute seat.
-  echo "qwen3:30b-a3b-instruct-2507-q4_K_M"
-}
-
-# Judge-seat gate: an under-powered or unvalidated judge votes against answers that are correct but
-# worded differently, and an unfair verdict costs an honest miner its stake. A node may mine on any
-# hardware; it may only judge when the probe says so.
-_assert_can_judge(){
-  [ "$HW_CAN_JUDGE" = "true" ] && return 0
-  if [ "$HW_CAN_JUDGE" != "false" ]; then
-    warn "whether this machine can judge is unknown: deploy/hw_probe.sh could not read its system RAM, so the judge"
-    warn "gate (MOE_CPU_MIN_RAM_MB) decided nothing. An unread gate is not an open one: the role is not granted."
-    warn "It can mine normally. Run 'bash deploy/hw_probe.sh' to see what it reads."
-    return 1
-  fi
-  warn "this machine is not eligible to judge: the judge runs on the CPU and needs MOE_CPU_MIN_RAM_MB of system RAM."
-  warn "It can mine normally. Seating an under-powered judge penalises honest miners, so the role is refused."
-  warn "Run 'bash deploy/hw_probe.sh' to see the role it grants and the RAM it reads."
-  return 1
-}
-
-# ---------------------------------------------------------------- the engine: on the card, or the judge on the CPU
-# No mining model on the CPU (the testnet's rule). A miner whose card Docker can use mines on it, as before
-# (ENGINE=gpu). Otherwise the probe decides, as for a machine without a card: judge -> ENGINE=cpu-judge (the judge
-# model on the kit's CPU instance, which also answers the requests the chain assigns this miner; no mining model
-# is pulled); refused or unknown -> refused here, before anything is written, exit 2, with the probe's reason.
-# A card the host lists and Docker cannot reach is decided again with --no-gpu: the probe saw it, the engine
-# cannot use it, and the host's reading alone would make it a miner that infers on the CPU.
-ENGINE=""
-# ollama_image -> the inference engine image the kit pins: the one `x-ollama-image` line of the miner kit's compose
-# file, which every service running the engine points at. Empty when that line cannot be read: the GPU checks then
-# say they measured nothing, rather than pull an image the miner would not run.
-ollama_image(){
-  awk -F'"' '$1 == "x-ollama-image: &ollama-image " && $2 ~ /^ollama.ollama:/ && NF == 3 { print $2; exit }' \
-    "$MINER_KIT/docker-compose.yml" 2>/dev/null
-}
-# A refusal changes nothing, so it stops nothing either. A kit already installed on this machine keeps running with
-# the image and the .env it was started with, and the start paths of the kit (the application's Start button,
-# miner_health.sh's remedies, a HiveOS resume) start it again as it is. This is reported, with the one command that
-# stops it, after the procedure that keeps its stake: a registered miner stopped before it has filed the reveals its own
-# audited jobs wait for can be slashed, and a stopped miner is exposed to the availability slash where the chain
-# arms it (deploy/testnet-miner/exit-miner.sh --help gives that procedure, and exit-miner.sh reads what holds it).
-engine_kit_note(){
-  [ -f "$MINER_KIT/.env" ] || return 0
-  printf '       A miner kit is already installed here (%s/.env), and this refusal does not stop it. The testnet runs\n' "$MINER_KIT" >&2
-  printf '       no mining model on the CPU: if it serves one, first read  exit-miner.sh --help of the testnet kit\n' >&2
-  printf '       (a registered miner stopped too early can be slashed), then stop it with  docker compose -p dendra-miner stop\n' >&2
-  return 0
-}
-engine_decide(){
-  if [ "$GPU_OK" = 1 ] && [ "$TOOLKIT_OK" = 1 ]; then
-    # The probe decided the role with the card (hw_role above). judge or refused with a card in place means no model
-    # of the network fits its memory (deploy/hw_probe.sh::SMALLEST_MODEL_CARD_MB): the card is not used, and the role
-    # stands as on a machine without one. An unknown reading keeps the card, as before.
-    case "$HW_ROLE" in
-      judge|refused)
-        GPU_OK=0
-        say "  [i] The card is not used: no model of the network fits its memory (deploy/hw_probe.sh --role: $HW_ROLE)." ;;
-      *) ENGINE=gpu; return 0 ;;
-    esac
-  fi
-  if [ "$HW_ROLE" = miner ] || [ "$GPU_OK" = 1 ]; then hw_role --no-gpu; fi
-  case "$HW_ROLE" in
-    judge)
-      ENGINE=cpu-judge
-      # The served model is the judge model, decided here so that everything after (the override, the .env,
-      # the banner) names the same one. A mining model asked for by name is refused, never served on the CPU.
-      local m; m="$(_pick_judge_model)"
-      if [ -n "${DENDRA_MODEL_ID_EXPLICIT:-}" ] && [ "$DENDRA_MODEL_ID_EXPLICIT" != "$m" ]; then
-        printf '[join] refused: DENDRA_MODEL_ID=%s asks for a model to mine with, and this machine has no usable GPU: on the CPU it serves the judge model (%s) only. Unset DENDRA_MODEL_ID. Nothing was changed.\n' "$DENDRA_MODEL_ID_EXPLICIT" "$m" >&2
-        refusal_link need; exit 2
-      fi
-      export DENDRA_MODEL_ID="$m"
-      say "  [i] Role: judge on the CPU (deploy/hw_probe.sh --role: judge). Served model: $m, on the CPU instance."
-      printf '%s\n' "$HW_ROLE_WHY" | sed 's/^/      /'
-      return 0 ;;
-    refused)
-      printf '[join] refused: this machine has no role on the testnet (deploy/hw_probe.sh --role: refused).\n' >&2
-      printf '%s\n' "$HW_ROLE_WHY" | sed 's/^/       /' >&2
-      printf '       Nothing was changed.\n' >&2
-      engine_kit_note
-      refusal_link need; exit 2 ;;
-    *)
-      printf '[join] refused: whether this machine can join is unknown (deploy/hw_probe.sh --role: unknown).\n' >&2
-      printf '%s\n' "${HW_ROLE_WHY:-the probe gave no reason}" | sed 's/^/       /' >&2
-      printf '       Run bash %s to see what it reads. Nothing was changed.\n' "$HW_PROBE" >&2
-      engine_kit_note
-      refusal_link need; exit 2 ;;
-  esac
-}
-
-# ---------------------------------------------------------------- (a) pre-flight (fail-fast + remediation)
-GPU_OK=0; TOOLKIT_OK=0
 check_prereqs(){
   say "== [join] pre-flight =="
   # Docker + compose v2
@@ -968,137 +378,22 @@ check_prereqs(){
     exit 1
   fi
   say "  [OK] docker compose"
-  # Minimal config per role
-  if [ "$ROLE" = miner ]; then
-    { [ -n "${DENDRA_NODE:-}" ] && [ -n "${DENDRA_RELAY:-}" ] && [ -n "${FAUCET:-}" ]; } \
-      || { [ -f "$MINER_KIT/.env" ]; } \
-      || die "missing config: provide CONFIG_URL=<network-info.txt> (recommended) or fill $MINER_KIT/.env"
-  else
-    [ -r "$NODE_KIT/docker-compose.yml" ] || die "the node kit is missing $NODE_KIT/docker-compose.yml"
-    { [ -n "${GENESIS_URL:-}" ]; } || { [ -f "$(node_settings_file)" ]; } \
-      || die "missing config: provide CONFIG_URL=<network-info.txt> (GENESIS_URL/SHA256/SEEDS) or fill $NODE_KIT/.env"
-  fi
-  # NVIDIA GPU: a card Docker can use mines on it; without one, engine_decide applies the testnet's CPU rule
-  # (a judge on the CPU, or refused: no mining model runs on the CPU). The whole block concerns miners only.
-  # Inference is what needs a card, and only the miner serves a model: a validator syncs, signs blocks
-  # and contributes to the seed, none of which touches a GPU. So on --validator there is no missing
-  # hardware to report, and no role to decide.
-  if [ "$ROLE" = miner ]; then
-    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-      GPU_OK=1
-      say "  [OK] GPU: $(nvidia-smi -L | head -1)"
-      local vram
-      vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
-      if [ -n "$vram" ] && [ "$vram" -lt 6000 ] 2>/dev/null; then
-        warn "VRAM ~${vram} MB: a small card; the probe decides below whether a model of the network fits it."
-      fi
-      # `--entrypoint` is required here: the ollama/ollama image sets ENTRYPOINT=/bin/ollama, so
-      # `docker run ollama/ollama nvidia-smi` runs `ollama nvidia-smi`, an unknown command that fails
-      # whatever the state of the toolkit. Without it the test could never succeed: the GPU override would
-      # never be written and every miner using this kit would infer on the CPU while `nvidia-smi` answers
-      # on the host.
-      # The image is the engine the kit pins (ollama_image): the check pulls the image the miner will run,
-      # never a `latest` it would not.
-      local oimg; oimg="$(ollama_image)"
-      if [ -z "$oimg" ]; then
-        warn "the engine image the kit pins could not be read ($MINER_KIT/docker-compose.yml, its x-ollama-image line):"
-        warn "  whether Docker sees the GPU was not measured. The clone is incomplete: update it, then run this again."
-      elif docker run --rm --gpus all --entrypoint nvidia-smi "$oimg" -L >/dev/null 2>&1; then
-        TOOLKIT_OK=1; say "  [OK] nvidia-container-toolkit (GPU visible to Docker)"
-      else
-        warn "GPU seen by the host but not by Docker -> install nvidia-container-toolkit to mine on it."
-        warn "  check by hand:  docker run --rm --gpus all --entrypoint nvidia-smi $oimg -L"
-      fi
-    else
-      say "  [i] no NVIDIA GPU usable here (nvidia-smi absent or failing)."
-    fi
-    engine_decide
-  else
-    say "  [i] GPU: none required for this role. A validator serves no model — it syncs, signs blocks"
-    say "      and feeds the committee seed, and none of that runs inference."
-  fi
-  # Disk
-  local freeg droot jfree jfloor jpath
+  [ -r "$NODE_KIT/docker-compose.yml" ] || die "the node kit is missing $NODE_KIT/docker-compose.yml"
+  [ -n "${GENESIS_URL:-}" ] || [ -f "$(node_settings_file)" ] \
+    || die "missing config: provide CONFIG_URL=<network-info.txt> (GENESIS_URL/SHA256/SEEDS) or fill $NODE_KIT/.env"
+  local freeg
   freeg=$(df -BG --output=avail "$REPO" 2>/dev/null | tail -1 | tr -dc '0-9')
-  [ -n "$freeg" ] && [ "$freeg" -lt 10 ] 2>/dev/null && warn "free disk ${freeg}G under the clone: the served model, the images and the chain state -> plan for >=10-15 GB."
-  # The judge model is the large pull (its size is stated next to its tag in deploy/testnet-miner/docker-compose.yml,
-  # service judge-model-init), and it lands under Docker's data root, where the node's volume lives too, not
-  # under this clone. A judge (the role on the CPU, or --judge on a machine that can judge) reads that disk against
-  # the judge floor of deploy/install.sh: DENDRA_MIN_DISK_GB_JUDGE, with the same default (one figure, two readers;
-  # the installer bench of the development repository checks they are equal). It warns and does not refuse: on a re-run of a judge whose
-  # model is already pulled, that model is counted as used space. Under WSL the data root is a sparse virtual disk
-  # that reports its own maximum, so the Windows drive is read, as deploy/install.sh does. A size it cannot read is reported.
-  if [ "$ROLE" = miner ] && { [ "${ENGINE:-}" = cpu-judge ] || { [ "$JUDGE" = 1 ] && [ "$HW_CAN_JUDGE" = true ]; }; }; then
-    jfloor="${DENDRA_MIN_DISK_GB_JUDGE:-32}"
-    if grep -qi microsoft /proc/version 2>/dev/null; then
-      jpath="${DENDRA_WSL_HOST_MOUNT:-/mnt/c}"
-    else
-      droot="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null)"; jpath="$droot"
-    fi
-    jfree=""; [ -n "$jpath" ] && jfree="$(df -BG --output=avail "$jpath" 2>/dev/null | tail -1 | tr -dc '0-9')"
-    # A seat the default gives is held to the floor before anything is pulled: below it, or
-    # unread, it seats nothing and says so, and the miner runs without it. Only a first seating is gated: a kit
-    # whose .env already says DENDRA_MINER_JUDGE=1 has pulled its model, which the free-space figure counts as
-    # used, so demoting it here would stop a judge that works. An explicit --judge, and the role on the CPU, are
-    # warned as before.
-    local jfirst=1
-    [ "$(sed -n 's/^DENDRA_MINER_JUDGE=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')" = 1 ] && jfirst=0
-    if [ -z "$jfree" ]; then
-      if [ "$JUDGE_DEFAULTED" = 1 ] && [ "$jfirst" = 1 ]; then
-        JUDGE=0; JUDGE_DEFAULTED=0
-        say "  [i] judge: none. Free disk where the judge model lands was not measured (${jpath:-docker info named no data root}), and the seat the default gives is not taken on an unread floor (DENDRA_MIN_DISK_GB_JUDGE, ${jfloor} GB). The miner runs; judge.sh on, in the testnet kit, seats it once the disk is read."
-      else
-        warn "free disk where the judge model lands not measured (${jpath:-docker info named no data root}): it is the large pull of this kit."
-      fi
-    elif [ "$jfree" -lt "$jfloor" ] 2>/dev/null; then
-      if [ "$JUDGE_DEFAULTED" = 1 ] && [ "$jfirst" = 1 ]; then
-        JUDGE=0; JUDGE_DEFAULTED=0
-        say "  [i] judge: none. Free disk ${jfree}G under $jpath is below the judge floor of ${jfloor} GB (DENDRA_MIN_DISK_GB_JUDGE, deploy/install.sh), so the seat the default gives is not taken: the judge model ($(_pick_judge_model), $(judge_model_size_note)) would land there. The miner runs; free space, then run judge.sh on in the testnet kit."
-      else
-        warn "free disk ${jfree}G under $jpath is below the judge floor of ${jfloor} GB (DENDRA_MIN_DISK_GB_JUDGE, deploy/install.sh): the judge model is pulled there, next to the node's volume, unless it is there already. Free space first."
-      fi
-    elif [ "$JUDGE_DEFAULTED" = 1 ] && [ "$jfirst" = 1 ]; then
-      say "  [i] judge: the seat pulls the judge model $(_pick_judge_model) ($(judge_model_size_note)) into the kit's CPU instance; free disk ${jfree}G under $jpath clears the floor of ${jfloor} GB."
-    fi
-  fi
-  # Public RPC reachable (miner: required)
+  [ -n "$freeg" ] && [ "$freeg" -lt 10 ] 2>/dev/null && warn "free disk ${freeg}G under the clone: the images and the chain state -> plan for >=10-15 GB."
   if [ -n "${DENDRA_NODE:-}" ]; then
     local rpc_http="${DENDRA_NODE/tcp:\/\//http://}"
     if curl -fsS -m 8 "$rpc_http/status" >/dev/null 2>&1; then
       say "  [OK] public RPC reachable ($DENDRA_NODE)"
     else
-      [ "$ROLE" = miner ] && die "public RPC unreachable ($DENDRA_NODE): operator down, wrong IP, or firewall. Check network-info.txt."
       warn "RPC $DENDRA_NODE unreachable (the node will use SEEDS to sync)."
     fi
   fi
 }
 
-# ---------------------------------------------------------------- (b) genesis SHA — anti-MITM, fail-closed
-#
-# This function fails closed, as the genesis check of `docker/node-join.sh` does, with one named opt-out
-# for a trusted network. A fail-open guard such as
-#     [ -n "$GENESIS_URL" ] && [ -n "$GENESIS_SHA256" ] || return 0
-# would return success on an absent hash without printing anything, and skip the body on a failed
-# download just as quietly. GENESIS_SHA256 comes from the same network-info.txt an attacker would serve,
-# so omitting one line would disarm the whole check. The documentation says it fails closed, and this
-# function is what keeps that true.
-#
-# Scope: a miner that runs its own node is protected twice (node-join.sh enforces this again inside the
-# container). A miner that only runs the inference kit never reaches node-join.sh; for that operator
-# this is the only check that the network they are about to serve is the one they think it is.
-# ---------------------------------------------------------------- consensus epoch (fork, upstream)
-# The genesis hash proves which history, not which state machine. This kit builds the node from the
-# tree you cloned, so a tree one consensus epoch away from the running network produces a binary that
-# takes different state transitions on the same blocks. The failure is not immediate and does not look
-# like a version problem: the node syncs normally until the first transaction that exercises the
-# change, then stops on an AppHash mismatch that reads like a slow disk or a bad peer.
-# The chain cannot answer this on its own (`abci_info` carries no app_version here), so the network
-# declares its epoch in the same config this script already fetches, and the two are compared.
-# Three answers, never two: equal -> fine; different -> refuse; absent -> say what is not checked.
-# Absent is the config of an operator who has not republished yet: refusing there would lock out every
-# joiner on a network that is probably fine, so it warns and names the risk.
-# tree_at -> where this tree stands, in the one number a user knows: "at v0.3.0" when HEAD carries a release tag of
-# its own clone, "not at a release tag" otherwise (a package, a copy, a branch). The gate numbers stay in the files.
 tree_at(){
   local top here t=""
   top="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)"; here="$(cd "$REPO" 2>/dev/null && pwd -P)"
@@ -1173,8 +468,7 @@ verify_consensus_epoch(){
 # For a tree one epoch ahead that registers an upgrade plan, the gesture follows what the chain answers about it
 # (epoch_plan_probe, read by verify_consensus_epoch): applied, or this kit's node at its halt, and the gesture is this
 # tree re-run with --after-upgrade <plan>, the older release never named (its binary cannot run the upgraded state);
-# not applied, and a kit runs the release of the declared epoch until the halt, where a kit whose automatic update is
-# on applies this tree; unread, and the re-run with the plan comes first (that run asks the chain itself and refuses
+# not applied, and a kit runs the release of the declared epoch until the halt, then applies this tree; unread, and the re-run with the plan comes first (that run asks the chain itself and refuses
 # unless the plan is applied), the older release only for a plan the chain does not apply. A node this run started
 # again on its own image (node_wake) is on its way to that halt: the gesture is then to wait for it.
 epoch_way_out(){
@@ -1200,9 +494,7 @@ epoch_way_out(){
           return 0 ;;
         not)
           say "       This tree carries the governed upgrade $TREE_PLANS, which the chain this kit follows has"
-          say "       not applied: until it does, a kit runs the release this network declares. A kit whose automatic update is on"
-          say "       stages this release (on v0.2.2, with one run by hand of deploy/testnet-miner/kit_update.sh) and applies it"
-          say "       at the plan's halt (node_upgrade_watch.sh)." ;;
+          say "       not applied yet. Use the release the network declares until the halt." ;;
         unread)
           say "       This tree carries the governed upgrade $TREE_PLANS, and whether the network passed it was not"
           say "       read here ($EPP_WHY). If the chain answers plan $EPP_PLAN applied, keep this tree and re-run this join with"
@@ -1211,27 +503,22 @@ epoch_way_out(){
           say "       Only if that run says the plan is not applied:" ;;
         nonode)
           say "       This tree carries the governed upgrade $TREE_PLANS. This kit has no node yet, and a new node is"
-          say "       installed from the release this network declares, never started at a plan's halt: it syncs up to that halt, where a"
-          say "       kit whose automatic update is on applies this release once staged (node_upgrade_watch.sh; on v0.2.2 the stage"
-          say "       takes one run by hand of deploy/testnet-miner/kit_update.sh), and any other kit re-runs this"
+          say "       installed from the release this network declares. At the halt, run this"
           say "       tree's join with --after-upgrade $EPP_PLAN." ;;
         *)
           say "       This tree carries the governed upgrade $TREE_PLANS, which network-info.txt does not declare:"
-          say "       until the network passes it, a kit runs the release this network declares. A kit whose automatic update is on"
-          say "       stages this release (on v0.2.2, with one run by hand of deploy/testnet-miner/kit_update.sh) and applies it"
-          say "       at the plan's halt (node_upgrade_watch.sh)." ;;
+          say "       use the release the network declares until the halt." ;;
       esac
     fi
   fi
   if [ "${AFTER_UPGRADE_WOKEN:-0}" = 1 ]; then
     say "       This kit's node was stopped below the plan's height and has been started again on the image it ran:"
-    say "       it reaches the halt by itself. Run this same command once it stands there (a HiveOS rig: restart the"
-    say "       miner then): the halt is confirmed, and the node moves to this tree's node image."
+    say "       Run this command again at the halt to confirm it and switch to this tree's node image."
     return 0
   fi
   release_tag_of_epoch "$theirs"
   tag="$ROE_TAG"
-  # DENDRA_UPDATE_HINT is set where this kit is not updated through a clone (a HiveOS package, the cloud pod's image).
+
   if [ -n "${DENDRA_UPDATE_HINT:-}" ]; then
     if [ -n "$tag" ]; then say "       The newest release this network can run is $tag: install that release in place of this one (its package, or its image)."
     else say "       Install the newest release that runs the rules this network declares in place of this one (its package, or its image)."; fi
@@ -1406,8 +693,8 @@ node_container_status(){
 # node_wake <plans> -> 0 when this kit's node container was stopped (exited, or created and never started) and is
 # started here on the image it was created with (docker compose start: nothing rebuilt, nothing recreated); 1 otherwise.
 # A node stopped below the height of a plan stays there until something starts it, and the binary it holds its chain
-# with is the only one that can carry it to that plan's halt, where node_halt_confirmed then confirms it. A HiveOS rig
-# is the common case: h-run.sh stops the node with the miner, so a package changed before the halt left it stopped.
+
+
 node_wake(){
   node_container_status
   case "$NODE_CSTATUS" in exited|created) : ;; *) return 1 ;; esac
@@ -1440,23 +727,8 @@ print(h if h is not None else "?")' 2>/dev/null)"
   case "$v" in ''|*[!0-9]*) printf '?' ;; *) printf '%s' "$((10#$v))" ;; esac
 }
 
-# after_upgrade_applied <this tree's epoch> <the epoch network-info declares> -> 0 when the mismatch is the one a
-# governed upgrade leaves behind (--after-upgrade <plan>): this tree is ahead of the declared epoch, this kit runs its
-# own node, and that node answers `dendrad query upgrade applied <plan>` with a height. A node answers a height once it
-# has run the plan's block on a binary that registers the plan. A node stopped at the halt holds that block, and runs
-# it as soon as it starts on such a binary, whether or not the network has moved on: the network moves past the plan
-# once its validators run the new binary. So the order is: the node is started on the new tree's image first
-# (deploy/testnet-miner/node_upgrade_watch.sh writes DENDRA_NODE_IMAGE in the node kit's .env and runs
-# docker compose up -d --no-build before it runs this join), then asked here, through
-# the node kit (docker compose exec), every 10 s up to DENDRA_AFTER_UPGRADE_WAIT_S (default 300). A kit without a
-# node of its own (--remote-rpc) asks the chain RPC it reads instead (DENDRA_NODE, else the miner kit's .env), by
-# applied_height_via_rpc: deploy/testnet-miner/kit_update.sh::remote_upgrade runs this join once that RPC answers.
-# Either answer proves only that the node asked ran the plan's block on the new binary; the network may still be
-# halted. This tree must be one epoch ahead of the declared one and register that plan in its own upgradePlans (tree_plans): a plan of another tree, or a tree two epochs ahead, is not the binary that
-# upgrade leads to, whatever the chain answers. A node container that is stopped is started again on its own image
-# (node_wake), so that it can reach the halt, and a kit with no node container at all is refused at once: a new node is
-# installed from the release of the declared epoch, never started at a plan's halt. 1 otherwise, the reason said, and
-# the refusal of verify_consensus_epoch stands.
+# The local node reports the height only after running the plan's block.
+# A validator stopped at the halt may first need the binary that implements that plan.
 after_upgrade_applied(){
   local mine="$1" theirs="$2" plan="$AFTER_UPGRADE" bound="${DENDRA_AFTER_UPGRADE_WAIT_S:-300}" waited=0 h="?" who="this kit's node"
   case "$bound" in ""|*[!0-9]*) bound=300 ;; esac
@@ -1519,20 +791,14 @@ after_upgrade_applied(){
   say "       network's operator republishes network-info.txt afterwards."
   return 0
 }
-# after_upgrade_height <plan> -> the height this kit's node answers for the plan, read by upgrade_height_of_json, or,
-# for a kit without a node of its own, the height the chain RPC it reads answers (applied_height_via_rpc); ? when
-# nothing answered.
 after_upgrade_height(){
   local raw
   if [ "${OWN_NODE:-1}" != 1 ]; then applied_height_via_rpc "${AFTER_UPGRADE_RPC:-}" "$1"; return 0; fi
   raw="$( cd "$NODE_KIT" 2>/dev/null && docker compose exec -T node dendrad query upgrade applied "$1" -o json 2>/dev/null )" || { printf '?'; return 0; }
   upgrade_height_of_json "$raw"
 }
-# node_halt_confirmed <plan> -> 0 when the chain confirms that this kit's node stands at the halt of that plan, the
-# reason in AFTER_UPGRADE_HALT_WHY either way. The rule of deploy/testnet-miner/node_upgrade_watch.sh::confirm_halt: a
-# node that answers schedules the plan at a height and its last block is the one before it; a node that does not
-# answer is read through data/upgrade-info.json, which x/upgrade writes as it stops. The next binary started before
-# that height stops the node (x/upgrade refuses a binary that carries a plan not yet due), hence the confirmation.
+# A running node must be one block below the scheduled height. For a stopped node,
+# read the plan that x/upgrade wrote to data/upgrade-info.json before halting.
 node_halt_confirmed(){
   local plan="$1" cid st pdoc adoc v
   AFTER_UPGRADE_HALT_WHY="whether this kit's node stands at the halt of plan $plan was not read"
@@ -1624,10 +890,6 @@ after_upgrade_finish(){
   say "  [OK] this kit's node runs this tree's node image and answers plan $AFTER_UPGRADE applied at height $h."
   return 0
 }
-# applied_height_via_rpc <rpc> <plan> -> the height a chain RPC answers for the plan (x/upgrade AppliedPlan, asked by
-# /abci_query): a positive integer once applied, 0 when the answer carries no height (proto3 omits a zero: never
-# applied), ? when the RPC did not answer, refused the query or answered something else (neither curl nor python3 on
-# this host gives ?). The same text, byte for byte, as deploy/testnet-miner/kit_update.sh::applied_height_via_rpc.
 applied_height_via_rpc(){
   local rpc="$1" data doc v
   case "$rpc" in tcp://*) rpc="http://${rpc#tcp://}" ;; http://*|https://*) : ;; *) printf '?'; return 0 ;; esac
@@ -1671,7 +933,6 @@ except (ValueError, KeyError, TypeError):
 # upgrade_height_of_json <document> -> the height field of a QueryAppliedPlanResponse: a positive integer when the
 # plan was applied, 0 when the field is absent (proto3 omits a zero height: never applied), ? when the document is
 # not one (parsed by python3 or jq, never searched as text; neither on this host gives ?). The same function, byte
-# for byte, as deploy/testnet-miner/node_upgrade_watch.sh::upgrade_height_of_json: its bench holds the two equal.
 upgrade_height_of_json(){
   local v=""
   if command -v python3 >/dev/null 2>&1; then
@@ -1749,28 +1010,8 @@ verify_kit_version(){
 # When the tag cannot be resolved here (network-info declares no epoch, origin does not answer, no release of that
 # epoch), the instruction is the installer of this tree without --ref, which resolves the release itself or
 # refuses and says why: never main.
-# One re-run, not two. "or bash deploy/install.sh --yes" is not added: install.sh keeps none of the flags it
-# was first given (it asks for the judge role without --miner, runs a node of its own without --light), so for
-# an operator who joined otherwise it would change the role or the topology. The re-run printed here carries this
-# run's own options. DENDRA_UPDATE_HINT replaces the whole instruction where "update" means something else (the
-# cloud pod: redeploy the image; a package on a release tag).
-# `kit_update_hint rerun` prints the re-run alone: the one command line, built here and nowhere else.
-# Six options describe an act of this run, not the installation, and are left out of the re-run as given: --after-upgrade
-# <plan> (the join that follows one governed upgrade; replayed later it would read the answer of a plan long applied
-# as leave to join a tree the network no longer declares; the re-run carries it again only while network-info.txt
-# declares an epoch below the tree a run accepted on that plan, see below); --plan (a
-# re-run with it changes nothing); --reassign (a card index names a card in today's order; replayed after the
-# cards changed, it would bind the slot to another card, and the binding it made is in the slot's env already);
-# --accept-new-signers (a gesture of one run, with the fingerprints read by the operator: replayed daily by the
-# automatic update it would accept every change of docker/RELEASE_SIGNERS unread, and kit_update.sh refuses a
-# recorded line that carries it); --judge and --no-judge (the seat is in the kit's .env, DENDRA_NO_JUDGE and
-# DENDRA_MINER_JUDGE, read at the top of this file and by judge.sh: replayed, a --judge would re-seat the judge
-# that judge.sh off cleared, a --no-judge would clear the one judge.sh on seated).
-# Every word is one a shell reads back unchanged: the clone's path, each option, CONFIG_URL. A word made only of
-# letters, digits and , . _ : / @ % + = - is written bare (a card list `--gpus 0,2` stays `0,2`: printf %q would
-# write `0\,2`, and that backslash keeps the line out of the kit's .env); any other word (a space in a path, a
-# glob character, a tilde) is quoted by printf %q, so the printed command runs the same script with the same
-# options, and persist_kit_update then says why that line is not written.
+# Preserve the validator's options, quoting each word for a shell. Approval of new signers
+# is for this run alone. Repeat a plan only while it accounts for an epoch difference.
 kit_update_hint(){
   local a w dir rerun skip=0 bare='^[A-Za-z0-9,._:/@%+=-]+$'
   dir="${REPO:-.}"; [[ $dir =~ $bare ]] || dir="$(printf '%q' "$dir")"
@@ -1831,58 +1072,7 @@ hint_epoch(){
   if [ -n "$d" ] && [ -n "$t" ] && [ "$((10#$t))" -gt "$((10#$d))" ] 2>/dev/null; then printf '%s' "$t"; else printf '%s' "$d"; fi
 }
 
-# The instruction is written where the hourly watch reads it. A kit runs its own miner_health.sh, long after this
-# script has returned, and that watch knows neither this run's options nor how this machine is updated: a
-# generic instruction re-runs without the options and is wrong for a package pinned to a release tag (HiveOS).
-# The tag the instruction names is the one resolved by this run; a later release is named by the next join. So these lines go into the kit's
-# .env, where deploy/testnet-miner/miner_health.sh and the Dendra application read the first two:
-#   DENDRA_KIT_UPDATE       the update instruction of this machine (kit_update_hint above)
-#   DENDRA_KIT_RERUN        the exact re-run of this join.sh (kit_update_hint rerun)
-#   DENDRA_KIT_UPDATE_HINT  the package's own instruction (DENDRA_UPDATE_HINT), read back by a re-run that names
-#                           none (the block after the CONFIG_URL read, at the top of this file); absent for a
-#                           clone that is not a package
-# No secret: the options of join.sh carry none (addresses are public), the relay token is an environment
-# variable and is never in the re-run, and a CONFIG_URL that carries credentials (user@host) is not written.
-# Only values compose reads unchanged: compose reads this file and expands `$` and quotes in it, so a value with
-# any character other than letters, digits, space and : / . _ ~ % ? = + @ , ; & ( ) - is not written, and an older
-# line is removed, so that no reader keeps an instruction this run could not confirm. This is reported, and the
-# readers then fall back to the generic instruction.
-persist_kit_update(){
-  local f="$MINER_KIT/.env" k v why
-  [ -f "$f" ] || return 0
-  kit_update_hint_prepare
-  for k in DENDRA_KIT_UPDATE DENDRA_KIT_RERUN DENDRA_KIT_UPDATE_HINT; do
-    why=""
-    case "$k" in
-      DENDRA_KIT_UPDATE) v="$(kit_update_hint)" ;;
-      DENDRA_KIT_RERUN) v="$(kit_update_hint rerun)" ;;
-      # No package instruction is a clone the kit updates by git: the line goes, and that is no fault to report. The
-      # package's instruction carries no part of CONFIG_URL, so credentials there do not keep it out.
-      *) v="${DENDRA_UPDATE_HINT:-}"
-         [ -n "$v" ] || { _miner_env_set "$k" "" unset; continue; } ;;
-    esac
-    [ "$k" = DENDRA_KIT_UPDATE_HINT ] \
-      || case "${CONFIG_URL:-}" in *://*@*) why="CONFIG_URL carries credentials (user@host)" ;; esac
-    [ -n "$why" ] || [ -n "$v" ] || why="the value is empty"
-    [ -n "$why" ] || [ -z "$(printf '%s' "$v" | LC_ALL=C tr -d 'A-Za-z0-9 :/._~%?=+@,;&()-')" ] \
-      || why="the value holds a character compose would interpret: a quote, a dollar sign, or the backslash with which the re-run quotes a word a shell would not read as it is (a space in a path, a glob character, a tilde)"
-    if [ -z "$why" ]; then
-      _miner_env_set "$k" "$v"
-    else
-      _miner_env_set "$k" "" unset
-      if [ "$k" = DENDRA_KIT_UPDATE_HINT ]; then
-        warn "$k not written to $f: $why. A re-run that names no DENDRA_UPDATE_HINT prints the git instruction of a clone."
-      else
-        warn "$k not written to $f: $why. The hourly check falls back to the generic instruction (re-run deploy/join.sh with the options you used)."
-      fi
-    fi
-  done
-}
-
-# kit_deadline_notice <this kit's number> -- the two keys of the kit floor, when network-info publishes them:
-# KIT_MIN, the kit number below which the relay, the faucet and the season refuse a kit, and KIT_DEADLINE, the
-# UTC instant from which they do. Printed under the "Kit behind" lines; absent keys print nothing, since
-# nothing is then known about a refusal. Reading: curl -sf <CONFIG_URL>, keys KIT_MIN and KIT_DEADLINE.
+# Report the minimum kit version and its enforcement date when published.
 kit_deadline_notice(){
   local mine="$1" kmin dl
   kmin="$(printf '%s' "${KIT_MIN:-}" | tr -dc 0-9)"; dl="${KIT_DEADLINE:-}"
@@ -1896,39 +1086,12 @@ kit_deadline_notice(){
   return 0
 }
 
-# judge_model_size_note -> the size of the judge model as the kit's compose file states it next to its pull
-# (service judge-model-init), printed before the seat pulls anything. The engine reports
-# a size only once the model is pulled, so before the pull this figure is the compose file's.
-judge_model_size_note(){
-  local s
-  s="$(sed -n 's/.*judge model .*(\(~[0-9][0-9]* GB\)[,)].*/\1/p' "$MINER_KIT/docker-compose.yml" 2>/dev/null | head -1)"
-  if [ -n "$s" ]; then printf 'about %s on disk, as deploy/testnet-miner/docker-compose.yml states next to its pull' "${s#\~}"
-  else printf 'size not read from deploy/testnet-miner/docker-compose.yml'; fi
-}
-
-# ---------------------------------------------------------------- the release signers file and the tag
-# docker/RELEASE_SIGNERS names the project's release key, in the allowed_signers format `ssh-keygen -Y verify`
-# and `git verify-tag` read: a principal, the option
-# namespaces="git,dendra-release,dendra-release-statement,dendra-revocation,dendra-network", the key. It arrives with
-# the clone, as docker/GENESIS_SHA256 does. The kit pins it: the first run records its SHA-256 in the kit's
-# .env (DENDRA_RELEASE_SIGNERS_SHA256, trusted over HTTPS to the forge for that first time, as the genesis pin
-# is), and every later run refuses a file that differs, unless --accept-new-signers, which prints the new
-# file's fingerprints and records it. Whenever the clone sits on a release tag, the tag's signature is verified
-# with that file, under git's own namespace; a tag that does not verify is not run. The automatic update
-# (deploy/testnet-miner/kit_update.sh) verifies a candidate tag with this same file before anything moves.
-# A file that is absent is reported: nothing is verified, and a clone at a tag is then refused, since a required
-# signature that cannot be checked is not a pass.
-# The kit's .env is the role's own: the miner kit's for a miner, the node kit's for a validator, which runs no
-# miner kit (signers_record_env). The validator's record is written with the node kit's .env (start_local_node).
 RELEASE_SIGNERS_FILE="$REPO/docker/RELEASE_SIGNERS"
 RELEASE_TAG_RE='^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
 SIGNERS_SHA_RECORD=""
 # signers_record_env -> the .env that holds DENDRA_RELEASE_SIGNERS_SHA256 for this run's role.
 signers_record_env(){
-  case "$ROLE" in
-    miner) printf '%s' "$MINER_KIT/.env" ;;
-    validator) node_settings_file ;;
-  esac
+  node_settings_file
 }
 # signers_key_lines <file> -> "principal keytype key" per entry: the key starts at the first field that names a
 # key type, the options (none, or namespaces=...) sit before it. Comments and blank lines are skipped.
@@ -2034,73 +1197,10 @@ verify_release_signers(){
   return 0
 }
 
-# ---------------------------------------------------------------- the automatic update
-# A daily crontab line runs deploy/testnet-miner/kit_update.sh --cron, which moves this clone to a newer release
-# tag within its bounds (the same consensus epoch, a tag of the project's repository verified with this clone's
-# docker/RELEASE_SIGNERS, never a branch; the plan printed and logged, kit-before-update kept, the recorded
-# re-run replayed, a rollback when it fails) and nothing else. DENDRA_AUTO_UPDATE=0 in the kit's .env turns
-# the whole of it off, and this function then removes the line. The hour is drawn from the machine id, so a
-# fleet does not fetch at the same minute. The first installation is never this: it stays downloaded, read, run.
-cron_remove_line(){ # cron_remove_line <mark> <what> -- removes the crontab lines that carry <mark>, keeping the rest
-  local mark="$1" what="$2" d
-  command -v crontab >/dev/null 2>&1 || return 0
-  d="$(mktemp -d)" || return 1
-  if crontab -l > "$d/tab" 2> "$d/err"; then :
-  elif grep -qi 'no crontab' "$d/err" 2>/dev/null; then rm -rf "$d"; return 0
-  else say "  [!] the crontab could not be read, so the $what line is not removed. Remove it yourself (crontab -e): the line that runs $mark"; rm -rf "$d"; return 1
-  fi
-  grep -qF -- "$mark" "$d/tab" || { rm -rf "$d"; return 0; }
-  grep -vF -- "$mark" "$d/tab" > "$d/new"
-  if crontab "$d/new" 2>/dev/null; then say "  [OK] $what unscheduled (crontab)"; rm -rf "$d"; return 0; fi
-  say "  [!] the crontab could not be written: remove the $what line yourself (crontab -e)."; rm -rf "$d"; return 1
-}
-# The node upgrade watch (deploy/testnet-miner/node_upgrade_watch.sh) rides with it: a line every minute, written and
-# removed with the daily one, since it acts only on a release of a higher epoch that the daily run staged.
-install_kit_update_cron(){
-  local script="$MINER_KIT/kit_update.sh" mark line h m seed watch="$MINER_KIT/node_upgrade_watch.sh"
-  mark="$script --cron"
-  if [ "$AUTO_UPDATE" = 0 ]; then
-    say "  [i] automatic update: off (DENDRA_AUTO_UPDATE=0 in $MINER_KIT/.env). Update by hand: $(kit_update_hint)"
-    cron_remove_line "$mark" "daily automatic update"
-    cron_remove_line "$watch --cron" "node upgrade watch"
-    return 0
-  fi
-  say "  [i] automatic update: on (DENDRA_AUTO_UPDATE=1). Once a day, deploy/testnet-miner/kit_update.sh moves this clone to a newer"
-  say "      release tag of the project, only when the tag verifies with this clone's docker/RELEASE_SIGNERS and carries the"
-  say "      same network rules, never to a branch; it prints its plan, logs under $MINER_KIT/kit-update.log,"
-  say "      keeps the tree it leaves on the branch kit-before-update, replays this run's re-run, and rolls back when"
-  say "      that fails. Off switch: bash deploy/join.sh --no-auto-update (DENDRA_AUTO_UPDATE=0 in the kit's .env)."
-  [ -f "$script" ] || { warn "deploy/testnet-miner/kit_update.sh is not in this clone: no automatic update is scheduled, update by hand ($(kit_update_hint))."; return 0; }
-  seed="$( { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo machine; } | sha256sum | cut -c1-8)"
-  h=$(( 16#${seed:0:4} % 24 )); m=$(( 16#${seed:4:4} % 60 ))
-  line="$m $h * * * bash -lc 'bash $script --cron'"
-  case "$script" in
-    *[!A-Za-z0-9/._-]*) say "  [!] this clone's path holds characters a crontab line cannot carry safely. Schedule it yourself: $line"; return 0 ;;
-  esac
-  if ! command -v crontab >/dev/null 2>&1; then
-    say "  [!] no crontab on this host: schedule the daily update yourself, or run it by hand: bash $script"
-    [ -f "$watch" ] && say "      and the node upgrade watch every minute: bash $watch --cron"
-    return 0
-  fi
-  cron_add_line "$mark" "$line" "daily automatic update" "at $h:$(printf '%02d' "$m")"
-  if [ -f "$watch" ]; then
-    say "  [i] a release that changes the network rules is staged by that run, never applied; node_upgrade_watch.sh, every minute,"
-    say "      applies it when this node stops at the height of a plan that release registers (log: $MINER_KIT/node-upgrade-watch.log)."
-    cron_add_line "$watch --cron" "* * * * * bash -lc 'bash $watch --cron'" "node upgrade watch" "every minute"
-  fi
-  return 0
-}
-
 verify_genesis_info(){
   # No GENESIS_URL is legitimate: the node kit may already carry a filled .env (see the config check
   # above), and node-join.sh enforces the hash from that file. Say so rather than skipping mutely.
   if [ -z "${GENESIS_URL:-}" ]; then
-    # "The node kit enforces its own" is true only when there is a node kit.
-    # With --remote-rpc no container starts and node-join.sh is never reached, so this is the only
-    # check (see the header above). Returning 0 here would announce a protection that does not exist
-    # in that mode: a miner pointed at an attacker's node, relay and faucet would pass every check,
-    # register, stake, and serve inference on a chain whose identity was never verified. So this
-    # fails closed, with the way out named.
     if [ "${OWN_NODE:-1}" = "0" ]; then
       if [ "${DENDRA_ALLOW_UNVERIFIED_GENESIS:-0}" = "1" ]; then
         warn "--remote-rpc with no GENESIS_URL + DENDRA_ALLOW_UNVERIFIED_GENESIS=1 -> the chain identity is not verified (trusted network only)."
@@ -2210,1110 +1310,6 @@ verify_genesis_info(){
   fi
 }
 
-# ---------------------------------------------------------------- the judge survey: the mode, the limits, the display
-# The floor (deploy/hw_probe.sh, MOE_CPU_MIN_RAM_MB) decides whether this machine may judge; the survey decides how,
-# above it (deploy/hw_probe.sh --judge-survey: what the system, its programs, the swap, the file cache and this kit's
-# containers take, measured for DENDRA_SURVEY_SAMPLES readings). This file copies what the survey prints and decides
-# nothing again: the ceiling of the judge's mode (DENDRA_JUDGE_MODE, resident or on-demand), its threads, its memory
-# limit, and the limits of the judge engine in the override (judge_guard_block). The judge's check before each load and
-# its continuous watch, in the miner container, act below that ceiling.
-# The operator's own settings, kept from one run to the next like the stake (the .env is rewritten on every run):
-#   DENDRA_JUDGE_MODE_CHOICE      on-demand imposes that mode (it can only lower the measure, never raise it);
-#   DENDRA_JUDGE_CPU_PCT          the share of the physical cores the judge uses (deploy/hw_probe.sh says the bounds);
-#   DENDRA_JUDGE_HEADROOM_MB      room added on top of the judge's footprint (absent: nothing added);
-#   DENDRA_JUDGE_KEEPALIVE, DENDRA_JUDGE_ONDEMAND_KEEPALIVE, DENDRA_MEMWATCH_PERIOD_S, DENDRA_MEMWATCH_PSI_SOME_PCT,
-#   DENDRA_MEMWATCH_PROMOTE_AFTER_S   the run-time settings of the judge, read in the miner container (empty there means
-#                                 the reader's own default).
-# None of them is written unless the operator set it: a line this file wrote with a value would be a default.
-JUDGE_OPERATOR_KEYS="DENDRA_JUDGE_MODE_CHOICE DENDRA_JUDGE_CPU_PCT DENDRA_JUDGE_HEADROOM_MB DENDRA_JUDGE_KEEPALIVE DENDRA_JUDGE_ONDEMAND_KEEPALIVE DENDRA_MEMWATCH_PERIOD_S DENDRA_MEMWATCH_PSI_SOME_PCT DENDRA_MEMWATCH_PROMOTE_AFTER_S"
-# --reset-judge-settings drops the ones the .env keeps, so that the measure decides again; it is never kept in the
-# recorded re-run (kit_update_hint), or every automatic update would drop a setting written since.
-# The keys the survey decides, written into the .env from its `env.` lines, as they stand.
-JUDGE_SURVEY_KEYS="DENDRA_JUDGE_MODE DENDRA_JUDGE_HOST_KIND DENDRA_JUDGE_NUM_THREAD DENDRA_JUDGE_MEM_LIMIT_MB"
-# The judge engine's parallel slots on a machine whose role is the judge on the CPU (write_cpu_judge_override): the
-# miner's requests and its presence probe share that engine with the judge, and each slot holds its own KV cache, so
-# the survey sizes the judge's footprint with this number, and the override gives it to the miner's judge as well
-# (DENDRA_JUDGE_NUM_PARALLEL), whose watch sizes it the same way.
-CPU_JUDGE_NUM_PARALLEL=2
-declare -gA JUDGE_OPT=()
-# JS_RAN=1 once a survey answered (exit 0 or 3); JS_OUT holds its lines (only the CPU share's, from --judge-cpu, when it
-# gave no reading). JG_ON=1 when the judge engine's limits are
-# written into the override: the survey ran on a machine that can judge (the block is inert while the judge's profile
-# does not start, and judge.sh on, which starts ollama-cpu without writing the override, inherits it).
-JS_RAN=0; JS_OUT=""; JS_RC=""; JS_MODE=""; JG_ON=0; JG_MEM=""; JG_SWAPLIMIT=""; JG_CPUS=""; JG_NTHR=""; JG_KEEPALIVE=""
-# js_val <key> -> the value of one line of the survey, by exact key (never a pattern over the whole text).
-js_val(){ printf '%s\n' "$JS_OUT" | awk -v k="$1=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }'; }
-_js_uint(){ case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
-# _kit_env_val <key> -> the value of one line of this kit's .env (the last one, as compose reads it), CR removed.
-_kit_env_val(){ [ -f "$MINER_KIT/.env" ] || return 0; awk -v k="$1" '{ sub(/[[:cntrl:]]+$/, "") } index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { print v }' "$MINER_KIT/.env" 2>/dev/null; }
-# _src_default <file> <sed expression> -> a default a reader of the container applies, read in its source so that no
-# second copy of it lives here; empty when the line is not found (said by the caller, never replaced by a guess).
-_src_default(){ sed -n "$2" "$REPO/$1" 2>/dev/null | head -1; }
-# judge_keepalive <ceiling> -> what the judge engine keeps a model loaded for when a caller sends no keep_alive: the
-# judge's own value for the ceiling. resident: DENDRA_JUDGE_KEEPALIVE, else modea/memwatch.py's default; on-demand:
-# DENDRA_JUDGE_ONDEMAND_KEEPALIVE, else the bound on one generation (modea/inference.py::ollama_timeout_s), the longest
-# gap between two calls of one audit.
-judge_keepalive(){
-  local v
-  if [ "$1" = resident ]; then
-    v="${JUDGE_OPT[DENDRA_JUDGE_KEEPALIVE]:-}"
-    [ -n "$v" ] || v="$(_src_default services/modea/memwatch.py 's/^RESIDENT_KEEPALIVE_DEFAULT = "\([^"]*\)".*/\1/p')"
-  else
-    v="${JUDGE_OPT[DENDRA_JUDGE_ONDEMAND_KEEPALIVE]:-}"
-    if [ -z "$v" ]; then
-      v="$(_src_default services/modea/inference.py 's/.*os.environ.get("OLLAMA_TIMEOUT", "\([0-9][0-9]*\)").*/\1/p')"
-      [ -n "$v" ] && v="${v}s"
-    fi
-  fi
-  case "$v" in *[!A-Za-z0-9.-]*) v="" ;; esac
-  printf '%s' "$v"
-}
-
-# judge_survey_apply -> runs the survey when this machine can judge (or has no card and judges, or runs one identity
-# per card, whose RAM check reads it), decides what it implies for the seat, and prints it. Called by run_miner before
-# any override or .env is written. A kit that already judges keeps its seat, on demand, when the room is short; a
-# machine without a card is never refused for room, it judges on demand; only the seat the default gives on a first
-# installation is not taken when the room is not there or was not read (as for the disk floor). A survey that gave no
-# reading (an exit other than 0, 2 and 3, or a probe that cannot be read) is read as unknown, never as a pass, and the
-# judge's CPU limits are written all the same (deploy/hw_probe.sh --judge-cpu): they do not depend on the memory measure.
-judge_survey_apply(){
-  local k v rc rec first=1 nogpu="" envmode unread errf why par w rerun
-  [ "$HW_CAN_JUDGE" = true ] || [ "${ENGINE:-}" = cpu-judge ] || [ "${MULTI:-0}" = 1 ] || return 0
-  for k in $JUDGE_OPERATOR_KEYS; do
-    v="${!k:-}"
-    if [ -z "$v" ] && [ "$RESET_JUDGE_SETTINGS" != 1 ]; then v="$(_kit_env_val "$k")"; [ -n "$v" ] && say "  [i] $k carried over from the existing .env ($v)"; fi
-    JUDGE_OPT[$k]="$v"
-  done
-  [ "$RESET_JUDGE_SETTINGS" = 1 ] && say "  [i] --reset-judge-settings: the judge's settings the existing .env keeps are dropped; the measure decides."
-  rec="$(_kit_env_val DENDRA_JUDGE_MODE)"
-  [ "$(_kit_env_val DENDRA_MINER_JUDGE)" = 1 ] && first=0
-  [ "${ENGINE:-}" = cpu-judge ] && nogpu="--no-gpu"
-  # The judge engine's parallel slots, which size its KV cache: the ones the override of the judge role on the CPU writes,
-  # else the GPU switch's (DENDRA_CPU_NUM_PARALLEL), else none (the engine's own).
-  par="${DENDRA_CPU_NUM_PARALLEL:-$(_kit_env_val DENDRA_CPU_NUM_PARALLEL)}"
-  [ "${ENGINE:-}" = cpu-judge ] && par="$CPU_JUDGE_NUM_PARALLEL"
-  say "== [join] judge: what this machine can give it =="
-  rc=unread
-  if [ -r "$HW_PROBE" ]; then
-    say "  [i] measuring for ${DENDRA_SURVEY_SAMPLES:-30} readings, ${DENDRA_SURVEY_INTERVAL_S:-1} s apart (deploy/hw_probe.sh --judge-survey)..."
-    errf="$(mktemp)" || errf=/dev/null
-    JS_OUT="$(tr -d '\r' < "$HW_PROBE" | env DENDRA_SURVEY_MINER_KIT="$MINER_KIT" DENDRA_SURVEY_NODE_KIT="$NODE_KIT" DENDRA_SURVEY_REPO="$REPO" \
-        DENDRA_SURVEY_JUDGE_MODEL="$(_pick_judge_model)" DENDRA_SURVEY_RECORDED_MODE="$rec" DENDRA_SURVEY_NUM_PARALLEL="$par" \
-        DENDRA_JUDGE_MODE_CHOICE="${JUDGE_OPT[DENDRA_JUDGE_MODE_CHOICE]}" DENDRA_JUDGE_CPU_PCT="${JUDGE_OPT[DENDRA_JUDGE_CPU_PCT]}" \
-        DENDRA_JUDGE_HEADROOM_MB="${JUDGE_OPT[DENDRA_JUDGE_HEADROOM_MB]}" \
-        DENDRA_JUDGE_KEEPALIVE="${JUDGE_OPT[DENDRA_JUDGE_KEEPALIVE]}" DENDRA_JUDGE_ONDEMAND_KEEPALIVE="${JUDGE_OPT[DENDRA_JUDGE_ONDEMAND_KEEPALIVE]}" \
-        DENDRA_MEMWATCH_PERIOD_S="${JUDGE_OPT[DENDRA_MEMWATCH_PERIOD_S]}" DENDRA_MEMWATCH_PSI_SOME_PCT="${JUDGE_OPT[DENDRA_MEMWATCH_PSI_SOME_PCT]}" \
-        DENDRA_MEMWATCH_PROMOTE_AFTER_S="${JUDGE_OPT[DENDRA_MEMWATCH_PROMOTE_AFTER_S]}" \
-        DENDRA_JUDGE_TIMEOUT_S="${DENDRA_JUDGE_TIMEOUT_S:-$(_kit_env_val DENDRA_JUDGE_TIMEOUT_S)}" \
-        DENDRA_PRESENCE_PROBE_S="${DENDRA_PRESENCE_PROBE_S:-$(_kit_env_val DENDRA_PRESENCE_PROBE_S)}" \
-        bash -s -- --judge-survey $nogpu 2>"$errf")"; rc=$?
-  fi
-  JS_RC="$rc"
-  case "$rc" in
-    0|3) JS_RAN=1 ;;
-    2) printf '[join] refused: %s\n' "$(cat "$errf" 2>/dev/null)" >&2; [ "$errf" = /dev/null ] || rm -f "$errf"
-       refusal_link judge; exit 2 ;;
-    *) if [ "$rc" = unread ]; then why="the hardware probe ($HW_PROBE) is not readable"
-       else why="the judge survey gave no reading (deploy/hw_probe.sh --judge-survey, exit $rc)"; fi
-       warn "$why: read as unknown. The judge's memory limit is not written; its CPU limits are, when the probe can say them."
-       JS_OUT=""
-       if [ "$rc" != unread ]; then
-         JS_OUT="$(tr -d '\r' < "$HW_PROBE" | env DENDRA_JUDGE_CPU_PCT="${JUDGE_OPT[DENDRA_JUDGE_CPU_PCT]}" bash -s -- --judge-cpu 2>/dev/null)" || JS_OUT=""
-       fi ;;
-  esac
-  [ -z "${errf:-}" ] || [ "$errf" = /dev/null ] || rm -f "$errf"
-  if [ "$JS_RAN" = 1 ]; then
-    JS_MODE="$(js_val judge_mode)"; why="$(js_val judge_mode_why)"
-    case "$JS_MODE" in resident|on-demand|impossible|unknown) : ;; *) JS_MODE=unknown ;; esac
-  else
-    JS_MODE=unknown
-  fi
-  # The seat. A machine that cannot judge (only here for its slots' RAM check) has none to decide.
-  if [ "$HW_CAN_JUDGE" = true ] || [ "${ENGINE:-}" = cpu-judge ]; then
-    case "$JS_MODE" in
-      impossible|unknown)
-        if [ "${ENGINE:-}" = cpu-judge ]; then
-          say "  [i] judge: kept, on demand. This machine has no usable card and judging is its role: it is never refused for room. Its check before each load abstains while the room is not there."
-        elif [ "$JUDGE" = 1 ] && [ "$JUDGE_DEFAULTED" = 1 ] && [ "$first" = 1 ]; then
-          JUDGE=0; JUDGE_DEFAULTED=0
-          say "  [i] judge: none. $( [ "$JS_MODE" = unknown ] && printf 'The survey could not read the memory of this machine' || printf 'There is no room for the judge model on this machine as measured' ): $why."
-          say "      The seat the default gives is not taken; the miner runs. Free memory, then run judge.sh on in the testnet kit"
-        elif [ "$JUDGE" = 1 ]; then
-          say "  [i] judge: kept, on demand ($JS_MODE as measured): the judge's check before each load abstains while the room is not there."
-        fi ;;
-    esac
-    JG_ON=1
-  fi
-  envmode="$(js_val env.DENDRA_JUDGE_MODE)"
-  case "$envmode" in resident|on-demand) : ;; *) envmode=on-demand ;; esac
-  v="$(js_val judge_mem_limit_mb)"; _js_uint "$v" && JG_MEM="$v"
-  JG_SWAPLIMIT="$(js_val judge_mem_swap_limit)"
-  v="$(js_val judge_cpus)"; _js_uint "$v" && JG_CPUS="$v"
-  v="$(js_val judge_num_thread)"; _js_uint "$v" && JG_NTHR="$v"
-  JG_KEEPALIVE="$(judge_keepalive "$envmode")"
-  # What the operator reads: the survey's own line, then the mode and why, the limits, what was not read, and how to
-  # change it.
-  [ "$JS_RAN" = 1 ] && say "  $(js_val human)"
-  say "  mode: $JS_MODE -- $why"
-  say "  ceiling written for the judge: $envmode$( [ "$envmode" = resident ] && [ "$(js_val host_kind)" != server ] && { if [ "$(js_val host_kind)" = wsl ]; then printf ' (under WSL the judge stays on demand: a container cannot read the Windows side at run time)'; else printf ' (a desktop starts on demand and turns resident after an hour of clean readings, with DENDRA_MEMWATCH_PROMOTE_AFTER_S and DENDRA_JUDGE_KEEPALIVE both unset)'; fi; })"
-  [ -n "$rec" ] && [ "$rec" != "$envmode" ] && say "  [!] the judge's mode changes on this update: $rec -> $envmode ($why)"
-  say "  threads: $(js_val judge_num_thread) of $(js_val physical_cores) physical cores (DENDRA_JUDGE_CPU_PCT $(js_val cpu_pct) %), cpus ${JG_CPUS:-not written}, lowest CPU weight"
-  if [ -n "$JG_MEM" ]; then
-    case "$JG_SWAPLIMIT" in
-      yes) say "  memory: the judge engine is capped at $JG_MEM MiB (mem_limit), with no swap of its own (memswap_limit)" ;;
-      *) say "  memory: the judge engine is capped at $JG_MEM MiB (mem_limit); this kernel does not account swap per container ($(js_val docker_swap_limit)): the judge can be pushed to swap" ;;
-    esac
-  elif [ "$(js_val judge_mem_limit_mb)" = none ]; then
-    say "  memory: no limit written for the judge engine. The room at the quietest moment ($(js_val room_quiet_mb) MiB) is not known to hold what the judge model takes once loaded: its footprint ($(js_val judge_footprint_mb) MiB, $(js_val judge_footprint_source)), the engine's own buffers ($(js_val judge_buffers_mb) MiB, ? when not measured for this model, context and slots) and the headroom ($(js_val headroom_mb) MiB); a limit under what the model takes would stop every load. The judge's check before each load decides on fresh readings, and the kernel stops the judge first when the machine runs short (oom_score_adj 1000)."
-  else
-    say "  memory: no limit written for the judge engine (the room at the quietest moment was not measured)"
-  fi
-  [ -n "$JG_KEEPALIVE" ] || [ "$JG_ON" != 1 ] || warn "the judge engine's keep-alive for a $envmode ceiling could not be read in the miner's source: none is written, and the engine's own default applies to a caller that sends none."
-  w="$(js_val host_kind)"
-  unread="$(printf '%s\n' "$JS_OUT" | awk -F= -v w="$w" '$2 == "?" { k = $1; if (k ~ /^(windows_|wslconfig_)/ && w != "wsl") next; if (k ~ /^(audit_window_s|judge_time_s|load_estimate_s|disk_read_mb_s|model_file_mb|judge_kv_mb|judge_buffers_mb|judge_context|room_|judge_mem_)/) next; o = o (o == "" ? "" : ", ") k } END { print o }')"
-  [ -n "$unread" ] && say "  not read: $unread"
-  [ -f "$MINER_KIT/.env" ] || say "  [i] the miner's own containers are not running yet: their share is counted by the judge's check before each load."
-  # How to change it, as commands that run as they stand: the recorded re-run with one setting before it. Each setting
-  # is kept in the .env for the next runs, and --reset-judge-settings drops them all.
-  rerun="$(kit_update_hint rerun)"
-  say "  to change it, run the installation again with a setting before it (each one is kept in the .env for the next runs):"
-  say "    loaded for audits only, never kept loaded: DENDRA_JUDGE_MODE_CHOICE=on-demand $rerun"
-  _js_uint "$(js_val cpu_pct_max)" && say "    the share of the physical cores, $(js_val cpu_pct_min) to $(js_val cpu_pct_max) % (now $(js_val cpu_pct)): DENDRA_JUDGE_CPU_PCT=$(js_val cpu_pct_max) $rerun"
-  say "    DENDRA_JUDGE_HEADROOM_MB adds that many MiB on top of the judge's footprint (now $(js_val headroom_mb)), in the same way; --no-judge declines the seat."
-  say "  to go back to the measure alone: $rerun --reset-judge-settings"
-  return 0
-}
-
-# judge_guard_block [<environment line>...] -> the ollama-cpu service of an override: the judge engine's limits, as
-# literal values (a `${...}` default in a machine file would be a figure written by hand). Called by the three writers
-# of the override (write_gpu_override, write_cpu_judge_override, write_slot_override for slot 0) while JG_ON=1.
-#   mem_limit      the quiet room the survey measured: past it only the judge stops, never the desktop or the node;
-#   memswap_limit  equal to it, so the engine has no swap of its own, written only where the kernel accounts swap per
-#                  container (docker info: SwapLimit);
-#   cpus           the judge's threads: as much CPU time as cores;
-#   cpu_shares     2, the smallest weight Docker passes (cgroup v2 cpu.weight 1): the judge yields to its neighbours;
-#   oom_score_adj  1000: when the whole machine runs short, the kernel kills the judge first;
-#   OLLAMA_KEEP_ALIVE  the judge's keep-alive for the ceiling (judge_keepalive), for a caller that sends none;
-#   LLAMA_ARG_THREADS  the judge's threads (the survey's judge_num_thread), set on the engine so that no caller sends a
-#                  thread count: the engine's runner takes this value when none is passed, and a caller that sent one
-#                  would make the engine reload the whole model (dendra/onchain-staging/dendra_judge_engine_bench.sh,
-#                  steps reload and envthreads). Written only when the survey counted the physical cores; without it
-#                  the engine counts them itself and the cpus quota alone bounds the judge.
-judge_guard_block(){
-  local l
-  echo "  ollama-cpu:"
-  if [ -n "$JG_MEM" ]; then
-    echo "    mem_limit: ${JG_MEM}m"
-    [ "$JG_SWAPLIMIT" = yes ] && echo "    memswap_limit: ${JG_MEM}m"
-  fi
-  [ -n "$JG_CPUS" ] && echo '    cpus: "'"$JG_CPUS"'"'
-  echo "    cpu_shares: 2"
-  echo "    oom_score_adj: 1000"
-  if [ -n "$JG_KEEPALIVE" ] || [ -n "$JG_NTHR" ] || [ "$#" -gt 0 ]; then
-    echo "    environment:"
-    [ -n "$JG_KEEPALIVE" ] && echo '      OLLAMA_KEEP_ALIVE: "'"$JG_KEEPALIVE"'"'
-    [ -n "$JG_NTHR" ] && echo '      LLAMA_ARG_THREADS: "'"$JG_NTHR"'"'
-    for l in "$@"; do echo "      $l"; done
-  fi
-  return 0
-}
-
-# write_judge_env -> the judge's lines of the kit's .env, written in place on a written or a kept .env alike: the
-# operator's settings as they were given or carried, and the survey's `env.` lines as they stand. A survey that did not
-# run removes its own keys rather than leave a decision measured on another day.
-write_judge_env(){
-  local k
-  [ -f "$MINER_KIT/.env" ] || return 0
-  for k in $JUDGE_OPERATOR_KEYS; do
-    if [ -n "${JUDGE_OPT[$k]:-}" ]; then _miner_env_set "$k" "${JUDGE_OPT[$k]}"
-    elif [ "$RESET_JUDGE_SETTINGS" = 1 ]; then _miner_env_set "$k" "" unset; fi
-  done
-  for k in $JUDGE_SURVEY_KEYS; do
-    if [ "$JG_ON" = 1 ]; then _miner_env_set "$k" "$(js_val "env.$k")"; else _miner_env_set "$k" "" unset; fi
-  done
-  return 0
-}
-
-# ---------------------------------------------------------------- override GPU without editing YAML
-# The override is a machine artefact, never a repository file: it reserves an NVIDIA device, and on a
-# CPU-only / AMD / no-nvidia-container-toolkit host, `docker compose up` fails on the very first start
-# with "could not select device driver", without naming the cause. Not writing it is not enough: it
-# must be removed when the GPU is absent, otherwise a file left behind by an equipped machine (or by a
-# repository clone) breaks the kit for an operator who never had a GPU.
-write_gpu_override(){
-  if [ "${ENGINE:-}" = cpu-judge ]; then write_cpu_judge_override; return $?; fi
-  if [ "$GPU_OK" != 1 ] || [ "$TOOLKIT_OK" != 1 ]; then
-    if [ -f "$MINER_KIT/docker-compose.override.yml" ]; then
-      rm -f "$MINER_KIT/docker-compose.override.yml"
-      say "  [i] GPU override removed: no NVIDIA card Docker can use (no mining model runs on the CPU: engine_decide)."
-      say "      Keeping it would make 'docker compose up' fail on 'could not select device driver'."
-    fi
-    return 0
-  fi
-  cat > "$MINER_KIT/docker-compose.override.yml" <<'EOF'
-# Generated by deploy/join.sh: enables the NVIDIA GPU for Ollama without editing docker-compose.yml.
-services:
-  ollama:
-    deploy:
-      resources:
-        reservations:
-          devices: [{ driver: nvidia, count: all, capabilities: ["gpu"] }]
-EOF
-  # The judge engine's limits on a machine that can judge (judge_guard_block): inert while its profile does not start.
-  [ "${JG_ON:-0}" = 1 ] && judge_guard_block >> "$MINER_KIT/docker-compose.override.yml"
-  say "  [OK] GPU enabled via docker-compose.override.yml (nothing to edit)"
-}
-
-
-# write_cpu_judge_override -> the override of a machine whose role is judge on the CPU (engine_decide). Same file,
-# same rule as the GPU override above: a machine artefact, read by compose next to the base file, never edited by
-# hand and never in the repository; it replaces whatever an earlier run left there (a GPU override on a machine
-# that lost its card would make compose fail on the device driver).
-# What it changes, and nothing else: model-init pulls the served model (the judge model, DENDRA_MODEL_ID here)
-# and the verification embedder into the CPU instance (ollama-cpu) instead of a mining model into `ollama`;
-# judge-model-init does not pull the same 19 GB a second time; ollama-cpu keeps the model loaded between requests
-# (a reload of that size is time a request spends waiting); and the miner infers on ollama-cpu. The base file's
-# `ollama` service still starts, and stays empty: model-init depends on it in the base file, and compose merges
-# a dependency list rather than replacing it. Each pull that fails fails model-init (`|| exit 1`): the miner waits
-# for model-init to complete successfully, and a status taken from the last command alone would let it start
-# without the model it serves, with every assigned request answered by a 404.
-write_cpu_judge_override(){
-  { cat <<'EOF'
-# Generated by deploy/join.sh: the judge role on the CPU (deploy/hw_probe.sh --role: judge). A machine artefact.
-# No usable GPU, so no mining model: the kit's CPU instance (ollama-cpu, profile judge) holds the judge model and
-# the verification embedder; the miner answers the requests the chain assigns it with that model, on that
-# instance, and the judge worker judges there. The base file's `ollama` service starts and stays empty.
-services:
-  model-init:
-    depends_on: [ollama-cpu]
-    environment:
-      OLLAMA_HOST: "http://ollama-cpu:11434"
-    command:
-      - 'until ollama list >/dev/null 2>&1; do echo "waiting for the CPU Ollama..."; sleep 2; done;
-         echo "Local download of the served model ${DENDRA_MODEL_ID} into the CPU instance (the judge model, one time only)...";
-         ollama pull "${DENDRA_MODEL_ID}" || exit 1;
-         echo "Local download of the verification embedder ${DENDRA_EMBED_API_MODEL:-nomic-embed-text} into the CPU instance...";
-         ollama pull "${DENDRA_EMBED_API_MODEL:-nomic-embed-text}" || exit 1'
-  judge-model-init:
-    command:
-      - 'if [ "${DENDRA_JUDGE_MODEL_ID:-}" = "${DENDRA_MODEL_ID}" ]; then echo "the judge model is the served model: model-init pulls it into the CPU instance"; exit 0; fi;
-         until ollama list >/dev/null 2>&1; do echo "waiting for the CPU Ollama..."; sleep 2; done;
-         ollama pull "${DENDRA_JUDGE_MODEL_ID:-qwen3:30b-a3b-instruct-2507-q4_K_M}"'
-  # Two slots: here the miner's requests and its presence probe share this instance with the judge, and with one
-  # slot a request waits behind a whole judge generation, past the client's wait. Each slot holds its own KV cache.
-EOF
-    # The CPU instance: its limits and the judge's keep-alive when the survey measured them (judge_guard_block).
-    if [ "${JG_ON:-0}" = 1 ]; then
-      judge_guard_block 'OLLAMA_NUM_PARALLEL: "'"$CPU_JUDGE_NUM_PARALLEL"'"'
-    else
-      printf '%s\n' '  ollama-cpu:' '    environment:' '      OLLAMA_KEEP_ALIVE: "1h"' '      OLLAMA_NUM_PARALLEL: "'"$CPU_JUDGE_NUM_PARALLEL"'"'
-    fi
-    cat <<'EOF'
-  miner:
-    environment:
-      OLLAMA_ENDPOINT: "http://ollama-cpu:11434"
-EOF
-    # The miner's judge counts the context cache of each slot of the CPU instance (modea/memwatch.py::engine_num_parallel):
-    # it is given the figure the instance is given above.
-    echo '      DENDRA_JUDGE_NUM_PARALLEL: "'"$CPU_JUDGE_NUM_PARALLEL"'"'
-  } > "$MINER_KIT/docker-compose.override.yml" || { warn "docker-compose.override.yml could not be written in $MINER_KIT"; die "the judge role on the CPU needs its override: nothing was started."; }
-  say "  [OK] judge role on the CPU via docker-compose.override.yml: no mining model is pulled; the CPU instance"
-  say "       (ollama-cpu) holds $DENDRA_MODEL_ID and the embedder, and answers this miner's requests too"
-}
-
-# ================================================================ one identity per card (--gpus, opt-in)
-# Without --gpus and without slots on disk, nothing in this section runs and the kit is what it was: one
-# identity, the override above (`count: all`), the .env below. With it, each NVIDIA card gets its own miner
-# identity (its own key, stake, keyring and 24-word phrase), bound to the card by its UUID:
-#   slot 0 = this installation (project dendra-miner), never renamed; slot k = project dendra-miner-g<k>,
-#   files gpu/<k>/.env and gpu/<k>/override.yml. deploy/testnet-miner/slots.sh is the one library that
-#   knows a slot; this section plans the slots, writes their files and starts them, one at a time.
-# What one more card does and does not do, stated where the option lives: each card is an identity with its own
-# stake; it shares, by stake, a fixed daily volume of requests (`RULES` in final_season_rules.py); its presence
-# is paid only on a day it served a verified request; it sits on juries only when the machine runs the judge
-# (--judge, through which every identity declares one); it adds no work to the network;
-# and the identities of one operator may sit on the audit of that operator's own work.
-
-# _slots_load -> the slot library, loaded once (a message on stderr and exit 1 when it is not in the clone).
-_slots_load(){
-  declare -F slot_argv >/dev/null 2>&1 && return 0
-  [ -r "$MINER_KIT/slots.sh" ] || { echo "[join] the slot library $MINER_KIT/slots.sh is missing from this clone" >&2; refusal_link help; return 1; }
-  # shellcheck disable=SC1091
-  . "$MINER_KIT/slots.sh" || { echo "[join] the slot library $MINER_KIT/slots.sh could not be loaded" >&2; refusal_link help; return 1; }
-}
-_gpu_refuse(){ printf '[join] %s Nothing was changed.\n' "$*" >&2; refusal_link "$(site_topic "$*")"; return 2; }
-_gl_of_uuid(){ local i=0; while [ "$i" -lt "${GPU_N:-0}" ]; do [ "${GL_UUID[$i]}" = "$1" ] && { printf '%s' "$i"; return 0; }; i=$((i+1)); done; return 1; }
-_gl_of_index(){ local i=0; while [ "$i" -lt "${GPU_N:-0}" ]; do [ "${GL_IDX[$i]}" = "$1" ] && { printf '%s' "$i"; return 0; }; i=$((i+1)); done; return 1; }
-# _retired_card_note <k> -> one line when slot k is retired and its card is on this host: the card stays idle
-# (no other identity takes it), `all` does not start a retired identity again, naming the card does.
-_retired_card_note(){
-  local i
-  [ "${SLOT_STATE[$1]:-}" = retired ] || return 0
-  i="$(_gl_of_uuid "${SLOT_UUID[$1]}")" || return 0
-  say "  slot $1 ($(slot_project "$1")) is retired and its card (index ${GL_IDX[$i]}) is here: it stays idle. --gpus all never starts a retired identity again; to start it, name its card (--gpus <indices including ${GL_IDX[$i]}>)."
-}
-
-# plan_gpu_slots -> reads the cards (deploy/hw_probe.sh --list-gpus, three states), the slots on disk and
-# GPUS_SPEC, and fills MULTI, SLOT_KS, SLOT_UUID[k], SLOT_STATE[k], SLOT_MODEL[k]. Writes nothing. Exit 2,
-# the reason on stderr, on every refusal, all of them taken before anything changes.
-#   keep          the slot runs its card            new      a card that gets a new identity (smallest free k)
-#   retire        its card left --gpus: stopped     retired  stopped earlier, and stays so
-#   card-missing  its card is not on this host now: not started, not retired, never re-bound in silence
-plan_gpu_slots(){
-  local ids k u i d a b c e f g h list desired="" want="" u0="" rk rt ru nk n_run=0 owner payout
-  MULTI=0; GPU_N=0; SLOT_KS=""; GPU_LIST_RC=""; HAS_SLOTS=0; N_RUN=0
-  GL_IDX=(); GL_UUID=(); GL_TOT=(); GL_FREE=(); GL_TIER=(); GL_MODEL=(); GL_PCI=(); GL_NAME=()
-  SLOT_UUID=(); SLOT_STATE=(); SLOT_MODEL=(); EX_UUID=(); EX_STATE=()
-  _slots_load || { _gpu_refuse "The slot library could not be loaded."; return 2; }
-  ids="$(slot_ids --all)" || { _gpu_refuse "The slots of this kit ($MINER_KIT/gpu) cannot be read: which identity runs which card is unknown."; return 2; }
-  for k in $ids; do
-    [ "$k" != 0 ] && HAS_SLOTS=1
-    EX_UUID[$k]="$(slot_val "$k" DENDRA_GPU_UUID 2>/dev/null)"; EX_STATE[$k]="$(slot_state "$k")"
-  done
-  [ "$(slot_val 0 DENDRA_SLOT 2>/dev/null)" = 0 ] && HAS_SLOTS=1
-  list="$(tr -d '\r' < "$HW_PROBE" | bash -s -- --list-gpus 2>/dev/null)"; GPU_LIST_RC=$?
-  if [ "$GPU_LIST_RC" = 0 ]; then
-    while IFS='|' read -r a b c d e f g h; do
-      [ -n "$a" ] || continue
-      GL_IDX[$GPU_N]="$a"; GL_UUID[$GPU_N]="$b"; GL_TOT[$GPU_N]="$c"; GL_FREE[$GPU_N]="$d"
-      GL_TIER[$GPU_N]="$e"; GL_MODEL[$GPU_N]="$f"; GL_PCI[$GPU_N]="$g"; GL_NAME[$GPU_N]="$h"
-      GPU_N=$((GPU_N+1))
-    done <<EOF
-$list
-EOF
-  fi
-  # No --gpus and no slot on disk: the single-identity kit, unchanged. One line says the option exists.
-  if [ -z "$GPUS_SPEC" ] && [ "$HAS_SLOTS" = 0 ]; then
-    [ -z "$REASSIGN" ] || { _gpu_refuse "--reassign binds a slot written by --gpus to another card, and this kit has none."; return 2; }
-    if [ "$GPU_LIST_RC" = 0 ] && [ "$GPU_N" -ge 2 ]; then
-      say "  [i] $GPU_N NVIDIA cards here; this kit runs one identity. To run one per card: bash deploy/join.sh --gpus all"
-    fi
-    return 0
-  fi
-  MULTI=1
-  # Slots exist but the cards cannot be read: nothing is started or stopped, since an identity is bound to a
-  # card, and a card nobody can see now may be a card that changed.
-  [ "$GPU_LIST_RC" = 0 ] || { _gpu_refuse "The NVIDIA cards of this host could not be read (deploy/hw_probe.sh --list-gpus exit $GPU_LIST_RC: nvidia-smi fails). No slot is started or stopped while its card cannot be checked against the identity bound to it."; return 2; }
-  # An explicit re-binding, applied to what is on disk before anything is decided from it.
-  if [ -n "$REASSIGN" ]; then
-    rk="${REASSIGN%%=*}"; rt="${REASSIGN#*=}"
-    case "$rt" in
-      GPU-*) _gl_of_uuid "$rt" >/dev/null || { _gpu_refuse "--reassign names $rt, which is not a card of this host."; return 2; }; ru="$rt" ;;
-      *) i="$(_gl_of_index "$rt")" || { _gpu_refuse "--reassign names card index $rt, and this host has no such card."; return 2; }; ru="${GL_UUID[$i]}" ;;
-    esac
-    [ "$ru" != "?" ] || { _gpu_refuse "--reassign: the UUID of that card could not be read."; return 2; }
-    [ "$(slot_state "$rk")" != missing ] || { _gpu_refuse "--reassign: slot $rk does not exist in this kit."; return 2; }
-    for k in $ids; do
-      [ "$k" != "$rk" ] && [ "${EX_UUID[$k]}" = "$ru" ] && { _gpu_refuse "--reassign: the card $ru is bound to slot $k; one card, one identity."; return 2; }
-    done
-    say "  [i] --reassign: slot $rk ($(slot_project "$rk")) is bound to the card $ru from now on (it was ${EX_UUID[$rk]:-unbound}); its identity, stake and keys do not move."
-    EX_UUID[$rk]="$ru"
-  fi
-  # The cards wanted, in index order, by UUID: indices are translated once, here, and only UUIDs are kept.
-  if [ -n "$GPUS_SPEC" ]; then
-    case "$GPUS_SPEC" in
-      all) want="all" ;;
-      GPU-*) for u in $(printf '%s' "$GPUS_SPEC" | tr ',' ' '); do
-               _gl_of_uuid "$u" >/dev/null || { _gpu_refuse "--gpus names $u, which is not a card of this host (nvidia-smi -L lists them)."; return 2; }
-               want="$want $u"; done ;;
-      *) for d in $(printf '%s' "$GPUS_SPEC" | tr ',' ' '); do
-           i="$(_gl_of_index "$d")" || { _gpu_refuse "--gpus names card index $d, and this host has no such card (nvidia-smi -L lists them)."; return 2; }
-           want="$want ${GL_UUID[$i]}"; done ;;
-    esac
-  else
-    for k in $ids; do [ "${EX_STATE[$k]}" = active ] && [ -n "${EX_UUID[$k]}" ] && want="$want ${EX_UUID[$k]}"; done
-  fi
-  i=0
-  while [ "$i" -lt "$GPU_N" ]; do
-    case " $want " in *" all "*|*" ${GL_UUID[$i]} "*)
-      [ "${GL_UUID[$i]}" != "?" ] || { _gpu_refuse "Card index ${GL_IDX[$i]}: its UUID could not be read, and an identity is bound to a card by its UUID."; return 2; }
-      desired="$desired ${GL_UUID[$i]}" ;;
-    esac
-    i=$((i+1))
-  done
-  [ -n "$desired" ] || [ -z "$GPUS_SPEC" ] || { _gpu_refuse "--gpus $GPUS_SPEC selects no card on this host."; return 2; }
-  # Slot 0 keeps the card its .env names; unbound, it takes the lowest-index wanted card no other slot holds.
-  u0="${EX_UUID[0]:-}"
-  if [ -n "$u0" ]; then
-    _gl_of_uuid "$u0" >/dev/null || { _gpu_refuse "Slot 0 (this installation, project dendra-miner) is bound to the card $u0, which this host does not list now. Bind it to a present card on purpose: bash deploy/join.sh${GPUS_SPEC:+ --gpus $GPUS_SPEC} --reassign 0=<card index>"; return 2; }
-    case " $desired " in *" $u0 "*) : ;; *)
-      _gpu_refuse "Slot 0 is this installation (project dendra-miner): its card $u0 cannot be left out of --gpus. To stop mining with it, see deploy/testnet-miner/exit-miner.sh."; return 2 ;; esac
-  else
-    for u in $desired; do
-      a=0; for k in $ids; do [ "$k" != 0 ] && [ "${EX_UUID[$k]}" = "$u" ] && a=1; done
-      [ "$a" = 0 ] && { u0="$u"; break; }
-    done
-    # A re-run without --gpus whose slot 0 lost its binding (its .env rewritten by an older join.sh): it takes
-    # the lowest-index card no slot holds, and says so; the slots k keep theirs.
-    if [ -z "$u0" ] && [ -z "$GPUS_SPEC" ]; then
-      i=0
-      while [ "$i" -lt "$GPU_N" ]; do
-        u="${GL_UUID[$i]}"; a=0
-        for k in $ids; do [ "$k" != 0 ] && [ "${EX_UUID[$k]}" = "$u" ] && a=1; done
-        if [ "$a" = 0 ] && [ "$u" != "?" ]; then u0="$u"; desired="$desired $u"; break; fi
-        i=$((i+1))
-      done
-      [ -n "$u0" ] && say "  [i] slot 0 named no card in its .env: it is bound to $u0 (the lowest-index card no other slot holds)."
-    fi
-    [ -n "$u0" ] || { _gpu_refuse "No card is left for slot 0 (this installation): every card wanted is bound to another slot."; return 2; }
-  fi
-  SLOT_UUID[0]="$u0"; SLOT_STATE[0]=keep; SLOT_KS="0"
-  for k in $ids; do
-    [ "$k" = 0 ] && continue
-    u="${EX_UUID[$k]}"; SLOT_UUID[$k]="$u"; SLOT_KS="$SLOT_KS $k"
-    if ! _gl_of_uuid "$u" >/dev/null; then SLOT_STATE[$k]=card-missing
-    else case " $desired " in
-      # A retired slot starts again only when its card is named (by index or UUID): `all` selects the cards
-      # present, it does not undo an exit. Re-added by `all`, a slot that left the network (exit-miner.sh
-      # --slot) would register again with a new stake, and `all` is also what a re-run prints to resume.
-      *" $u "*) if [ "${EX_STATE[$k]}" = retired ] && [ "$want" = all ]; then SLOT_STATE[$k]=retired; else SLOT_STATE[$k]=keep; fi ;;
-      *) if [ "${EX_STATE[$k]}" = active ]; then SLOT_STATE[$k]=retire; else SLOT_STATE[$k]=retired; fi ;;
-    esac; fi
-  done
-  nk=1
-  for u in $desired; do
-    a=0; for k in $SLOT_KS; do [ "${SLOT_UUID[$k]}" = "$u" ] && a=1; done
-    [ "$a" = 1 ] && continue
-    while [ -e "$MINER_KIT/gpu/$nk" ] || case " $SLOT_KS " in *" $nk "*) true ;; *) false ;; esac; do nk=$((nk+1)); done
-    SLOT_UUID[$nk]="$u"; SLOT_STATE[$nk]=new; SLOT_KS="$SLOT_KS $nk"
-  done
-  SLOT_KS="$(printf '%s\n' $SLOT_KS | sort -n | tr '\n' ' ')"
-  for k in $SLOT_KS; do
-    case "${SLOT_STATE[$k]}" in keep|new) : ;; *) continue ;; esac
-    n_run=$((n_run+1))
-    i="$(_gl_of_uuid "${SLOT_UUID[$k]}")"
-    if [ -n "${DENDRA_MODEL_ID_EXPLICIT:-}" ]; then SLOT_MODEL[$k]="$DENDRA_MODEL_ID_EXPLICIT"
-    else
-      SLOT_MODEL[$k]="${GL_MODEL[$i]}"
-      [ "${SLOT_MODEL[$k]}" != "?" ] || { _gpu_refuse "Card ${SLOT_UUID[$k]}: its memory could not be read, so no model can be sized for it."; return 2; }
-      # `-` is deploy/hw_probe.sh --list-gpus saying no model of the network fits the card (under the smallest class).
-      [ "${SLOT_MODEL[$k]}" != "-" ] || { _gpu_refuse "Card ${SLOT_UUID[$k]}: no model of the network fits its memory (deploy/hw_probe.sh --list-gpus gives it none). Leave it out with --gpus."; return 2; }
-    fi
-  done
-  N_RUN="$n_run"
-  # Two or more identities: the refusals that follow from one owner address and from N hot keys.
-  if [ "$N_RUN" -ge 2 ]; then
-    owner="$OWNER_ADDRESS"; [ -n "$owner" ] || owner="$(sed -n 's/^DENDRA_MINER_OWNER=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-    [ -z "$owner" ] || { _gpu_refuse "Owner mode ($owner) with $N_RUN cards: one owner address registers exactly one miner (CreateMiner); $N_RUN cards need $N_RUN owner addresses, and multi-GPU owner mode is not supported yet."; return 2; }
-    payout="$PAYOUT_ADDRESS"; [ -n "$payout" ] || payout="$(sed -n 's/^DENDRA_PAYOUT_ADDRESS=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-    [ -n "$payout" ] || { _gpu_refuse "--gpus runs $N_RUN identities, each with its own hot key on this machine: declare once where all of them are paid, a key not on this machine (--payout-address dendra1...). Losing a hot key then costs its stake, not the season's pay."; return 2; }
-  fi
-  if [ -z "${DENDRA_MODEL_ID_EXPLICIT:-}" ] && [ -n "${SLOT_MODEL[0]:-}" ]; then
-    export DENDRA_MODEL_ID="${SLOT_MODEL[0]}"
-  elif [ -n "${DENDRA_MODEL_ID_EXPLICIT:-}" ]; then
-    say "  [i] model imposed by you ($DENDRA_MODEL_ID_EXPLICIT): applied to every card, whatever its size."
-  fi
-  [ "$ID_GIVEN" = 1 ] && say "  [i] --id names slot 0 only: each other card's identity is derived from its own key."
-  return 0
-}
-
-# print_gpu_plan -> what --gpus would do, read and computed, nothing written, no engine asked.
-print_gpu_plan(){
-  local i k s p
-  say "== [join] plan: nothing is written, nothing is started, no engine is asked =="
-  if [ "$GPU_LIST_RC" != 0 ]; then say "  cards: unknown (deploy/hw_probe.sh --list-gpus exit $GPU_LIST_RC)"
-  else say "  cards read on this host (deploy/hw_probe.sh --list-gpus): $GPU_N"; fi
-  printf '  %-5s %-40s %8s %4s %-34s %-5s %-18s %s\n' index card vram_mb tier model slot project state
-  i=0
-  while [ "$i" -lt "${GPU_N:-0}" ]; do
-    s="-"; p="-"; k=""
-    if [ "$MULTI" = 1 ]; then for k in $SLOT_KS; do [ "${SLOT_UUID[$k]}" = "${GL_UUID[$i]}" ] && { s="$k"; break; }; done; fi
-    if [ "$s" != "-" ]; then p="$(slot_project "$s")"; else k=""; fi
-    if [ "$MULTI" != 1 ]; then s="0"; p="dendra-miner"; fi
-    printf '  %-5s %-40s %8s %4s %-34s %-5s %-18s %s\n' "${GL_IDX[$i]}" "${GL_UUID[$i]}" "${GL_TOT[$i]}" "${GL_TIER[$i]}" \
-      "$( [ "$s" != "-" ] && [ "$MULTI" = 1 ] && printf '%s' "${SLOT_MODEL[$s]:-${GL_MODEL[$i]}}" || printf '%s' "${GL_MODEL[$i]}")" "$s" "$p" \
-      "$( if [ "$MULTI" != 1 ]; then printf 'shared (one identity, count: all)'; elif [ "$s" = "-" ]; then printf 'not selected'; else printf '%s' "${SLOT_STATE[$s]}"; fi )"
-    i=$((i+1))
-  done
-  if [ "$MULTI" = 1 ]; then
-    for k in $SLOT_KS; do
-      [ "${SLOT_STATE[$k]}" = card-missing ] && say "  slot $k ($(slot_project "$k")): its card ${SLOT_UUID[$k]} is not on this host now: stopped if it runs, not retired. To bind it to a present card: --reassign $k=<card index>"
-      _retired_card_note "$k"
-    done
-    say "  identities that will run: $N_RUN (slot 0 = this installation, never renamed)"
-  else
-    say "  identities that will run: 1 (this kit without --gpus). One per card: bash deploy/join.sh --gpus all --plan"
-  fi
-  local n="${N_RUN:-1}"; [ "$MULTI" = 1 ] || n=1
-  if [ "$JUDGE" = 1 ] && [ "$HW_CAN_JUDGE" = true ]; then
-    say "  judge: one CPU judge for the machine, on slot 0 (alias dendra-judge-cpu on the dendra-rig network); every identity votes through it"
-  else
-    say "  judge: none ($( if [ "$JUDGE" = 1 ]; then printf 'this machine cannot judge: deploy/hw_probe.sh --can-judge says %s' "$HW_CAN_JUDGE"; elif [ "$NO_JUDGE" = 1 ]; then printf -- '--no-judge'; else printf 'deploy/hw_probe.sh --can-judge says %s' "$HW_CAN_JUDGE"; fi )): $n identities declare no judge (their daemons withdraw one an earlier run left), so the chain draws none of them into a new jury"
-  fi
-  say "  faucet: each identity takes one drip to register; the faucet caps drips per IP and per day (DENDRA_FAUCET_IP_DAILY,"
-  say "          services/faucet.py). A refused identity retries by itself; join.sh stops starting the next"
-  say "          ones at the first IP-quota refusal and prints the command that resumes."
-  say "  stake: each identity locks its own min_stake (dendrad query jobs params); keys: one keyring and one 24-word"
-  say "         recovery phrase per identity, under this machine's one keyring passphrase."
-  say "  RAM: a slot k starts only if MemAvailable, minus the file cache in use and the swing of MemAvailable the judge"
-  say "       survey measured (minus the judge's footprint while its model is not loaded), covers the footprint of slot 0,"
-  say "       measured once slot 0 runs; unreadable = not started."
-  say "  what a card adds: an identity with its own stake, sharing by stake a fixed daily volume of requests"
-  say "       (final_season_rules.py), paid for its presence only on a day it served a verified request; it sits on"
-  say "       juries only when the machine runs the judge (--judge, through which every identity declares one); it"
-  say "       adds no work to the network; identities of one operator may sit on the audit of its own work."
-}
-
-# gpu_mode_preflight -> runs before the pre-flight, so that --plan touches no engine and every refusal comes
-# before anything is written. Library mode never reaches it.
-gpu_mode_preflight(){
-  local k i
-  [ "$ROLE" = miner ] || return 0
-  plan_gpu_slots || exit 2
-  if [ "$PLAN_ONLY" = 1 ]; then print_gpu_plan; exit 0; fi
-  if [ "${MULTI:-0}" = 1 ]; then
-    say "== [join] one identity per card: $N_RUN to run on this machine =="
-    for k in $SLOT_KS; do
-      i="$(_gl_of_uuid "${SLOT_UUID[$k]}")" || i=""
-      say "  slot $k ($(slot_project "$k")): ${SLOT_STATE[$k]} -- card ${i:+${GL_IDX[$i]} ${GL_NAME[$i]} }${SLOT_UUID[$k]}${SLOT_MODEL[$k]:+, model ${SLOT_MODEL[$k]}}"
-    done
-  fi
-  return 0
-}
-
-# gpu_select_measure -> GPU_SELECT=device_ids | env-only | unknown. Measured, not assumed (WSL or not): does
-# the engine hand a container exactly the card asked for? A container is shown only that card -> the
-# reservation names it (device_ids). It sees others -> the card is chosen by CUDA_VISIBLE_DEVICES alone
-# (env-only). The probe fails -> unknown, treated as env-only and reported. CUDA_VISIBLE_DEVICES is written in
-# every case; the hourly pinning check (slots.sh pin) says whether it held.
-GPU_SELECT=""
-gpu_select_measure(){
-  local u="${SLOT_UUID[0]}" out rc oimg
-  oimg="$(ollama_image)"
-  if [ -z "$oimg" ]; then
-    GPU_SELECT=unknown; warn "the engine image the kit pins could not be read ($MINER_KIT/docker-compose.yml): whether the engine hands a container one card only was not measured; each slot is held to its card by CUDA_VISIBLE_DEVICES, which the pinning check verifies"
-    return 0
-  fi
-  out="$(docker run --rm --gpus "device=$u" --entrypoint nvidia-smi "$oimg" --query-gpu=uuid --format=csv,noheader 2>/dev/null)"; rc=$?
-  out="$(printf '%s\n' "$out" | tr -d ' \r' | awk 'NF')"
-  if [ "$rc" = 0 ] && [ "$out" = "$u" ]; then
-    GPU_SELECT=device_ids; say "  [OK] the engine hands a container exactly the card it is given: each slot reserves its own card (device_ids)"
-  elif [ "$rc" = 0 ] && [ -n "$out" ]; then
-    GPU_SELECT=env-only; say "  [i] given one card, the engine shows a container others too: each slot is held to its card by CUDA_VISIBLE_DEVICES"
-  else
-    GPU_SELECT=unknown; warn "whether the engine hands a container one card only could not be measured: each slot is held to its card by CUDA_VISIBLE_DEVICES, which the pinning check verifies"
-  fi
-}
-
-# gpu_slot_compose_files <k> -> the COMPOSE_FILE written into gpu/<k>/.env: the base kit, the overlay to this
-# machine's node when it runs one (as for slot 0), and the slot's own override -- never slot 0's.
-gpu_slot_compose_files(){
-  local f="docker-compose.yml"
-  [ "${OWN_NODE:-1}" = 1 ] && f="$f:docker-compose.local-node.yml"
-  printf '%s:gpu/%s/override.yml' "$f" "$1"
-}
-
-# write_slot_override <k> <uuid> -> slot k's card, literally: no `${...}` in this file, so no default can make
-# CUDA_VISIBLE_DEVICES empty -- and empty means no GPU, which is what the base file gives ollama-cpu on purpose.
-# An unknown UUID has the same effect (the engine falls back to the CPU in silence): that is why the UUID is
-# read again from the card list on every run and the pinning is checked afterwards. OLLAMA_NOPRUNE: the slots
-# share one model store, and an engine that starts prunes the blobs it does not reference -- possibly those a
-# pull in another slot is writing (option listed by `ollama serve --help` on 0.32.1).
-write_slot_override(){
-  local k="$1" u="$2" d f t
-  printf '%s\n' "$u" | grep -Eq "$SLOT_UUID_RE" || { warn "slot $k: '$u' is not a card UUID: no override written"; return 1; }
-  if [ "$k" = 0 ]; then d="$MINER_KIT"; f="$MINER_KIT/docker-compose.override.yml"
-  else
-    d="$MINER_KIT/gpu/$k"; f="$d/override.yml"
-    ( umask 077; mkdir -p "$MINER_KIT/gpu" "$d" ) && chmod 700 "$MINER_KIT/gpu" "$d" || return 1
-  fi
-  t="$(umask 077; mktemp)" || return 1
-  {
-    echo "# Generated by deploy/join.sh --gpus: slot $k is bound to one card, by its UUID. A machine file, never published."
-    echo "services:"
-    echo "  ollama:"
-    echo "    environment:"
-    echo "      CUDA_VISIBLE_DEVICES: \"$u\""
-    echo "      OLLAMA_NOPRUNE: \"1\""
-    echo "    deploy:"
-    echo "      resources:"
-    echo "        reservations:"
-    if [ "${GPU_SELECT:-}" = device_ids ]; then
-      echo "          devices: [{ driver: nvidia, device_ids: [\"$u\"], capabilities: [\"gpu\"] }]"
-    else
-      echo "          devices: [{ driver: nvidia, count: all, capabilities: [\"gpu\"] }]"
-    fi
-    if [ "$k" = 0 ] && [ "${JG_ON:-0}" = 1 ]; then
-      # The machine's one judge engine, with its limits (judge_guard_block), on the rig network when it judges.
-      judge_guard_block
-      if [ "$JUDGE" = 1 ]; then
-        echo "    networks:"
-        echo "      default: {}"
-        echo "      rig:"
-        echo "        aliases: [dendra-judge-cpu]"
-      fi
-    elif [ "$JUDGE" = 1 ] && [ "$k" = 0 ]; then
-      echo "  ollama-cpu:"
-      echo "    networks:"
-      echo "      default: {}"
-      echo "      rig:"
-      echo "        aliases: [dendra-judge-cpu]"
-    elif [ "$JUDGE" = 1 ]; then
-      echo "  miner:"
-      echo "    networks:"
-      echo "      default: {}"
-      echo "      rig: {}"
-    fi
-    if [ "$k" != 0 ]; then
-      echo "volumes:"
-      echo "  ollama-models:"
-      echo "    external: true"
-      echo "    name: dendra-miner_ollama-models"
-    fi
-    if [ "$JUDGE" = 1 ]; then
-      echo "networks:"
-      echo "  rig:"
-      echo "    external: true"
-      echo "    name: dendra-rig"
-    fi
-  } > "$t" || { rm -f "$t"; return 1; }
-  ( umask 077; cat "$t" > "$f" ) || { rm -f "$t"; return 1; }
-  rm -f "$t"
-  [ "$k" = 0 ] || chmod 600 "$f"
-  return 0
-}
-
-# What a slot k takes from slot 0's .env, by name: the network, the relay and its token, the faucet, the
-# capacity registry, the season's payout address, the passphrase directory (one per machine), the judge's
-# model, and the image slot 0 started (read after it started). What it never takes, and why:
-#   COMPOSE_PROFILES   the judge's engine is slot 0's, one per machine; a second would pull its model again;
-#   DENDRA_MINER_JUDGE written from this run's role, like the judge's endpoint: carried from slot 0's .env
-#                      (kept when the network could not be read) it said "judge" with no endpoint, and the
-#                      verdicts went to the slot's own GPU engine -- one decision, two sources;
-#   DENDRA_SERVE_ENDPOINT, DENDRA_SERVE_MODEL_ID, DENDRA_CPU_KEEP_ALIVE, DENDRA_CPU_NUM_PARALLEL
-#                      slot 0's GPU mining switch (deploy/app/dendra_app.py::GPU_OFF_KEYS): they send slot 0's miner
-#                      to the kit's CPU instance; a slot k stays bound to its own card, which the application does
-#                      not turn off on a machine with one identity per card;
-#   DENDRA_SLOT_RETIRED, and every line this function writes itself (identity, card, model, files, owner).
-# The name of the key that signs relay deposits is not a line of any slot's env: this script writes it for no
-# slot, and compose derives it from each slot's own MINER_ID. A line it does not name is never copied.
-# The bench compares these lists with every variable docker-compose.yml interpolates. The daemon's and the serve
-# guard's bounds (DENDRA_REGISTER_RETRY_S, DENDRA_PRESENCE_PROBE_S, DENDRA_SERVE_GUARD_WAIT_S) are carried like the
-# proof-of-work bound: a value set once in slot 0's .env applies to every identity of the machine. So are the
-# daemon's job retries and the age past which a request is not served (DENDRA_JOB_MAX_ATTEMPTS,
-# DENDRA_REQUEST_MAX_AGE_S), and the judge's bound, divergence rule and ambiguity vote (DENDRA_JUDGE_TIMEOUT_S,
-# DENDRA_JUDGE_DIVERGENCE_SLASH, DENDRA_JUDGE_ABSTAIN_VOTE): those rules are a decision of the machine's owner, and
-# an identity that kept its own copy would judge under another rule than the one its owner set.
-# The update instruction (DENDRA_KIT_UPDATE: one machine, one instruction, printed by every daemon of it) and the
-# payout lock (DENDRA_PAYOUT_LOCK: the owner's decision for every identity declared from this machine) are carried
-# for the same reason.
-# The judge's mode, limits and run-time settings (judge_survey_apply, JUDGE_SURVEY_KEYS and JUDGE_OPERATOR_KEYS) are
-# carried too: slot 0's judge serves every slot, and a slot that kept its own copy would decide under other settings
-# and send other options to the same engine, which then reloads the model at each change of caller.
-SLOT_CARRIED_KEYS="DENDRA_NETWORK DENDRA_NODE DENDRA_CAPACITY_URL CONFIG_URL DENDRA_RELAY DENDRA_RELAY_TOKEN FAUCET DENDRA_EMBED_MODE DENDRA_EMBED_API_MODEL DENDRA_MINER_STAKE DENDRA_FINAL_SEASON_URL DENDRA_PAYOUT_ADDRESS DENDRA_PAYOUT_LOCK DENDRA_SECRETS_DIR DENDRA_MINER_IMAGE DENDRA_FAUCET_POW_MAX_S DENDRA_REGISTER_RETRY_S DENDRA_PRESENCE_PROBE_S DENDRA_SERVE_GUARD_WAIT_S DENDRA_JOB_MAX_ATTEMPTS DENDRA_REQUEST_MAX_AGE_S DENDRA_JUDGE_TIMEOUT_S DENDRA_JUDGE_DIVERGENCE_SLASH DENDRA_JUDGE_ABSTAIN_VOTE DENDRA_JUDGE_MODEL_ID DENDRA_JUDGE_MODEL_OVERRIDE DENDRA_KIT_UPDATE DENDRA_JUDGE_MODE DENDRA_JUDGE_HOST_KIND DENDRA_JUDGE_MEM_LIMIT_MB DENDRA_JUDGE_HEADROOM_MB DENDRA_JUDGE_KEEPALIVE DENDRA_JUDGE_ONDEMAND_KEEPALIVE DENDRA_MEMWATCH_PERIOD_S DENDRA_MEMWATCH_PSI_SOME_PCT DENDRA_MEMWATCH_PROMOTE_AFTER_S"
-SLOT_NOT_CARRIED_KEYS="COMPOSE_PROFILES DENDRA_SLOT_RETIRED DENDRA_SERVE_ENDPOINT DENDRA_SERVE_MODEL_ID DENDRA_CPU_KEEP_ALIVE DENDRA_CPU_NUM_PARALLEL"
-
-# write_slot_env <k> -> gpu/<k>/.env, derived from slot 0's .env as it stands after slot 0 started. 0600 from
-# its creation (umask 077), in a 0700 directory, replaced in one rename. The identity requested is the one
-# the file already names, else <pseudonym>-g<k>; the daemon then aligns it on the key, as for slot 0.
-write_slot_env(){
-  local k="$1" d="$MINER_KIT/gpu/$1" f t mid key v src="$MINER_KIT/.env"
-  [ -f "$src" ] || { warn "slot $k: slot 0's env ($src) is missing, so there is nothing to derive slot $k from"; return 1; }
-  ( umask 077; mkdir -p "$MINER_KIT/gpu" "$d" ) && chmod 700 "$MINER_KIT/gpu" "$d" || return 1
-  f="$d/.env"
-  mid=""; [ -f "$f" ] && mid="$(sed -n 's/^MINER_ID=//p' "$f" | head -1 | tr -d '\r[:space:]')"
-  [ -n "$mid" ] || mid="${PSEUDO_ID}-g$k"
-  t="$(umask 077; mktemp "$d/.env.XXXXXX")" || return 1
-  {
-    echo "# Generated by deploy/join.sh --gpus $(date -u +%FT%TZ): slot $k, one miner identity bound to one card."
-    echo "# A machine file (it carries the relay token): never published. deploy/testnet-miner/slots.sh hands it to"
-    echo "# compose with --env-file and one -f per entry of COMPOSE_FILE; the kit's own .env is slot 0's."
-    echo "DENDRA_SLOT=$k"
-    echo "DENDRA_GPU_UUID=${SLOT_UUID[$k]}"
-    echo "COMPOSE_PROJECT_NAME=$(slot_project "$k")"
-    echo "COMPOSE_FILE=$(gpu_slot_compose_files "$k")"
-    echo "MINER_ID=$mid"
-    echo "DENDRA_MODEL_ID=${SLOT_MODEL[$k]}"
-    echo "DENDRA_MINER_OWNER="
-    echo "DENDRA_MINER_JUDGE=$JUDGE"
-    [ "$JUDGE" = 1 ] && echo "DENDRA_JUDGE_ENDPOINT=http://dendra-judge-cpu:11434"
-    for key in $SLOT_CARRIED_KEYS; do
-      grep -q "^$key=" "$src" || continue
-      v="$(sed -n "s/^$key=//p" "$src" | head -1 | tr -d '\r')"
-      printf '%s=%s\n' "$key" "$v"
-    done
-  } > "$t" || { rm -f "$t"; return 1; }
-  chmod 600 "$t" && mv -f "$t" "$f"
-}
-
-# ensure_rig_network -> the dendra-rig network, which carries only the CPU judge of slot 0 (alias
-# dendra-judge-cpu) and the miners of the slots k. Not dendra-chain: that one exists only while a node kit
-# runs, belongs to the node's project, and would put the unauthenticated Ollama API in reach of the node's
-# container. Not slot 0's default network either: there `ollama` would resolve to slot 0's card for a slot k
-# miner as well. Created once, external everywhere, removed only by the uninstaller.
-ensure_rig_network(){
-  local ids id line wd kp
-  if docker network inspect dendra-rig >/dev/null 2>&1; then
-    kp="$(cd "$MINER_KIT" 2>/dev/null && pwd -P)"
-    ids="$(docker network inspect dendra-rig --format '{{range $id, $c := .Containers}}{{$id}} {{end}}' 2>/dev/null)" \
-      || die "the dendra-rig network exists but its members cannot be read: a judge alias there could be another kit's. Nothing was started."
-    for id in $ids; do
-      line="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .NetworkSettings.Networks}}{{range .Aliases}}{{.}} {{end}}{{end}}' "$id" 2>/dev/null | tr -d '\r')" \
-        || die "a member of the dendra-rig network cannot be read. Nothing was started."
-      wd="${line%%|*}"
-      case " ${line#*|} " in *" dendra-judge-cpu "*)
-        [ "$wd" = "$MINER_KIT" ] || [ "$wd" = "$kp" ] \
-          || die "another kit ($wd) already serves the judge alias dendra-judge-cpu on dendra-rig: two judges under one name make every verdict ambiguous. Stop that kit's judge first. Nothing was started." ;;
-      esac
-    done
-    say "  [OK] network dendra-rig present (it carries the shared CPU judge)"
-    return 0
-  fi
-  docker network create --label com.dendranetwork.kit=miner-rig dendra-rig >/dev/null 2>&1 \
-    || die "the dendra-rig network could not be created (docker network create dendra-rig): the slots name it, and compose would refuse them. Nothing was started."
-  say "  [OK] network dendra-rig created (it carries the shared CPU judge, and nothing else)"
-}
-
-# ---------------------------------------------------------------- RAM, measured before each slot k
-# _mem_available_mb -> MemAvailable of /proc/meminfo in MiB (under WSL, the VM's, set by .wslconfig); empty and
-# exit 1 when it cannot be read -- never 0.
-_mem_available_mb(){ cat /proc/meminfo 2>/dev/null | awk '$1 == "MemAvailable:" && $2 ~ /^[0-9]+$/ { print int($2 / 1024); f = 1; exit } END { if (!f) exit 1 }'; }
-# _mem_to_mib <docker size> -> MiB rounded up, or `?` for a form it does not know.
-_mem_to_mib(){
-  printf '%s\n' "$1" | awk '{ v = $1
-    if (!match(v, /^[0-9]+(\.[0-9]+)?/)) { print "?"; exit }
-    n = substr(v, 1, RLENGTH) + 0; u = substr(v, RLENGTH + 1)
-    if (u == "B") m = n / 1048576; else if (u == "KiB" || u == "kB" || u == "KB") m = n / 1024
-    else if (u == "MiB" || u == "MB") m = n; else if (u == "GiB" || u == "GB") m = n * 1024
-    else if (u == "TiB" || u == "TB") m = n * 1048576; else { print "?"; exit }
-    printf "%d\n", (m == int(m)) ? m : int(m) + 1 }'
-}
-# model_residence <container> <engine url> <model|*> -> resident | absent | unread, read from the engine's
-# /api/ps by the python3 of a miner container (JSON parsed, never searched). `*` = any model loaded.
-# Inside a document that was read, a missing `models` is the zero value of a list: nothing loaded.
-model_residence(){
-  local out
-  out="$(docker exec "$1" python3 -c 'import json, sys, urllib.request
-try:
-    with urllib.request.urlopen(sys.argv[1].rstrip("/") + "/api/ps", timeout=10) as r:
-        d = json.load(r)
-except Exception:
-    print("unread"); raise SystemExit
-if not isinstance(d, dict):
-    print("unread"); raise SystemExit
-ms = d.get("models", [])
-if not isinstance(ms, list):
-    print("unread"); raise SystemExit
-names = set()
-for m in ms:
-    if isinstance(m, dict):
-        names.update(str(m.get(k) or "") for k in ("name", "model"))
-names.discard("")
-want = sys.argv[2]
-if want == "*":
-    print("resident" if names else "absent")
-else:
-    alts = {want, want + ":latest"} if ":" not in want else {want}
-    print("resident" if names & alts else "absent")' "$2" "$3" 2>/dev/null)"
-  case "$out" in resident|absent) printf '%s\n' "$out" ;; *) printf 'unread\n' ;; esac
-}
-# measure_slot_footprint -> SLOT_FOOTPRINT_MB: what one slot takes in RAM, measured on slot 0 with its mining
-# model resident (loaded on request when it is not: the first self-test may not have loaded it). Its engine and
-# its miner, never the judge (counted once per machine, below). `?` when anything could not be read.
-# DENDRA_SLOT_FOOTPRINT_MB=<n> declares it instead, and the output says so.
-# Bounded from below: a container whose model is resident cannot weigh 0. docker stats prints `0B / 0B` when
-# it cannot read the memory controller of the host -- a 0 produced by a tool that fails, never a measure --
-# and a footprint of 0 would let every slot k through the RAM check. Declared or measured, 0 is `?`.
-SLOT_FOOTPRINT_MB=""; SLOT_FOOTPRINT_WHY=""
-measure_slot_footprint(){
-  local mc oc res out c mu mb total=0 n=0
-  if [ -n "${DENDRA_SLOT_FOOTPRINT_MB:-}" ]; then
-    case "$DENDRA_SLOT_FOOTPRINT_MB" in *[!0-9]*) SLOT_FOOTPRINT_MB="?"; SLOT_FOOTPRINT_WHY="DENDRA_SLOT_FOOTPRINT_MB is not a number of MiB"; return 0 ;; esac
-    [ "$DENDRA_SLOT_FOOTPRINT_MB" -gt 0 ] 2>/dev/null || { SLOT_FOOTPRINT_MB="?"; SLOT_FOOTPRINT_WHY="DENDRA_SLOT_FOOTPRINT_MB declares 0 MiB, and no slot takes nothing"; return 0; }
-    SLOT_FOOTPRINT_MB="$DENDRA_SLOT_FOOTPRINT_MB"; say "  [i] footprint of one slot declared by DENDRA_SLOT_FOOTPRINT_MB: ${SLOT_FOOTPRINT_MB} MiB (not measured)"; return 0
-  fi
-  SLOT_FOOTPRINT_MB="?"
-  mc="$(slot_cid 0 miner --running)" && oc="$(slot_cid 0 ollama --running)" || { SLOT_FOOTPRINT_WHY="docker did not answer"; return 0; }
-  [ -n "$mc" ] && [ -n "$oc" ] || { SLOT_FOOTPRINT_WHY="slot 0's engine or miner is not running"; return 0; }
-  res="$(model_residence "$mc" http://ollama:11434 "$DENDRA_MODEL_ID")"
-  if [ "$res" = absent ]; then
-    say "  [i] slot 0's model is not loaded: loading it, to measure what a slot takes (keep_alive 1h, no prompt)"
-    docker exec "$mc" python3 -c 'import json, sys, urllib.request
-req = urllib.request.Request(sys.argv[1] + "/api/generate", data=json.dumps({"model": sys.argv[2], "keep_alive": "1h"}).encode(),
-                             headers={"Content-Type": "application/json"}, method="POST")
-urllib.request.urlopen(req, timeout=600).read()' http://ollama:11434 "$DENDRA_MODEL_ID" >/dev/null 2>&1
-    res="$(model_residence "$mc" http://ollama:11434 "$DENDRA_MODEL_ID")"
-  fi
-  [ "$res" = resident ] || { SLOT_FOOTPRINT_WHY="slot 0's model ($DENDRA_MODEL_ID) is $res in its engine after a load request"; return 0; }
-  out="$(docker stats --no-stream --format '{{.Container}}|{{.MemUsage}}' "$oc" "$mc" 2>/dev/null)" || { SLOT_FOOTPRINT_WHY="docker stats did not answer"; return 0; }
-  while IFS='|' read -r c mu; do
-    [ -n "$c" ] || continue
-    mb="$(_mem_to_mib "${mu%% /*}")"
-    [ "$mb" != "?" ] || { SLOT_FOOTPRINT_WHY="docker stats printed a memory figure this kit cannot read ($mu)"; return 0; }
-    [ "$mb" -gt 0 ] || { SLOT_FOOTPRINT_WHY="docker stats reports 0 for a running container ($mu): it does not measure memory on this host"; return 0; }
-    total=$((total + mb)); n=$((n + 1))
-  done <<EOF
-$out
-EOF
-  [ "$n" = 2 ] || { SLOT_FOOTPRINT_WHY="docker stats did not report both of slot 0's containers"; return 0; }
-  SLOT_FOOTPRINT_MB="$total"
-  say "  [OK] footprint of one slot, measured on slot 0 with its model loaded: ${SLOT_FOOTPRINT_MB} MiB (engine + miner)"
-}
-# rig_ram_allows_slot -> RAM_VERDICT = yes | no | unknown, the reason in RAM_WHY (globals: called directly, never
-# in a $( ) subshell, which would lose the reason). MemAvailable now, minus what the judge survey measured on this
-# machine instead of a reserve chosen by hand: the file cache the system was using (Active(file)) and how far
-# MemAvailable swung while it watched (its highest reading minus its lowest); minus the judge's footprint as the survey
-# gave it while the judge's model is not loaded (once loaded it is already outside MemAvailable). What is left must
-# cover one slot's footprint. An unread figure is never 0: it is unknown, and the slot does not start.
-RAM_WHY=""; RAM_VERDICT=""
-rig_ram_allows_slot(){
-  local avail judge=0 res mc left w amin amax
-  RAM_VERDICT=unknown
-  case "$SLOT_FOOTPRINT_MB" in ""|"?"|*[!0-9]*) RAM_WHY="the footprint of one slot could not be measured (${SLOT_FOOTPRINT_WHY:-not measured})"; return 0 ;; esac
-  [ "$SLOT_FOOTPRINT_MB" -gt 0 ] || { RAM_WHY="a footprint of 0 MiB is not a measure: no slot takes nothing"; return 0; }
-  w="$(js_val active_file_mb)"; amin="$(js_val mem_available_min_mb)"; amax="$(js_val mem_available_max_mb)"
-  if ! _js_uint "$w" || ! _js_uint "$amin" || ! _js_uint "$amax" || [ "$amax" -lt "$amin" ]; then
-    RAM_WHY="the judge survey did not measure the file cache and the swing of MemAvailable (deploy/hw_probe.sh --judge-survey${JS_RC:+, exit $JS_RC})"; return 0
-  fi
-  avail="$(_mem_available_mb)" || { RAM_WHY="MemAvailable could not be read in /proc/meminfo"; return 0; }
-  if [ "$JUDGE" = 1 ]; then
-    mc="$(slot_cid 0 miner --running)"
-    res="unread"; [ -n "$mc" ] && res="$(model_residence "$mc" http://ollama-cpu:11434 '*')"
-    case "$res" in
-      resident) judge=0 ;;
-      absent) judge="$(js_val judge_footprint_mb)"
-              _js_uint "$judge" || { RAM_WHY="the judge's footprint is not known (deploy/hw_probe.sh --judge-survey, judge_footprint_mb)"; return 0; } ;;
-      *) RAM_WHY="whether the judge's model is loaded could not be read (slot 0's /api/ps on ollama-cpu)"; return 0 ;;
-    esac
-  fi
-  left=$((avail - w - (amax - amin) - judge))
-  RAM_WHY="MemAvailable ${avail} MiB - file cache ${w} MiB - swing $((amax - amin)) MiB - judge ${judge} MiB = ${left} MiB, one slot takes ${SLOT_FOOTPRINT_MB} MiB"
-  if [ "$left" -ge "$SLOT_FOOTPRINT_MB" ]; then RAM_VERDICT=yes; else RAM_VERDICT=no; fi
-}
-
-# wait_registration_terminal <k> -> SLOT_REG[k] = registered | refused | deferred:<reason> | mismatch | unread, read from
-# the daemon's heartbeat in slot k's miner (slots.sh slot_registration), never from its log. First the miner has
-# to run: its model may be pulled first (DENDRA_SLOT_START_BOUND_S, a chosen bound). Then the registration
-# has to reach a terminal state within a bound derived from the slot's faucet proof-of-work bound
-# (DENDRA_FAUCET_POW_MAX_S, else the default docker-compose.yml gives it) plus DENDRA_REGISTER_WAIT_EXTRA_S (a
-# chosen margin: the credit to land and create-miner to be confirmed).
-SLOT_REG=(); SLOT_REG_WHY=""
-wait_registration_terminal(){
-  local k="$1" pow extra="${DENDRA_REGISTER_WAIT_EXTRA_S:-300}" start="${DENDRA_SLOT_START_BOUND_S:-1800}" step=10 n i cid="" st="unread"
-  SLOT_REG[$k]=unread; SLOT_REG_WHY=""
-  pow="$(slot_val "$k" DENDRA_FAUCET_POW_MAX_S 2>/dev/null)"
-  [ -n "$pow" ] || pow="$(sed -n 's/.*DENDRA_FAUCET_POW_MAX_S:-\([0-9][0-9.]*\)}.*/\1/p' "$MINER_KIT/docker-compose.yml" | head -1)"
-  pow="${pow%%.*}"
-  case "$pow$extra$start" in ""|*[!0-9]*) SLOT_REG_WHY="a wait bound of slot $k could not be read"; return 0 ;; esac
-  n=$((start / step)); [ "$n" -ge 1 ] || n=1
-  for i in $(seq 1 "$n"); do
-    cid="$(slot_cid "$k" miner --running 2>/dev/null)"
-    [ -n "$cid" ] && break
-    _sync_nap "$step"
-  done
-  [ -n "$cid" ] || { SLOT_REG_WHY="the miner of slot $k was not running within ${start} s (its model may still be downloading)"; return 0; }
-  n=$(((pow + extra) / step)); [ "$n" -ge 1 ] || n=1
-  for i in $(seq 1 "$n"); do
-    st="$(slot_registration "$k")"
-    case "$st" in registered|refused|deferred:*|mismatch) SLOT_REG[$k]="$st"; return 0 ;; esac
-    _sync_nap "$step"
-  done
-  SLOT_REG_WHY="no terminal registration within $((pow + extra)) s (last read: $st)"
-}
-
-# retire_slot <k> -> its card left --gpus: stopped (never down, never -v: the volume holds a staked key) and
-# marked retired in its env. It keeps its identity, stake and keys, and stays registered on chain.
-retire_slot(){
-  local k="$1"
-  say "  [i] slot $k ($(slot_project "$k"), card ${SLOT_UUID[$k]}) is no longer in --gpus: it is stopped, not removed."
-  slot_compose "$k" stop >/dev/null 2>&1 || warn "slot $k could not be stopped: bash $MINER_KIT/slots.sh run $k stop"
-  slot_env_set "$k" DENDRA_SLOT_RETIRED "$(date -u +%FT%TZ)" || warn "slot $k could not be marked retired in $(slot_env "$k")"
-  say "      It keeps its identity, its stake and its keys (volume $(slot_project "$k")_miner-keys) and stays registered. A judge"
-  say "      declaration it holds can keep it drawn into juries, where it never votes, until its missed draws reach"
-  say "      judge_missed_draws_max or neither its last verdict nor its declaration is within"
-  say "      judge_verdict_window_blocks. To leave the network with it, its stake returned:"
-  say "        bash $MINER_KIT/exit-miner.sh --slot $k"
-  say "      Adding the same card back later starts the same identity again."
-}
-
-# start_gpu_slots -> after slot 0 is healthy and its first self-test ran: retirements, then each slot k in order,
-# each only if the RAM is measured to allow it and the previous one reached a terminal registration. The first
-# IP-quota refusal of the faucet stops the sequence: the next identities would be refused the same way today.
-SLOT_RESULT=()
-start_gpu_slots(){
-  local k st stop="" img dimg v resume
-  # The command that resumes is this run's, never `--gpus all`: `all` would select cards this run left out,
-  # and a re-run without --gpus keeps exactly the slots that are active. Printed on every early stop below.
-  resume="bash $REPO/deploy/join.sh${GPUS_SPEC:+ --gpus $GPUS_SPEC}"
-  for k in $SLOT_KS; do
-    [ "$k" = 0 ] && continue
-    case "${SLOT_STATE[$k]}" in
-      retire) retire_slot "$k"; SLOT_RESULT[$k]="retired (stopped)" ;;
-      retired) SLOT_RESULT[$k]="retired"; _retired_card_note "$k" ;;
-      # Its card is gone: the slot is stopped (never down, never -v), not retired, not re-bound. Left running,
-      # `restart: unless-stopped` would keep it alive, silently, in env-only mode on the CPU (an unknown
-      # CUDA_VISIBLE_DEVICES is no error to the engine).
-      card-missing) SLOT_RESULT[$k]="card missing: stopped"
-        say "  [!] slot $k ($(slot_project "$k")): its card ${SLOT_UUID[$k]} is not on this host now. It is stopped; not retired, not re-bound."
-        slot_compose "$k" stop >/dev/null 2>&1 || { SLOT_RESULT[$k]="card missing: not stopped"; warn "slot $k could not be stopped: bash $MINER_KIT/slots.sh run $k stop"; }
-        say "      To bind its identity to a present card: bash $REPO/deploy/join.sh${GPUS_SPEC:+ --gpus $GPUS_SPEC} --reassign $k=<card index>" ;;
-    esac
-  done
-  img="$(sed -n 's/^DENDRA_MINER_IMAGE=//p' "$MINER_KIT/.env" 2>/dev/null | head -1 | tr -d '\r')"
-  dimg="$(sed -n 's/^ *image: \${DENDRA_MINER_IMAGE:-\([^}]*\)}.*/\1/p' "$MINER_KIT/docker-compose.yml" | head -1)"
-  [ -n "$img" ] || img="$dimg"
-  measure_slot_footprint
-  for k in $SLOT_KS; do
-    [ "$k" = 0 ] && continue
-    case "${SLOT_STATE[$k]}" in keep|new) : ;; *) continue ;; esac
-    if [ -n "$stop" ]; then SLOT_RESULT[$k]="not started: $stop"; continue; fi
-    say "== [join] slot $k: $(slot_project "$k"), card ${SLOT_UUID[$k]}, model ${SLOT_MODEL[$k]} =="
-    # A slot whose miner runs already holds its memory: it is outside MemAvailable, and counting it again would
-    # refuse, on a re-run, a slot that is running fine. The check is for a slot that starts. A docker that
-    # does not answer is not "not running": the check applies.
-    v=""
-    if [ "${SLOT_STATE[$k]}" = keep ] && [ -n "$(slot_cid "$k" miner --running 2>/dev/null)" ]; then
-      v=yes; say "  [i] slot $k is running: its memory is already taken, the RAM check is for a slot that starts"
-    else
-      rig_ram_allows_slot; v="$RAM_VERDICT"
-    fi
-    if [ "$v" != yes ]; then
-      stop="RAM $v: $RAM_WHY"; SLOT_RESULT[$k]="not started: $stop"
-      say "  [!] slot $k not started -- RAM $v: $RAM_WHY."
-      say "      Free memory and re-run: $resume   (or declare DENDRA_SLOT_FOOTPRINT_MB)"
-      continue
-    fi
-    write_slot_env "$k" || die "slot $k: its env could not be written in $MINER_KIT/gpu/$k"
-    write_slot_override "$k" "${SLOT_UUID[$k]}" || die "slot $k: its override could not be written in $MINER_KIT/gpu/$k"
-    if [ -z "$img" ] || ! docker image inspect "$img" >/dev/null 2>&1; then
-      stop="the image slot 0 started (${img:-unread}) is not on this machine"; SLOT_RESULT[$k]="not started: $stop"
-      say "  [!] slot $k not started: $stop. Slots k never pull nor build: they start what slot 0 started."; continue
-    fi
-    # A slot started again after exit-miner.sh --slot registers again: the exit that file recorded no longer
-    # holds, and its marker would keep the hourly self-test of this identity quiet (as for slot 0, below).
-    if [ -f "$MINER_KIT/gpu/$k/miner-health.EXITED" ]; then
-      rm -f "$MINER_KIT/gpu/$k/miner-health.EXITED"
-      say "  [i] slot $k had left the network (exit-miner.sh --slot $k); starting it registers it again."
-    fi
-    if ! slot_compose "$k" up -d --no-build; then
-      stop="slot $k did not start (see above)"; SLOT_RESULT[$k]="not started: compose refused"; continue
-    fi
-    wait_registration_terminal "$k"
-    st="${SLOT_REG[$k]}"; SLOT_RESULT[$k]="started, registration: $st"
-    case "$st" in
-      registered) say "  [OK] slot $k registered" ;;
-      deferred:ip_quota|deferred:global_cap)
-        stop="the faucet refused slot $k (${st#deferred:}): the next identities would be refused the same way today"
-        say "  [!] slot $k is running and not registered yet: the faucet refused it (${st#deferred:}). It retries by itself."
-        say "      The next slots are not started today. To start them later (running slots are left as they are):"
-        say "        $resume"
-        say "      The caps of the faucet are explained at $FAUCET_LIMITS_URL" ;;
-      deferred:addr_cooldown)
-        say "  [!] slot $k is running and not registered ($st): it retries by itself; its log: bash $MINER_KIT/slots.sh run $k logs miner"
-        say "      The caps of the faucet are explained at $FAUCET_LIMITS_URL" ;;
-      deferred:draining) say "  [!] slot $k is running, not registered, and draining (the file drain in its key volume, set by exit-miner.sh):"
-                         say "      it registers nothing while the file is there. To have it register: bash $MINER_KIT/exit-miner.sh --slot $k --undrain" ;;
-      deferred:stale_kit)
-        # The faucet refused the kit as below the network's floor (faucet.py::H.do_POST):
-        # the daemon retries, and every retry is refused the same way until the kit is updated, so the update is
-        # named here rather than the retry. The next slots run the same kit and would be refused the same way.
-        stop="the faucet refused slot $k (stale_kit): this kit is below the network's floor, and the next slots run the same kit"
-        say "  [!] slot $k is running and not registered: the faucet refused it, this kit is below the network's floor (stale_kit)."
-        say "      Retrying changes nothing until the kit is updated. Update: $(kit_update_hint)"
-        say "      Its log names the floor: bash $MINER_KIT/slots.sh run $k logs miner" ;;
-      deferred:*|refused) say "  [!] slot $k is running and not registered ($st): it retries by itself; its log: bash $MINER_KIT/slots.sh run $k logs miner" ;;
-      mismatch) say "  [!] slot $k is running, and the chain records another operator for its identity (IDENTITY MISMATCH): every"
-                say "      commit it sends is refused. The two ways out are in its log: bash $MINER_KIT/slots.sh run $k logs miner" ;;
-      *) stop="the registration of slot $k could not be read ($SLOT_REG_WHY)"
-         say "  [!] slot $k: $stop. The next slots are not started. Re-run when it is readable: $resume" ;;
-    esac
-  done
-  publish_capacity_signed
-  return 0
-}
-
-# print_status_slots -> one line per slot, with its card, model, identity, registration and pinning, and the
-# commands of each slot through slots.sh (a slot's command written out with its -f flags would be one a
-# reader could shorten to `-f docker-compose.yml up` -- the form that recreates a miner blind to its node).
-print_status_slots(){
-  local k i card mid pin
-  say "  One identity per card ($N_RUN running on this machine; deploy/testnet-miner/slots.sh list shows them):"
-  printf '  %-4s %-18s %-34s %-34s %-24s %s\n' slot project card model identity "registration | pinning"
-  for k in $SLOT_KS; do
-    i="$(_gl_of_uuid "${SLOT_UUID[$k]}")" && card="${GL_IDX[$i]}: ${GL_NAME[$i]}" || card="${SLOT_UUID[$k]} (absent)"
-    mid="$(slot_val "$k" MINER_ID 2>/dev/null)"
-    pin="-"; case "${SLOT_STATE[$k]}" in keep|new) pin="$(slot_pin "$k" 2>/dev/null)"; pin="${pin%%|*} (${pin#*|})" ;; esac
-    printf '  %-4s %-18s %-34s %-34s %-24s %s | %s\n' "$k" "$(slot_project "$k")" "$card" "${SLOT_MODEL[$k]:--}" "${mid:--}" \
-      "$( [ "$k" = 0 ] && slot_registration 0 2>/dev/null || printf '%s' "${SLOT_RESULT[$k]:-${SLOT_STATE[$k]}}")" "$pin"
-  done
-  if [ "$JUDGE" = 1 ]; then say "  Judge         : shared CPU judge on slot 0 (dendra-judge-cpu, network dendra-rig): every identity votes through it"
-  else say "  Judge         : none -- $N_RUN identities cannot judge, so they declare no judge (their daemons withdraw one an earlier run left) and the chain draws none of them into a new jury"; fi
-  say "  Per slot      : bash $MINER_KIT/slots.sh run <k> logs -f miner      bash $MINER_KIT/slots.sh run <k> up -d --no-build"
-  say "                  bash $MINER_KIT/slots.sh run <k> stop               bash $MINER_KIT/slots.sh pin <k>"
-  say "                  bash $MINER_KIT/miner_health.sh --slot <k>          (without --slot: every slot, one verdict)"
-  say "                  bash $MINER_KIT/exit-miner.sh --slot <k>            (leave the network with that identity only)"
-  say "                  bash $MINER_KIT/encrypt-keys.sh --slot <k> | --all"
-  say "  Keys          : one keyring and one 24-word recovery phrase per identity (volume dendra-miner-g<k>_miner-keys),"
-  say "                  under this machine's one passphrase file: back up every volume and that one file."
-}
-
-# ---------------------------------------------------------------- capacity publication
-# `hw_probe.sh` produces the capacity JSON; without a publisher nobody sends it, the `/capacity` registry
-# never receives any data, and the public /network page shows zero everywhere for everyone. A running
-# service, a page that displays it, and no producer: the failure is invisible because "0 nodes" is a
-# perfectly plausible result on a young network.
-# The report is signed, and it is sent only once the chain records this identity with the signing key as its
-# operator, the one report the registry can prove. This script never posts a report of its own: an unsigned one,
-# sent at install time before the miner existed on chain, was filed under another key than the signed one
-# (capacity_server.py::storage_key) and listed the same machine twice.
-# The season pays nothing to an identity without a signed capacity report (final_season_calc.kit_allows_pay), so
-# the sender is the miner container itself (services/capacity_sender.py, started by
-# docker/entrypoint-services.sh): it sends the report whenever the miner runs, cron or not. It needs the hardware
-# inventory the host probe produces, which deploy/testnet-miner/publish-capacity.sh stores in the identity's key
-# volume. So this script stores that inventory once the miner runs (capacity_after_join), runs the publisher at once
-# when the registration is seen, and schedules the publisher hourly where crontab exists, as a second sender and the
-# run that refreshes the inventory (schedule_capacity).
-# The public capacity registry URL, derived once and shared by everything that publishes.
-#
-# It must be derived from the shell `DENDRA_NODE`, never from the kit's .env. In the default setup this
-# script writes a container-local value into the kit (`DENDRA_NODE=tcp://dendra-node:26657`, the node's
-# alias on the dendra-chain network, see MINER_RPC below): correct for the miner container, useless as a
-# public endpoint. The shell variable keeps the operator's public RPC throughout (comment at the MINER_RPC
-# block). Two producers deriving the same way from two different inputs is how the re-publisher once
-# posted into the void while this script's own first publication looked green.
-# And the derivation cannot work on a bare IP, which is what this network publishes. `DENDRA_NODE` in the
-# operator's network-info.txt is `tcp://<IP>:26657`, so the line below builds `https://<IP>/capacity`, and
-# TLS on a bare IP presents a certificate issued for a name, so the handshake fails before any route is
-# consulted. Measured: `https://<IP>/capacity` returns 000 (TLS connect error) while
-# `https://api.dendranetwork.com/capacity` returns 200 on the same address. The failure is silent: every
-# scheduled publication fails at the handshake, and the joiner never appears on /network, which on a young
-# network still reads as a plausible node count.
-# So a host that is a bare IP yields no URL, and the caller says what to do rather than posting into the
-# void. `DENDRA_CAPACITY_URL` (allow-listed above) is the operator's way to publish the real one.
-capacity_url(){
-  local u host
-  u="${DENDRA_CAPACITY_URL:-}"
-  if [ -z "$u" ] && [ -n "${DENDRA_NODE:-}" ]; then
-    # The path is stripped before the port, and the order matters.
-    # `s#:[0-9]+$##` only applies when the port ends the string. Run before the path removal, it never
-    # saw a port followed by anything, so on `tcp://<IP>:26657/` (a form the CONFIG_URL filter accepts,
-    # `/` being an allowed character) the port survived into `host`, its colon made the host look like a
-    # name to the test below, and the bare IP this block exists to refuse was derived anyway, with the
-    # RPC port attached. Measured on the shipped function: `tcp://<IP>:26657/` gave
-    # `https://<IP>:26657/capacity` while the same address without the trailing slash gave nothing.
-    host="$(printf '%s' "$DENDRA_NODE" | sed -E 's#^[A-Za-z]+://##; s#/.*$##; s#:[0-9]+$##')"
-    # The test asks what TLS asks: is this host a name? A certificate is issued for a name, so only a
-    # name can present one. Asking "does it look like an IPv4" let through every other shape that cannot
-    # carry TLS either (an IPv6 literal, a leftover port, a path remnant, a stray space). The default is
-    # inverted on purpose: a host that is not recognisably a name yields no URL, rather than a URL that
-    # fails at handshake time and breaks the hourly re-publication.
-    case "$host" in
-      *[!A-Za-z0-9.-]*) u="" ;;   # a DNS name cannot hold this character, so this is not a name
-      *[A-Za-z]*)       u="https://$host/capacity" ;;
-      *)                u="" ;;   # digits and dots only = bare IPv4; see the block above for why
-    esac
-  fi
-  printf '%s' "$u"
-}
-
-# cron_add_line <marker> <line> <what> [<detail>] [<obsolete job pattern>]: the writer for scheduled jobs. The
-# crontab is read, compared, then written whole, and an unread table is never written. Piping
-# `crontab -l 2>/dev/null` into `crontab -` does not do that: a table that fails to read for any reason other
-# than "no crontab" (a permission, a broken spool) goes in as nothing, and `crontab -` replaces every job of
-# the operator's own with one line. Three answers to the read: a table, an account with none (an empty
-# table), or unread, and unread writes nothing and says what to add. <marker> is the fixed string whose
-# presence means the job is already there. 0 when the line is in the table (already, or written now), 1 when
-# it is not, and then the line to add is printed.
 cron_add_line(){
   local mark="$1" line="$2" what="$3" detail="${4:-}" obsolete="${5:-}" entry d
   d="$(mktemp -d)" || { say "  [!] no temporary directory: the crontab is left as it is. Add this line yourself:  $line"; return 1; }
@@ -3349,51 +1345,7 @@ cron_add_line(){
   rm -rf "$d"; return 1
 }
 
-# The report expires: the registry ages a report out after 24 h. The miner container repeats it by itself every
-# hour (capacity_sender.py), cron or not. This hourly line is a second sender where crontab exists, and the one run
-# that refreshes the stored hardware inventory (a card added or replaced); a host without cron loses only that
-# refresh, which a re-run of this script also makes. (The public chat does not count these reports: it reads
-# `onchain.present`, the registered miners with a presence proof, which the registry service reads from the chain;
-# only a service without that block falls back to `verified.live_nodes`.)
-install_capacity_cron(){
-  local script="$REPO/deploy/testnet-miner/publish-capacity.sh"
-  local CAP_LOG="${DENDRA_CAPACITY_LOG:-$MINER_KIT/publish-capacity.log}"
-  [ -f "$script" ] || return 0
-  command -v crontab >/dev/null 2>&1 || {
-    say "  [i] no crontab on this host: the miner sends its signed capacity report by itself every hour. After a hardware"
-    say "      change, refresh the inventory it sends with: bash $script"
-    return 0
-  }
-  # `bash -lc`, not plain `bash`. cron runs with a minimal PATH, and the hardware probe resolves
-  # `nvidia-smi` through PATH; under WSL it lives in /usr/lib/wsl/lib, which a non-login shell does not
-  # carry. Without the login shell the probe finds no GPU, publishes a CPU-tier inventory with a smaller
-  # model than this miner serves, and the page shows that as the operator's own declaration.
-  # stderr is kept, not discarded, so a refusal can be read.
-  cron_add_line "publish-capacity.sh" "17 * * * * bash -lc 'bash $script' >> $CAP_LOG 2>&1" \
-      "capacity re-publication" "hourly, minute 17 -- log: $CAP_LOG" \
-    || say "      Without it the miner still sends its report by itself; the line refreshes the hardware inventory (keep the -l: without a login shell the probe sees no GPU and publishes a false tier)."
-}
-
-# ---------------------------------------------------------------- validator jail watch
-# A validator operator cannot see from the outside that they are jailed.
-# The only health endpoint published to operators so far, `committee_seed_health`, returns a contributor
-# count and the floor it must reach, and nothing about jails, slashes, or which validators are expected.
-# A validator that drops out of the consensus set looks, through that endpoint, exactly like a
-# vote-extension failure: the number falls, and the cause is not in the answer. Everything below exists
-# so the cause has a name, on the operator's own machine, in one command.
 VH_SCRIPT="$REPO/deploy/validator_health.sh"
-
-# Cron: hourly, and silent while healthy. The reasoning, because the cadence is not obvious:
-# The remedy for a jail is a signed transaction, so no schedule can prevent one: by the time any check
-# fires, the slash has already been taken (the chain applies it within the window that produced it).
-# What a schedule buys is the end of the outage, the hours or days spent out of the set because nobody
-# looked. That is human-paced, so hourly is enough; a tighter cadence would poll a public endpoint
-# harder without shortening a human reaction.
-# The output policy matters more than the cadence: a log that grows every hour is one more file nobody
-# reads. So the check writes nothing while healthy and deletes any previous alert: the file exists if
-# and only if there is a problem right now, and it holds the whole current report. "Does this file
-# exist" stays answerable at a glance, months later, by someone who has forgotten this install.
-# Only the validator role gets it: a miner has no validator to be jailed.
 install_health_cron(){
   local alert="$NODE_KIT/validator-health.ALERT" obsolete=""
   local log_cmd="bash $VH_SCRIPT --cron $alert"
@@ -3407,7 +1359,7 @@ install_health_cron(){
     say "        $log_cmd"
     return 0
   }
-  # `bash -lc` for the same reason as the capacity cron: cron runs with a minimal PATH and this check
+  # Cron runs with a minimal PATH and this check
   # needs curl and python3/jq resolved the way the operator's shell resolves them.
   case "$VH_SCRIPT$alert${DENDRA_NODE:-}" in
     *[!A-Za-z0-9/._:@,-]*)
@@ -3421,50 +1373,6 @@ install_health_cron(){
     || say "      Without it a jail can sit unnoticed for days."
 }
 
-# ---------------------------------------------------------------- the miner's own watch
-# A miner can look healthy and earn nothing: containers up and logs scrolling, while its node has stopped
-# following the chain, the chain anchors a key it does not hold, its reveal worker died, or its model no
-# longer answers. deploy/testnet-miner/miner_health.sh asks those questions; this schedules it, hourly,
-# with the jail watch's output policy: the alert file exists if and only if something is wrong, and holds
-# the report; miner-health.last.json next to it is rewritten on every run (the Dendra application shows
-# it, with its age). Minute 29, apart from the capacity job (17) and the jail watch (43): three jobs that
-# never queue behind one another. `bash -lc` for the reason the capacity job gives: cron's PATH is minimal.
-# The crontab is read before it is written, and an unread one is never written: `crontab <file>` replaces
-# the whole table, so a table that could not be read would be replaced by this one line (cron_add_line).
-MINER_HEALTH_MINUTE=29
-install_miner_health_cron(){
-  local script="$MINER_KIT/miner_health.sh" alert="$MINER_KIT/miner-health.ALERT" line
-  [ -f "$script" ] || return 0
-  line="$MINER_HEALTH_MINUTE * * * * bash -lc 'bash $script --cron $alert'"
-  say ""
-  say "  Miner alert file : $alert"
-  say "                     It does not exist while every check passes. If it appears, it holds the report."
-  case "$script$alert" in
-    *[!A-Za-z0-9/._-]*)
-      say "  [!] this clone's path holds characters a crontab line cannot carry safely. Schedule it yourself:"
-      say "        $line" ;;
-    *)
-      if ! command -v crontab >/dev/null 2>&1; then
-        say "  [!] no crontab on this host -- schedule this yourself, hourly, or nothing will notice a problem:"
-        say "        $line"
-      else
-        cron_add_line "$script --cron" "$line" "hourly miner self-test" "minute $MINER_HEALTH_MINUTE"
-      fi ;;
-  esac
-  say ""
-  say "== [join] first miner self-test (the run the hourly job makes; it prints, and changes nothing on this host) =="
-  bash "$script" 2>&1 | sed 's/^/  | /'
-  return 0
-}
-
-# The numbers an operator needs here (how many blocks may be missed, what that is in minutes, what the
-# slash costs) are not written into this script. They are governed parameters: any copy of them would
-# be true until the first parameter change and wrong afterwards, with nothing to signal the change. So
-# the command is run, once, and its output is what the operator reads.
-# _jail_params_cmds: the two ways to read the downtime parameters off the chain. This function prints
-# commands, never numbers.
-# The REST guess is derived from DENDRA_NODE's host (the API listener is 1317 next to the RPC's 26657);
-# it is a candidate, labelled as such, not an assertion about the operator's deployment.
 _jail_params_cmds(){
   local host rest
   if [ -n "${DENDRA_REST:-}" ]; then rest="${DENDRA_REST%/}"
@@ -3515,382 +1423,8 @@ validator_health_notice(){
   install_health_cron
 }
 
-# schedule_capacity, when the containers start: nothing is posted here. The miner container sends the signed
-# report by itself once the chain records this identity with the signing key as its operator, then every hour
-# (capacity_sender.py); capacity_after_join stores the inventory it sends and sends the first report at once when
-# the registration is seen. The hourly line is scheduled where crontab exists (install_capacity_cron). A registry
-# URL that cannot be derived is reported here, while the operator is present: every sender would refuse it.
-schedule_capacity(){
-  if [ -z "$(capacity_url)" ]; then
-    # Silence here is what kept every joiner off /network. Say it, and name the one fix.
-    warn "capacity registry URL unknown -> no signed capacity report can be sent, and the season pays nothing to an identity without a signed capacity report."
-    say  "       The node does not appear on the /network page either."
-    say  "       The address was not derivable because the network publishes a bare IP for the RPC, and"
-    say  "       HTTPS on an IP cannot match a certificate issued for a name."
-    say  "       Fix: ask the operator to add DENDRA_CAPACITY_URL=<https://name/capacity> to the file"
-    say  "            named by CONFIG_URL, or export it yourself before running this script."
-  fi
-  say "  [i] capacity report: the season pays nothing to an identity without a signed capacity report. The miner sends it"
-  say "      by itself, signed, once the chain records this identity, then every hour (logs: docker compose -p dendra-miner logs miner | grep capacity)."
-  install_capacity_cron
-  return 0
-}
-
-# The registry's verified block counts only signed reports, and the season pays nothing to an identity without a
-# signed capacity report. So once the daemon has said it is registered, the signing publisher runs here, at once:
-# it stores the hardware inventory in each miner container (the miner's own sender reads it there), resolves the
-# identity the chain knows (`dm1…`), reads its registration and signs inside the miner container where the keyring
-# lives, and reads the registry back. Its four answers are reported separately; none fails the join: the miner's
-# own sender asks again by itself. The public chat counts miners from the chain (`onchain.present`), not from these
-# reports: see install_capacity_cron.
-publish_capacity_signed(){
-  local script="$REPO/deploy/testnet-miner/publish-capacity.sh" rc
-  [ -f "$script" ] || return 0
-  say "== [join] signed capacity report (the season pays nothing to an identity without one) =="
-  bash "$script"; rc=$?
-  case "$rc" in
-    0) : ;;
-    2) say "  [i] capacity report not sent yet: the chain does not record this identity with this machine's key as its"
-       say "      operator (see above). The miner sends it by itself once the chain does, then every hour." ;;
-    3) warn "capacity report not sent: the registration could not be read where the report is signed (see above); the miner's own sender asks again by itself." ;;
-    *) warn "the signed capacity report did not go through (exit $rc, see above); the miner's own sender tries again by itself, every hour at most." ;;
-  esac
-  return 0
-}
-
-# store_capacity_inventory [<slot>] -> the hardware inventory, stored in the running miner container of every slot
-# (or of the one named) and nothing sent (publish-capacity.sh --inventory): what the miner's own sender reads before
-# its first report.
-store_capacity_inventory(){
-  local script="$REPO/deploy/testnet-miner/publish-capacity.sh" rc
-  [ -f "$script" ] || return 0
-  if [ -n "${1:-}" ]; then bash "$script" --inventory --slot "$1"; rc=$?
-  else bash "$script" --inventory; rc=$?; fi
-  case "$rc" in
-    0) : ;;
-    3) warn "the hardware inventory is not stored: no miner container runs. Once it runs: bash $script --inventory" ;;
-    *) warn "the hardware inventory was not stored (exit $rc, see above): the miner cannot send its signed capacity report, and the season pays nothing to an identity without one. Once fixed: bash $script --inventory" ;;
-  esac
-  return 0
-}
-
-# Called once wait_healthy has returned: sign now if the daemon said it is registered; otherwise store the inventory
-# the miner's own sender reads, and say that it sends the report once the chain records the miner.
-capacity_after_join(){
-  # One identity per card: publish-capacity.sh signs one report per slot, so it runs once, after every slot
-  # has started (start_gpu_slots), rather than now with slot 0 alone. Slot 0's inventory is stored now:
-  # start_gpu_slots runs only after a healthy slot 0, and slot 0's own sender needs it either way.
-  if [ "${MULTI:-0}" = 1 ]; then
-    store_capacity_inventory 0
-    return 0
-  fi
-  if [ "${MINER_REGISTERED:-0}" = 1 ]; then
-    publish_capacity_signed
-  else
-    store_capacity_inventory
-    say "  [i] no registration seen yet: the miner sends its signed capacity report by itself once the chain records it,"
-    say "      then every hour; the season pays nothing to an identity without a signed capacity report."
-    say "      Its log: docker compose -p dendra-miner logs miner | grep capacity"
-  fi
-  return 0
-}
-
-# ---------------------------------------------------------------- model-registry guard (best-effort)
-warn_model_registry(){
-  command -v dendrad >/dev/null 2>&1 || return 0
-  # The switch belongs to the jobs module, not to modelregistry. `enforce_model_registry` is field 14 of
-  # dendra.jobs.v1.Params (chain/proto/dendra/jobs/v1/params.proto:63) and it is CreateCommit, in
-  # x/jobs, that reads it. x/modelregistry carries the catalogue and its two delays, nothing else.
-  # Querying the wrong module answers without the field, the guard reads "not enforced", and the operator
-  # whose commits are about to be refused for serving an unregistered model is told there is nothing to
-  # watch. A missing field and a disabled switch look identical from outside, so the module queried has
-  # to be the one that owns the parameter.
-  local out enforce
-  out=$(dendrad query jobs params -o json --node "${DENDRA_NODE:-tcp://127.0.0.1:26657}" 2>/dev/null) || return 0
-  # Read the field by its key; do not count occurrences of a pattern. Comparing a `grep -c` to exactly
-  # 1 answers on the shape of the text rather than on the value: an answer carrying the key on two
-  # lines counts 2, which reads as "not enforced", and the operator whose commits are about to be
-  # refused hears nothing. proto3 omits a boolean worth false, so absent and false are the same claim
-  # and get the same silence; only an explicit `true` speaks. No interpreter is assumed: this kit runs
-  # on hosts that carry neither jq nor python3.
-  enforce=$(printf '%s' "$out" | sed -nE 's/.*"enforce_model_registry"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' | head -1)
-  [ "$enforce" = "true" ] && say "  [i] model registry enforced on-chain: keep DENDRA_MODEL_ID=$DENDRA_MODEL_ID (a different model = commits refused)."
-}
-
-# ---------------------------------------------------------------- healthcheck + status
-# wait_healthy <kit> <service> -> three verdicts: 0 healthy (the miner is registered, or, in owner mode, it
-# runs and waits for its owner to register it, the state that mode is designed to sit in, reported as such),
-# 1 failed (a failure the daemon itself printed, a registration the chain refused or the faucet deferred, or
-# another operator recorded for this identity), 3 not measured (neither, within the bound). Sets
-# MINER_REGISTERED (read by capacity_after_join), 1 only for a registration read.
-#
-# It judges the miner as it is now, never its history. `docker compose logs` read whole gives every line the
-# container ever printed, from every earlier start: one false failure at a first install (the chain's "key
-# not found" about an account the faucet had not credited yet) then stays in that log for as long as the
-# container lives, and every later run of this script would declare the miner not healthy (and, with --gpus,
-# never start the other cards' identities, which start only after a healthy slot 0). So:
-#   - the log is read from the current start of the miner container (its .State.StartedAt: a container that
-#     restarted, or that this run recreated, starts a new window), else from this run's own start (MINER_UP_AT);
-#   - the registration is read from the daemon's heartbeat (slots.sh::slot_registration: registered |
-#     refused | deferred:<why> | mismatch | pending | unread), the state of the process now, which a
-#     registration that failed an hour ago and succeeded since does not contradict. `mismatch` is an identity
-#     the chain records under another operator (miner.check_operator): the heartbeat says it while it
-#     holds, whereas the IDENTITY MISMATCH notice printed at start rotates out of a long-lived log.
-# The bound is the one wait_registration_terminal derives for a slot k: the faucet's proof-of-work bound
-# (DENDRA_FAUCET_POW_MAX_S) plus DENDRA_REGISTER_WAIT_EXTRA_S, never below the historical two minutes.
-# Signatures that say the miner is broken now, whatever its registration: a keyring it cannot open, an identity
-# whose operator is another key, an owner mode that could not start. "is not a valid name or address" is the
-# keyring's wording for a key name it cannot resolve; the chain's "key not found" alone is not a signature:
-# it ends the chain's answer about an account no credit has reached yet, the normal state of a first start.
-# SERVE REFUSED is docker/entrypoint-services.sh's serve guard (services/serve_guard.py): the served model
-# runs on the CPU outside the judge role, and the miner is not started.
-WH_FAIL_RE="unauthorized|IDENTITY MISMATCH|is not a valid name or address|OWNER MODE NOT STARTED|KEYS NOT OPENED|SERVE REFUSED"
-# A registration that failed, and one that happened: the last of these lines decides, when the heartbeat
-# cannot be read (the daemon replays a failed registration, and a later success supersedes the failure).
-# Not the word create-miner. The daemon prints it in lines before any registration (the stake warning of
-# miner._registration_stake, "... -> create-miner would be rejected", and the chain's own usage text
-# echoed after "ON-CHAIN REGISTRATION FAILED"), and taking the last such line for a registration
-# would print [OK], sign a capacity report for a miner the chain does not hold and start the other cards. Only the line the
-# daemon prints once the chain records it (miner._ready_line) is evidence.
-# English only: no miner image this tree builds prints the French spellings an early image
-# printed.
-WH_REG_RE="ON-CHAIN REGISTRATION FAILED|miner .* ready|registered on-chain"
-WH_REGFAIL_RE="ON-CHAIN REGISTRATION FAILED"
-wait_healthy(){
-  local kit="$1" svc="$2" rpc_http="${DENDRA_NODE:-}"; rpc_http="${rpc_http/tcp:\/\//http://}"
-  local n=12 pow extra="${DENDRA_REGISTER_WAIT_EXTRA_S:-300}" since="" cid="" hb="unread" last="" hb_said=""
-  pow="$(sed -n 's/^DENDRA_FAUCET_POW_MAX_S=//p' "$kit/.env" 2>/dev/null | head -1 | tr -d '\r')"
-  [ -n "$pow" ] || pow="$(sed -n 's/.*DENDRA_FAUCET_POW_MAX_S:-\([0-9][0-9.]*\)}.*/\1/p' "$kit/docker-compose.yml" 2>/dev/null | head -1)"
-  pow="${pow%%.*}"
-  case "$pow$extra" in
-    ""|*[!0-9]*) hb_said="  [i] the faucet's proof-of-work bound could not be read: the wait below is the historical ~2 min" ;;
-    *) n=$(( (pow + extra) / 10 )); [ "$n" -ge 12 ] || n=12 ;;
-  esac
-  say "== [join] healthcheck (bounded ~$(( n * 10 + 15 )) s: the faucet's proof of work, the credit, the registration) =="
-  [ -n "$hb_said" ] && say "$hb_said"
-  # The heartbeat is read through the slot library, the one place that finds this kit's miner container; a
-  # clone without it reads no heartbeat, and says so in the verdict (never a registration read as absent).
-  _slots_load >/dev/null 2>&1 || true
-  local h0 h1
-  h0=$(curl -fsS -m 8 "$rpc_http/status" 2>/dev/null | grep -oE '"latest_block_height": *"[0-9]+"' | tr -dc '0-9')
-  sleep 15
-  h1=$(curl -fsS -m 8 "$rpc_http/status" 2>/dev/null | grep -oE '"latest_block_height": *"[0-9]+"' | tr -dc '0-9')
-  if [ -n "$h0" ] && [ -n "$h1" ] && [ "$h1" -gt "$h0" ] 2>/dev/null; then
-    say "  [OK] chain live (height $h0 -> $h1)"
-  else
-    warn "height not climbing (RPC stuck? consensus?) -> diagnostics below."
-  fi
-  # This check must not invert the signal.
-  # Searching the logs for "register|create-miner|commit" is not enough: the miner's failure message
-  # says "the chain will refuse every commit (unauthorized)", which contains the word "commit", so the
-  # worst failure would read as "[OK] daemon activity detected". And in the nominal case on a quiet
-  # network the miner only prints "waiting for jobs": no match, hence a mere warning.
-  # So known failure signatures are searched first and stop the loop. Only then is positive evidence of
-  # life looked for.
-  local i reg=0 lg="" _om=""
-  # Read by capacity_after_join: only a registration seen here lets the signed capacity report go out.
-  MINER_REGISTERED=0
-  for i in $(seq 1 "$n"); do
-    # The window: since the miner container's current start, else since this run started (see above). With
-    # neither (a library caller with no container), the whole log, as before.
-    since=""; hb="unread"
-    if declare -F slot_cid >/dev/null 2>&1; then
-      cid="$(slot_cid 0 "$svc" --running 2>/dev/null)"
-      [ -n "$cid" ] && since="$(docker inspect --format '{{.State.StartedAt}}' "$cid" 2>/dev/null | tr -d '\r')"
-      hb="$(slot_registration 0 2>/dev/null)"; [ -n "$hb" ] || hb="unread"
-    fi
-    [ -n "$since" ] || since="${MINER_UP_AT:-}"
-    lg="$(docker compose -f "$kit/docker-compose.yml" logs ${since:+--since "$since"} "$svc" 2>/dev/null)"
-    # (a) failures that hold now, whatever the registration: never let them pass for activity.
-    # `KEYS NOT OPENED` is the daemon's own stop on a keyring it cannot open (miner.py::_stop_on_keyring,
-    # exit 4, restarted in a loop): quiet logs and no registration, which (c) below would read as a calm network.
-    if printf '%s' "$lg" | grep -qE "$WH_FAIL_RE"; then
-      say "  [!] Failure detected in the logs of $svc${since:+ (since $since)}:"
-      printf '%s' "$lg" | grep -E "$WH_FAIL_RE" | tail -3 | sed 's/^/      /'
-      if printf '%s' "$lg" | grep -q "KEYS NOT OPENED"; then
-        say "      The miner cannot open its keys and stops before creating any. Its passphrase is the file"
-        say "      keyring-passphrase in the directory DENDRA_SECRETS_DIR names in $kit/.env (mounted read-only"
-        say "      at /run/dendra-secrets); an unencrypted keyring is encrypted by bash $kit/encrypt-keys.sh only."
-        say "      Not declared OK."
-      elif [ -n "${OWNER_ADDRESS:-}" ]; then
-        say "      Owner mode: the registration its owner signs cannot be prepared as things stand. Not declared OK."
-      else
-        say "      This node would appear to mine while being mute to the network. Not declared OK."
-      fi
-      return 1
-    fi
-    if [ -n "${OWNER_ADDRESS:-}" ]; then
-      # Owner mode: the miner never registers itself, and the commands it prints for its owner name
-      # create-miner -- a word that is no evidence anywhere (WH_REG_RE), and (c) below would read the wait
-      # this mode is designed for as not measured. The registration read on chain is the evidence of a registration; otherwise the
-      # last "OWNER MODE -- " line says which of three states the daemon is in, and only one of them is
-      # the expected wait. An unread registry is not measured, never [OK]; another operator on record is
-      # a registered miner that does not mine until its owner signs the update-miner it prints.
-      if [ "$hb" = registered ] || printf '%s' "$lg" | grep -qE "is registered by its owner .* and operated by this machine"; then reg=1; MINER_REGISTERED=1; break; fi
-      _om="$(printf '%s' "$lg" | grep -E "OWNER MODE -- " | tail -1)"
-      case "$_om" in
-        *"could not be read"*) reg=owner_unread ;;
-        *"its OPERATOR is"*) reg=owner_operator; break ;;
-        ?*) reg=owner; break ;;
-      esac
-      sleep 10; continue
-    fi
-    # (b) the heartbeat, the registration as it is now: registered, or a refusal / deferral it stands in, or an
-    # identity the chain records under another operator (whatever its log still holds).
-    case "$hb" in
-      registered) reg=1; MINER_REGISTERED=1; break ;;
-      refused|deferred:*|mismatch) reg="hb:$hb"; break ;;
-    esac
-    # (c) without a heartbeat, positive evidence in the window: an actual registration, not a word inside an
-    # error sentence -- and the last registration line decides, a failure followed by a success is a success.
-    last="$(printf '%s' "$lg" | grep -E "$WH_REG_RE" | tail -1)"
-    if [ -n "$last" ]; then
-      if printf '%s' "$last" | grep -qE "$WH_REGFAIL_RE"; then reg="log:$last"; else reg=1; MINER_REGISTERED=1; fi
-      break
-    fi
-    sleep 10
-  done
-  case "$reg" in
-    1) say "  [OK] miner alive and registered (positive evidence, not a keyword match)" ;;
-    hb:mismatch)
-       say "  [!] Failure: IDENTITY MISMATCH -- the chain records another key as the operator of this identity, so it"
-       say "      refuses every commit this machine sends (its heartbeat says so now, whatever its log still holds)."
-       say "      The miner prints the two ways out when it starts: docker compose -p dendra-miner logs miner | grep -A14 'IDENTITY MISMATCH'"
-       say "      (a long-lived container may have rotated that line out of its log: a restart of the miner prints it again)."
-       say "      This node would appear to mine while being mute to the network. Not declared OK."
-       return 1 ;;
-    hb:deferred:draining)
-       # The drain set by exit-miner.sh keeps a miner from registering again (miner.py::registration_step):
-       # it does not retry by itself, and saying so would send the operator waiting.
-       say "  [!] the miner runs, is not registered, and is draining: the file drain in its key volume, set by"
-       say "      exit-miner.sh, keeps it from registering again while it is there. To have it register and take work:"
-       say "        bash $kit/exit-miner.sh --undrain"
-       say "      To finish leaving instead: bash $kit/exit-miner.sh --yes. Not declared OK."
-       return 1 ;;
-    hb:deferred:stale_kit)
-       # The faucet refused this kit as below the network's floor (faucet.py::H.do_POST):
-       # the daemon retries and is refused again until the kit is updated, so the update is what is named here.
-       say "  [!] Failure: the miner runs and is not registered, so it receives no job."
-       say "      Its heartbeat: the faucet refused it, this kit is below the network's floor (stale_kit)."
-       say "      Retrying changes nothing until the kit is updated. Update: $(kit_update_hint)"
-       say "      This node would appear to mine while being mute to the network. Not declared OK."
-       return 1 ;;
-    hb:*|log:*)
-       say "  [!] Failure: the miner runs and is not registered, so it receives no job."
-       case "$reg" in
-         hb:refused) say "      Its heartbeat: the chain did not confirm its registration (create-miner)." ;;
-         hb:deferred:*) say "      Its heartbeat: registration deferred by the faucet (${reg#hb:deferred:}); the daemon retries by itself."
-                        case "${reg#hb:deferred:}" in
-                          ip_quota|addr_cooldown|global_cap) say "      The caps of the faucet are explained at $FAUCET_LIMITS_URL" ;;
-                        esac ;;
-         *) say "      Its log: ${reg#log:}" ;;
-       esac
-       say "      It retries by itself; read it again with: bash $kit/miner_health.sh"
-       say "      This node would appear to mine while being mute to the network. Not declared OK."
-       return 1 ;;
-    owner) say "  [OK] miner alive, in owner mode: it waits for its owner ($OWNER_ADDRESS) to register it, and mines"
-           say "       once the chain records this machine's key as the operator. The three commands to run:"
-           say "         docker compose -p dendra-miner logs miner | grep -A16 'OWNER MODE'" ;;
-    owner_operator)
-           say "  [!] Owner mode: the miner is registered, but the chain records another key as its operator, so it"
-           say "      does not mine. Its owner ($OWNER_ADDRESS) signs the update-miner it prints, which names this"
-           say "      machine's key the operator:"
-           say "         docker compose -p dendra-miner logs miner | grep -A16 'OWNER MODE'" ;;
-    owner_unread)
-           warn "Owner mode: the miner could not read its registration from the chain within the bound, so whether it"
-           warn "waits for its owner or for another operator is not known. Not declared OK. It reads it again on its own:"
-           warn "  docker compose -p dendra-miner logs miner | grep -A16 'OWNER MODE'"
-           return 3 ;;
-    *) warn "Not measured: within the bound the miner neither reported a registration nor printed a known failure"
-       warn "(heartbeat: $hb). It keeps trying on its own -- the faucet's proof of work, the credit, then create-miner."
-       warn "Read where it stands in a few minutes: bash $kit/miner_health.sh"
-       return 3 ;;
-  esac
-  return 0
-}
-
-# _jobs_params_read -> the command that reads the jobs params this miner's banner names: from this machine's
-# own node when it runs one, else on the REST path /dendra/jobs/v1/params of the node DENDRA_NODE names (the
-# API listener next to its RPC, as _jail_params_cmds guesses it: a candidate, labelled as one).
-_jobs_params_read(){
-  local host
-  if [ "${OWN_NODE:-1}" = 1 ]; then
-    printf 'docker compose -f %s/docker-compose.yml exec -T node dendrad query jobs params -o json' "$NODE_KIT"
-  elif [ -n "${DENDRA_REST:-}" ]; then
-    printf 'curl -s %s/dendra/jobs/v1/params' "${DENDRA_REST%/}"
-  elif [ -n "${DENDRA_NODE:-}" ]; then
-    host="${DENDRA_NODE#*://}"; host="${host%%:*}"
-    printf 'curl -s http://%s:1317/dendra/jobs/v1/params   (if the operator exposes the API)' "$host"
-  else
-    printf 'the REST path /dendra/jobs/v1/params of any node of this network'
-  fi
-}
-
-print_status_miner(){
-  cat <<EOF
-============================================================
-  Dendra — miner '$MINER_ID' started
-  Served model  : $DENDRA_MODEL_ID  (downloaded and served locally, on your machine$( [ "${ENGINE:-}" = cpu-judge ] && printf '%s' '; the judge model,
-                  on the CPU instance ollama-cpu: no usable GPU, so no mining model -- see deploy/hw_probe.sh --role' ))
-  Verification  : semantic embeddings ($DENDRA_EMBED_API_MODEL) — never 'hash' on a real network
-  Chain (RPC)   : ${DENDRA_NODE:-?}
-  Logs          : docker compose -p dendra-miner logs -f miner
-  Health        : bash $MINER_KIT/miner_health.sh   (exit 0 every check ok, 1 a problem, 2 not everything
-                  measured). Hourly, $MINER_KIT/miner-health.ALERT exists while a check fails or could not be measured.
-  Start/stop    : cd $MINER_KIT && docker compose up -d   (from that directory, without -f: its .env
-                  names the compose files of this machine, the network to your own node, the override (GPU,
-                  or the judge on the CPU) and, for a judge, the judge profile -- the CPU instance that serves
-                  its verdicts)
-  Identity      : Docker volume 'miner-keys' = your miner identity -> do not delete it (else re-stake)
-  Keys          : $(keys_banner_line)
-  Rewards       : $( if [ -n "${PAYOUT_ADDRESS:-}" ] && [ -n "${OWNER_ADDRESS:-}" ]; then printf '%s' "Final Testnet Season to $PAYOUT_ADDRESS once the owner signs the declaration (the miner prints the three steps)"; elif [ -n "${PAYOUT_ADDRESS:-}" ]; then printf '%s' "Final Testnet Season paid to $PAYOUT_ADDRESS (declared by the miner once registered)"; else printf '%s' "Final Testnet Season paid to this machine's own key: declare another with --payout-address dendra1..."; fi )
-  Owner         : $( [ -n "${OWNER_ADDRESS:-}" ] && printf '%s' "$OWNER_ADDRESS registers this miner and holds its stake (owner mode). The commands it signs:
-                  docker compose -p dendra-miner logs miner | grep -A16 'OWNER MODE'   -- this protects the stake,
-                  not the income: payments and the season's default payout go to this machine's key" || printf '%s' "this machine's key registers the miner and holds its stake (--owner dendra1... keeps the stake off this machine)")
-  Leave         : bash $REPO/deploy/testnet-miner/exit-miner.sh     (shows what the chain would answer;
-                  --yes deregisters the miner and returns its stake to its owner; in owner mode it
-                  prepares the delete-miner the owner signs)
-  Uninstall     : bash $REPO/deploy/uninstall.sh                    (plan only; --yes removes the kit and
-                  keeps the miner's keys, after a verified backup)
-  Faucet        : ${FAUCET:-?} (the miner self-funds; if PoW/cap blocks it -> ask on the testnet channel)
-  If 0 jobs     : the work comes from the Final Testnet Season's generator, a fixed daily volume
-                  (services/final_season_rules.py, requests_per_day), each request drawn among
-                  the miners present on chain. OpenJob opens a job only while enough miners are eligible
-                  at its anchor block (chain/x/jobs/keeper/pool_freeze.go, enoughEligibleMinersToVerify):
-                  the jury floor (audit_min_quorum, through effectiveSlashFloor) plus the miner under
-                  audit -- one miner when verification_mode=1, audit_unwind_blocks>0 and hold_bps>=10000
-                  hold together. On which side of that floor the network stands is a reading, not a line
-                  of this banner:
-                    $(_jobs_params_read)
-                    # verification_mode, audit_unwind_blocks, hold_bps, audit_min_quorum, juror_freshness_blocks
-                  If this miner is registered and present and still receives nothing: check that its
-                  registration holds a stake that is not zero, and that its availability proofs are proven
-                  recently -- bash $MINER_KIT/miner_health.sh (checks C3 and C4) reads both.
-                  If commits are refused instead: your model is not the one the on-chain registry lists.
-============================================================
-EOF
-  [ "${MULTI:-0}" = 1 ] && print_status_slots
-  return 0
-}
-
-# ---------------------------------------------------------------- miner image (prebuilt, pinned by the clone)
-# Where the pin comes from is the guarantee, not its form. A digest names exact bytes; it says nothing
-# about who built them. Read from network-info.txt, which the installer fetches over plain HTTP, the
-# value would let a man in the middle hand over a digest-pinned image of his own, and this script
-# would pull it and run it next to the volume that holds the miner's keys. So the pin lives in the
-# clone, docker/MINER_IMAGE, which arrives over HTTPS git like docker/GENESIS_SHA256 and is written
-# after a release from the two lines that name the image it built (a release no longer attaches such a file:
-# the Go miner's image is the one its release signs in miner-go-image.txt, read by dendra-updater image-pin).
-# Three states, never two: `pinned` (a full digest in the official namespace) is pulled; `none` (no
-# file, or no value yet) builds and says so; `refused` (anything else) builds and warns. Building from
-# the clone is the safe direction in every case (it runs the code the clone already carries), so no
-# state other than `pinned` ever reaches a pull. The namespace is part of the rule: a full digest in
-# someone else's registry is still someone else's code.
-MINER_IMAGE_RE='^ghcr\.io/dendranetwork/dendra-miner@sha256:[0-9a-f]{64}$'
 NODE_IMAGE_RE='^ghcr\.io/dendranetwork/dendra-node@sha256:[0-9a-f]{64}$'
-# image_pin <name under docker/> <key> <ERE> <expected form, quoted in the refusal> -> IMAGE_PIN, IMAGE_STATE, IMAGE_WHY.
-# One reader for both pins (docker/MINER_IMAGE, docker/NODE_IMAGE): two copies of a security decision
-# drift apart. The miner and node wrappers below only name the file, the key and the form.
+BUILT_FOR_RE='^# built-for: kit_version=([0-9]+) consensus_epoch=([0-9]+) release=(v[0-9]+\.[0-9]+\.[0-9]+)$'
 image_pin(){
   IMAGE_PIN=""; IMAGE_STATE=none; IMAGE_WHY=""
   local name="docker/$1" key="$2" re="$3" f lines n v
@@ -3916,40 +1450,12 @@ image_pin(){
     IMAGE_STATE=none
     IMAGE_WHY="$name names no image yet (no release has been pinned)"; return 0
   fi
-  if printf '%s\n' "$v" | LC_ALL=C grep -Eq "$re"; then
+  if LC_ALL=C grep -Eq "$re" <<<"$v"; then
     IMAGE_PIN="$v"; IMAGE_STATE=pinned; return 0
   fi
   IMAGE_WHY="$name names '$v', which is not $4"
 }
-# miner_image_pin -> MINER_IMAGE_PIN, MINER_IMAGE_STATE (pinned|none|refused), MINER_IMAGE_WHY.
-# The form above, then the gates (image_built_for, below): a pin whose `# built-for:` line does not name
-# exactly this tree's docker/KIT_VERSION and docker/CONSENSUS_EPOCH is refused, and the image is built from
-# the clone. The publication refuses such a pin on `main` (the image-pin guard of the development repository), but a pin can
-# reach a clone without being published: deploy/install.sh --miner-image-file writes one into the clone it
-# installs (the HiveOS package does not pass it). This is the joiner's own check, for that pin and
-# for a clone that was edited or is older than its pin: the image would run code another kit was released with.
-miner_image_pin(){
-  image_pin MINER_IMAGE DENDRA_MINER_IMAGE "$MINER_IMAGE_RE" "ghcr.io/dendranetwork/dendra-miner@sha256:<64 lowercase hex>"
-  MINER_IMAGE_PIN="$IMAGE_PIN"; MINER_IMAGE_STATE="$IMAGE_STATE"; MINER_IMAGE_WHY="$IMAGE_WHY"
-  [ "$MINER_IMAGE_STATE" = pinned ] || return 0
-  image_built_for MINER_IMAGE miner
-  if [ "$IMAGE_GATES_OK" != 1 ]; then
-    MINER_IMAGE_STATE=refused; MINER_IMAGE_PIN=""; MINER_IMAGE_WHY="$IMAGE_WHY"
-  fi
-}
 
-# node_image_pin -> NODE_IMAGE_PIN, NODE_IMAGE_STATE (pinned|none|refused), NODE_IMAGE_WHY.
-# The miner pin's rule, gates included, and the gates matter more here, because this image carries the
-# consensus binary: an image of another epoch takes other state transitions and forks a new node at the first
-# transaction that exercises the difference; an image of another kit carries another node-join.sh. The
-# publication already refuses such a pin (the image-pin guard); this is the joiner's own check,
-# for a clone that was edited or is older than its pin.
-BUILT_FOR_RE='^# built-for: kit_version=([0-9]+) consensus_epoch=([0-9]+) release=(v[0-9]+\.[0-9]+\.[0-9]+)$'
-# image_built_for <name under docker/> <role> -> IMAGE_GATES_OK (1|0), IMAGE_WHY, IMAGE_GATES.
-# One rule for every pin (docker/MINER_IMAGE, docker/NODE_IMAGE), for the reason image_pin is shared: the
-# file's `# built-for:` line must name exactly the gates of this tree (docker/KIT_VERSION and
-# docker/CONSENSUS_EPOCH, line 1). A missing, doubled or malformed line, or an unreadable gate, is a refusal:
-# an unread gate is not an equal one. IMAGE_GATES is "kit_version=K consensus_epoch=E" when they are equal.
 image_built_for(){
   local bf nb kv ce
   IMAGE_GATES_OK=0; IMAGE_GATES=""
@@ -3993,56 +1499,6 @@ node_image_pin(){
   NODE_IMAGE_BUILT_FOR="$IMAGE_GATES"
 }
 
-# The kit .env must name the image that was actually started: a hand-run compose up reads it later, and
-# a digest left there after a failed pull would point that restart at an image this machine does not
-# have. Edited in place, so the file keeps the mode it was closed with (it carries the relay token).
-_miner_env_image(){
-  local f="$MINER_KIT/.env"
-  [ -f "$f" ] || return 0
-  if grep -q '^DENDRA_MINER_IMAGE=' "$f"; then
-    sed -i "s|^DENDRA_MINER_IMAGE=.*|DENDRA_MINER_IMAGE=$1|" "$f"
-  else
-    printf 'DENDRA_MINER_IMAGE=%s\n' "$1" >> "$f"
-  fi
-}
-
-# _miner_env_set <KEY> <value> [unset] -- one line of the miner kit's .env, edited in place like the image
-# above (the file keeps its mode: it carries the relay token). Replaced where it stands, appended when
-# absent; with `unset`, removed. Every other line is copied as it is.
-_miner_env_set(){
-  local f="$MINER_KIT/.env" t
-  [ -f "$f" ] || return 0
-  t="$(mktemp)" || return 1
-  awk -v k="$1" -v v="$2" -v u="${3:-}" 'BEGIN { n = length(k) + 1 }
-    substr($0, 1, n) == k "=" { if (!s && u == "") print k "=" v; s = 1; next }
-    { print }
-    END { if (!s && u == "") print k "=" v }' "$f" > "$t" && cat "$t" > "$f"
-  rm -f "$t"
-}
-# gpu_switch_lines <.env> -> the lines of the GPU mining switch (deploy/app/dendra_app.py::GPU_OFF_KEYS) that file
-# carries with a value, each as it stands (the last line of its key); nothing while the switch is on (no line, or an
-# empty one). The switch is the operator's, set in the application: run_miner carries these lines across its rewrite of
-# the .env, as it keeps DENDRA_NO_JUDGE.
-GPU_SWITCH_KEYS="DENDRA_SERVE_ENDPOINT DENDRA_SERVE_MODEL_ID DENDRA_CPU_KEEP_ALIVE DENDRA_CPU_NUM_PARALLEL"
-gpu_switch_lines(){
-  local k
-  [ -r "$1" ] || return 0
-  for k in $GPU_SWITCH_KEYS; do
-    awk -v k="$k" '{ sub(/[[:cntrl:]]+$/, "") } index($0, k "=") == 1 { l = (length($0) > length(k) + 1) ? $0 : "" } END { if (l != "") print l }' "$1" 2>/dev/null
-  done
-}
-
-# A digest names the bytes of one platform. The release builds the miner image on its own runner, and a
-# single-platform image pulled on another one (an arm64 server, a 64-bit Raspberry Pi, WSL on a Windows arm64
-# laptop) is accepted by the pull, then dies at start with "exec format error", or runs under emulation
-# where the engine has one. So the platform is read from the pulled image and compared with the engine's,
-# and only an equal pair is started; a build from the clone compiles for the engine's own platform.
-# The engine, not the client: `.Server` is the daemon that runs the container. `.Client` is the CLI, and
-# a laptop that drives a remote engine (DOCKER_HOST, a docker context) has one of each platform.
-# Three states, as for the pin: `same` starts the pulled image, `different` builds here, and `unknown`
-# (either side unreadable) builds here as well, with a warning: an unread platform is not a match.
-# image_platform <reference> <miner|node> -> IMAGE_PLATFORM (same|different|unknown), IMAGE_WHY. Shared by
-# both pins for the reason image_pin is: one decision, one place.
 image_platform(){
   local img host
   IMAGE_PLATFORM=unknown; IMAGE_WHY=""
@@ -4060,602 +1516,6 @@ image_platform(){
   fi
   IMAGE_PLATFORM=different
   IMAGE_WHY="the pinned $2 image is built for $img and this Docker engine runs $host"
-}
-miner_image_platform(){
-  image_platform "$1" miner
-  MINER_IMAGE_PLATFORM="$IMAGE_PLATFORM"
-  [ "$IMAGE_PLATFORM" = same ] || MINER_IMAGE_WHY="$IMAGE_WHY"
-}
-
-# miner_staged_image -> 0 and MINER_STAGED_ID when this join runs after an upgrade (--after-upgrade) and is handed the
-# miner image kit_update.sh built from the staged tree before the halt (DENDRA_UPGRADE_MINER_IMAGE, with the gates of that
-# tree in DENDRA_UPGRADE_MINER_IMAGE_BUILT_FOR; deploy/testnet-miner/node_upgrade_watch.sh::run_join hands both): an image
-# ID, made for exactly this tree's gates (tree_gates), present on this engine under that ID. 1 otherwise, with
-# MINER_STAGED_WHY when a value was handed and refused (nothing when none was); the image is then built from this clone.
-miner_staged_image(){
-  local id="${DENDRA_UPGRADE_MINER_IMAGE:-}" bf="${DENDRA_UPGRADE_MINER_IMAGE_BUILT_FOR:-}" got
-  MINER_STAGED_ID=""; MINER_STAGED_WHY=""
-  [ -n "$id" ] || return 1
-  if [ -z "${AFTER_UPGRADE:-}" ]; then
-    MINER_STAGED_WHY="DENDRA_UPGRADE_MINER_IMAGE is read only by the join after an upgrade (--after-upgrade), and this run has none"; return 1
-  fi
-  [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || { MINER_STAGED_WHY="DENDRA_UPGRADE_MINER_IMAGE ($id) is not an image ID"; return 1; }
-  tree_gates
-  if [ -z "$TREE_GATES" ] || [ "$bf" != "$TREE_GATES" ]; then
-    MINER_STAGED_WHY="the miner image built before the halt ($id) was made for ${bf:-unread gates}, and this tree is ${TREE_GATES:-of unread gates}"; return 1
-  fi
-  got="$(docker image inspect --format '{{.Id}}' "$id" 2>/dev/null | tr -d '\r' || true)"
-  [ "$got" = "$id" ] || { MINER_STAGED_WHY="the miner image built before the halt ($id) is not on this engine"; return 1; }
-  MINER_STAGED_ID="$id"
-}
-
-# miner_compose_up: starts the miner kit (reads COMPOSE_PROFILES_ARG, set by run_miner).
-# The image is always passed explicitly on the compose command line: compose also reads the kit's .env,
-# where an older join.sh wrote whatever network-info served, and the environment wins over that file.
-miner_compose_up(){
-  local foreign=""
-  miner_image_pin
-  if [ -n "${DENDRA_MINER_IMAGE:-}" ] && [ "$DENDRA_MINER_IMAGE" != "$MINER_IMAGE_PIN" ]; then
-    say "  [i] DENDRA_MINER_IMAGE from the environment is ignored: the miner image is pinned by docker/MINER_IMAGE"
-  fi
-  case "$MINER_IMAGE_STATE" in
-    pinned)
-      say "  pulling the prebuilt miner image $MINER_IMAGE_PIN (pinned by docker/MINER_IMAGE in this clone; started only on an engine of its platform)"
-      # The pull is judged by its effect, not by its exit code. On a service that also carries build:,
-      # depending on its version compose may report a failed pull as a warning ("must be built from
-      # source") and exit 0; the image is then simply absent and up --no-build dies on it. So the
-      # image itself is looked up afterwards.
-      # A digest names its bytes: one already on this engine (pulled before the halt by kit_update.sh's stage, or by
-      # an earlier join) is not asked of the registry again, so that the join after an upgrade needs no network.
-      if docker image inspect "$MINER_IMAGE_PIN" >/dev/null 2>&1 \
-         || { ( cd "$MINER_KIT" && DENDRA_MINER_IMAGE="$MINER_IMAGE_PIN" docker compose $COMPOSE_PROFILES_ARG pull miner ) \
-              && docker image inspect "$MINER_IMAGE_PIN" >/dev/null 2>&1; }; then
-        miner_image_platform "$MINER_IMAGE_PIN"
-        case "$MINER_IMAGE_PLATFORM" in
-          same)
-            _miner_env_image "$MINER_IMAGE_PIN"
-            ( cd "$MINER_KIT" && DENDRA_MINER_IMAGE="$MINER_IMAGE_PIN" docker compose $COMPOSE_PROFILES_ARG up -d --no-build ) \
-              || die "docker compose up with the prebuilt image failed (see output above)"
-            return 0 ;;
-          different)
-            say "  [i] $MINER_IMAGE_WHY: the miner image is built from this clone${DOCKER_DEFAULT_PLATFORM:+, for DOCKER_DEFAULT_PLATFORM=$DOCKER_DEFAULT_PLATFORM, which compose follows}"
-            # Removed only after the build: a container left on it from an earlier start still holds the
-            # reference until `up --build` replaces it, and docker refuses to remove an image in use.
-            foreign="$MINER_IMAGE_PIN" ;;
-          *)
-            warn "$MINER_IMAGE_WHY: building the miner image from this clone instead" ;;
-        esac
-      else
-        # A private package, a registry outage, no route to ghcr.io: none of them is a reason to stop a
-        # join that can build the very same code from the clone it already holds.
-        warn "the pinned miner image could not be pulled (private package, registry down, no route?): building it from this clone instead"
-      fi
-      ;;
-    refused) warn "$MINER_IMAGE_WHY -- refused: the miner image is built from this clone instead" ;;
-    *)       say "  [i] $MINER_IMAGE_WHY: the miner image is built from this clone" ;;
-  esac
-  # The join after an upgrade, handed the miner image kit_update.sh built from this release's tree before the halt:
-  # started as it is, and nothing is built at the halt.
-  if miner_staged_image; then
-    say "  [i] the miner image built from this release's tree before the halt ($MINER_STAGED_ID, the stage of kit_update.sh): started as it is, nothing is built at the halt"
-    _miner_env_image "$MINER_STAGED_ID"
-    # shellcheck disable=SC2086  # COMPOSE_PROFILES_ARG is empty or "--profile judge" (run_miner): the split is the intent
-    ( cd "$MINER_KIT" && DENDRA_MINER_IMAGE="$MINER_STAGED_ID" docker compose $COMPOSE_PROFILES_ARG up -d --no-build ) \
-      || die "docker compose up with the miner image built before the halt failed (see output above)"
-    if [ -n "$foreign" ]; then
-      docker image rm "$foreign" >/dev/null 2>&1 || warn "the pulled image of another platform could not be removed: docker image rm $foreign"
-    fi
-    return 0
-  fi
-  [ -z "$MINER_STAGED_WHY" ] || warn "$MINER_STAGED_WHY: the miner image is built from this clone instead"
-  _miner_env_image ""
-  ( cd "$MINER_KIT" && DENDRA_MINER_IMAGE= docker compose $COMPOSE_PROFILES_ARG up -d --build ) || die "docker compose up failed (see output above)"
-  if [ -n "$foreign" ]; then
-    docker image rm "$foreign" >/dev/null 2>&1 || warn "the pulled image of another platform could not be removed: docker image rm $foreign"
-  fi
-}
-
-# ---------------------------------------------------------------- the miner's own node, seen from its container
-# local_node_rpc: the RPC address the miner container uses for the node running on this machine.
-# The two kits meet on the node kit's `dendra-chain` network, where the node answers to its compose
-# project name (deploy/testnet-node/docker-compose.yml, `aliases:`). That name is read from
-# `docker compose config`, as start_local_node reads it for its volume check: a DENDRA_PROJECT set in the
-# node kit's .env (a second node) is honoured, never re-derived here. An unreadable name returns 1 and
-# writes nothing: an address that points at no node makes a blind miner, which is worse than a stop.
-local_node_rpc(){
-  local proj
-  proj="$( cd "$NODE_KIT" 2>/dev/null && docker compose config 2>/dev/null | sed -n 's/^name:[[:space:]]*//p' | head -1 | tr -d '[:space:]"' )"
-  # A compose project name is lower-case letters, digits, dashes and underscores; anything else was not read.
-  case "$proj" in ""|*[!a-z0-9_-]*) return 1 ;; esac
-  printf 'tcp://%s:26657' "$proj"
-}
-
-# miner_compose_files: the COMPOSE_FILE of a miner that reads this machine's node: the base kit, the
-# overlay that attaches it to `dendra-chain`, and the GPU override when write_gpu_override left one.
-# The override is listed by hand because COMPOSE_FILE turns off its automatic reading. Without it the
-# miner would reach its node and Ollama would start on the CPU, with no error anywhere. The separator
-# is ':' (COMPOSE_PATH_SEPARATOR on Linux, where this kit runs).
-miner_compose_files(){
-  local f="docker-compose.yml:docker-compose.local-node.yml"
-  [ -f "$MINER_KIT/docker-compose.override.yml" ] && f="$f:docker-compose.override.yml"
-  printf '%s' "$f"
-}
-
-# ---------------------------------------------------------------- roles
-run_miner(){
-  say "== [join] role: miner${JUDGE:+ (+judge)} =="
-  verify_genesis_info
-  verify_consensus_epoch
-  verify_kit_version
-  verify_release_signers
-  # What this machine can give the judge, before any override or .env is written: they carry its limits and its mode.
-  judge_survey_apply
-  if [ "${MULTI:-0}" = 1 ]; then
-    # One identity per card needs the cards visible to Docker: a slot on the CPU would be an identity that
-    # cannot serve its card's model in time. Refused here, before anything is written.
-    { [ "$GPU_OK" = 1 ] && [ "$TOOLKIT_OK" = 1 ]; } || die "--gpus needs the NVIDIA cards visible to Docker (nvidia-container-toolkit), and the pre-flight above says they are not. Nothing was written, nothing was started."
-    gpu_select_measure
-  else
-    write_gpu_override
-  fi
-  # The kit .env is written from the loaded config (an existing, already-filled .env is kept when no
-  # explicit config is provided).
-  # If this is a miner-judge, set the judge model (the probe's CPU judge) and carry it into the verdict.
-  JUDGE_MODEL=""; JUDGE_MODEL_OVERRIDE=""
-  # The judge role on the CPU is the whole role of a machine without a usable GPU (engine_decide): --judge is
-  # implied, and the gate below is the one the probe has just applied. Said, since nobody passed the flag.
-  # --no-judge has no meaning here: such a machine joins as a judge or not at all.
-  if [ "${ENGINE:-}" = cpu-judge ] && [ "$NO_JUDGE" = 1 ]; then
-    printf '[join] refused: --no-judge on a machine without a usable GPU. The testnet runs no mining model on the CPU, so this machine joins as a judge on the CPU or not at all (deploy/hw_probe.sh --role: judge). Re-run without --no-judge; a kit that recorded the refusal (DENDRA_NO_JUDGE=1 in %s/.env) lifts it with --judge. Nothing was changed.\n' "$MINER_KIT" >&2
-    refusal_link judge; exit 2
-  fi
-  if [ "${ENGINE:-}" = cpu-judge ] && [ "$JUDGE" != 1 ]; then
-    say "  [i] --judge implied: a machine without a usable GPU joins as a judge on the CPU (deploy/hw_probe.sh --role)."
-    # --miner given on purpose (an update replays the options of the first run): it cannot mean "mine" here, and
-    # what it turns into pulls the judge model, which is reported, since deploy/install.sh refuses --miner on such a host.
-    case " ${JOIN_ARGS_ORIG[*]-} " in
-      *" --miner "*) say "  [!] --miner was given, and this machine has no usable GPU: it has no miner role. It joins as a judge on the"
-                     say "      CPU, and the judge model (the large pull of this kit) is pulled into its CPU instance." ;;
-    esac
-    JUDGE=1
-  fi
-  if [ "$JUDGE" = 1 ]; then
-    # Hardware gate before anything else: an under-powered judge penalises honest miners, so the seat is
-    # refused rather than degraded. The node still joins and mines normally.
-    if ! _assert_can_judge; then
-      # On the CPU there is no role to fall back to: no mining model runs there. The probe's two answers come
-      # from one gate, so this is a disagreement between two readings of it, refused, never resolved by a guess.
-      [ "${ENGINE:-}" = cpu-judge ] && die "deploy/hw_probe.sh --role says judge and --can-judge says ${HW_CAN_JUDGE}: two readings of one gate disagree, and a machine without a usable GPU has no other role. Nothing was started."
-      # Declining the judge role declines the seat. The chain draws its jurors among declared judges
-      # (x/jobs/keeper/judge.go::eligibleAsJudgeAt), so a node that mines without judging declares none,
-      # is drawn into no new jury and earns no juror pay. A declaration an earlier run left is withdrawn by the
-      # daemon (miner.py::JudgeSeat.turn), which reads the chain once every JUDGE_TURN_S.
-      # The default stays permissive (a public joiner must be able to mine without judging), but the
-      # refusal is blocking when the operator declares they came for the committee:
-      # DENDRA_JUDGE_REQUIRED=1.
-      if [ "${DENDRA_JUDGE_REQUIRED:-0}" = "1" ]; then
-        if [ "$HW_CAN_JUDGE" = "false" ]; then
-          die "--judge requested but this hardware cannot judge (deploy/hw_probe.sh --can-judge: false). Joining anyway would mine without ever being drawn into a jury. Refused on purpose (DENDRA_JUDGE_REQUIRED=1)."
-        fi
-        die "--judge requested and whether this hardware can judge is unknown (deploy/hw_probe.sh --can-judge: unknown, its RAM was not read). An unread gate seats no judge; joining as a miner would mine without ever being drawn into a jury. Refused on purpose (DENDRA_JUDGE_REQUIRED=1)."
-      fi
-      JUDGE=0
-      warn "--judge ignored: joining as a miner only. The chain draws declared judges only: this miner declares none (its daemon withdraws one an earlier run left), so it is drawn into no new jury and earns no juror pay. Re-run on eligible hardware, or set DENDRA_JUDGE_REQUIRED=1 to make this fatal."
-    else
-      JUDGE_MODEL="$(_pick_judge_model)"
-      case "$JUDGE_MODEL" in
-        *qwen3:4b*) die "qwen3:4b is forbidden as a judge (unfair verdicts in a distributed setting). Unset DENDRA_JUDGE_MODEL: the probe picks the judge model.";;
-      esac
-      # Judge-model precedence (judge_worker.py::resolve_judge_model):
-      #   1. --model-id            <- DENDRA_JUDGE_MODEL_OVERRIDE, written here
-      #   2. the on-chain model    <- the JUDGE model in force (`query modelregistry current-models`, judge.model.id)
-      #   3. DENDRA_JUDGE_MODEL_ID <- fallback when the chain has no JUDGE model in force
-      # A value written only at rank 3 decides nothing as soon as the chain names a model: the operator
-      # believes they chose, the committee judges with something else, and the kit downloads 19 GB of a
-      # model that will never be used. The operator's explicit choice is therefore carried to rank 1; a
-      # model inferred from the hardware stays at rank 3, where the on-chain model dominates it (the
-      # intended homogeneity of the committee).
-      if [ -n "${DENDRA_JUDGE_MODEL:-}" ]; then
-        JUDGE_MODEL_OVERRIDE="$JUDGE_MODEL"
-        say "  [i] Judge model = $JUDGE_MODEL — imposed by you: it wins over the on-chain model."
-      else
-        JUDGE_MODEL_OVERRIDE=""
-        say "  [i] Judge model = $JUDGE_MODEL (inferred by deploy/hw_probe.sh). The JUDGE model in force on chain"
-        say "      (dendrad query modelregistry current-models) wins if there is one; to impose your own, re-run with"
-        say "      DENDRA_JUDGE_MODEL=<model> -- a model on the judge allow-list (bash deploy/hw_probe.sh --judge-allowed <model>)."
-      fi
-      if [ "${ENGINE:-}" = cpu-judge ]; then
-        say "  [i] served model = $DENDRA_MODEL_ID, the judge model, on the CPU instance (no usable GPU, no mining model)."
-      else
-        say "  [i] served model = $DENDRA_MODEL_ID (sized by the probe). Committee diversity is an announcement gate."
-      fi
-    fi
-  fi
-  # One judge per machine, decided once above. With several identities and no judge, none of them declares a
-  # judge and the chain draws none of them into a jury. Permitted, and said (DENDRA_JUDGE_REQUIRED=1 makes it fatal).
-  if [ "${MULTI:-0}" = 1 ]; then
-    [ "$JUDGE" = 1 ] || warn "no judge on this machine: $N_RUN identities declare no judge (their daemons withdraw one an earlier run left), so the chain draws none of them into a new jury. --judge on a machine that clears MOE_CPU_MIN_RAM_MB seats one CPU judge for all of them."
-    write_slot_override 0 "${SLOT_UUID[0]}" || die "slot 0: its GPU override could not be written. Nothing was started."
-    say "  [OK] slot 0 bound to the card ${SLOT_UUID[0]} (docker-compose.override.yml)"
-  fi
-  # The kit must not start deaf. If `DENDRA_RELAY_TOKEN` never reaches the generated .env, compose sets
-  # it empty and relay_client takes a 401 on every request: the machine registers on-chain
-  # and never receives a job. Seen from the network it looks like
-  # a quiet miner, and the defect sits on the official onboarding path, so every new operator reproduces
-  # it.
-  # Fail closed: if the relay requires a token and none is available, refuse to generate a kit that
-  # cannot work. An installation failure is cheaper than a mute node discovered a day later by reading
-  # container logs.
-  # Testing the presence of a secret proves nothing about its validity: a wrong, truncated or expired
-  # token would pass a presence check and land on the same silent 401. So the relay is always probed.
-  # The header is `X-Dendra-Token` (services/relay.py::_guard), not `Authorization: Bearer`.
-  # Existing .env: the token and the judge role are carried over when they are not supplied again. A
-  # re-run without DENDRA_RELAY_TOKEN would erase the kit's token and make the machine deaf; a re-run
-  # without --judge would drop a judge's seat. Both silently, on a machine that worked.
-  _ENV="$MINER_KIT/.env"
-  if [ -f "$_ENV" ]; then
-    if [ -z "${DENDRA_RELAY_TOKEN:-}" ]; then
-      _old="$(sed -n 's/^DENDRA_RELAY_TOKEN=//p' "$_ENV" | head -1)"
-      [ -n "$_old" ] && { DENDRA_RELAY_TOKEN="$_old"; say "  [i] relay token carried over from the existing .env (not supplied on the command line)"; }
-    fi
-    # Same rewrite, same hazard: the .env is regenerated from scratch on every run, so a knob set once
-    # and not repeated on the next command line would be silently reset to its default. The stake and
-    # the PoW time bound are carried over for exactly the reason the token is.
-    for _k in DENDRA_MINER_STAKE DENDRA_FAUCET_POW_MAX_S CONFIG_URL; do
-      if [ -z "$(eval printf '%s' "\${$_k:-}")" ]; then
-        _old="$(sed -n "s/^$_k=//p" "$_ENV" | head -1)"
-        [ -n "$_old" ] && { export "$_k=$_old"; say "  [i] $_k carried over from the existing .env ($_old)"; }
-      fi
-    done
-    # The payout address, carried over like the stake: it was verified when it was written.
-    if [ -z "$PAYOUT_ADDRESS" ]; then
-      _old="$(sed -n 's/^DENDRA_PAYOUT_ADDRESS=//p' "$_ENV" | head -1 | tr -d '\r')"
-      [ -n "$_old" ] && { PAYOUT_ADDRESS="$_old"; say "  [i] DENDRA_PAYOUT_ADDRESS carried over from the existing .env ($_old)"; }
-    fi
-    # The owner is carried over too, and dropping it is never a side effect of a re-run: the identity of an
-    # owner-mode miner derives from the owner, and a miner that lost the setting would derive another one.
-    # (The miner also reads its owner back from the chain when the setting is missing; this keeps the two
-    # from ever having to disagree.) Leaving owner mode is an edit of this file, made on purpose.
-    _old="$(sed -n 's/^DENDRA_MINER_OWNER=//p' "$_ENV" | head -1 | tr -d '\r')"
-    if [ -z "$OWNER_ADDRESS" ]; then
-      [ -n "$_old" ] && { OWNER_ADDRESS="$_old"; say "  [i] DENDRA_MINER_OWNER carried over from the existing .env ($_old): this miner stays in owner mode"; }
-    elif [ "$_old" != "$OWNER_ADDRESS" ]; then
-      say "  [!] --owner on an existing kit: owner mode starts a new identity, derived from $OWNER_ADDRESS. A miner this"
-      say "      machine already registered keeps its identity, and the miner refuses to start in owner mode on it"
-      say "      (it says how to leave first: deploy/testnet-miner/exit-miner.sh, then a new miner-keys volume)."
-    fi
-    # --no-judge is that deliberate act: the seat is declined, said, and recorded (DENDRA_NO_JUDGE).
-    if [ "$JUDGE" != "1" ] && [ "$NO_JUDGE" = 1 ] && [ "$(sed -n 's/^DENDRA_MINER_JUDGE=//p' "$_ENV" | head -1)" = "1" ]; then
-      say "  [!] This node was a judge and --no-judge declines the seat: the miner's daemon withdraws its judge declaration (it reads the chain once every ten minutes at most), after which the chain draws it into no new jury; a seat already anchored stays until its audit concludes."
-    elif [ "$JUDGE" != "1" ] && [ "$(sed -n 's/^DENDRA_MINER_JUDGE=//p' "$_ENV" | head -1)" = "1" ]; then
-      say "  [!] This node was a judge and you are re-running without --judge: its daemon would withdraw its judge declaration"
-      say "      (it reads the chain once every ten minutes at most; the chain would then draw it into no new jury, and it"
-      say "      would earn no juror pay)."
-      say "      Re-run with --judge, or set DENDRA_ACCEPT_MUTE_SEAT=1 if this is deliberate."
-      [ "${DENDRA_ACCEPT_MUTE_SEAT:-0}" = "1" ] || { refusal_link judge; exit 2; }
-    fi
-  fi
-  # The same guard for every slot k: each env says whether its identity voted.
-  if [ "${MULTI:-0}" = 1 ] && [ "$JUDGE" != "1" ]; then
-    for _k in $SLOT_KS; do
-      [ "$_k" = 0 ] && continue
-      if [ "$(slot_val "$_k" DENDRA_MINER_JUDGE 2>/dev/null)" = 1 ]; then
-        say "  [!] slot $_k was a judge and you are re-running without --judge: its daemon would withdraw its judge declaration."
-        say "      Re-run with --judge, or set DENDRA_ACCEPT_MUTE_SEAT=1 if this is deliberate."
-        [ "${DENDRA_ACCEPT_MUTE_SEAT:-0}" = "1" ] || { refusal_link judge; exit 2; }
-      fi
-    done
-  fi
-  if [ -n "${DENDRA_RELAY:-}" ]; then
-    # Two probes, because a joiner needs two different questions answered and one does not imply the
-    # other. A relay can answer your content reads and still never hand you a job.
-    #   - GET pub/<id>: "does this relay talk to me at all?" 404 is a pass: the relay answered and
-    #     simply holds nothing under that key, the expected state for a miner that has not worked yet.
-    #   - GET list: "will it ever hand me work?" This is the work queue, and `relay.listing()` is the
-    #     miner's only discovery call: behind a token, a machine registers and waits
-    #     forever with no error to look for. It is not network-mapping metadata: the chain already
-    #     publishes the same job-to-miner assignments to anyone who asks.
-    # Only 401/403 is a refusal, on either. Neither probe may send a token: the question is what an
-    # anonymous miner is served, and an operator's own secret would answer a different one.
-    _probe="${MINER_ID:-preflight}"
-    # No token here. An operator who sent `DENDRA_RELAY_TOKEN` would get 404 from a relay that gates
-    # /pub behind the token, and the probe would then conclude "no shared secret needed to
-    # read": the holder of the secret would certify an open door that a joiner without it finds shut. The
-    # probe is anonymous, like the queue probe below.
-    _code="$(curl -s -m 8 -o /dev/null -w '%{http_code}' \
-             "${DENDRA_RELAY%/}/pub/$_probe" 2>/dev/null || echo 000)"
-    case "$_code" in
-      200|404) say "  [OK] relay $DENDRA_RELAY answers this node (HTTP $_code) — no shared secret needed to read." ;;
-      401|403)
-        say "  [!] The relay $DENDRA_RELAY refuses even a read (HTTP $_code)."
-        say "      This miner would register on-chain and never receive a job —"
-        say "      one silent 401 per request. Stopping here is cheaper."
-        say "      A current relay serves reads to anyone: getting this means the operator is running"
-        say "      an older build that gates every route behind a shared token. Ask them to update,"
-        say "      or pass one:  DENDRA_RELAY_TOKEN=<token> bash deploy/join.sh ..."
-        refusal_link help
-        exit 2 ;;
-      000) say "  [!] relay $DENDRA_RELAY unreachable — there is no proof this node will be served."
-           say "      This is not a green light: check the IP and the firewall before relying on this machine." ;;
-      *)   say "  [i] relay $DENDRA_RELAY: HTTP $_code (neither served nor refused — keep an eye on it)" ;;
-    esac
-
-    # The work queue itself. Probed without the token even when one is set: the question a joiner needs
-    # answered is whether an anonymous miner is served, and sending an operator's secret here would hide
-    # a closed queue from whoever holds the secret.
-    _lcode="$(curl -s -m 8 -o /dev/null -w '%{http_code}' "${DENDRA_RELAY%/}/list" 2>/dev/null || echo 000)"
-    case "$_lcode" in
-      200) say "  [OK] the work queue (GET list) is open — this relay can hand this miner a job." ;;
-      401|403)
-        say "  [!] The relay $DENDRA_RELAY refuses the work queue (GET list -> HTTP $_lcode)."
-        say "      Reads of your own content may work, but this is the only route by which a miner"
-        say "      learns a job awaits it. This machine would register on-chain and wait forever"
-        say "      without a single error to look for. Stopping here is cheaper."
-        say "      A current relay serves this queue to anyone. Ask the operator to update."
-        refusal_link help
-        exit 2 ;;
-      000) say "  [!] GET list unreachable — no proof this miner would ever be handed work." ;;
-      *)   say "  [i] GET list: HTTP $_lcode (neither served nor refused — keep an eye on it)" ;;
-    esac
-  fi
-  # --- The miner's own node: the default, and why ----------------------------------------------------
-  # A miner needs a view of the chain: which jobs are open, what the seed is, whether its commit landed.
-  # Pointing every miner at the operator's public RPC makes that operator a single point of failure (its
-  # endpoint goes down, every miner goes blind at once), a point of censorship, and a party that has to
-  # be trusted about the state of a chain whose purpose is not to require trust.
-  # A miner already runs a machine 24/7 and already needs the chain, so it is the natural node operator.
-  # `DENDRA_NODE` keeps pointing at the operator's public RPC throughout this script: it is what the
-  # relay host is derived from, and what state-sync bootstraps against. What changes is the value handed
-  # to the container, and only that.
-  # The container reaches its node on the node kit's network, not through the host:
-  # `host.docker.internal` (the Docker bridge gateway) only works while the node publishes its
-  # RPC on every interface, and the node kit publishes it on 127.0.0.1, so the miner joins the
-  # `dendra-chain` network (docker-compose.local-node.yml, enabled by COMPOSE_FILE in the kit's .env) and
-  # dials the node by its alias, the node kit's compose project name.
-  local MINER_RPC="${DENDRA_NODE:-}" MINER_COMPOSE_FILE=""
-  if [ "$OWN_NODE" = 1 ]; then
-    say "== [join] this miner will run its own node (recommended). Use --remote-rpc to depend on the operator's instead. =="
-    start_local_node
-    MINER_RPC="$(local_node_rpc)" || die "the node kit's compose project name could not be read ('docker compose config' in $NODE_KIT), so the miner cannot be told where its node answers. The node itself is up; re-run this command once that command answers."
-    MINER_COMPOSE_FILE="$(miner_compose_files)"
-    say "  [OK] miner will read the chain from its own node ($MINER_RPC, on the dendra-chain network)"
-  else
-    say "  [!] --remote-rpc: this miner depends on ${DENDRA_NODE:-?}. If that endpoint stops, this miner"
-    say "      goes blind, and it cannot verify for itself what it is told about the chain."
-  fi
-  # The network-info address goes into the kit's .env so that the hourly self-test can read again what the
-  # network publishes (KIT_VERSION, CONSENSUS_EPOCH, its public RPC) after this script has returned. It is
-  # written only when it is a plain URL: compose reads that file and expands `$` in it.
-  _cfg_url="${CONFIG_URL:-}"
-  case "$_cfg_url" in
-    *[!A-Za-z0-9:/._~%?=+@,-]*) warn "CONFIG_URL holds characters the kit's .env cannot carry safely: not written there; the hourly self-test will not compare this kit with the network."
-                              _cfg_url="" ;;
-  esac
-  miner_keys_at_rest
-  _ENV_WRITTEN=0
-  if [ -n "${DENDRA_NODE:-}" ] && [ -n "${DENDRA_RELAY:-}" ] && [ -n "${FAUCET:-}" ]; then
-    _ENV_WRITTEN=1
-    # Read before the file is rewritten: the GPU mining switch is carried as it stood (gpu_switch_lines).
-    _gpu_switch="$(gpu_switch_lines "$MINER_KIT/.env")"
-    if [ -n "$_gpu_switch" ]; then
-      _gpu_switch="# GPU mining off, set in the Dendra application: the miner answers on the CPU instance with the judge model.
-$_gpu_switch"
-    fi
-    ( umask 077; : >> "$MINER_KIT/.env" ) && chmod 600 "$MINER_KIT/.env"  # closed before the relay token is written
-    cat > "$MINER_KIT/.env" <<EOF
-# Generated by deploy/join.sh $(date -u +%FT%TZ)
-DENDRA_NODE=$MINER_RPC
-$(if [ -n "${MINER_COMPOSE_FILE:-}" ]; then
-    # Written only for a miner that reads this machine's node. Setting it switches off compose's
-    # automatic reading of docker-compose.override.yml, which is why miner_compose_files lists the GPU
-    # override itself. (No backticks here: this comment lives inside an unquoted heredoc.)
-    echo "# The compose files of this machine: the base kit, the network to this machine's own node"
-    echo "# (docker-compose.local-node.yml) and, when there is one, the GPU override. compose reads this line"
-    echo "# only when it runs from this directory without -f; with -f the miner is recreated blind to its node."
-    echo "COMPOSE_FILE=$MINER_COMPOSE_FILE"
-  fi)
-# Public capacity registry. It is written here explicitly because DENDRA_NODE above is container-local in
-# the default setup: anything re-deriving the registry from it would target the node's container alias and
-# post into the void, which is invisible until the node silently drops off /network 24 h later.
-DENDRA_CAPACITY_URL=$(capacity_url)
-# The network-info this kit was set up from. Read by deploy/testnet-miner/miner_health.sh to compare this
-# kit with what the network publishes; never sent to the container.
-CONFIG_URL=${_cfg_url:-}
-DENDRA_RELAY=$DENDRA_RELAY
-DENDRA_RELAY_TOKEN=${DENDRA_RELAY_TOKEN:-}
-FAUCET=$FAUCET
-DENDRA_MODEL_ID=$DENDRA_MODEL_ID
-DENDRA_EMBED_MODE=$DENDRA_EMBED_MODE
-DENDRA_EMBED_API_MODEL=$DENDRA_EMBED_API_MODEL
-MINER_ID=$MINER_ID
-DENDRA_MINER_JUDGE=$JUDGE
-# The judge seat declined on purpose (--no-judge): 1 is kept by a re-run and by the automatic update.
-DENDRA_NO_JUDGE=$NO_JUDGE
-# The daily automatic update of this kit (deploy/testnet-miner/kit_update.sh): 0 turns it off (--no-auto-update).
-DENDRA_AUTO_UPDATE=$AUTO_UPDATE
-# --payout-lock: 1 asks the programme to hold the payout address for good with its first declaration.
-DENDRA_PAYOUT_LOCK=$PAYOUT_LOCK
-# docker/RELEASE_SIGNERS as this kit recorded it (sha256): a later run refuses a file that differs
-# (deploy/join.sh --accept-new-signers prints the new one and records it). Empty = none recorded.
-DENDRA_RELEASE_SIGNERS_SHA256=$SIGNERS_SHA_RECORD
-# Two settings that exist only if they are written here. compose forwards to the container only the
-# variables its environment: block names, and it reads their values from this file, not from the
-# environment of the shell that ran join.sh. Without these lines "DENDRA_MINER_STAKE=60000 bash deploy/join.sh"
-# would be dropped in silence: the operator would believe they had set a registration stake, the container
-# would never see the variable, and the only trace would be a create-miner that behaves differently.
-# Empty stays the recommended value for the stake (the miner then reads min_stake from the chain, a
-# governed parameter); an explicit choice is written here and never cancelled mutely.
-DENDRA_MINER_STAKE=${DENDRA_MINER_STAKE:-}
-# Final Testnet Season programme: where the programme answers. The payout declaration and
-# the Dendra application's Final Testnet Season view read it. Empty = neither works; the identity is
-# still ranked on what the chain records, and paid to its operator address.
-DENDRA_FINAL_SEASON_URL=${DENDRA_FINAL_SEASON_URL:-}
-# --payout-address (checksum verified), declared by the miner once registered. Empty = this machine's key.
-DENDRA_PAYOUT_ADDRESS=${PAYOUT_ADDRESS:-}
-# --owner (checksum verified): the off-machine key that registers this miner and holds its stake. Empty = itself.
-DENDRA_MINER_OWNER=${OWNER_ADDRESS:-}
-# Keyring passphrase directory, mounted read-only, outside the volume and the clone. Empty = unencrypted keys.
-DENDRA_SECRETS_DIR=${SECRETS_VALUE:-}
-# Prebuilt miner image, by digest, read from docker/MINER_IMAGE in the clone, never from network-info.
-# Empty = the image is built on this machine from the clone. Written empty here, and set to the pin by
-# miner_compose_up only once the pulled image has been found and its platform matched, right before it is
-# started: a join interrupted during the pull must not leave a hand-run compose, or the application's
-# Start button, pointed at an image this machine cannot run.
-DENDRA_MINER_IMAGE=
-DENDRA_FAUCET_POW_MAX_S=${DENDRA_FAUCET_POW_MAX_S:-}
-# Rank 3 (fallback when the chain pins no model) and the declaration carried by the on-chain verdict:
-# it is what makes judge-model diversity measurable.
-DENDRA_JUDGE_MODEL_ID=$JUDGE_MODEL
-# Rank 1: filled only on an explicit choice (DENDRA_JUDGE_MODEL), empty otherwise.
-DENDRA_JUDGE_MODEL_OVERRIDE=$JUDGE_MODEL_OVERRIDE
-$_gpu_switch
-$(if [ "$JUDGE" = 1 ]; then
-    # Two engines. Left empty, this variable makes the judge run on the miner's Ollama: the
-    # judge model (MoE ~19 GB) evicts the mining one, the miner exits on a fatal Ollama ReadTimeout,
-    # and every assigned job stays open: the machine looks alive and serves nothing. ollama-cpu is
-    # the kit's dedicated CPU instance.
-    # (No backticks: this comment lives inside an unquoted heredoc, where bash executes them.)
-    echo "DENDRA_JUDGE_ENDPOINT=http://ollama-cpu:11434"
-    # The judge's services carry the profile judge, and a hand-run compose up starts no profiled service
-    # unless it is named: compose reads this line from this directory, as it reads COMPOSE_FILE, so the
-    # restart the banner prints starts ollama-cpu too. (No backticks: unquoted heredoc.)
-    echo "COMPOSE_PROFILES=judge"
-  fi)
-EOF
-    # Created closed above; this only tightens a file an older run left open (a secrets file is never hardened later).
-    chmod 600 "$MINER_KIT/.env" 2>/dev/null || true
-    say "  [OK] $MINER_KIT/.env written"
-  elif [ "$OWN_NODE" = 1 ] && [ -f "$MINER_KIT/.env" ]; then
-    # The kit is kept, but its route to the node is rewritten. No network settings reached this run (no CONFIG_URL,
-    # or one that did not answer), so the .env is not regenerated -- but start_local_node above has just
-    # rewritten the node kit, its RPC on loopback, and recreated the node. A .env from an older join.sh
-    # still says host.docker.internal, which reached the node only while it published on every
-    # interface: left as it is, the miner is blind from the next start. So the lines this machine's node
-    # decides are written in place, and nothing else: the address by the node's alias, the compose files
-    # (the GPU override included, since COMPOSE_FILE switches off its automatic reading), and the judge's
-    # profile when the kit runs a judge.
-    _miner_env_set DENDRA_NODE "$MINER_RPC"
-    _miner_env_set COMPOSE_FILE "$MINER_COMPOSE_FILE"
-    if [ "$(sed -n 's/^DENDRA_MINER_JUDGE=//p' "$MINER_KIT/.env" | head -1 | tr -d '\r')" = 1 ]; then
-      _miner_env_set COMPOSE_PROFILES judge
-    else
-      _miner_env_set COMPOSE_PROFILES "" unset
-    fi
-    say "  [OK] $MINER_KIT/.env kept; its route to this machine's node rewritten in place (DENDRA_NODE=$MINER_RPC, COMPOSE_FILE=$MINER_COMPOSE_FILE)"
-  fi
-  # A kept .env still receives the lines this run decided: the payout address and the owner given on this
-  # command line, and the passphrase directory, edited in place, every other line copied as it is.
-  if [ "$_ENV_WRITTEN" != 1 ] && [ -f "$MINER_KIT/.env" ]; then
-    [ -n "$PAYOUT_ADDRESS" ] && _miner_env_set DENDRA_PAYOUT_ADDRESS "$PAYOUT_ADDRESS"
-    [ -n "$OWNER_ADDRESS" ] && _miner_env_set DENDRA_MINER_OWNER "$OWNER_ADDRESS"
-    case "$KEYS_AT_REST" in
-      encrypted) _miner_env_set DENDRA_SECRETS_DIR "$SECRETS_VALUE" ;;
-      plain) [ "$PLAIN_KEYS" = 1 ] && _miner_env_set DENDRA_SECRETS_DIR "" ;;
-    esac
-    # The judge role on the CPU, written in place too: a kit written when this machine still mined on its CPU
-    # would otherwise keep a mining model and no judge, while the override points the miner at the CPU
-    # instance, an engine that holds a model this .env does not name, under a profile it does not start.
-    if [ "${ENGINE:-}" = cpu-judge ]; then
-      _miner_env_set DENDRA_MODEL_ID "$DENDRA_MODEL_ID"
-      _miner_env_set DENDRA_MINER_JUDGE 1
-      _miner_env_set DENDRA_JUDGE_ENDPOINT "http://ollama-cpu:11434"
-      _miner_env_set DENDRA_JUDGE_MODEL_ID "$JUDGE_MODEL"
-      _miner_env_set DENDRA_JUDGE_MODEL_OVERRIDE "$JUDGE_MODEL_OVERRIDE"
-      _miner_env_set COMPOSE_PROFILES judge
-    elif [ "$JUDGE" = 1 ]; then
-      # The seat this run decided (--judge, or the default on a machine that can judge), written in place on a kept
-      # .env: without these lines a kit written without a judge keeps running without one after an update.
-      _miner_env_set DENDRA_MINER_JUDGE 1
-      _miner_env_set DENDRA_JUDGE_ENDPOINT "http://ollama-cpu:11434"
-      _miner_env_set DENDRA_JUDGE_MODEL_ID "$JUDGE_MODEL"
-      _miner_env_set DENDRA_JUDGE_MODEL_OVERRIDE "$JUDGE_MODEL_OVERRIDE"
-      _miner_env_set COMPOSE_PROFILES judge
-    elif [ "$NO_JUDGE" = 1 ]; then
-      _miner_env_set DENDRA_MINER_JUDGE 0
-      _miner_env_set DENDRA_JUDGE_ENDPOINT "" unset
-      _miner_env_set COMPOSE_PROFILES "" unset
-    fi
-    # The three kit settings (judge refusal, automatic update, payout lock) and the signers record, on a kept .env as on a written one.
-    _miner_env_set DENDRA_NO_JUDGE "$NO_JUDGE"
-    _miner_env_set DENDRA_AUTO_UPDATE "$AUTO_UPDATE"
-    _miner_env_set DENDRA_PAYOUT_LOCK "$PAYOUT_LOCK"
-    if [ -n "$SIGNERS_SHA_RECORD" ]; then _miner_env_set DENDRA_RELEASE_SIGNERS_SHA256 "$SIGNERS_SHA_RECORD"
-    else _miner_env_set DENDRA_RELEASE_SIGNERS_SHA256 "" unset; fi
-  fi
-  # Slot 0 remembers its card from the first --gpus on: a re-run binds the same identity to the same card.
-  # The base compose file never reads DENDRA_GPU_UUID (an empty value there would mean no GPU for everyone).
-  if [ "${MULTI:-0}" = 1 ] && [ -f "$MINER_KIT/.env" ]; then
-    _miner_env_set DENDRA_SLOT 0
-    _miner_env_set DENDRA_GPU_UUID "${SLOT_UUID[0]}"
-  fi
-  # The judge's mode, limits and settings, written or kept .env alike (judge_survey_apply decided them).
-  write_judge_env
-  # The update instruction and the re-run of this run, written or kept .env alike: read by the hourly watch.
-  persist_kit_update
-  if [ -f "$MINER_KIT/.env" ]; then _miner_env_set DENDRA_NETWORK "$NETWORK"; fi
-  # The daily automatic update, scheduled from the re-run just recorded (or unscheduled: DENDRA_AUTO_UPDATE=0).
-  install_kit_update_cron
-  warn_model_registry
-  # The judge lives in profiled services (`judge`). Without this flag, docker compose starts neither
-  # `ollama-cpu` nor its model download: `DENDRA_JUDGE_ENDPOINT` would point at a non-existent host and
-  # every verdict would fail, silently from the miner's point of view.
-  COMPOSE_PROFILES_ARG=""
-  [ "$JUDGE" = 1 ] && COMPOSE_PROFILES_ARG="--profile judge"
-  # A miner started again after exit-miner.sh registers again: the exit that file recorded (which keeps
-  # the hourly watch quiet about a stopped miner) no longer applies.
-  if [ -f "$MINER_KIT/miner-health.EXITED" ]; then
-    rm -f "$MINER_KIT/miner-health.EXITED"
-    say "  [i] this miner had left the network (exit-miner.sh); starting it registers it again."
-  fi
-  # The judge's network must exist before slot 0 starts: its override names it as external.
-  [ "${MULTI:-0}" = 1 ] && [ "$JUDGE" = 1 ] && ensure_rig_network
-  # Slot 0 is the kit's directory, and its .env names its project and files. The environment of this process
-  # wins over that file: a COMPOSE_PROJECT_NAME left in the shell (a slot k's env sourced by hand carries one)
-  # would start slot 0 under another project, with another miner-keys volume, so another identity on the stake.
-  unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES
-  # This run's start, for wait_healthy: what the miner printed before it is history, not its state now. Five
-  # seconds earlier than the clock says, so that a container started in the same second is not cut off.
-  MINER_UP_AT="$(( $(date +%s) - 5 ))"
-  # The prebuilt image, when the clone pins one, else a build from the clone: see miner_compose_up.
-  miner_compose_up
-  # The capacity report: scheduled here, sent signed once the chain records the miner (schedule_capacity).
-  schedule_capacity
-  # The exit status reports whether the join worked, never whether --judge was passed.
-  # `wait_healthy` returns 1 when it finds a registration failure in the logs, and this script runs under
-  # `set -u` with no `set -e`, so its verdict is kept in WH_RC: a bare call would drop it, and since a
-  # function's status is its last command's, a trailing `[ "$JUDGE" = 1 ] && say ...` would make a
-  # successful join without --judge exit 1, and a detected mute node with --judge exit 0.
-  # Three exit statuses for a miner whose containers run, as wait_healthy has three verdicts: 0 healthy, 1 a
-  # failure measured, 3 not measured (the miner neither registered nor failed within the bound: a faucet's
-  # proof of work still running, a slow credit). 3 is never folded into 0 or into 1: deploy/install.sh
-  # reads all three, and installs the desktop application whenever the containers run.
-  wait_healthy "$MINER_KIT" miner; WH_RC=$?
-  if [ "$WH_RC" = 0 ]; then
-    capacity_after_join
-    install_miner_health_cron
-    [ "${MULTI:-0}" = 1 ] && start_gpu_slots
-    print_status_miner
-    [ "$JUDGE" = 1 ] && say "  [i] Judge mode: reveal_worker+judge_worker start once the miner key is ready (logs: grep judge)."
-    return 0
-  fi
-  # The containers are up, so the banner still prints: it carries the log command the operator now
-  # needs. What changes is that the status stops claiming a success nobody measured. The watch is
-  # installed here too: its first pass names what is wrong, check by check.
-  install_miner_health_cron
-  print_status_miner
-  # Not measured (3) or a failure the daemon retries by itself (1: a faucet that defers or refuses, a registration
-  # that failed): once it registers, its own sender needs the inventory, and on a host without cron nothing else
-  # stores it.
-  capacity_after_join
-  if [ "$WH_RC" = 3 ]; then
-    warn "Not measured: the containers run and the miner is still on its way to a registration (see above)."
-    [ "${MULTI:-0}" = 1 ] && warn "The other cards' identities start after a healthy slot 0 only: re-run once it is registered: bash $REPO/deploy/join.sh${GPUS_SPEC:+ --gpus $GPUS_SPEC}"
-    warn "Exiting 3: neither a success nor a failure was measured."
-    return 3
-  fi
-  warn "Not declared healthy — the failure printed above stands. The containers are running, so"
-  warn "this node would appear to mine while being mute to the network. Exiting 1 on purpose."
-  return 1
 }
 
 # ================================================================ sync watch
@@ -4826,11 +1686,6 @@ print(calendar.timegm(tuple(int(x) for x in m.groups())+(0,0,0)))
   esac
 }
 
-# The same gesture as `_sync_reader_ok`, on a document whose answer is known: 2020-01-01T00:00:00Z is
-# 1577836800. It is not called to pick the reader: it is called to learn whether dating is
-# available at all, and to say so when it is not.
-_BLOCK_TIME_FIX='{"result":{"sync_info":{"latest_block_height":"7","latest_block_time":"2020-01-01T00:00:00.123456789Z","catching_up":false}}}'
-_block_time_available(){ [ "$(_status_block_epoch "$_BLOCK_TIME_FIX")" = "1577836800" ]; }
 
 # Past this, a last block stops being proof of life. The value is an order of magnitude, stated as
 # such, not a derivation: the interval between blocks is fixed by no consensus parameter (it emerges
@@ -4975,9 +1830,9 @@ _ss_log_scan(){
   nf="$(printf '%s\n' "$lg" | grep -nE "$SS_LOG_FAILURE" | tail -1 | cut -d: -f1)"
   na="$(printf '%s\n' "$lg" | grep -nE "$SS_LOG_ADVANCE" | tail -1 | cut -d: -f1)"
   if [ -n "$nf" ] && [ "$nf" -gt "${na:-0}" ]; then SS_LOG_FAIL_OPEN=1; fi
-  if printf '%s\n' "$lg" | grep -qF 'Snapshot restored'; then SS_LOG=restored
+  if grep -qF 'Snapshot restored' <<<"$lg"; then SS_LOG=restored
   elif [ -n "$SS_LOG_LAST" ]; then SS_LOG=offered
-  elif printf '%s\n' "$lg" | grep -qF "$SS_LOG_DISCOVERY"; then SS_LOG=discovering
+  elif grep -qF "$SS_LOG_DISCOVERY" <<<"$lg"; then SS_LOG=discovering
   else SS_LOG=silent; fi
   return 0
 }
@@ -5942,6 +2797,7 @@ statesync_trust_point(){
     if [ -z "$head" ] || [ "$h" -lt "$head" ]; then head="$h"; fi
     list="${list:+$list,}$srv"
   done
+  # shellcheck disable=SC2034  # read by the bench of this function
   SS_NSERVERS="$n"
   if [ -n "$ref" ]; then STATESYNC_STATE=refused; STATESYNC_WHY="$ref"; return 0; fi
   if [ -n "$unk" ]; then STATESYNC_WHY="$unk"; return 0; fi
@@ -6001,14 +2857,9 @@ _env_file_unset(){
   return "$rc"
 }
 
-# The mark deploy/testnet-miner/node_upgrade_watch.sh writes beside the image it starts the node on
-# (DENDRA_NODE_IMAGE_SET_BY): with it, an image ID in the node kit's .env is a pin of this kit, held to its gates
-# like a digest, and not a choice of the operator.
 NODE_IMAGE_WATCH_MARK=node_upgrade_watch
 NODE_IMAGE_ID_RE='^sha256:[0-9a-f]{64}$'
-# The form of DENDRA_NODE_IMAGE_BUILT_FOR and of TREE_GATES (tree_gates).
 NODE_GATES_RE='^kit_version=([0-9]+) consensus_epoch=([0-9]+)$'
-# _env_image_lines_unset -- the three lines of a pin this kit wrote, removed from the node kit's .env.
 _env_image_lines_unset(){
   _env_file_unset "$NODE_KIT/.env" DENDRA_NODE_IMAGE
   _env_file_unset "$NODE_KIT/.env" DENDRA_NODE_IMAGE_BUILT_FOR
@@ -6018,12 +2869,8 @@ _env_image_lines_unset(){
 # node_env_image_reconcile -> NODE_ENV_IMAGE (none|operator|current|adopt|superseded|dropped|upgrade|stale),
 # NODE_ENV_IMAGE_WHY; returns 1 on `stale` (the caller stops). Reads the DENDRA_NODE_IMAGE line of the node kit's
 # .env, after the rewrite (a value in the shell is the operator's choice for this run and is not judged here).
-# A pin this kit wrote is not a choice of the operator: the digest node_compose_up writes so a restart keeps that
-# binary, or the image ID node_upgrade_watch.sh writes with its mark at a governed upgrade. Read back on a later run
-# as "an image the operator named", it would start a new node of the next consensus epoch on the binary of the
-# previous one, or keep a node on the image of an old kit forever. So a value of the pin's own form
-# (ghcr.io/dendranetwork/dendra-node@sha256:...), or an image ID beside DENDRA_NODE_IMAGE_SET_BY=node_upgrade_watch,
-# carries DENDRA_NODE_IMAGE_BUILT_FOR, held to the gates of this tree (docker/KIT_VERSION, docker/CONSENSUS_EPOCH):
+# An image pinned by the kit carries DENDRA_NODE_IMAGE_BUILT_FOR. Check the recorded
+# kit version and consensus epoch before using that image on a later run.
 #   · equal gates -> current, or adopt when this tree pins another image of them (node_image_adopt);
 #   · new node volume, any other gates or none -> dropped: the lines removed (and reported), and the pin of this tree
 #     applies;
@@ -6034,9 +2881,7 @@ _env_image_lines_unset(){
 #     (node_halt_confirmed) -> upgrade: the lines removed, and the node started on this tree's node image
 #     (node_compose_up), then asked whether the plan was applied (after_upgrade_finish);
 #   · another epoch, a missing or unreadable gates line, or gates of this tree that could not be read, on a volume
-#     that exists or could not be read -> stale, refused: changing the consensus binary of a node that holds chain
-#     state is an upgrade. node_upgrade_watch.sh carries it: it writes the new image and its gates before it runs
-#     the join with --after-upgrade, which then reads them as current.
+#     that exists or could not be read -> stale. Refuse to change the consensus binary.
 # Any other value (a tag, an image ID without the mark, a digest of another repository) is the operator's, and wins.
 node_env_image_reconcile(){
   local v bf mark form="by digest" be="" te=""
@@ -6044,8 +2889,8 @@ node_env_image_reconcile(){
   v="$(_env_file_get "$NODE_KIT/.env" DENDRA_NODE_IMAGE)"
   [ -n "$v" ] || return 0
   mark="$(_env_file_get "$NODE_KIT/.env" DENDRA_NODE_IMAGE_SET_BY)"
-  if ! printf '%s\n' "$v" | grep -qE "$NODE_IMAGE_RE"; then
-    if [ "$mark" = "$NODE_IMAGE_WATCH_MARK" ] && printf '%s\n' "$v" | grep -qE "$NODE_IMAGE_ID_RE"; then
+  if ! grep -qE "$NODE_IMAGE_RE" <<<"$v"; then
+    if [ "$mark" = "$NODE_IMAGE_WATCH_MARK" ] && grep -qE "$NODE_IMAGE_ID_RE" <<<"$v"; then
       form="by ID, written by node_upgrade_watch.sh (DENDRA_NODE_IMAGE_SET_BY)"
     else
       NODE_ENV_IMAGE=operator; return 0
@@ -6234,7 +3079,7 @@ node_sync_carry(){
     else
       IFS=, read -r -a _srvs <<< "$r"
       for srv in "${_srvs[@]}"; do
-        printf '%s\n' "$SS_SERVERS" | grep -qxF -- "$srv" || { why="its server '$srv' is not one that docker/STATESYNC_RPC of this clone lists"; break; }
+        grep -qxF -- "$srv" <<<"$SS_SERVERS" || { why="its server '$srv' is not one that docker/STATESYNC_RPC of this clone lists"; break; }
       done
     fi
   fi
@@ -6247,14 +3092,9 @@ node_sync_carry(){
   STATESYNC_RPC="$r"; STATESYNC_TRUST_HEIGHT="$h"; STATESYNC_TRUST_HASH="$x"; STATESYNC_GENESIS_SHA256="$g"
 }
 
-# replay_past_upgrade -> REPLAY_UPG (clear|applied|unknown), REPLAY_UPG_PLAN, REPLAY_UPG_HEIGHT, REPLAY_UPG_WHY:
-# whether a new node of this tree can replay the network from its genesis. It cannot once the network applied a plan
-# this tree registers (tree_plans): the blocks below that plan's height were produced under the rules before it,
-# which this binary does not run. Its consensus epoch guard refuses the genesis dendra-testnet started from at the
-# node's start, and a state from before the plan at its first block (chain/app/epoch_guard.go), and x/upgrade
-# stops it while the plan is pending. Each plan is asked of the network's chain RPC (DENDRA_NODE, by applied_height_via_rpc): a height is
-# applied, no answer is unknown, 0 for every plan is clear. A tree that registers no plan is clear; a tree whose
-# plans cannot be read is clear with the reason printed, as in node_plan_gate.
+# A new node cannot replay pre-upgrade blocks with the rules of the next epoch.
+# Ask the network for each registered plan's applied height. An unreadable reply
+# leaves the result unknown.
 replay_past_upgrade(){
   local p h unk=""
   REPLAY_UPG=clear; REPLAY_UPG_PLAN=""; REPLAY_UPG_HEIGHT=""; REPLAY_UPG_WHY=""
@@ -6268,6 +3108,7 @@ replay_past_upgrade(){
   esac
   for p in $TREE_PLANS; do
     h="$(applied_height_via_rpc "${DENDRA_NODE:-}" "$p")"
+    # shellcheck disable=SC2034
     case "$h" in
       ''|*[!0-9]*) unk="${unk:+$unk }$p" ;;
       0) : ;;
@@ -6291,9 +3132,7 @@ replay_past_upgrade(){
 # (chain/app/epoch_guard.go) before the plan was scheduled, x/upgrade while it is pending; and a snapshot of the
 # block just before it would leave the restored node to run the handler itself, without the halt record
 # (data/upgrade-info.json) the store loader reads. So s must be at least the plan's height, whose state holds the
-# plan applied. The snapshot height is the STATESYNC_TRUST_HEIGHT of network-info.txt, which
-# deploy/testnet/publish_network.sh writes as the last multiple of the chain's snapshot-interval at or below its
-# head, and empty when no snapshot exists. It only says that such a snapshot exists, and the node may restore another:
+# plan applied. STATESYNC_TRUST_HEIGHT announces a snapshot, but the node can restore another:
 # state sync takes the newest snapshot its peers offer and, after one that fails, an older one, which can lie below
 # the plan while the network keeps snapshots taken before it; wait_for_sync reads that refusal in the node's log and
 # names the gesture. The trust point is still derived over TLS (statesync_trust_point).
@@ -6320,9 +3159,7 @@ sync_rerun(){
   for a in "${saved[@]+"${saved[@]}"}"; do [ "$a" = --replay ] || JOIN_ARGS_ORIG+=("$a"); done
   out="$(kit_update_hint rerun)"
   JOIN_ARGS_ORIG=("${saved[@]+"${saved[@]}"}")
-  if [ "$ROLE" = validator ]; then
     case " $out " in *" --statesync "*) : ;; *) out="$out --statesync" ;; esac
-  fi
   printf '%s' "$out"
 }
 
@@ -6333,7 +3170,7 @@ upgrade_sync_gesture(){
   if [ "$SNAP_STATE" = past ]; then
     printf 'A new node of this tree starts from a state-sync snapshot, and %s: run %s' "$SNAP_WHY" "$(sync_rerun)"
   else
-    printf 'A new node of this tree starts from a state-sync snapshot taken past that height, and %s. Once network-info.txt names a snapshot at or past block %s (its operator republishes it with deploy/testnet/publish_network.sh after the chain passes the next multiple of its snapshot-interval), run %s' "$SNAP_WHY" "$REPLAY_UPG_HEIGHT" "$(sync_rerun)"
+    printf 'A new node of this tree starts from a state-sync snapshot taken past that height, and %s. Once network-info.txt names a snapshot at or past block %s, run %s' "$SNAP_WHY" "$REPLAY_UPG_HEIGHT" "$(sync_rerun)"
   fi
 }
 
@@ -6342,17 +3179,6 @@ upgrade_sync_gesture(){
 # writes into the node kit's .env, empty unless a trust point was agreed (or carried over: node_sync_carry).
 # Returns 1 when the trust point is refused, 2 when no way this run can take leads a new node of this tree to the
 # head (NODE_SYNC_WHY names the gesture); the caller stops on either.
-# Who state-syncs by default: a miner's own node, which serves no consensus. A validator's node replays
-# unless --statesync is given. --replay wins over --statesync, in either order (see the argument loop).
-# A new node of this tree replays nothing below the height where the network applied one of its plans
-# (replay_past_upgrade). There a replay, the validator's default or asked, is refused with the re-run that
-# state-syncs; a state sync goes on only when network-info.txt publishes a snapshot past that height
-# (snapshot_past_upgrade); and a node with no trust point is refused instead of falling back to a replay. When
-# whether the network applied a plan is not read, a replay chosen by default or as a fallback is refused, and an
-# explicit --replay goes on with a warning.
-# A trust point is bound to its genesis: STATESYNC_GENESIS_SHA256 records the GENESIS_SHA256 it was derived
-# under, and docker/node-join.sh applies it to that genesis only. A home recreated after a genesis change
-# therefore never starts from a trust point of the previous network.
 node_sync_plan(){
   STATESYNC_RPC=""; STATESYNC_TRUST_HEIGHT=""; STATESYNC_TRUST_HASH=""; STATESYNC_GENESIS_SHA256=""
   NODE_SYNC_MODE=replay; NODE_SYNC_WHY=""; REPLAY_UPG=""
@@ -6376,32 +3202,30 @@ node_sync_plan(){
       replay_past_upgrade
       case "$REPLAY_UPG" in
         applied)
-          NODE_SYNC_WHY="--replay was given, and $REPLAY_UPG_WHY: this tree's binary cannot replay the blocks below that height (it refuses a state from before the plan, the genesis dendra-testnet started from included). $(upgrade_sync_gesture)"
+          NODE_SYNC_WHY="--replay was given, and $REPLAY_UPG_WHY: this tree's binary cannot replay the blocks below that height (it refuses a state from before the plan). $(upgrade_sync_gesture)"
           return 2 ;;
         unknown)
           warn "--replay: $REPLAY_UPG_WHY. A replay does not get past a plan the network applied; it goes on because --replay was given." ;;
       esac
       NODE_SYNC_WHY="--replay was given"; return 0 ;;
     statesync) : ;;
-    *) if [ "$ROLE" = validator ]; then
+    *)
          replay_past_upgrade
          case "$REPLAY_UPG" in
            clear) NODE_SYNC_WHY="a validator's node replays by default (--statesync asks for a snapshot)"; return 0 ;;
            applied)
-             NODE_SYNC_WHY="a validator's node replays by default, and $REPLAY_UPG_WHY: this tree's binary cannot replay the blocks below that height (it refuses a state from before the plan, the genesis dendra-testnet started from included). $(upgrade_sync_gesture)"
+             NODE_SYNC_WHY="a validator's node replays by default, and $REPLAY_UPG_WHY: this tree's binary cannot replay the blocks below that height (it refuses a state from before the plan). $(upgrade_sync_gesture)"
              return 2 ;;
            *)
              NODE_SYNC_WHY="a validator's node replays by default, and $REPLAY_UPG_WHY: a replay does not get past a plan the network applied, and nothing says whether it did. Run this same command once the chain RPC answers; or run $(sync_rerun) to start from a state-sync snapshot"
              return 2 ;;
          esac
-       fi ;;
+       ;;
   esac
   [ -n "$REPLAY_UPG" ] || replay_past_upgrade
-  if [ "$ROLE" = validator ]; then
-    warn "--statesync on a validator: this node will hold no block below its snapshot. The kit makes state sync"
-    warn "the default for a miner's node only, and a validator opts in with --statesync; deploy/bond_validator.sh"
-    warn "refuses to bond a node that holds no block below its snapshot unless --accept-statesynced-node is given."
-  fi
+  warn "--statesync on a validator: this node will hold no block below its snapshot. The kit makes state sync"
+  warn "the default for a miner's node only, and a validator opts in with --statesync; deploy/bond_validator.sh"
+  warn "refuses to bond a node that holds no block below its snapshot unless --accept-statesynced-node is given."
   if [ "$REPLAY_UPG" = applied ]; then
     snapshot_past_upgrade "$REPLAY_UPG_HEIGHT"
     if [ "$SNAP_STATE" != past ]; then
@@ -6445,7 +3269,7 @@ node_sync_plan(){
 replay_fallback_refused(){
   case "${REPLAY_UPG:-}" in
     applied)
-      NODE_SYNC_WHY="no state sync for this node ($NODE_SYNC_WHY), and $REPLAY_UPG_WHY: this tree's binary cannot replay the blocks below that height (it refuses a state from before the plan, the genesis dendra-testnet started from included). Run this same command once a trust point is derived (the servers of docker/STATESYNC_RPC in this clone answer, GENESIS_SHA256 is published)" ;;
+      NODE_SYNC_WHY="no state sync for this node ($NODE_SYNC_WHY), and $REPLAY_UPG_WHY: this tree's binary cannot replay the blocks below that height (it refuses a state from before the plan). Run this same command once a trust point is derived (the servers of docker/STATESYNC_RPC in this clone answer, GENESIS_SHA256 is published)" ;;
     unknown)
       NODE_SYNC_WHY="no state sync for this node ($NODE_SYNC_WHY), and the replay it would fall back to does not get past a plan the network applied, which is not known: $REPLAY_UPG_WHY. Run this same command once both answer, or add --replay to replay anyway" ;;
     *) return 1 ;;
@@ -6492,9 +3316,7 @@ node_image_adopt(){
 # consensus binary: that is an upgrade, a separate gesture, refused by node_env_image_reconcile and by the
 # recreate guard of start_local_node.
 # An image the operator named wins, and this is reported: DENDRA_NODE_IMAGE in the shell or in the kit's .env is how a second
-# node keeps off the first one's tag, or how a running node is pinned to the image it is on. A pin of this kit in
-# the .env (a digest of the pin's own form, or an image ID with the mark of node_upgrade_watch.sh) is first held to
-# this tree's gates by node_env_image_reconcile (start_local_node).
+# node keeps off the first one's tag. The kit's own pins pass through node_env_image_reconcile.
 # Never `--build` with a digest or an image ID: compose cannot tag a build with a reference by digest, and
 # a build tagged with an ID's text (repository "sha256") names another image under the ID's spelling while
 # the running node is recreated. A node whose .env names either is started with --no-build, on that image.
@@ -6522,7 +3344,7 @@ node_compose_up(){
   case "$NODE_IMAGE_STATE:$vol" in
     pinned:new|pinned:upgrade)
       say "  pulling the prebuilt node image $NODE_IMAGE_PIN (pinned by docker/NODE_IMAGE; started only on an engine of its platform)"
-      # Judged by its effect, not by its exit code, as for the miner image.
+
       if ( cd "$NODE_KIT" && DENDRA_NODE_IMAGE="$NODE_IMAGE_PIN" docker compose pull node ) \
          && docker image inspect "$NODE_IMAGE_PIN" >/dev/null 2>&1; then
         image_platform "$NODE_IMAGE_PIN" node
@@ -6550,7 +3372,7 @@ node_compose_up(){
     refused:*) warn "$NODE_IMAGE_WHY -- refused: the node image is built from this clone instead" ;;
     *)         say "  [i] $NODE_IMAGE_WHY: the node image is built from this clone" ;;
   esac
-  ( cd "$NODE_KIT" && DENDRA_NODE_IMAGE= docker compose up -d --build )
+  ( cd "$NODE_KIT" && DENDRA_NODE_IMAGE="" docker compose up -d --build )
   local rc=$?
   if [ -n "$foreign" ]; then
     docker image rm "$foreign" >/dev/null 2>&1 || warn "the pulled image of another platform could not be removed: docker image rm $foreign"
@@ -6576,11 +3398,8 @@ node_up_failure_report(){
   say "  Read it again with:  docker compose -f $NODE_KIT/docker-compose.yml logs preflight node"
 }
 
-# node_moniker -> the moniker of this node: MONIKER when the operator sets one, else the one the node kit's .env already
-# holds, else one drawn at random. Every peer and /net_info see it: a random one says nothing of the machine and shares no
-# hash with the miner identity or the capacity report. A kept moniker that an older kit derived from the machine id (the
-# miner identity's hash) or that holds the machine's name is drawn again: a node already initialised keeps its own in its
-# home anyway, and the .env value only names the next initialisation (a wiped volume, a new network).
+# Peers see this name. Keep the operator's choice or a safe saved name, otherwise
+# draw a random name unrelated to the host or machine identifier.
 node_moniker(){
   local m raw host
   if [ -n "${MONIKER:-}" ]; then printf '%s\n' "$MONIKER"; return 0; fi
@@ -6597,24 +3416,8 @@ node_moniker(){
 
 # start_local_node — writes the node kit's .env, brings the node up, and waits until it has caught up.
 #
-# Shared by the validator role and by the miner role: a miner that runs its own node uses exactly the
-# same node, configured exactly the same way. Duplicating the sequence would let the two copies drift,
-# and the miner's copy, the one almost every operator runs, would be the one nobody re-reads.
 start_local_node(){
   migrate_node_settings || die "the node settings could not be copied to $NODE_KIT/.env"
-  # The node kit's .env is authoritative, so it is read before anything is required.
-  # `check_prereqs` accepts the mere existence of `$NODE_KIT/.env` as valid configuration, and
-  # `verify_genesis_info` states that "the node kit enforces its own". Both hold only if the values in
-  # that file actually reach this function. They do not arrive on their own: the invocation form this
-  # script prints in its own help (`DENDRA_NODE=... DENDRA_RELAY=... FAUCET=... bash deploy/join.sh`),
-  # like any plain re-run without CONFIG_URL, carries no GENESIS_URL in the shell. Such a run clears
-  # the pre-flight, the hardware probe and the relay probe, and reaches this point with the setting
-  # sitting in the neighbouring file rather than in the environment. Reading the kit here is what makes
-  # the pre-flight's verdict true where it is used.
-  # Order matters: the rewrite further down overwrites this file with the shell's values, so the
-  # carry-over has to happen before it. Otherwise a re-run erases not only GENESIS_URL but
-  # GENESIS_SHA256 and SEEDS — the digest that protects against a substituted genesis, and the peers
-  # without which nothing ever syncs.
   if [ -f "$NODE_KIT/.env" ]; then
     for _k in CHAIN_ID GENESIS_URL GENESIS_SHA256 SEEDS PERSISTENT_PEERS DENDRA_EXTERNAL_ADDRESS; do
       if [ -z "$(eval printf '%s' "\${$_k:-}")" ]; then
@@ -6639,8 +3442,7 @@ start_local_node(){
   # A validator's signers record is this run's to write (below), so it is not carried as an operator setting.
   # DENDRA_NETWORK is this run's to write: the network resolve_network settled, which a later run reads back
   # (recorded_network) and holds every other network off this clone.
-  local _keep="" _own='^DENDRA_(NODE|RELAY|API|FAUCET|NETWORK)='
-  [ "$ROLE" = validator ] && _own='^DENDRA_(NODE|RELAY|API|FAUCET|NETWORK|RELEASE_SIGNERS_SHA256)='
+  local _keep="" _own='^DENDRA_(NODE|RELAY|API|FAUCET|NETWORK|MIN_GAS_PRICES|RELEASE_SIGNERS_SHA256)='
   if [ -f "$NODE_KIT/.env" ]; then
     _keep="$(grep -E '^DENDRA_[A-Z0-9_]+=' "$NODE_KIT/.env" 2>/dev/null \
               | grep -vE "$_own" || true)"
@@ -6668,7 +3470,8 @@ start_local_node(){
 # Generated by deploy/join.sh $(date -u +%FT%TZ)
 # The network of this clone, declared in deploy/networks/<network>.conf: a later run that names another one is refused.
 $( [ -z "${NETWORK:-}" ] || printf 'DENDRA_NETWORK=%s' "$NETWORK" )
-CHAIN_ID=$CHAIN_ID
+CHAIN_ID=$JOIN_CHAIN_ID
+DENDRA_MIN_GAS_PRICES=$DENDRA_MIN_GAS_PRICES
 GENESIS_URL=$GENESIS_URL
 GENESIS_SHA256=${GENESIS_SHA256:-}
 SEEDS=${SEEDS:-}
@@ -6677,11 +3480,7 @@ PERSISTENT_PEERS=${PERSISTENT_PEERS:-}
 # NAT. Set it to your public host:port once the P2P port is forwarded; the node refuses a
 # private or wildcard value rather than gossiping one to everybody else.
 DENDRA_EXTERNAL_ADDRESS=${DENDRA_EXTERNAL_ADDRESS:-}
-# The moniker is not a display field: it travels inside the CometBFT NodeInfo, is exchanged with every
-# peer, and is returned by /net_info for anyone who asks. A moniker built from the hostname therefore
-# broadcast the operator's machine name to the whole peer-to-peer network, and one built from the machine
-# id shared its hash with the miner identity. Drawn at random for a new node (node_moniker). It is frozen
-# when the node is initialised: an existing node keeps the old one.
+# Peers see the moniker. The node only reads this setting when it creates its home.
 # No backticks and no command substitution in these comments. This heredoc is unquoted (<<EOF) because
 # the values below must expand, so bash also expands, inside the comment lines, both a backtick pair
 # and a dollar followed by a parenthesis, and runs whatever they contain. Marking an identifier as code
@@ -6709,31 +3508,21 @@ EOF
   fi
   # The compose project of another network's node (resolve_network), written once so that every later reader of
   # this .env (a re-run, deploy/validator_health.sh, bond_validator.sh) finds the same node.
-  if [ -n "${NETWORK:-}" ] && [ "$NETWORK" != testnet ] && [ -n "${DENDRA_PROJECT:-}" ] && ! grep -q '^DENDRA_PROJECT=' "$NODE_KIT/.env" 2>/dev/null; then
+  if [ -n "${NETWORK:-}" ] && [ -n "${DENDRA_PROJECT:-}" ] && ! grep -q '^DENDRA_PROJECT=' "$NODE_KIT/.env" 2>/dev/null; then
     printf 'DENDRA_PROJECT=%s\n' "$DENDRA_PROJECT" >> "$NODE_KIT/.env"
-    say "  [i] network $NETWORK: the node runs as compose project $DENDRA_PROJECT (volume ${DENDRA_PROJECT}_node-data), not the testnet's dendra-node"
+    say "  [i] network $NETWORK: the node runs as compose project $DENDRA_PROJECT (volume ${DENDRA_PROJECT}_node-data)"
   fi
-  # The validator's record of docker/RELEASE_SIGNERS (verify_release_signers): without it, the refusal of a
-  # changed signers file that its message promises for every later run would never come for this role.
-  if [ "$ROLE" = validator ]; then
-    if [ -n "$SIGNERS_SHA_RECORD" ]; then _env_file_set "$NODE_KIT/.env" DENDRA_RELEASE_SIGNERS_SHA256 "$SIGNERS_SHA_RECORD" \
+  # The next join checks the signers against this record.
+  if [ -n "$SIGNERS_SHA_RECORD" ]; then _env_file_set "$NODE_KIT/.env" DENDRA_RELEASE_SIGNERS_SHA256 "$SIGNERS_SHA_RECORD" \
       || die "the record of docker/RELEASE_SIGNERS could not be written to $NODE_KIT/.env"
-    else _env_file_unset "$NODE_KIT/.env" DENDRA_RELEASE_SIGNERS_SHA256; fi
-  fi
-  # The RPC bind is written, not left to the compose default. A choice already in this file was carried over
-  # above with the other DENDRA_* lines and is kept as it is. Otherwise loopback is written: the miner kit
-  # reaches this node on the dendra-chain network, not through the host, so nothing on this machine needs
-  # the RPC on another interface. Written explicitly so that the file states the exposure the node runs
-  # with -- deploy/validator_health.sh reads this declaration and compares it with what Docker published.
+  else _env_file_unset "$NODE_KIT/.env" DENDRA_RELEASE_SIGNERS_SHA256; fi
   if ! grep -q '^DENDRA_RPC_BIND=' "$NODE_KIT/.env" 2>/dev/null; then
     printf 'DENDRA_RPC_BIND=%s\n' "${DENDRA_RPC_BIND:-127.0.0.1}" >> "$NODE_KIT/.env"
   fi
   say "  [i] node RPC published on $(sed -n 's/^DENDRA_RPC_BIND=//p' "$NODE_KIT/.env" | tail -1):${DENDRA_RPC_PORT:-26657} (DENDRA_RPC_BIND in $NODE_KIT/.env)."
   say "      Set it to 0.0.0.0 there only for a node that serves a public RPC (an operator's DENDRA_NODE, a"
   say "      state-sync source for joiners): the miner kit does not need it, it reaches the node by its alias."
-  # This file describes the validator identity and designates its VRF key (DENDRA_VRF_KEY_FILE): it is
-  # closed at creation, like the miner kit's (created above with mode 0600). Default permissions leave it
-  # readable by every account on the machine. This chmod only tightens a file that an older run left open.
+  # Tighten permissions on settings left by an earlier release.
   chmod 600 "$NODE_KIT/.env" 2>/dev/null || true
   say "  [OK] $NODE_KIT/.env written (SHA256 checked by node-join.sh at boot, fatal on mismatch)"
   # `--build` rebuilds and re-tags the image this compose names, and the node service carries both
@@ -6782,7 +3571,7 @@ EOF
    Either pin the running image (the line DENDRA_NODE_IMAGE=$_run_img in $NODE_KIT/.env) and re-run, or start a
    separate node: set DENDRA_PROJECT, DENDRA_P2P_PORT, DENDRA_RPC_PORT, DENDRA_REST_PORT and
    DENDRA_NODE_IMAGE to values of your own (a host port left at its default is already taken by the
-   running node, and the second one fails to start) — see deploy/testnet-node/docker-compose.yml.
+   running node, and the second one fails to start) — see deploy/node-kit/docker-compose.yml.
    Joining must never recreate a node you did not mean to touch."
   fi
   # A home this run creates belongs to this kit copy. The preflight refuses an existing home unless
@@ -6807,9 +3596,7 @@ EOF
   node_env_image_reconcile || die "$NODE_ENV_IMAGE_WHY.$_woke_note
    This node's volume already exists (or could not be read), and that image is not known to be of this tree's
    network rules, so it is not replaced here: changing the consensus binary of a node that
-   holds chain state is an upgrade, not a join. A governed upgrade is carried by deploy/testnet-miner/node_upgrade_watch.sh, which
-   starts the node on the new image before it runs the join with --after-upgrade <plan>. Where that watch is off
-   (DENDRA_AUTO_UPDATE=0, a HiveOS rig), run this same command with --after-upgrade <the plan the node stopped for>
+   holds chain state is an upgrade, not a join. Run this command again with --after-upgrade <plan>
    once the node stands at that plan's halt: the chain confirms the halt, the node starts on this tree's node image,
    and the join goes on once it answers the plan applied. If the network moved to
    a new genesis, remove the node's volume (docker compose -f $NODE_KIT/docker-compose.yml down -v, keys copied
@@ -6856,12 +3643,7 @@ EOF
 
 run_validator(){
   say "== [join] role: validator (sync -> confirmed bond -> VRF anchoring) =="
-  # The anti-MITM gate matters most on this role, hence the call before any node starts.
-  # `verify_genesis_info` checks the genesis actually served against the digest announced out of band.
-  # This role is the one that locks up capital and signs blocks, so it has the most to lose from a
-  # substituted genesis: a deceived miner serves work against the wrong chain and wastes its own
-  # compute, while a deceived validator signs that chain with its stake bonded on it — and the bond
-  # lives on the fork, not on the chain it meant to join.
+  # Check the genesis before starting a node that will sign blocks and hold a bond.
   verify_genesis_info
   verify_consensus_epoch
   verify_kit_version
@@ -6888,71 +3670,20 @@ run_validator(){
   _jail_params_cmds
   say ""
   start_local_node
-  sed "s#deploy/testnet-node#${NODE_KIT#"$REPO"/}#g" <<'EOF'
-  ------------------------------------------------------------------
-  Becoming a validator means locking up stake (a deliberate action).
-  join.sh never bonds silently.
-
-  One command (recommended) — still deliberate: it prints the plan and bonds nothing until you
-  confirm, computes an amount that keeps every validator under 2/3, then anchors the VRF key and
-  restarts the node with it (the step everyone skips, without which you do not feed the seed):
-
-      bash deploy/bond_validator.sh              # shows the plan, changes nothing
-      bash deploy/bond_validator.sh --yes-bond   # does it, end to end, then verifies
-
-  Or the same thing by hand:
-    1. Create your operator key (keyring 'test' = unencrypted, fine for devnet, not for real value):
-         docker compose -f deploy/testnet-node/docker-compose.yml exec node \
-           dendrad keys add validator --keyring-backend test
-    2. Fund the address: external joiner -> faucet/channel; operator bootstrap -> send from the genesis
-       node's 'validator' key (keep stake distribution <2/3: the faucet is not enough).
-    3. Bond (create-validator) — SDK 0.50+ = validator.json file, see the chain SDK documentation.
-    4. Anchor your VRF key. Without it your node produces blocks and contributes nothing to the seed,
-       and the seed gates every audit draw, so nothing gets verified and no held payment is released.
-       Docker node: pipe the script into the container (it has dendrad + dendra-vrf + the keyring):
-         tr -d '\r' < deploy/testnet/anchor_vrf_key.sh | docker compose -f deploy/testnet-node/docker-compose.yml \
-           exec -T -e HOME_DIR=/root/.dendra -e CHAIN_ID="$(sed -n 's/^CHAIN_ID=//p' deploy/testnet-node/.env)" -e NODE=tcp://localhost:26657 -e VAL_KEY=validator node bash -s
-    5. Tell the node where the key lives, then restart it. The variable is read from the node kit's
-       env file, so the line goes there — exporting it in your shell does not reach the container.
-       Force a recreate so the node loads the key even when join.sh preserved the same setting.
-         echo 'DENDRA_VRF_KEY_FILE=/root/.dendra/config/vrf_key' >> deploy/testnet-node/.env
-       For a node installed by v1.0.3 or earlier that uses the default image, tag the running image first.
-         (cd deploy/testnet-node && docker tag "$(docker inspect -f '{{.Image}}' "$(docker compose ps -q node)")" dendra.invalid/node:latest)
-         (cd deploy/testnet-node && docker compose up -d --no-build --force-recreate)
-    6. Verify (contributors should rise). dendrad lives inside the container, like in steps 1 and 4:
-         docker compose -f deploy/testnet-node/docker-compose.yml exec -T node \
-           dendrad query jobs committee-seed-health
-       That command answers one question, whether the seed is being fed, and it cannot tell a jailed
-       validator from a broken vote extension. For that, see the jail watch printed below.
-    7. Check whether anyone can reach you. This is not a formality and it is not about your node's
-       health: a node nobody can dial has one path for every consensus message, so a single missed
-       block proposal is not recoverable and the round is played without it. Measured on this network,
-       five nodes out of five were in that state, each dialling out to the same single host, and no
-       indicator anywhere said so — because from the inside such a node looks perfectly healthy.
-         bash deploy/node_reachability.sh
-       It tells you which of the two fixes you need, in which order, and it refuses to guess: it
-       cannot dial you from outside, so it reports what did arrive and says as much.
-  ------------------------------------------------------------------
+  cat <<'EOF'
+  Plan a bond of 1 DNDR. This creates local keys and prints your operator address.
+      bash deploy/bond_validator.sh --amount 1000000
+  Store the key backup offline. Send the requested DNDR to your address and repeat the plan.
+  To lock the stake, register the VRF key and restart the node, run
+      bash deploy/bond_validator.sh --amount 1000000 --yes-bond
+  Use the same amount in both commands. For a snapshot, add --accept-statesynced-node to both.
+  Check peer access with bash deploy/node_reachability.sh.
 EOF
   validator_health_notice
 }
 
-# Library mode — `DENDRA_JOIN_LIB=1 . deploy/join.sh` loads the functions and stops before any role runs.
-# Two consumers, and both exist so that a check lives in one place: the benches, which drive the code that
-# actually ships instead of a copy of it, and docker/cloud-start.sh, the rented-pod entry point, which
-# checks the network's identity with these very functions (verify_genesis_info, verify_consensus_epoch,
-# verify_kit_version, payout_address_check) rather than with a second implementation that would drift.
-# Sourcing runs this file's top-level code too (argument parsing, the hardware probe, the repository-root
-# search): a consumer clears "$@" and leaves CONFIG_URL unset first. Nothing else in this file reads this
-# variable, and it is not in the CONFIG_URL allow-list. The one-identity-per-card benches drive plan_gpu_slots,
-# write_slot_env, write_slot_override and the start of the slots this way (dendra_multigpu_*_test.sh).
+# Benches source the validator functions without starting a node.
 case "${DENDRA_JOIN_LIB:-0}" in 1) return 0 2>/dev/null || exit 0;; esac
 
-# One identity per card: read the cards and the slots, refuse what must be refused, and print --plan --
-# all before the pre-flight, which may run (and pull) a container.
-gpu_mode_preflight
 check_prereqs
-case "$ROLE" in
-  miner) run_miner;;
-  validator) run_validator;;
-esac
+run_validator

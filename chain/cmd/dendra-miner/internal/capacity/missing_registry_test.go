@@ -34,7 +34,7 @@ func TestRegistry404LoggedOnceUntilRecovery(t *testing.T) {
 		return code, "", ""
 	}
 	var lines []string
-	s := &Sender{Keydir: dir, Env: map[string]string{"DENDRA_CAPACITY_URL": "https://capacity.example/capacity"},
+	s := &Sender{Asked: "dm1x", Keydir: dir, Env: map[string]string{"DENDRA_CAPACITY_URL": "https://capacity.example/capacity"},
 		Deps: d, Log: func(line string) { lines = append(lines, line) }}
 	for range 2 {
 		res, _ := s.Round()

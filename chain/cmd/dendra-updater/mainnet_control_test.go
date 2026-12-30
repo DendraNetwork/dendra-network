@@ -636,7 +636,7 @@ func TestJudgeSwitchReadsExistingSettings(t *testing.T) {
 
 func TestControlsRequireMainnetSettings(t *testing.T) {
 	w := newControlFixture(t)
-	w.write("dendra-miner.conf", "network=testnet\njudge=off\n")
+	w.write("dendra-miner.conf", "network=other\njudge=off\n")
 	for _, action := range []string{"watch", "judge-on"} {
 		if err := w.run(action); err == nil || w.read("calls") != "" {
 			t.Fatalf("%s operated on a miner configured for another network", action)
@@ -837,5 +837,19 @@ func TestExistingSeatSurvivesFirstSeatFloors(t *testing.T) {
 	w.write("cpu", "1")
 	if err := w.run("judge-on"); err != nil {
 		t.Fatalf("already declared worker refused first-seat resources: %v", err)
+	}
+}
+
+func TestInstalledStageDrive(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("DENDRA_WSL_HOST_MOUNT", "/mnt/d")
+	if err := os.WriteFile(filepath.Join(dir, "findmnt"), []byte("#!/bin/sh\ncase $3 in /mnt/d) echo 'drvfs D: rw' ;; /mnt/c) echo 'drvfs C: rw' ;; esac\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Only the recorded settings name the drive: the environment of an old kit does not.
+	got, err := windowsDrive(map[string]string{"DENDRA_NETWORK": "mainnet"}, "")
+	if err != nil || got != "/mnt/c" {
+		t.Errorf("mount = %q, %v, want /mnt/c", got, err)
 	}
 }

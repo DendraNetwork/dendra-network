@@ -22,7 +22,7 @@ func TestC3ChecksTheLocalAndAnchoredVRFKey(t *testing.T) {
 	wrong[0] = 1
 	wrong = ed25519.NewKeyFromSeed(wrong[:ed25519.SeedSize])
 	bin := filepath.Join(dir, "dendrad")
-	script := "#!/bin/sh\ncase $1 in\nkeys) echo " + addr + " ;;\nquery) echo '{\"miner\":{\"operator\":\"" + addr + "\",\"vrf_pubkey\":\"" + public + "\"}}' ;;\nesac\n"
+	script := "#!/bin/sh\ncase $1 in\nkeys) echo " + addr + " ;;\nquery) echo '{\"miner\":{\"miner_id\":\"dm1bench\",\"creator\":\"dendra1bench\",\"operator\":\"" + addr + "\",\"vrf_pubkey\":\"" + public + "\"}}' ;;\nesac\n"
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

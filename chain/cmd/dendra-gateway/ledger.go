@@ -452,7 +452,7 @@ func questionSpend(recs []txRecord, escrow, gasReserve, reservation int64) (spen
 		paid = true
 	}
 	if unknown {
-		spent = maxInt64(reservation, spent)
+		spent = max(reservation, spent)
 	}
 	return spent, paid
 }

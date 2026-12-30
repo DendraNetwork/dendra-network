@@ -195,3 +195,18 @@ func TestNetworkVerb(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointPayload(t *testing.T) {
+	for _, name := range []string{"mainnet-checkpoint", strings.Repeat("a", 50) + "-checkpoint", strings.Repeat("a", 51) + "-checkpoint", strings.Repeat("x", 51)} {
+		path := filepath.Join(t.TempDir(), name+".conf")
+		if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, why bytes.Buffer
+		rc := networkVerb([]string{"payload", path}, &out, &why)
+		want := len(strings.TrimSuffix(name, "-checkpoint")) <= 50
+		if (rc == 0) != want || want && !strings.HasSuffix(out.String(), "name="+name+"\n{}") {
+			t.Errorf("%s: %d %q %s", name, rc, out.String(), why.String())
+		}
+	}
+}

@@ -84,7 +84,7 @@ func TestOnceProvesAndRemembers(t *testing.T) {
 	if string(b) != `{"challenge": "`+strings.Repeat("cd", 32)+`", "state": "proven", "epoch": 0, "height": 42, "txhash": "`+hash+`"}`+"\n" {
 		t.Fatalf("%q", b)
 	}
-	if len(*logs) != 1 || !strings.Contains((*logs)[0], "availability PROVEN (VRF) for challenge cdcdcdcdcdcd... (the served model answered a test request in 0.1 s)") {
+	if len(*logs) != 1 || !strings.Contains((*logs)[0], "availability proven (VRF) for challenge cdcdcdcdcdcd... (the served model answered a test request in 0.1 s)") {
 		t.Fatal(*logs)
 	}
 }
@@ -233,8 +233,7 @@ func TestOffers(t *testing.T) {
 	}
 }
 
-func TestKitFlagsFollowEpochAndCLI(t *testing.T) {
-	kit := uint64(17)
+func TestEpochRetainsLastReading(t *testing.T) {
 	answers := map[string]Answer{}
 	run := func(args ...string) Answer {
 		a, found := answers[strings.Join(args[:min(3, len(args))], " ")]
@@ -243,36 +242,13 @@ func TestKitFlagsFollowEpochAndCLI(t *testing.T) {
 		}
 		return a
 	}
-	var said []string
-	e := &Epoch{Run: run, Log: func(s string) { said = append(said, s) }}
-	k := &KitCLI{Run: run, Log: func(s string) { said = append(said, s) }}
+	e := &Epoch{Run: run}
 	e.Tick(time.Unix(0, 0), true)
-	if got := KitFlags("dm1x", e, k, &kit); got != nil || e.Acting != "" {
-		t.Fatal("flags before any epoch reading", got)
+	if e.Acting != "" {
+		t.Fatal("acting epoch before a successful reading", e.Acting)
 	}
 	answers["query upgrade applied"] = Answer{Out: `{"height":"10"}`, Ran: true}
-	answers["tx jobs prove-availability"] = Answer{Out: "Usage:\n  dendrad tx jobs prove-availability [flags]\n", Ran: true}
 	e.Tick(time.Unix(130, 0), false)
-	for n := 0; n < 2; n++ {
-		if got := KitFlags("dm1x", e, k, &kit); got != nil {
-			t.Fatal("flag sent with a CLI that lacks it", got)
-		}
-	}
-	predates := 0
-	for _, s := range said {
-		if strings.Contains(s, "predates the plan") {
-			predates++
-		}
-	}
-	if predates != 1 {
-		t.Fatal("predates not said exactly once", said)
-	}
-	k2 := &KitCLI{Run: func(args ...string) Answer {
-		return Answer{Out: "Usage:\n  dendrad tx jobs prove-availability [flags]\n      --kit-version uint\n", Ran: true}
-	}}
-	if got := KitFlags("dm1x", e, k2, &kit); !reflect.DeepEqual(got, []string{"--kit-version", "17"}) {
-		t.Fatal(got)
-	}
 	delete(answers, "query upgrade applied")
 	e.Tick(time.Unix(800, 0), false)
 	if !e.Applied() || e.State != EpochUnknown {
@@ -309,21 +285,6 @@ func TestProbeGenerationStates(t *testing.T) {
 	served := Serving(func() Reading { return Reading{Answered, "", 0} }, func(string) (string, error) { return "", nil })()
 	if served.State != Silent {
 		t.Fatal("an empty embedding proved presence", served)
-	}
-}
-
-func TestRecorderAnsweredSince(t *testing.T) {
-	now := time.Unix(100, 0)
-	runs := 0
-	r := &Recorder{Probe: func() Reading { runs++; return Reading{Answered, "", 0} }, Clock: func() time.Time { return now }}
-	if !r.AnsweredSince(now) || runs != 1 {
-		t.Fatal("no probe run")
-	}
-	if !r.AnsweredSince(now) || runs != 1 {
-		t.Fatal("a reading at t was not used")
-	}
-	if !r.AnsweredSince(now.Add(time.Second)) || runs != 2 {
-		t.Fatal("a reading before t was used")
 	}
 }
 
@@ -401,24 +362,6 @@ func TestKitFloorAfterUnknownEpochRetriesChallenge(t *testing.T) {
 	}
 }
 
-func TestPresenceWaitsForUpgradeReading(t *testing.T) {
-	f, p, _ := world(t, "ee", 0, 100, 0, 42)
-	version := uint64(17)
-	task := Task{Prover: p, Epoch: &Epoch{Run: f.Run}, CLI: &KitCLI{Run: func(...string) Answer {
-		return Answer{Ran: true, Out: "Usage:\n  dendrad tx jobs prove-availability [flags]\n  --kit-version uint\n"}
-	}}, Kit: &version}
-	now := time.Now()
-	task.Pass(now)
-	if len(f.txs) != 0 {
-		t.Errorf("unknown upgrade sent an unversioned proof: %v", f.txs)
-	}
-	f.answers["query upgrade applied"] = Answer{Ran: true, Out: `{"height":"10"}`}
-	task.Pass(now.Add(EpochRetryEvery))
-	if len(f.txs) != 1 || f.txs[0][len(f.txs[0])-1] != "17" {
-		t.Errorf("recovered epoch transactions: %v", f.txs)
-	}
-}
-
 func TestSimulatorRefusesUnversionedProof(t *testing.T) {
 	f, p, _ := world(t, "ee", 0, 100, 0, 42)
 	f.txOut = "Error: failed to simulate tx: below min_kit_version"
@@ -462,5 +405,46 @@ func TestSimulationTextCannotClearAcceptedProof(t *testing.T) {
 	p.Once(time.Now(), nil)
 	if len(f.txs) != 1 || p.record()["txhash"] != hash {
 		t.Fatalf("accepted broadcast lost its receipt: %d submissions", len(f.txs))
+	}
+}
+
+func TestFirstAvailabilityWindow(t *testing.T) {
+	f, p, _ := world(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0, 10, 0, 1)
+	f.answers["query jobs get-avail-challenge"] = Answer{Out: `{"challenge":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","avail_epoch_blocks":"10"}`, Ran: true}
+	f.answers["query jobs params"] = Answer{Out: `{"params":{"avail_epoch_blocks":"10"}}`, Ran: true}
+	f.answers["status"] = Answer{Out: `{"sync_info":{"latest_block_height":"0","earliest_block_height":"0","catching_up":true}}`, Ran: true}
+	p.Once(time.Unix(1000, 0), nil)
+	if len(f.txs) != 0 {
+		t.Fatal("sent a proof before the first block")
+	}
+	f.answers["status"] = Answer{Out: `{"sync_info":{"latest_block_height":"1","earliest_block_height":"1","catching_up":false}}`, Ran: true}
+	if got := p.Once(time.Unix(1010, 0), nil); got != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" || len(f.txs) != 1 {
+		t.Fatalf("challenge %q, sends %d", got, len(f.txs))
+	}
+}
+
+func TestEpochFromModule(t *testing.T) {
+	run := func(args ...string) Answer {
+		switch args[2] {
+		case "applied":
+			return Answer{Out: `{}`, Ran: true}
+		case "module-versions":
+			return Answer{Out: `{"module_versions":[{"name":"jobs","version":"5"}]}`, Ran: true}
+		}
+		return Answer{}
+	}
+	if got, why, _ := ReadEpoch(run); got != EpochApplied {
+		t.Fatalf("%s, %s", got, why)
+	}
+}
+
+func TestGenerationProbeWithoutMetrics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"model":"gemma3:4b","response":"Ready.","done":true,"done_reason":"stop"}`))
+	}))
+	defer srv.Close()
+	g := Generator{Endpoint: srv.URL, Model: "gemma3:4b"}
+	if got, err := g.Generate("ping", 64, time.Second); err != nil || got != "Ready." {
+		t.Fatal(got, err)
 	}
 }

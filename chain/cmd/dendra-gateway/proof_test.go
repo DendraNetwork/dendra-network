@@ -341,7 +341,11 @@ func TestAnAnswerIsNotKeptForEver(t *testing.T) {
 		j := job()
 		b.set("commit", "")
 		b.set("commit-job1__dm1", text)
-		if n := q.chain.commitsAnchored("job1", []string{"dm1"}, j.meter); n != 1 || (j.meter.toCompare() != nil) != kept {
+		want := 1
+		if kept { // the record of another miner anchors nothing
+			want = 0
+		}
+		if n := q.chain.commitsAnchored("job1", []string{"dm1"}, j.meter); n != want || (j.meter.toCompare() != nil) != kept {
 			t.Errorf("%d commits, kept %v after the payment read %s", n, !kept, text)
 		}
 	}
@@ -498,8 +502,7 @@ func TestTheProofOfAMemberOfTheCommittee(t *testing.T) {
 	}
 }
 
-// proofReplies are the replies that sites/app/proof.js checks too (dendra/onchain-staging/dendra_chat_proof_test.mjs), so that
-// the gateway and the page agree on each of them.
+// The chat suite checks these same replies with the shipped proof.js.
 const proofReplies = "testdata/proof_replies.json"
 
 type proofReply struct {
@@ -643,5 +646,80 @@ func TestAWorkloadKeepsNoProof(t *testing.T) {
 	}
 	if strings.Contains(all, benchSalt) || strings.Contains(all, `"proof":`) {
 		t.Errorf("a proof is kept or given: %.3000s", all)
+	}
+}
+
+// A reader who lost the connection after acceptance can still check and share
+// the answer. The chain has no commit yet when the stream ends.
+func TestResumedSearchProof(t *testing.T) {
+	const job = "job1797902728781x516ff8af"
+	const miner = "dm1j7gkmq2hurd4fcuxs5rf7c"
+	const sealed = "dendra/answer/v2\n" +
+		`{"answer":"See https://tea.example.com [1].","status":"searched","rounds":[` +
+		`{"query":"tea","kind":"","lang":"","at":"2027-01-02T03:04:05Z","outcome":"found","web":"","results":[` +
+		`{"number":1,"title":"Tea","address":"https://en.wikipedia.org/wiki/Tea","text":"A drink.","via":""},` +
+		`{"number":2,"title":"Shop","address":"https://tea.example.com/","text":"Tea leaves.","via":""}]}]}`
+	g := keptGateway()
+	g.cfg.exposeMeta = true
+	g.payer = nodeOnly("https://chain.example").payer
+	reads := 0
+	g.payer.http.Transport = fixtureTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		if r.Method != "GET" || r.URL.RequestURI() != "/dendra/jobs/v1/commit/"+job+"__"+miner {
+			t.Errorf("unexpected commit read: %s %s", r.Method, r.URL)
+		}
+		http.NotFound(w, r)
+	}))
+
+	ask := &searchAsk{offer: seal.OfferSearch, refuses: g.filter.inBlocklist}
+	answer := plainMarks(ask.read(miner, sealed, seal.FormEnvelope), true)
+	result := &jobResult{JID: job, Committee: []string{miner}, opened: &openedAnswer{miner: miner, salt: benchSalt, bytes: []byte(sealed)}}
+	meta := g.contractMeta(nil, result, true, 128, false, "text-8gb")
+	meta.Search, meta.Proof = ask.meta(g, answer), g.proofMeta(result, answer)
+	first := httptest.NewRecorder()
+	stream := g.liveReplyFor(first, httptest.NewRequest("POST", "/v1/chat/completions", nil), json.RawMessage(`"live"`), 128)
+	stream.begin("text-8gb")
+	stream.finish(answer, "stop", usage{}, meta)
+	stream.close()
+	defer g.keeper.drop(stream.kept)
+
+	payload := func(raw string, id int) string {
+		t.Helper()
+		data, ok := strings.CutPrefix(raw, fmt.Sprintf("id: %d\ndata: ", id))
+		if !ok {
+			t.Fatalf("missing event %d", id)
+		}
+		return data
+	}
+	event := func(raw string, id int) map[string]any {
+		t.Helper()
+		var doc map[string]any
+		if json.Unmarshal([]byte(payload(raw, id)), &doc) != nil {
+			t.Fatalf("invalid event %d", id)
+		}
+		return doc
+	}
+	head, _, _ := strings.Cut(first.Body.String(), "\n\n")
+	value, _ := at(event(head, 1), "dendra", "live", "resume").(string)
+	req := httptest.NewRequest("POST", "/v1/chat/resume", strings.NewReader(fmt.Sprintf(`{"resume":%q,"from":3}`, value)))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, req)
+	parts := strings.Split(w.Body.String(), "\n\n")
+	if w.Code != 200 || reads != 1 || len(parts) != 5 || payload(parts[3], 6) != "[DONE]" || parts[4] != "" {
+		t.Fatalf("resume: HTTP %d, %d commit reads, %d parts", w.Code, reads, len(parts))
+	}
+	expect(t, "answer", event(parts[0], 3), map[string]string{"choices.0.delta.content": `"See tea.example.com [1]."`})
+	expect(t, "finish", event(parts[1], 4), map[string]string{"choices.0.finish_reason": `"stop"`})
+	tail := event(parts[2], 5)
+	expect(t, "receipt", tail["dendra"], map[string]string{
+		"job_id": `"` + job + `"`, "miner_id": `"` + miner + `"`, "proof.state": `"pending"`, "proof.salt": `"` + benchSalt + `"`,
+		"search.status": `"searched"`, "search.queries.0.query": `"tea"`,
+		"search.sources.0.link": "true", "search.sources.0.address": `"https://en.wikipedia.org/wiki/Tea"`,
+		"search.sources.1.link": "false", "search.sources.1.copy": "true", "search.sources.1.address": `"https://tea.example.com/"`,
+	})
+	encoded, _ := at(tail, "dendra", "proof", "sealed").(string)
+	if raw, err := base64.StdEncoding.DecodeString(encoded); err != nil || string(raw) != sealed {
+		t.Fatal("the proof lost the original envelope")
 	}
 }

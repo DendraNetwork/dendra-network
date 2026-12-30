@@ -42,7 +42,10 @@ type sample struct {
 type budget struct {
 	Cards    string
 	Total    int64
+	Selected string `json:",omitempty"`
 	Retained string `json:",omitempty"`
+	// A kit predating the daily budget keeps its class until two readings agree.
+	Installed bool `json:",omitempty"`
 	// Raise marks a refusal cleared into a class below the card's own. One reading later the same day may lift it.
 	Raise                     bool `json:",omitempty"`
 	Confirmed, Previous, Last sample
@@ -58,6 +61,35 @@ func fitted(total, available int64) string {
 }
 
 func (b budget) decision() Decision {
+	d := b.physicalDecision()
+	if b.Selected != "" && b.validSelection() {
+		d.State, d.Model = "decided", b.Selected
+		d.Pressure = Lookup(b.Selected).Threshold < Lookup(modelFor(b.Total)).Threshold
+	}
+	return d
+}
+
+func (b budget) available() int64 {
+	if b.Confirmed.At != 0 {
+		return b.Confirmed.Available
+	}
+	if b.Installed {
+		return b.Last.Available
+	}
+	return -1
+}
+
+func (b budget) validSelection() bool {
+	return b.Selected == "" || fitsTotal(b.Selected, b.Total) && fitsAvailable(b.Selected, b.available())
+}
+
+func (b budget) physicalDecision() Decision {
+	if b.Confirmed.At == 0 && b.Installed {
+		return Decision{State: "decided", Model: modelFor(b.Total), ceiling: b.Total}
+	}
+	if b.Confirmed.At == 0 && b.Last.Available < 0 {
+		return Decision{State: "unknown", Pressure: true, ceiling: b.Total, available: -1}
+	}
 	if b.Confirmed.At == 0 {
 		return Decision{State: "unread", missing: true}
 	}
@@ -71,7 +103,7 @@ func (b budget) decision() Decision {
 // classRank orders the classes from none (0) to the largest.
 func classRank(id string) int {
 	for i, c := range classes {
-		if c.id == id {
+		if c.mb == Lookup(id).Threshold {
 			return len(classes) - i
 		}
 	}
@@ -83,7 +115,7 @@ func consecutive(a, b sample) bool {
 	return a.At > 0 && b.At/86400 == a.At/86400+1 && b.At-a.At >= 20*3600
 }
 func (b budget) valid() bool {
-	if !fingerprint.MatchString(b.Cards) || !validMB(b.Total) || modelFor(b.Total) == "" {
+	if !b.validSelection() || !fingerprint.MatchString(b.Cards) || !validMB(b.Total) || modelFor(b.Total) == "" {
 		return false
 	}
 	for _, s := range []sample{b.Last, b.Confirmed, b.Previous} {
@@ -97,7 +129,7 @@ func (b budget) valid() bool {
 	return b.Last.At > 0 && b.Last.At >= b.Confirmed.At
 }
 func (d Decision) pullName() string {
-	if d.State == "unread" {
+	if d.State == "unread" || d.State == "unknown" {
 		return "unread"
 	}
 	if d.Model == "" {
@@ -106,8 +138,7 @@ func (d Decision) pullName() string {
 	return d.Model
 }
 
-// The pull receipt selects one complete generation for the daemon and the initializer.
-// Neither a changed receipt nor a changed sample can authorize another class on its own.
+// A pull receipt selects a complete generation for both the installer and the daemon.
 func readBudget(dir string) (b budget, generation, choice string, ok bool) {
 	fields := strings.Fields(string(readFile(dir, pullFile)))
 	if len(fields) != 3 || (fields[1] != "a" && fields[1] != "b") {
@@ -115,6 +146,11 @@ func readBudget(dir string) (b budget, generation, choice string, ok bool) {
 	}
 	raw := readFile(dir, "work-memory-"+fields[1]+".json")
 	ok = digest(raw) == fields[2] && json.Unmarshal(raw, &b) == nil && b.valid() && fields[0] == b.choice() && (b.Retained == "" || permitsLow(b.decision(), b.Retained))
+	// Older kits could confirm a sample without measuring free memory.
+	if ok && b.Confirmed.Available < 0 {
+		b.Confirmed = sample{}
+		b.Installed = b.Last.Available >= 0
+	}
 	return b, fields[1], fields[0], ok
 }
 
@@ -125,7 +161,7 @@ func (b budget) choice() string {
 	return b.decision().pullName()
 }
 
-func small(id string) bool { return id == "text-8gb" || id == "text-12gb" }
+func small(id string) bool { e := Lookup(id); return e.Small != nil && *e.Small }
 func permitsLow(d Decision, id string) bool {
 	if !small(id) || d.State == "too small" || d.missing {
 		return false
@@ -133,29 +169,20 @@ func permitsLow(d Decision, id string) bool {
 	if d.State == "unread" {
 		return d.Refusal(id, id) == ""
 	}
-	return d.Model != "text-8gb" || id == "text-8gb"
+	return d.Model == "" || Lookup(id).Class <= Lookup(d.Model).Class
 }
 
 func fitsTotal(id string, total int64) bool {
-	for _, c := range classes {
-		if c.id == id {
-			return total == 0 || total >= c.mb
-		}
-	}
-	return false
+	e := Lookup(id)
+	return e.ID != "" && (total == 0 || total >= e.Threshold)
 }
 
 func fitsAvailable(id string, available int64) bool {
-	for _, c := range classes {
-		if c.id == id {
-			return available >= c.need
-		}
-	}
-	return false
+	e := Lookup(id)
+	return e.ID != "" && available >= e.Need
 }
 
-// A fresh numeric sample must support the installed class. Unknown samples
-// never extend the time for which we trust an unread device.
+// A fresh numeric sample must support the installed class.
 func (b budget) verified(choice string, now time.Time) bool {
 	for _, s := range []sample{b.Last, b.Confirmed} {
 		if s.Available < 0 || !fresh(s.At, now.Unix(), 24*time.Hour) {
@@ -178,10 +205,13 @@ func Read(dir, slot string, now time.Time) Decision {
 		return Decision{State: "unread", missing: true}
 	}
 	if p.State != "decided" || p.cached {
-		// With no free-memory reading, keep only the class in the installer's receipt, whatever the age of the last
-		// numeric sample: one failed read never cuts work, and a larger class is never allowed here.
-		// A reader that has seen a card must still confirm its identity within the inventory window.
+		// Without a free-memory reading, retain only the class verified by the installer.
 		sameCard := ids == b.Cards || p.neverRead
+		if d := b.decision(); sameCard && d.State == "unknown" && fitsTotal(modelFor(b.Total), p.ceiling) {
+			// A running installation can retain its model across a failed reading.
+			d.expected = modelFor(b.Total)
+			return d
+		}
 		if (b.verified(choice, now) || sameCard) && fitsTotal(choice, b.Total) && fitsTotal(choice, p.ceiling) {
 			return Decision{State: "decided", Model: choice, Pressure: b.decision().Pressure}
 		}
@@ -193,16 +223,20 @@ func Read(dir, slot string, now time.Time) Decision {
 	d := b.decision()
 	if small(choice) && choice != d.Model {
 		d = Decision{State: "unread", expected: choice}
-		if choice == "text-8gb" {
+		if Lookup(choice).Threshold == classes[len(classes)-1].mb {
 			d.ceiling = classes[len(classes)-1].mb
 		}
 	}
 	return d
 }
 
-// UpdateBudget takes one line per card: driver UUID, total MiB, and free MiB plus
-// this engine's resident memory. A question mark means attribution was unavailable.
+// UpdateBudget reads a driver UUID, total MiB and available MiB per card. A question mark means unknown.
 func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedSmall string) (Decision, error) {
+	return updateBudget(dir, r, first, now, installedSmall, nil)
+}
+
+func updateBudget(dir string, r io.Reader, first bool,
+	now time.Time, installedSmall string, plan *Rollout) (Decision, error) {
 	var zero Decision
 	const limit = 16 << 10
 	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
@@ -210,42 +244,15 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 		return zero, errors.New("card readings could not be read within their size limit")
 	}
 	b, previous, choice, ok := readBudget(dir)
-	// Keep the verified class through a clock correction. Discard the sampling
-	// interval so a future observation cannot confirm a class change today.
+	// A clock correction invalidates the sampling interval but preserves the verified class.
 	if ok && b.Last.At > now.Unix() {
 		b.Previous, b.Last = sample{}, sample{}
 		if b.Confirmed.At > now.Unix() {
 			b.Confirmed.At = 1
 		}
 	}
-	type reading struct{ total, available int64 }
-	cards := map[string]reading{}
-	rows := bufio.NewScanner(bytes.NewReader(raw))
-	for rows.Scan() {
-		parts := strings.Fields(rows.Text())
-		if len(parts) != 3 || !uuidPattern.MatchString(parts[0]) || len(cards) >= 64 {
-			return zero, errors.New("invalid card reading")
-		}
-		fp := hw.Fingerprint(parts[0])
-		if _, exists := cards[fp]; exists {
-			return zero, errors.New("duplicate card reading")
-		}
-		r := reading{available: -1}
-		if parts[1] != "?" {
-			r.total, err = strconv.ParseInt(parts[1], 10, 64)
-			if err != nil || !validMB(r.total) {
-				return zero, errors.New("unread card total")
-			}
-		}
-		if parts[2] != "?" {
-			r.available, err = strconv.ParseInt(parts[2], 10, 64)
-			if err != nil || r.total == 0 || r.available < 0 || r.available > r.total {
-				return zero, errors.New("invalid available memory")
-			}
-		}
-		cards[fp] = r
-	}
-	if err := rows.Err(); err != nil {
+	cards, err := parseCardReadings(raw)
+	if err != nil {
 		return zero, err
 	}
 	// An unbound miner that verified one device keeps measuring that device after a hot addition.
@@ -265,24 +272,21 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 		} else if total == 0 || r.total < total {
 			total = r.total
 		}
-		// One engine for several cards loads the work model on the card with the most free memory. A program that fills
-		// another card takes nothing from it.
+		// Only the freest card needs to host the model.
 		if r.available < 0 {
 			complete = false
 		} else {
 			available = max(available, r.available)
 		}
 	}
-	// Every model is chosen for the smallest card, so the budget counts no more free memory than that card has. A budget with
-	// more than its total would not be read back.
+	// Cap free memory at the capacity of the smallest card.
 	available = min(available, total)
 	ids := cardSet(seen, "")
 	if unreadTotal {
 		if ok && (len(cards) == 0 || b.Cards == ids) && b.verified(choice, now) && fitsTotal(choice, total) {
 			return Decision{State: "decided", Model: choice, Pressure: b.decision().Pressure}, nil
 		}
-		// Keep the installed configuration during a failed reading. It grants no
-		// permission to serve and cannot replace a verified pull receipt.
+		// A retained model does not grant permission to serve.
 		d := Decision{State: "unread", missing: true}
 		if installedSmall != "" {
 			if first || !small(installedSmall) || !fitsTotal(installedSmall, total) {
@@ -293,26 +297,27 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 		return d, nil
 	}
 	if modelFor(total) == "" {
-		return zero, fmt.Errorf("no supported card: %d MiB total, need at least %d MiB. Check the selected cards with nvidia-smi -L and use a larger card", total, classes[len(classes)-1].mb)
+		return zero, fmt.Errorf("no supported card: %d MiB total, need at least %d MiB. "+
+			"Check the selected cards with nvidia-smi -L and use a larger card", total, classes[len(classes)-1].mb)
 	}
 	if !ok || b.Cards != ids || b.Total != total {
 		b = budget{Cards: ids, Total: total}
 		_, err := os.Lstat(filepath.Join(dir, pullFile))
-		if ok || os.IsNotExist(err) && len(readFile(dir, "work-memory-a.json")) == 0 && len(readFile(dir, "work-memory-b.json")) == 0 {
-			b.Confirmed = sample{Available: -1, At: now.Unix()}
+		if ok || os.IsNotExist(err) && len(readFile(dir, "work-memory-a.json")) == 0 &&
+			len(readFile(dir, "work-memory-b.json")) == 0 {
+			b.Installed = complete && !first
 		} else {
 			first = false
 		}
 	}
-	// A refusal has no working model to protect. A fresh reading can clear
-	// it immediately. Once accepted, only daily observations count again.
-	retry := b.decision().State == "too small"
+	// A fresh sample can recover a refusal and raise the class once more that day.
+	decision := b.decision()
+	unknown := decision.State == "unknown"
+	retry := decision.State == "too small" || unknown && complete
 	sameDay := b.Last.At/86400 == now.Unix()/86400
-	// After a refusal was cleared into a smaller class than the card's own, one fresh reading the same day
-	// may lift it, once. A reading never lowers the class the same day.
-	raise := ok && sameDay && b.Raise && complete && classRank(fitted(total, available)) > classRank(b.decision().Model)
-	if ok && sameDay && !retry && !raise && choice == b.decision().pullName() {
-		return b.decision(), nil
+	raise := ok && sameDay && b.Raise && complete && classRank(fitted(total, available)) > classRank(decision.Model)
+	if ok && sameDay && !retry && !raise && choice == decision.pullName() {
+		return b.finish(dir, previous, plan, false)
 	}
 	if !sameDay || retry || raise {
 		if !complete {
@@ -322,18 +327,55 @@ func UpdateBudget(dir string, r io.Reader, first bool, now time.Time, installedS
 		if !sameDay {
 			b.Raise = false
 		}
-		if complete && raise {
+		if complete && (raise || unknown) {
 			b.Previous, b.Confirmed, b.Raise = sample{}, current, false
 		} else if complete && retry && fitted(total, available) != "" {
 			b.Previous, b.Confirmed = sample{}, current
 			b.Raise = fitted(total, available) != modelFor(total)
-		} else if complete && ((first && b.Last.At == 0) || consecutive(b.Last, current) && b.Last.Available >= 0 && fitted(total, b.Last.Available) == fitted(total, available)) {
+		} else if complete && (first && b.Last.At == 0 || consecutive(b.Last, current) &&
+			b.Last.Available >= 0 && fitted(total, b.Last.Available) == fitted(total, available)) {
 			b.Previous, b.Confirmed = b.Last, current
 		}
 		b.Last = current
 	}
 	b.Retained = ""
-	return b.decision(), saveBudget(dir, b, previous)
+	if !b.validSelection() {
+		b.Selected = ""
+	}
+	return b.finish(dir, previous, plan, true)
+}
+
+type reading struct{ total, available int64 }
+
+func parseCardReadings(raw []byte) (map[string]reading, error) {
+	var err error
+	cards := map[string]reading{}
+	rows := bufio.NewScanner(bytes.NewReader(raw))
+	for rows.Scan() {
+		parts := strings.Fields(rows.Text())
+		if len(parts) != 3 || !uuidPattern.MatchString(parts[0]) || len(cards) >= 64 {
+			return nil, errors.New("invalid card reading")
+		}
+		fp := hw.Fingerprint(parts[0])
+		if _, exists := cards[fp]; exists {
+			return nil, errors.New("duplicate card reading")
+		}
+		r := reading{available: -1}
+		if parts[1] != "?" {
+			r.total, err = strconv.ParseInt(parts[1], 10, 64)
+			if err != nil || !validMB(r.total) {
+				return nil, errors.New("unread card total")
+			}
+		}
+		if parts[2] != "?" {
+			r.available, err = strconv.ParseInt(parts[2], 10, 64)
+			if err != nil || r.total == 0 || r.available < 0 || r.available > r.total {
+				return nil, errors.New("invalid available memory")
+			}
+		}
+		cards[fp] = r
+	}
+	return cards, rows.Err()
 }
 
 func saveBudget(dir string, b budget, previous string) error {

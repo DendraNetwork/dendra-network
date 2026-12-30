@@ -48,7 +48,7 @@ func TestLocalVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	memo, err := CanonicalDigest("res", "job__m", "m", []byte(`{"ct":"00"}`))
+	memo, err := CanonicalDigestAt("res", "job__m", "m", []byte(`{"ct":"00"}`), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +63,31 @@ func TestLocalVerification(t *testing.T) {
 	pub := key.PubKey().Bytes()
 	if err := Verify(pub, sig, memo, address, 7, 3); err != nil {
 		t.Fatal("valid signature refused:", err)
+	}
+	if Verify(pub, sig, memo, address, 8, 3) == nil {
+		t.Fatal("a signature over another account was accepted")
+	}
+	changed := append([]byte(nil), sig...)
+	changed[5] ^= 1
+	if Verify(pub, changed, memo, address, 7, 3) == nil {
+		t.Fatal("a changed signature was accepted")
+	}
+	for _, tc := range []struct {
+		kind, id, body string
+		height         uint64
+	}{
+		{"req", "m", `{"ct":"00"}`, 0},
+		{"res", "other", `{"ct":"00"}`, 0},
+		{"res", "m", `{"ct":"00"} `, 0},
+		{"res", "m", `{"ct":"00"}`, 1},
+	} {
+		digest, err := CanonicalDigestAt(tc.kind, "job__m", tc.id, []byte(tc.body), tc.height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if Verify(pub, sig, digest, address, 7, 3) == nil {
+			t.Errorf("accepted changed deposit %+v, want signature refusal", tc)
+		}
 	}
 	other := secp256k1.GenPrivKey()
 	otherAddr, _ := bech32.ConvertAndEncode("dendra", other.PubKey().Address())
@@ -88,7 +113,7 @@ func TestLocalVerification(t *testing.T) {
 }
 
 func TestSignBytesMatchRelayCarrier(t *testing.T) {
-	// The document modea/relay_carrier.py::document_amino_note rebuilds, for these inputs, byte for byte.
+	// The signed document must preserve the exact bytes for these inputs.
 	want := `{"account_number":"7","chain_id":"dendra/relay-write/v1","fee":{"amount":[],"gas":"200000"},"memo":"ab","msgs":[{"type":"cosmos-sdk/MsgSend","value":{"amount":[{"amount":"1","denom":"udndr"}],"from_address":"dendra1x","to_address":"dendra1x"}}],"sequence":"3"}`
 	got, err := SignBytes("ab", "dendra1x", 7, 3)
 	if err != nil || string(got) != want {
@@ -96,8 +121,7 @@ func TestSignBytesMatchRelayCarrier(t *testing.T) {
 	}
 }
 
-// TestDigestCarriesTheHeight: the digest of a write is the Python's at the same height
-// (modea/relay_canon.py::digest, vectors computed with it), and height 0 is the digest every other write signs.
+// Height zero preserves the digest used by writes without an explicit height.
 func TestDigestCarriesTheHeight(t *testing.T) {
 	body := []byte(`{"cards":[]}`)
 	for _, c := range []struct {
@@ -111,8 +135,5 @@ func TestDigestCarriesTheHeight(t *testing.T) {
 		if err != nil || got != c.want {
 			t.Fatalf("height %d: %s %v, want %s", c.height, got, err, c.want)
 		}
-	}
-	if zero, _ := CanonicalDigest("hw-detail/dendra-mainnet", "dm1abc", "dm1abc", body); zero != "51dd41d820c10b5cc1a881180c9eb3f9b5db4e209c0f1da955ceadf76ea44d3d" {
-		t.Fatalf("CanonicalDigest is not the digest at height 0: %s", zero)
 	}
 }

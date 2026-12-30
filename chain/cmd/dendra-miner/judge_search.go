@@ -12,16 +12,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// An answer made with a web search is an envelope (package websearch): the answer, and the texts its model read. A miner may
-// send one only if the request offered to read it. The offer is hidden in the nonce of the request, so the reveal of an
-// envelope brings the session key of its job, and the juror checks the offer. An envelope without a proven offer is judged as
-// the plain text it then is: a miner must not choose for himself how he is judged.
-//
-// With the offer proven, the answer goes through the stages of every other answer, and two things change. The references are
-// written from the question and the committed texts, since no model knows the news. And their comparison never ends invalid:
-// it says that the answer differs from what the juror's model makes of those texts, which is less than a wrong answer. An
-// envelope without a text that the miner's model read is judged as the answer it holds, like any other. The juror searches
-// nothing and opens no address.
+// Judge the submitted texts without repeating the search or opening an address supplied by the miner.
 
 // envelopeStart begins an envelope of any version, those that this juror cannot read included.
 var envelopeStart = strings.TrimSuffix(websearch.EnvelopeLine, "v2")
@@ -33,10 +24,7 @@ type judgeSearch struct {
 	asked  time.Time         // from the number of the job, zero when it does not say
 }
 
-// judgeSearchOf reads the reveal of a job beside its request, and returns the envelope to judge and the output limit to judge
-// it under. No limit means that the request cannot be read: the answer is read alone, and the judge abstains then tries again.
-// Without an envelope, or without proof that the request offered one, the limit comes back as it came; why then says what
-// is wrong with an envelope, and quotes nothing of it.
+// judgeSearchOf checks the submitted search evidence against the job request.
 func judgeSearchOf(job string, rev, req object, limit *int) (s *judgeSearch, _ *int, why string) {
 	answer, _ := rev["answer"].(string)
 	e, err := websearch.ReadEnvelope([]byte(answer))
@@ -73,7 +61,6 @@ func judgeSearchOf(job string, rev, req object, limit *int) (s *judgeSearch, _ *
 	return s, limit, ""
 }
 
-// searchOf is judgeSearchOf, which tells the operator of an envelope judged as plain text.
 func (w *judgeWorker) searchOf(o judgeObservation, req object, limit *int) (*judgeSearch, *int) {
 	s, limit, why := judgeSearchOf(o.id, o.reveal, req, limit)
 	if why != "" {
@@ -114,9 +101,7 @@ func (s *judgeSearch) prompt(question string) string {
 	return b.String() + question
 }
 
-// settled is what a judgement leaves once references written from a search were compared. Only the coherence stage, which reads no reference,
-// may still say invalid. And only that stage, when one part of the answer is word salad, may say that the answer prevents the
-// judgement (judge_sealed.go::judgeAbstainVote): an abstention that comes from the search accuses nobody.
+// Keep the outcome after releasing search references.
 func (s *judgeSearch) settled(r judgeResult) judgeResult {
 	if s == nil || len(s.rounds) == 0 {
 		return r

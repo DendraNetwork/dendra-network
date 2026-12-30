@@ -10,16 +10,21 @@ file is pinned in `docker/GENESIS_SHA256`. Below, `<chain id>` stands for the `c
 
 ## Card memory check
 
-After installation, an hourly task checks for a new card or kit version. When the card is idle and the miner has
-just proved its presence, the task briefly stops the miner and its GPU engine. A separate process writes and reads
-back two patterns across free device memory, leaving a margin. The miner resumes after the check. A frozen driver
-or machine may require a reboot. Without a schedule the installer makes one attempt.
+After installation, an hourly task checks for a new card or kit version. It tests an idle card once the miner has just
+proved its presence: a separate process writes and reads back two patterns across free device memory, leaving a margin.
+A registered miner keeps serving during the check, and the card goes back to it when a job arrives. Before
+registration, the task stops the miner and its GPU engine for the check, then starts them again. A frozen driver or
+machine may require a reboot. Without a schedule the installer makes one attempt.
 
 The miner includes the result, bytes tested and card fingerprint in its signed private hardware report. The test
 helps diagnose faults, has no effect on payment and accepts modified cards. Check `memtest.ALERT` in the chain
 directory for failures or unread measurements. The log is in `dendra-miner.conf.hardware/memtest.log`.
 
 ## Prerequisites
+
+Every NVIDIA card with 8 GB or more is compatible. There is no upper limit.
+The kit supports NVIDIA only for now. Support for other brands is coming.
+It picks the best model for your machine and keeps it up to date.
 
 - A Linux host with an NVIDIA card and the NVIDIA container toolkit for GPU mining. A host with enough RAM can instead run a CPU judge without a GPU.
 - systemd or a running user crontab for the browser service.
@@ -64,7 +69,7 @@ Without `--yes`, the bootstrap prints the plan and changes nothing.
 | `--owner <address>` | The same as `--wallet` when it is given alone. |
 | `--owner-signs` | The owner's wallet signs the registration, bonds the stake, and alone updates or deletes the miner. |
 | `--stake-max <amount>` | A cap on the stake, in udndr (1 DNDR = 1,000,000 udndr). A new installation defaults to `auto`, the amount the chain requires of the role. The primary keeps its cap. With an explicit cap, automatically added slots start with a zero cap and automatic staking off. Allocate part of the machine cap before enabling staking on another slot. |
-| `--no-auto-stake` | The kit stakes nothing from your pay. |
+| `--no-auto-stake` | Disables automatic top-ups. If the app saved a minimum or target, choose Off there first. Registration still requires the stake set by the chain. |
 | `--no-node` | No full node on this machine: the miner reads the network's node. |
 | `--no-upnp` | No port request to the router. |
 | `--node <url>` | A node address for the settings file: `https://`, or `http://` and `tcp://` to this machine only. |
@@ -121,10 +126,18 @@ When a card is gone and another one appears, you may have exchanged them. The ne
 one, with its key and its stake, with `--replace-card <old>,<new>`. The kit names that command, and gives the new card a
 miner of its own only at the visit of the next day.
 
-The kit takes the stake of a card from that card's own pay. It takes nothing from your wallet or from another card. A new
-card has no pay yet: once the chain asks for a stake to register, you send that amount to the card's key yourself. The
-kit says how much before you say yes. A new card follows the staking choice of the first one, also when you made it in the
-app: with automatic staking off there, it starts off here. A stake you take back is yours again after 14 days.
+By default each card’s machine key creates the miner and controls its stake. The payout wallet cannot recover that key.
+Only with `--owner-signs` does the signing wallet control the stake. In that mode the kit makes no automatic top-ups.
+
+Every hour, the kit can stake the machine key’s balance, including transfers, minus a fee reserve, up to the requirement 48 hours ahead (from ramp start if later) or a higher target.
+It cannot debit your external wallet. A numeric `--stake-max` limits top-ups. The app’s saved choice takes precedence over
+the installer setting. Choose **Off** on the card’s Stake page to stop top-ups. Registration still needs the stake the
+chain requires. Fund the card’s key for that amount and fees when needed. A new card follows the first card’s choice, also
+one made in the app: with top-ups off there, or when that choice cannot be read, it starts with them off. It never copies a target.
+
+The Stake page reads the withdrawal delay from the chain (`unbonding_seconds`). The first due date runs from the block
+that accepts the withdrawal. An open job can delay payment by an hour at a time. The amount remains subject to penalties
+until the chain pays the creator.
 
 When every card is in use on a first installation, the kit still installs one miner. It starts paused and works once its
 card is free.
@@ -162,7 +175,7 @@ supplies a genesis and peers. `--no-node` turns it off. State sync needs two RPC
 replays from genesis unless the release needs a post-upgrade snapshot. The installer checks free space on the Docker
 data filesystem and, on WSL, on the backing Windows drive. The disk budget includes the selected roles, each
 card slot's private model store and a single 20 GiB reserve for the local node ([several cards](#several-cards)).
-Only the 8 GB class was measured during generation with Ollama 0.34.4 and text-8gb. The engine used
+Only the model selected for an 8 GB card was measured during generation with Ollama 0.34.4. The engine used
 878 MiB of anonymous memory, 116 MiB of shared memory and 31 MiB of kernel memory. The model file cache was reclaimable.
 A judge is installed with the memory that is free on that day as its limit. When cards are added later, the kit counts the
 19 GiB the judge needs and lowers that limit.
@@ -283,8 +296,11 @@ bash deploy/mainnet-miner/kit_update.sh           # plan, then apply
 ```
 
 The updater installs a newer signed release of the same consensus epoch and replays your saved options. If that
-fails, it restores the prior release. For a voted upgrade, the watcher switches the local node at the confirmed
-halt and the updater replays the install after the node applies it. Accept a change of signing keys by hand with
+fails, it tries to restore the prior release. If only the app fails, the miners stay on the new
+release, the next visits try the app again, and a newer release still comes.
+For a voted upgrade, the watcher switches the local node at the confirmed
+halt and the updater replays the install after the node applies it. Once the node has migrated, the kit keeps the
+signed successor and retries its installation. Do not switch back across that migration. Accept a change of signing keys by hand with
 `--accept-new-signers`. The run is logged in `kit-update.log`, in the kit's directory.
 
 A kit installed before the daily update existed does not update itself: run the updater by hand once, and the daily
@@ -304,17 +320,16 @@ newer release, checks its signature and installs it. The plan says which program
 A computer that was off at the hour of the visit makes it within a minute or two of coming back. When `crontab` is refused
 to you, the timer or the process takes its place.
 
-You can take the schedule off your machine. No release comes by itself then, and nothing puts the schedule back before your
-next installation or update. The kit only says that it is missing.
+To stop automatic updates until the next installation or update, run this as the installing user in the installed clone.
+Use the same `--dir` as at installation. On Windows run it in the installed WSL distribution.
 
-| What makes the visits | What takes them off |
-|---|---|
-| cron | delete the lines of `crontab -e` that name `mainnet-miner/kit_update.sh`. The plan prints a command that does it |
-| a systemd timer | `sudo systemctl disable --now` with the name of the timer, from `systemctl list-timers 'dendra-kit-*'` |
-| a background process | delete `schedule-tick.sh` in the kit's directory. The process ends within a minute |
+```bash
+bash deploy/mainnet-miner/kit_update.sh --stop-updates
+```
 
-When you delete the daily line alone, the line that is left installs no release. It only finishes an update that was cut in
-the middle.
+This leaves the node watch, network repair and memory check running under cron, systemd or the background process.
+On HiveOS, select releases in the flight sheet. Each host log (`kit-update.log`, `node-watch.log` and
+`dendra-miner.conf.hardware/memtest.log`) keeps up to 1 MiB.
 
 A miner you stopped in the app or with `control.sh stop` stays stopped. When all of them are, the kit installs nothing until
 you start one. When some of them work, the release is installed for all, and those you stopped wait on it, ready to start. A
@@ -329,7 +344,7 @@ bash deploy/mainnet-miner/kit_update.sh --verify-schedule
 ```
 
 Your miner works until the new release has its images, its engine and its model ready. If the new release does not report
-within five minutes of its start, the previous one comes back, and the kit tries that release again after 1 hour, 6 hours,
+within five minutes of its start, the kit tries to restore the previous one and retries the release after 1 hour, 6 hours,
 then 1, 2, 4 and 7 days. An update you type is tried at once. If the computer is cut off in the middle, the next visit
 finishes the update a few minutes after it comes back.
 
@@ -343,7 +358,7 @@ what the last test visit found, the date of the last visit, the date and the res
 it, the release it looked at and how many visits in a row did not end well. They are words of a fixed list, dates and a
 release number.
 
-On update, the kit reads the cards again and removes an outgoing work model after the replacement is declared. Pass the same `--dir` as at install if you changed it.
+On update, the kit reads the cards again and removes an outgoing work model after the replacement has been declared and has answered a job. Pass the same `--dir` as at install if you changed it.
 
 ## Port
 

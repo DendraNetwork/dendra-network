@@ -2,9 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type dispatchTestListener struct {
@@ -55,24 +54,9 @@ func TestSIGTERMDrainsPrivateDispatch(t *testing.T) {
 	dir := t.TempDir()
 	g := deliveryGateway(t, dir)
 	g.cfg.chainRead, g.cfg.timeout = "cli", 0
-	_, index := signerIndexFixture(t, g.payer)
-	g.payer.http.Transport = signerTransport(func(r *http.Request) (*http.Response, error) {
-		w := httptest.NewRecorder()
-		index.ServeHTTP(w, r)
-		return w.Result(), nil
-	})
+	deliveryNetwork(t, g, dir, false)
 	ledger := filepath.Join(dir, "ledger")
-	t.Setenv("DENDRA_TEST_TX_LOG", ledger)
-	if err := os.WriteFile(filepath.Join(dir, "dendrad"), []byte(deliveryCLI), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub := hex.EncodeToString(key.PublicKey().Bytes())
-	t.Setenv("DENDRA_TEST_MINER_PUBLIC", pub)
+	pub := os.Getenv("DENDRA_TEST_MINER_PUBLIC")
 	beforeDeposit, release, deposited := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
 	g.jobs.(*networkJobs).relay.http.Transport = signerTransport(func(r *http.Request) (*http.Response, error) {
 		w := httptest.NewRecorder()
@@ -102,32 +86,14 @@ func TestSIGTERMDrainsPrivateDispatch(t *testing.T) {
 	defer srv.Close()
 	stopped := make(chan error, 1)
 	go func() { stopped <- g.serveGateway(srv, listener) }()
-	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		incoming, outgoing := net.Pipe()
-		select {
-		case listener.requests <- incoming:
-			return outgoing, nil
-		case <-listener.closed:
-			incoming.Close()
-			outgoing.Close()
-			return nil, net.ErrClosed
-		case <-ctx.Done():
-			incoming.Close()
-			outgoing.Close()
-			return nil, ctx.Err()
-		}
-	}}
+	transport := &http.Transport{DialContext: listener.dial}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 	gen, err := journalGeneration(filepath.Join(dir, "workload-receipts"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	const body = `{"model":"bench-text","max_tokens":64,"messages":[{"role":"user","content":"Six times seven?"}]}`
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://gateway"+workloadPath, strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	req.Header.Set("Authorization", "Bearer "+g.cfg.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Dendra-Job", deliveryID)
@@ -156,9 +122,7 @@ func TestSIGTERMDrainsPrivateDispatch(t *testing.T) {
 		t.Fatalf("expected the opening before SIGTERM, got %q with %v", raw, err)
 	}
 	fmt.Fprintln(os.Stderr, "Opening confirmed and dispatch paused before deposit. Sending SIGTERM.")
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
 	select {
 	case <-listener.closed:
 	case <-ctx.Done():
@@ -186,5 +150,21 @@ func TestSIGTERMDrainsPrivateDispatch(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("gateway did not stop after the dispatch finished")
+	}
+}
+
+func (l *dispatchTestListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	incoming, outgoing := net.Pipe()
+	select {
+	case l.requests <- incoming:
+		return outgoing, nil
+	case <-l.closed:
+		incoming.Close()
+		outgoing.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		incoming.Close()
+		outgoing.Close()
+		return nil, ctx.Err()
 	}
 }

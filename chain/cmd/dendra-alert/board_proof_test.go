@@ -12,14 +12,14 @@ import (
 )
 
 // Before its first build, and after failed builds with nothing kept, the proof feed serves its refresh
-// section alone (the_proof.py::new_cache and publish): the board shows "?" and stores null, never zeros.
+// section alone: the board shows "?" and stores null, never zeros.
 // While it serves a snapshot it kept, the figures show as stale and the summary does not compare them.
 func TestBoardProofNotBuiltOrStale(t *testing.T) {
 	f := newFixture(t)
 	f.healthy()
 	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.setConfig(map[string]string{setAccepted: "0,1,6"})
+
+	f.setConfig(nil)
 	b := f.enableBoard()
 	var out bytes.Buffer
 	f.app.out = &out
@@ -112,7 +112,7 @@ func TestBoardNamesAnUndeliveredUnreadableAlert(t *testing.T) {
 	f.healthy()
 	f.summaryPostedNow()
 	b := f.enableBoard()
-	f.status = func() (int, string) { return 500, "" }
+	f.adoption(-1)
 	f.hookCode = 500
 	var out bytes.Buffer
 	f.app.out = &out
@@ -122,23 +122,23 @@ func TestBoardNamesAnUndeliveredUnreadableAlert(t *testing.T) {
 		f.pass(height)
 		f.advance(5 * time.Minute)
 	}
-	if e := b.lastLive(); e.Description != "No alert firing.\nUnreadable: grading, programme" || e.Color != colorUnreadable {
+	if e := b.lastLive(); e.Description != "No alert firing.\nUnreadable: kit, capacity" || e.Color != colorUnreadable {
 		t.Errorf("below the count of failed passes nothing fires: %q %x", e.Description, e.Color)
 	}
 	// Status counts its own failed read as the next run would, so it names the alert that run raises.
 	out.Reset()
 	f.app.cmdStatus()
-	contains(t, "status", out.String(), "board    Alerts firing: grading-unreadable\n")
+	contains(t, "status", out.String(), "board    Alerts firing: kit-unreadable\n")
 	height += 60
 	if c := f.pass(height); c != 1 {
 		t.Errorf("an alert that could not be posted must exit 1, got %d", c)
 	}
 	e := b.lastLive()
-	if e.Description != "Alerts firing: grading-unreadable\nUnreadable: grading, programme" || e.Color != colorFiring {
+	if e.Description != "Alerts firing: kit-unreadable\nUnreadable: kit, capacity" || e.Color != colorFiring {
 		t.Errorf("an unreadable alert that was not delivered must be named and red: %q %x", e.Description, e.Color)
 	}
 	st, _, _ := loadState(f.dir, f.clock)
-	if _, posted := st.Alerts["grading-unreadable"]; posted {
+	if _, posted := st.Alerts["kit-unreadable"]; posted {
 		t.Error("the post failed, yet the alert is on record")
 	}
 }

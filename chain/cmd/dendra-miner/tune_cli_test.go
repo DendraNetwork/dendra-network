@@ -255,6 +255,23 @@ func TestTuneMeasureHonoursItsTimeBudgetFlag(t *testing.T) {
 	}
 }
 
+func TestKitDoesNotInstallAManualProfile(t *testing.T) {
+	defer enginepkg.SetTuning(nil)
+	r := newTuneRig(t)
+	if rc, _, _ := r.run("--measure"); rc != exitStopped {
+		t.Fatal("measure")
+	}
+	r.env["DENDRA_TUNING_APPLY"] = "off"
+	d, _, _ := r.deps()
+	applyTuningAtStart(d, "text-24gb")
+	if _, ok := enginepkg.TuningContext(); ok {
+		t.Fatal("the kit installed an engine setting without permission")
+	}
+	if rc, _, _ := r.run("--measure"); rc != exitRefused {
+		t.Fatal("manual measurement bypassed the kit's startup checks")
+	}
+}
+
 func TestApplyTuningAtStart(t *testing.T) {
 	defer enginepkg.SetTuning(nil)
 	// body is the request the work model's load sends now: the first request of the paid path.

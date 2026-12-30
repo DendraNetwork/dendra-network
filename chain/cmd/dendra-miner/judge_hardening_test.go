@@ -414,13 +414,15 @@ func TestValidVoteNeedsTwoReadings(t *testing.T) {
 // parts of the fence are pinned together and each on its own.
 func TestJudgeRulesPinned(t *testing.T) {
 	for name, tc := range map[string]struct{ text, sha string }{
-		"coherence":     {judgeCoherenceRules, "e946a5b5d35951a93b63bc62b1759a867605dc141e8b475369820ef81e2b2881"},
-		"relevance":     {judgeRelevanceRules, "3dfff268cecf348f674f165b13e5cc794066a1198d9e2ad844a7a66241c5b541"},
-		"same":          {judgeSameRules, "234337a3e2ded5fb27cf590736c211ec34e88fccc5cd31927278974c8ba4092b"},
-		"open":          {judgeOpenRules, "f6308ab1ebffcf9766c9c6d795aad63e331b53b2d658c9062dab106d0af0f1d8"},
-		"fence":         {judgeFenceRule + judgeDataReminder, "13891490a2d5c1d4cc52ce9a8942ba165124e12a14bfe97ec285e043eb8507f1"},
-		"fence-rule":    {judgeFenceRule, "5f4f53ecec4576fa9cbdc052c011b2d0e27991661277bae6919a262c2ec949a2"},
-		"data-reminder": {judgeDataReminder, "9ca5834566eaf4e94303e61681084cb0889c384500f7e7addf4f644152dbcc48"},
+		"judgeCoherence": {judgeCoherence, "ec30229ed344c2622892107f059b5b3c21509425fa8e2ec27c41241bd3437ecc"},
+		"judgeRelevance": {judgeRelevance, "8523da79229a509cdb709cb7d4461b34c96fde400cc2ae92b89439b8263c7387"},
+		"coherence":      {judgeCoherenceRules, "e946a5b5d35951a93b63bc62b1759a867605dc141e8b475369820ef81e2b2881"},
+		"relevance":      {judgeRelevanceRules, "3dfff268cecf348f674f165b13e5cc794066a1198d9e2ad844a7a66241c5b541"},
+		"same":           {judgeSameRules, "234337a3e2ded5fb27cf590736c211ec34e88fccc5cd31927278974c8ba4092b"},
+		"open":           {judgeOpenRules, "f6308ab1ebffcf9766c9c6d795aad63e331b53b2d658c9062dab106d0af0f1d8"},
+		"fence":          {judgeFenceRule + judgeDataReminder, "13891490a2d5c1d4cc52ce9a8942ba165124e12a14bfe97ec285e043eb8507f1"},
+		"fence-rule":     {judgeFenceRule, "5f4f53ecec4576fa9cbdc052c011b2d0e27991661277bae6919a262c2ec949a2"},
+		"data-reminder":  {judgeDataReminder, "9ca5834566eaf4e94303e61681084cb0889c384500f7e7addf4f644152dbcc48"},
 	} {
 		if got := digest([]byte(tc.text)); got != tc.sha {
 			t.Errorf("%s rules: %s", name, got)

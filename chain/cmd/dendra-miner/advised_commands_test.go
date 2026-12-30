@@ -590,8 +590,7 @@ func (k kitOnDisk) paste(t *testing.T, command string) error {
 var theReaderKnows = map[string]string{
 	"<public RPC URL>":      "no RPC is declared for this network when the message is printed",
 	"<the owner's address>": "the volume holds an owner's identity and no record names the owner",
-	"<the wallet address you wrote down with the words>": "the settings that named the wallet are lost with the machine",
-	"dendra1...": "the wallet the reader wants to be paid on",
+	"dendra1...":            "the wallet the reader wants to be paid on",
 }
 
 var commandOption = regexp.MustCompile(` --([a-z][a-z-]*)`)

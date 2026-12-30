@@ -26,7 +26,7 @@ func fabricatedRevocationTag(t *testing.T, name string, items []string, signer e
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A revocation tag names a commit like any annotated tag; its header is read by hasHeader.
+	// A revocation tag names a commit like any annotated tag.
 	obj, err := parseTagObject(raw)
 	if err != nil {
 		t.Fatal(err)

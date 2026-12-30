@@ -82,7 +82,10 @@ func (a *app) checkProof(ctx context.Context, st *alertState, v chainView) check
 		note += ", old"
 		findings = append(findings, a.staleFinding(feed, age))
 	}
-	return checkResult{Note: note + "; " + slashNote, Findings: findings}
+	result := checkResult{Note: note + "; " + slashNote, Findings: findings}
+	/*
+	*/
+	return result
 }
 
 // staleFinding is the alert of an old snapshot. The reason the feed gives for its failing builds is not quoted.

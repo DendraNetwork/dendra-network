@@ -9,7 +9,9 @@ recover_networks() (
   local workdir=${3:-$kit}
   pending(){
     [[ $issues != *"$1"$'\n'* ]] || return 0
-    if ! grep -Fxq -- "$1" "$last" 2>/dev/null; then echo "$(date -u +%FT%TZ) [network] $1" >> "$root/kit-update.log"; fi
+    if ! grep -Fxq -- "$1" "$last" 2>/dev/null; then
+      echo "$(date -u +%FT%TZ) [network] $1" | bash "$kit/update-schedule.sh" --log "$root/kit-update.log"
+    fi
     issues+="$1"$'\n'
   }
   start_ready(){

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,15 +14,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
-
-// fitCatalogFile is a catalog file of test, for the bench option that reads one instead of the registry: made-up
-// ids at the minimums of the hardware ladder, one per range. The chain prints a uint64 as a string, and the
-// file may hold either.
-const fitCatalogFile = `[
- {"id": "file/e4b-q4", "min_mem_mb": "6000"},
- {"id": "file/12b-q4", "min_mem_mb": 9200},
- {"id": "file/27b-q4", "min_mem_mb": "19500"}
-]`
 
 // The registry of these benches is a fake chain that answers the two reads of the registry with JSON in the
 // shape `query modelregistry models --output json` prints: enums by name, a uint64 as a string of digits, a
@@ -284,17 +274,7 @@ func TestFitVerbRefusesWhatItCannotDecide(t *testing.T) {
 	if rc, out, stderr := fitRunVerb(t, fakeSMI(2000, 0)); rc != exitFailed || out != "" || !strings.Contains(stderr, "no registered model fits") {
 		t.Fatalf("small card: rc %d out %q err %q", rc, out, stderr)
 	}
-	// A file the operator asked for and the verb cannot read whole is refused, and reads no registry.
-	bad := filepath.Join(t.TempDir(), "bad.json")
-	os.WriteFile(bad, []byte(`[{"id":"a","min_mem_mb":"-3"}]`), 0o600)
-	rig := &fitRig{chain: fitLadder(t)}
-	if rc, _, stderr := rig.run(t, map[string]string{}, fakeSMI(24564, 0), "--catalog", bad); rc != exitRefused || rig.built != 0 {
-		t.Fatalf("bad catalog: rc %d %q, chain asked %d times", rc, stderr, rig.built)
-	}
-	if rc, _, _ := rig.run(t, map[string]string{}, fakeSMI(24564, 0), "--catalog", filepath.Join(t.TempDir(), "missing.json")); rc != exitRefused {
-		t.Fatalf("missing catalog: rc %d", rc)
-	}
-	if rc, _, _ := rig.run(t, map[string]string{}, fakeSMI(24564, 0), "--extra"); rc != exitRefused {
+	if rc, _, _ := fitRunVerb(t, fakeSMI(24564, 0), "--extra"); rc != exitRefused {
 		t.Fatalf("unknown flag: rc %d", rc)
 	}
 }
@@ -565,23 +545,5 @@ func TestFitVerbReadsTheRegistryFromTheNodeItIsGiven(t *testing.T) {
 	noDriver := func([]string, time.Duration) (int, string, string, error) { return 0, "", "", os.ErrNotExist }
 	if rc, _, _ := rig.run(t, map[string]string{}, noDriver); rc != exitFailed || rig.built != 0 {
 		t.Fatalf("no card: rc %d, the chain was asked for %d times", rc, rig.built)
-	}
-}
-
-// TestFitVerbCatalogFileIsABenchOption: --catalog <file> still reads a table of {id, min_mem_mb} and never the
-// registry; it pins no settings, so the pick starts from the safe fallback, and it does not go with --node.
-func TestFitVerbCatalogFileIsABenchOption(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "catalog.json")
-	if err := os.WriteFile(path, []byte(fitCatalogFile), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	rig := &fitRig{chain: fitLadder(t)}
-	rc, out, stderr := rig.run(t, map[string]string{}, fakeSMI(24564, 0), "--catalog", path, "--json")
-	a := fitDecode(t, out)
-	if rc != exitStopped || a.Model != "file/27b-q4" || a.SettingsFrom != "fallback" || rig.built != 0 || stderr != "" {
-		t.Fatalf("rc %d %+v chain asked %d times, err %q", rc, a, rig.built, stderr)
-	}
-	if rc, _, stderr := rig.run(t, map[string]string{}, fakeSMI(24564, 0), "--catalog", path, "--node", "tcp://x:1"); rc != exitRefused || !strings.Contains(stderr, "--node") {
-		t.Fatalf("--catalog with --node: rc %d %q", rc, stderr)
 	}
 }

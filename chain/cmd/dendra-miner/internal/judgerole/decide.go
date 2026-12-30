@@ -2,7 +2,6 @@ package judgerole
 
 import "fmt"
 
-// Role is the judge role of a miner: on, off, or unread.
 type Role string
 
 const (
@@ -14,9 +13,7 @@ const (
 	Unread Role = "unread"
 )
 
-// Record is what this miner wrote the last time it decided its role (record.go), the counterpart of the kit's
-// .env line DENDRA_MINER_JUDGE that join.sh reads: on holds a seat already taken, absent and off are a first seat.
-// A record that exists and cannot be read is a fourth state, which join.sh's sed never had.
+// Record stores the most recent judge role decision.
 type Record string
 
 const (
@@ -48,18 +45,7 @@ type Input struct {
 	GateWhy, DiskWhy, SurveyWhy string
 }
 
-// Decide is join.sh's sequence for a miner without --judge or --no-judge, on three readings and the record, with
-// the one change that a missing reading is unread where join.sh gave JUDGE=0:
-//
-//  1. the default seat (join.sh, the block `if [ "$ROLE" = miner ] && [ "$JUDGE" != 1 ]`): a gate that is true
-//     goes on, false is off, unknown is unread;
-//  2. the disk floor (check_prereqs): a first seat (no record on) is off below the floor and unread on a disk or
-//     a floor that was not read; a seat already taken is only warned about, and goes on;
-//  3. the survey (judge_survey_apply): a first seat is off on impossible and unread on unknown; a seat already
-//     taken is kept, on demand.
-//
-// The first step that does not let the seat through decides. A record that exists and cannot be read stands for
-// neither a first seat nor a taken one: where the decision would depend on it, it is unread.
+// Decide follows the installer's automatic judge policy. An unreadable record cannot establish a first seat.
 func Decide(in Input) (Role, string) {
 	switch in.Gate {
 	case GateTrue:
@@ -95,9 +81,7 @@ func Decide(in Input) (Role, string) {
 	return On, "the gate is true, the disk and the memory survey let the seat through"
 }
 
-// firstSeat applies a refusal of the disk floor or of the survey: a taken seat (record on) is not decided (the
-// step lets it through), a first seat takes the answer the refusal gives (off for a reading, unread for a missing
-// one), and a record that cannot be read leaves the role unread.
+// Apply disk and survey refusals to new seats without displacing an existing one.
 func firstSeat(rec Record, answer Role, why string) (Role, string, bool) {
 	switch rec {
 	case RecordOn:

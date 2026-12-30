@@ -1,6 +1,6 @@
 package main
 
-// Translated from test_relay_antireplay.py: the central property, then the known blind spot.
+// Check replay protection and its limits.
 // (1) a captured message re-submitted is refused with no chain head; (2) same writer, same height,
 // different messages (the case that justifies >=); (3) the high-water is per key; (4) the window
 // falls away when degraded; (5) a refusal consumes nothing; (6) digest retention; (7) malformed
@@ -61,7 +61,6 @@ func bytesOf(b byte, n int) []byte {
 func headOf(h uint64) *uint64 { return &h }
 
 func TestReplayRefusedWithoutChain(t *testing.T) {
-	// test_relay_antireplay.py (1).
 	h := newAntireplayClock()
 	a, err := newAntireplay(h.now, 600, 200)
 	if err != nil {
@@ -82,7 +81,7 @@ func TestReplayRefusedWithoutChain(t *testing.T) {
 }
 
 func TestSameHeightDifferentMessages(t *testing.T) {
-	// test_relay_antireplay.py (2): five distinct messages at one height, then the refusals.
+	// Five distinct messages at one height, then the refusals.
 	b, _ := newAntireplay(newAntireplayClock().now, 600, 200)
 	for i := 0; i < 5; i++ {
 		if v := b.verify(k1, sealedOf(t, 500), digOf("reveal"+strconv.Itoa(i)), nil); !v.accepted {
@@ -101,7 +100,6 @@ func TestSameHeightDifferentMessages(t *testing.T) {
 }
 
 func TestHighWaterIsPerKey(t *testing.T) {
-	// test_relay_antireplay.py (3).
 	c, _ := newAntireplay(newAntireplayClock().now, 600, 200)
 	if v := c.verify(k1, sealedOf(t, 1000), digOf("a"), nil); !v.accepted {
 		t.Fatalf("K1 at 1000 refused")
@@ -115,7 +113,7 @@ func TestHighWaterIsPerKey(t *testing.T) {
 }
 
 func TestNominalVersusDegraded(t *testing.T) {
-	// test_relay_antireplay.py (4): the window, and only the window, depends on the head.
+	// The window, and only the window, depends on the head.
 	d, _ := newAntireplay(newAntireplayClock().now, 600, 200)
 	vn := d.verify(k1, sealedOf(t, 1000), digOf("x"), headOf(1000))
 	if !vn.accepted || vn.regime != regimeNominal {
@@ -137,7 +135,6 @@ func TestNominalVersusDegraded(t *testing.T) {
 }
 
 func TestRefusalConsumesNothing(t *testing.T) {
-	// test_relay_antireplay.py (5).
 	e, _ := newAntireplay(newAntireplayClock().now, 600, 200)
 	e.verify(k1, sealedOf(t, 100), digOf("p"), headOf(100))
 	e.verify(k1, sealedOf(t, 9999), digOf("q"), headOf(100)) // refused: too far ahead
@@ -150,7 +147,7 @@ func TestRefusalConsumesNothing(t *testing.T) {
 }
 
 func TestDigestRetention(t *testing.T) {
-	// test_relay_antireplay.py (6): the retention must equal the store's.
+	// The retention must equal the store's.
 	hh := newAntireplayClock()
 	f, _ := newAntireplay(hh.now, 600, 200)
 	f.verify(k1, sealedOf(t, 100), digOf("old"), nil)
@@ -164,7 +161,7 @@ func TestDigestRetention(t *testing.T) {
 }
 
 func TestAntireplayMalformedInput(t *testing.T) {
-	// test_relay_antireplay.py (7): a named refusal, never an exception. The bare-height and
+	// A named refusal, never an exception. The bare-height and
 	// boolean cases of the suite cannot be typed here: provenance is the SealedHeight type itself.
 	g, _ := newAntireplay(newAntireplayClock().now, 600, 200)
 	if v := g.verify(nil, sealedOf(t, 1), digOf("a"), nil); v.reason != reasonMalformedReplay {
@@ -179,7 +176,7 @@ func TestAntireplayMalformedInput(t *testing.T) {
 }
 
 func TestAntireplayConstruction(t *testing.T) {
-	// test_relay_antireplay.py (8): inconsistent construction is refused.
+	// Inconsistent construction is refused.
 	if _, err := newAntireplay(newAntireplayClock().now, 0, 200); err == nil {
 		t.Fatalf("zero retention accepted")
 	}
@@ -192,7 +189,7 @@ func TestAntireplayConstruction(t *testing.T) {
 }
 
 func TestRegimeIsObservable(t *testing.T) {
-	// test_relay_antireplay.py (9): the regime is returned and counted.
+	// The regime is returned and counted.
 	z, _ := newAntireplay(newAntireplayClock().now, 600, 200)
 	z.verify(k1, sealedOf(t, 100), digOf("n1"), headOf(100))
 	z.verify(k1, sealedOf(t, 101), digOf("n2"), headOf(100))
@@ -213,7 +210,7 @@ func TestRegimeIsObservable(t *testing.T) {
 }
 
 func TestSealingRereadsTheHeight(t *testing.T) {
-	// test_relay_antireplay.py (10b): sealing reads the height from the bytes; the caller's belief
+	// Sealing reads the height from the bytes; the caller's belief
 	// enters nowhere. The bare-int and string cases of the suite are the compile-time guard here:
 	// a value that did not go through sealHeight cannot reach verify.
 	message, err := canonicalMessage("req", "job7__m1", []byte("charge"), "m1", 4242)

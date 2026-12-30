@@ -16,11 +16,7 @@ import (
 // periods starting at 00:00 UTC. The clock of the fixture is set by hand; no test reads a real clock.
 
 func TestBoardSummaryEveryFourHours(t *testing.T) {
-	f := newFixture(t)
-	f.healthy()
-	f.capacity = func() (int, string) { return 200, capacityJSON }
-	f.status = func() (int, string) { return 200, programmeJSON }
-	f.setConfig(map[string]string{setAccepted: "0,1,6"})
+	f := newBoardFixture(t)
 	if f.app.cfg.everyH != 4 {
 		t.Fatalf("the default period: %d h", f.app.cfg.everyH)
 	}
@@ -34,33 +30,7 @@ func TestBoardSummaryEveryFourHours(t *testing.T) {
 	if c := f.pass(1000); c != 0 {
 		t.Fatalf("exit %d", c)
 	}
-	s := b.summaries()
-	if len(s) != 1 {
-		t.Fatalf("one summary at 00:05: %d", len(s))
-	}
-	if s[0].Title != "Dendra network, summary" || s[0].Description != "First summary: no earlier figures to compare." ||
-		s[0].Footer.Text != "Posted every 4 h by dendra-alert" {
-		t.Errorf("first summary: %q %q %q", s[0].Title, s[0].Description, s[0].Footer.Text)
-	}
-	for name, want := range map[string]string{
-		"Blocks": "? (height 1,000)", "Jobs settled": "? (16,378)", "Audits opened": "? (3,304)",
-		"Concluded by a jury": "? (65)", "Nodes": "29 live, 26 proven", "Judges active now": "15",
-		"Season day": "22", "Alerts firing now": "none",
-	} {
-		if got := fieldValue(t, s[0], name); got != want {
-			t.Errorf("first summary %s: want %q, got %q", name, want, got)
-		}
-	}
-	for _, c := range b.all() {
-		if len(c.embeds) == 1 && c.embeds[0].Title == summaryTitle && (c.method != http.MethodPost || c.path != b.base || c.query != "") {
-			t.Errorf("a summary must be a new message: %+v", c)
-		}
-	}
-	bs := f.board()
-	if bs.SummaryDate != "2026-10-24" || bs.SummaryAt != f.clock.Unix() || bs.Snapshot == nil ||
-		bs.Snapshot.Height == nil || *bs.Snapshot.Height != 1000 || *bs.Snapshot.JobsSettled != 16378 {
-		t.Fatalf("the summary must record its date, time and figures: %+v %+v", bs, bs.Snapshot)
-	}
+	checkFirstSummary(t, f, b)
 	contains(t, "run log", out.String(), "board: summary posted (period of 2026-10-24 00:00 UTC)")
 
 	// 03:55, the same period: nothing.
@@ -74,21 +44,17 @@ func TestBoardSummaryEveryFourHours(t *testing.T) {
 	at(4, 0)
 	f.proof = func() (int, string) { return 200, proofWith(16898, 3316, 68) }
 	f.pass(3880)
-	s = b.summaries()
+	s := b.summaries()
 	if len(s) != 2 {
 		t.Fatalf("one summary at 04:00: %d", len(s))
 	}
 	if s[1].Description != "From 2026-10-24 00:05 to 2026-10-24 04:00 UTC" {
 		t.Errorf("description: %q", s[1].Description)
 	}
-	for name, want := range map[string]string{
+	checkBoardFields(t, s[1], map[string]string{
 		"Blocks": "+2,880 (height 3,880)", "Jobs settled": "+520 (16,898)", "Audits opened": "+12 (3,316)",
 		"Concluded by a jury": "+3 (68)",
-	} {
-		if got := fieldValue(t, s[1], name); got != want {
-			t.Errorf("second summary %s: want %q, got %q", name, want, got)
-		}
-	}
+	})
 	contains(t, "run log", out.String(), "board: summary posted (period of 2026-10-24 04:00 UTC)")
 
 	// 08:00, the post fails: the pass exits 1, nothing is recorded, and the next pass tries again.
@@ -144,6 +110,33 @@ func TestBoardSummaryEveryFourHours(t *testing.T) {
 	}
 	if got := fieldValue(t, last, "Blocks"); got != "+2,940 (height 12,000)" {
 		t.Errorf("a known figure still compares: %q", got)
+	}
+}
+
+func checkFirstSummary(t *testing.T, f *fixture, b *boardFake) {
+	t.Helper()
+	s := b.summaries()
+	if len(s) != 1 {
+		t.Fatalf("one summary at 00:05: %d", len(s))
+	}
+	if s[0].Title != "Dendra network, summary" || s[0].Description != "First summary: no earlier figures to compare." ||
+		s[0].Footer.Text != "Posted every 4 h by dendra-alert" {
+		t.Errorf("first summary: %q %q %q", s[0].Title, s[0].Description, s[0].Footer.Text)
+	}
+	checkBoardFields(t, s[0], map[string]string{
+		"Blocks": "? (height 1,000)", "Jobs settled": "? (16,378)", "Audits opened": "? (3,304)",
+		"Concluded by a jury": "? (65)", "Active miners": "27", "Judges present": "15",
+		"Alerts firing now": "none",
+	})
+	for _, c := range b.all() {
+		if len(c.embeds) == 1 && c.embeds[0].Title == summaryTitle && (c.method != http.MethodPost || c.path != b.base || c.query != "") {
+			t.Errorf("a summary must be a new message: %+v", c)
+		}
+	}
+	bs := f.board()
+	if bs.SummaryDate != "2026-10-24" || bs.SummaryAt != f.clock.Unix() || bs.Snapshot == nil ||
+		bs.Snapshot.Height == nil || *bs.Snapshot.Height != 1000 || *bs.Snapshot.JobsSettled != 16378 {
+		t.Fatalf("the summary must record its date, time and figures: %+v %+v", bs, bs.Snapshot)
 	}
 }
 

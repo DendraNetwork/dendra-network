@@ -10,10 +10,14 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// GetKind reads one stored object of a kind, or nil (relay_client.py::get).
+// GetKind reads one stored object of a kind, or nil.
 func (c *Client) GetKind(kind, key string) wire.Object {
 	target := c.URL + "/" + kind + "/" + url.PathEscape(key)
 	b, status, err := Call("GET", target, nil, Headers(c.URL), 15*time.Second, MaxItem)
+	if status >= 400 && kind == "admission" {
+		fmt.Fprintln(os.Stderr, refusal("relay admission", status, b))
+		return nil
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, transportError("relay transport failed", target, status, err))
 		return nil
@@ -28,7 +32,7 @@ func (c *Client) GetKind(kind, key string) wire.Object {
 	return d
 }
 
-// The three answers of a deposit (relay_client.py::put_status): a 409 is not a failure on the write-once
+// The three answers of a deposit: a 409 is not a failure on the write-once
 // kinds, it is the normal answer to a retry, since every seal draws a fresh ephemeral key.
 const (
 	Stored  = "ok"
@@ -59,16 +63,16 @@ func (c *Client) PutStatus(kind, key string, body wire.Object, kit *uint64, s *S
 		h[k] = v
 	}
 	target := c.URL + "/" + kind + "/" + url.PathEscape(key)
-	_, status, err := Call("POST", target, b, h, 30*time.Second, MaxItem)
+	reply, status, err := Call("POST", target, b, h, 30*time.Second, MaxItem)
 	switch {
-	case err != nil:
+	case err != nil && (status < 400 || status == 409):
 		fmt.Fprintln(os.Stderr, transportError("relay transport failed", target, status, err))
 	case status >= 200 && status < 300:
 		return Stored
 	case status == 409:
 		return Exists
 	default:
-		fmt.Fprintf(os.Stderr, "relay deposit returned HTTP %d: %s\n", status, target)
+		fmt.Fprintln(os.Stderr, refusal("relay deposit", status, reply))
 	}
 	return Refused
 }

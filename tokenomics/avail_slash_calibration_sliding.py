@@ -109,7 +109,7 @@ def analyze(k, w):
 
 def main():
     art = os.environ.get("ART", os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                             "..", "services", "bench-results",
+                                             "..", "mode-a", "bench-results",
                                              "avail-slash-calibration-sliding.json"))
     grid = []
     for w in (15, 20, 25, 30, 40, 60):

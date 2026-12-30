@@ -12,7 +12,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// RecordSchema is the version of the record file.
 const RecordSchema = 1
 
 // RecordPath is the record of one identity, beside the state document: the counterpart of the line
@@ -40,9 +39,7 @@ func WriteRecord(path string, role Role, now time.Time) error {
 	return wire.PrivateWrite(path, append(b, '\n'))
 }
 
-// ReadRecord reads the record at path. A file that is not there is absent. One that cannot be read, is no JSON
-// object, has another schema or names no role of on and off is unreadable, never absent: the decision that depends
-// on it then reads nothing.
+// ReadRecord distinguishes a missing role from an unreadable or unsupported record.
 func ReadRecord(path string) (Record, string) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {

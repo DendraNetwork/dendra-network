@@ -1,10 +1,5 @@
-// Package hw reads the private hardware detail of this machine and of its cards, where the cards are visible:
-// in the kit's hw-reader service, which holds no key and has no network (G67). It writes one file
-// that the miner reads and signs elsewhere; nothing here opens a keyring or a socket.
-//
-// It is the port of hw_reader.py, a private reference that the public repository does not carry. A value that cannot be read is null, never 0; cards that
-// cannot be read are "not_read" with a reason, never "no card". Each rule names the Python function that
-// decides it.
+// Package hw reads hardware in a container without keys or network access.
+// Report missing readings separately from absent cards.
 package hw
 
 import (
@@ -23,20 +18,21 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/asciijson"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/lines"
 )
 
-// The names and bounds of hw_reader.py.
 const (
 	DetailName = "hw-detail.json"
 	Schema     = 1
-	Period     = 3600 * time.Second
+
 	SMITimeout = 20 * time.Second
 )
 
 // Cards states told by deploy/join.sh (DENDRA_HW_CARDS): cards Docker hands this service, cards it cannot
-// hand it, none (hw_reader.py::CARDS_GPU, CARDS_NO_TOOLKIT, CARDS_NONE).
+// hand it, none.
 const (
-	CardsGPU       = "gpu"
 	CardsNoToolkit = "no_toolkit"
 	CardsNone      = "none"
 )
@@ -46,7 +42,7 @@ var (
 	machinePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
-// CardQuery is hw_reader.py::CARD_QUERY: the fields asked of nvidia-smi, the name last since it is the only
+// CardQuery lists the fields requested from nvidia-smi, the name last since it is the only
 // value that may hold a comma.
 var CardQuery = []string{"uuid", "pci.device_id", "pci.sub_device_id", "vbios_version", "driver_version", "driver_model.current",
 	"memory.total", "memory.used", "power.limit", "enforced.power.limit", "power.default_limit",
@@ -55,7 +51,7 @@ var CardQuery = []string{"uuid", "pci.device_id", "pci.sub_device_id", "vbios_ve
 
 type named struct{ field, key string }
 
-// textFields and numberFields are hw_reader.py::TEXT_FIELDS and NUMBER_FIELDS, in their order.
+// Keep the text and numeric fields in report order.
 var textFields = []named{{"pci.device_id", "pci_device_id"}, {"pci.sub_device_id", "pci_subsystem_id"}, {"vbios_version", "vbios"},
 	{"driver_version", "driver"}, {"driver_model.current", "driver_model"}, {"name", "name"}}
 var numberFields = []named{{"memory.total", "memory_total_mb"}, {"memory.used", "memory_used_mb"}, {"power.limit", "power_limit_w"},
@@ -68,7 +64,7 @@ var numberFields = []named{{"memory.total", "memory_total_mb"}, {"memory.used", 
 var unreadValues = map[string]bool{"": true, "n/a": true, "[n/a]": true, "[not supported]": true, "not supported": true,
 	"[unknown error]": true, "[insufficient permissions]": true}
 
-// Fingerprint is hw_reader.py::fingerprint: the card's UUID is hashed here, never written or printed.
+// Fingerprint hashes the card UUID so the raw identifier never reaches files or logs.
 func Fingerprint(uuid string) string {
 	h := sha256.Sum256(append(append([]byte("dendra-gpu-fingerprint"), 0), []byte(uuid)...))
 	return hex.EncodeToString(h[:])
@@ -99,7 +95,7 @@ func Exec(argv []string, timeout time.Duration) (int, string, string, error) {
 	return 0, out.String(), errb.String(), nil
 }
 
-// value is hw_reader.py::_value: the stripped text, nil when it says it was not read.
+// value returns the stripped text, nil when it says it was not read.
 func value(raw string) *string {
 	v := strings.TrimSpace(raw)
 	if unreadValues[strings.ToLower(v)] {
@@ -108,35 +104,24 @@ func value(raw string) *string {
 	return &v
 }
 
-// number is hw_reader.py::_number: a whole, finite, non-negative number rounded half to even, or nil.
+// number returns a whole, finite, non-negative number rounded half to even, or nil.
 func number(raw *string) *int64 {
 	if raw == nil {
 		return nil
 	}
 	s := strings.TrimSpace(*raw)
-	if strings.HasPrefix(strings.ToLower(strings.TrimLeft(s, "+-")), "0x") {
-		return nil
-	}
-	v, err := strconv.ParseFloat(strings.ReplaceAll(s, "_", ""), 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return nil
-	}
-	if math.IsInf(v, 0) || math.IsNaN(v) || v < 0 || v > 9e18 {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || strings.ContainsAny(s, "xX") || math.IsNaN(v) || v < 0 || v > 9e18 {
 		return nil
 	}
 	n := int64(math.RoundToEven(v))
 	return &n
 }
 
-// queryError is the reference's ValueError: an answer that is not the cards' table.
+// queryError reports a response that cannot be read as a card table.
 type queryError struct{ why string }
 
 func (e *queryError) Error() string { return e.why }
-
-type card struct {
-	uuid string
-	vals map[string]*string
-}
 
 type table struct {
 	order []string
@@ -149,14 +134,15 @@ func (t *table) put(uuid string, vals map[string]*string) {
 	}
 	if _, seen := t.rows[uuid]; !seen {
 		t.order = append(t.order, uuid)
-		t.rows[uuid] = map[string]*string{}
+		t.rows[uuid] = vals
+		return
 	}
 	for k, v := range vals {
 		t.rows[uuid][k] = v
 	}
 }
 
-// query is hw_reader.py::_query: the cards of one nvidia-smi query, in their order.
+// query returns the cards of one nvidia-smi query, in their order.
 func query(run Run, fields []string) (*table, error) {
 	rc, out, errText, err := run([]string{"nvidia-smi", "--query-gpu=" + strings.Join(fields, ","), "--format=csv,noheader,nounits"}, SMITimeout)
 	if err != nil {
@@ -170,7 +156,7 @@ func query(run Run, fields []string) (*table, error) {
 		return nil, &queryError{clip(strings.TrimSpace(why), 200)}
 	}
 	t := &table{}
-	for _, line := range splitLines(out) {
+	for line := range lines.Nonempty(out) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -186,27 +172,12 @@ func query(run Run, fields []string) (*table, error) {
 		for i, f := range fields[1:] {
 			row[f] = value(vals[i+1])
 		}
-		t.rows = ensure(t.rows)
-		if _, seen := t.rows[uuid]; seen {
-			// A dict assignment replaces the row and keeps its place.
-			t.rows[uuid] = row
-			continue
-		}
-		t.order = append(t.order, uuid)
-		t.rows[uuid] = row
+		t.put(uuid, row)
 	}
 	return t, nil
 }
 
-func ensure(m map[string]map[string]*string) map[string]map[string]*string {
-	if m == nil {
-		return map[string]map[string]*string{}
-	}
-	return m
-}
-
-// cardRows is hw_reader.py::_rows: every field at once; a driver that refuses the grouped query, for one field
-// or without saying why, gets each field asked on its own, and a field it refuses stays null.
+// Retry fields separately after a driver refusal so unsupported fields do not hide the rest of the card.
 func cardRows(run Run) (*table, error) {
 	t, err := query(run, CardQuery)
 	if err == nil {
@@ -227,10 +198,7 @@ func cardRows(run Run) (*table, error) {
 		}
 		return t, nil
 	}
-	// Only a refusal by nvidia-smi itself is worth splitting the query: a missing binary or a timeout would
-	// repeat on every field. The words of a refusal differ between drivers and are not matched: a driver can
-	// reject the grouped query without naming the offending field, and keeping only the memory reading then
-	// leaves the bus address, power, PCIe and clocks unread for a card that supports them.
+	// Split a rejected query only when the driver ran. Retrying cannot restore a missing binary.
 	var qe *queryError
 	if !errors.As(err, &qe) {
 		return nil, err
@@ -286,7 +254,7 @@ func ColdBudget(run Run) (string, error) {
 	return b.String(), nil
 }
 
-// Card is one card of the detail, its fields in the reference's order.
+// Card keeps the field order of the hardware detail file.
 type Card struct {
 	PCIBus      string // Local reconciliation only.
 	Fingerprint string
@@ -302,12 +270,11 @@ func readFile(root, rel string) string {
 	return strings.ToValidUTF8(string(b), string(utf8.RuneError))
 }
 
-// IsWSL is hw_reader.py::is_wsl.
 func IsWSL(root string) bool {
 	return strings.Contains(strings.ToLower(readFile(root, "proc/version")), "microsoft")
 }
 
-// ReadCards is hw_reader.py::read_cards: (cards_state, cards_reason, cards).
+// ReadCards reports the state and reason alongside the cards.
 func ReadCards(env map[string]string, run Run, root string) (string, string, []Card) {
 	told := strings.TrimSpace(env["DENDRA_HW_CARDS"])
 	if told == CardsNone {
@@ -363,7 +330,6 @@ func ReadCards(env map[string]string, run Run, root string) (string, string, []C
 	return "read", "", cards
 }
 
-// Host is the machine part of the detail (hw_reader.py::read_host).
 type Host struct {
 	CPUModel                        string
 	CoresTotal, CoresAllocated      *int64
@@ -422,7 +388,6 @@ func cpuTimes(root string) (int64, int64, bool) {
 
 func ptr(n int64) *int64 { return &n }
 
-// ReadHost is hw_reader.py::read_host.
 func ReadHost(env map[string]string, root string, sample time.Duration) Host {
 	cpuinfo, meminfo := readFile(root, "proc/cpuinfo"), readFile(root, "proc/meminfo")
 	h := Host{}
@@ -491,7 +456,6 @@ func ReadHost(env map[string]string, root string, sample time.Duration) Host {
 	return h
 }
 
-// Detail is hw_reader.py::detail.
 type Detail struct {
 	CUDA                    string
 	At                      int64
@@ -501,7 +465,7 @@ type Detail struct {
 	Cards                   []Card
 }
 
-// Read is hw_reader.py::detail: the cards, the machine key deploy/join.sh computed, and the host.
+// Read returns the cards, the machine key deploy/join.sh computed, and the host.
 func Read(env map[string]string, run Run, root string, now time.Time, sample time.Duration) Detail {
 	state, reason, cards := ReadCards(env, run, root)
 	machine := strings.TrimSpace(env["DENDRA_HW_MACHINE"])
@@ -511,8 +475,7 @@ func Read(env map[string]string, run Run, root string, now time.Time, sample tim
 	return Detail{At: now.Unix(), Machine: machine, Host: ReadHost(env, root, sample), CardsState: state, CardsReason: reason, Cards: cards}
 }
 
-// JSON is the detail as hw_reader.py::write_detail writes it: json.dump with compact separators and ASCII
-// escapes, its keys in the reference's order.
+// JSON preserves field order and uses compact separators and ASCII escapes.
 func (d Detail) JSON() []byte {
 	var b bytes.Buffer
 	w := func(parts ...string) {
@@ -520,22 +483,22 @@ func (d Detail) JSON() []byte {
 			b.WriteString(p)
 		}
 	}
-	w(`{"schema":`, strconv.Itoa(Schema), `,"at":`, strconv.FormatInt(d.At, 10), `,"machine":`, quote(d.Machine), `,"host":{`)
+	w(`{"schema":`, strconv.Itoa(Schema), `,"at":`, strconv.FormatInt(d.At, 10), `,"machine":`, asciijson.Quote(d.Machine), `,"host":{`)
 	h := d.Host
-	w(`"cpu_model":`, quote(h.CPUModel), `,"cores_total":`, num(h.CoresTotal), `,"cores_allocated":`, num(h.CoresAllocated),
+	w(`"cpu_model":`, asciijson.Quote(h.CPUModel), `,"cores_total":`, num(h.CoresTotal), `,"cores_allocated":`, num(h.CoresAllocated),
 		`,"ram_total_mb":`, num(h.RAMTotal), `,"ram_allocated_mb":`, num(h.RAMAllocated), `,"ram_used_mb":`, num(h.RAMUsed),
-		`,"cpu_used_pct":`, num(h.CPUUsedPct), `,"disk_free_mb":`, num(h.DiskFree), `,"kind":`, quote(h.Kind),
-		`,"host_kind":`, quote(h.HostKind), `},"cards_state":`, quote(d.CardsState), `,"cards_reason":`, quote(d.CardsReason), `,"cards":[`)
+		`,"cpu_used_pct":`, num(h.CPUUsedPct), `,"disk_free_mb":`, num(h.DiskFree), `,"kind":`, asciijson.Quote(h.Kind),
+		`,"host_kind":`, asciijson.Quote(h.HostKind), `},"cards_state":`, asciijson.Quote(d.CardsState), `,"cards_reason":`, asciijson.Quote(d.CardsReason), `,"cards":[`)
 	for i, c := range d.Cards {
 		if i > 0 {
 			w(",")
 		}
-		w(`{"fingerprint":`, quote(c.Fingerprint))
+		w(`{"fingerprint":`, asciijson.Quote(c.Fingerprint))
 		for _, f := range textFields {
-			w(",", quote(f.key), ":", text(c.Text[f.key]))
+			w(",", asciijson.Quote(f.key), ":", text(c.Text[f.key]))
 		}
 		for _, f := range numberFields {
-			w(",", quote(f.key), ":", num(c.Numbers[f.key]))
+			w(",", asciijson.Quote(f.key), ":", num(c.Numbers[f.key]))
 		}
 		w("}")
 	}
@@ -554,48 +517,10 @@ func text(v *string) string {
 	if v == nil {
 		return "null"
 	}
-	return quote(*v)
+	return asciijson.Quote(*v)
 }
 
-// quote is Python's json.dumps of a string, ensure_ascii: every character outside space to tilde is
-// escaped, `DEL` (U+007F) included.
-func quote(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			b.WriteString(`\"`)
-		case '\\':
-			b.WriteString(`\\`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\b':
-			b.WriteString(`\b`)
-		case '\f':
-			b.WriteString(`\f`)
-		default:
-			switch {
-			case r < 0x20 || (r >= 0x7f && r < 0x10000):
-				fmt.Fprintf(&b, "%cu%04x", 92, r)
-			case r >= 0x10000:
-				r -= 0x10000
-				fmt.Fprintf(&b, "%cu%04x%cu%04x", 92, 0xd800+(r>>10), 92, 0xdc00+(r&0x3ff))
-			default:
-				b.WriteRune(r)
-			}
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
-// Write is hw_reader.py::write_detail: a temporary file in the directory, mode 0644 (the miner container
-// reads it as another user), replaced whole.
+// Write replaces the detail file with mode 0644 so a separate miner user can read it.
 func Write(dir string, d Detail) error {
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return err
@@ -627,28 +552,4 @@ func clip(s string, n int) string {
 		r = r[:n]
 	}
 	return string(r)
-}
-
-// splitLines is Python's str.splitlines().
-func splitLines(s string) []string {
-	var out []string
-	start := 0
-	r := []rune(s)
-	for i := 0; i < len(r); i++ {
-		switch r[i] {
-		case '\n', '\v', '\f', 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029:
-			out = append(out, string(r[start:i]))
-			start = i + 1
-		case '\r':
-			out = append(out, string(r[start:i]))
-			if i+1 < len(r) && r[i+1] == '\n' {
-				i++
-			}
-			start = i + 1
-		}
-	}
-	if start < len(r) {
-		out = append(out, string(r[start:]))
-	}
-	return out
 }

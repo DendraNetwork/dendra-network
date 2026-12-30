@@ -27,7 +27,7 @@ the public rankings and a testnet node that serves the whole history (the payer 
 account of `chain/project-accounts.json`):
 
 ```
-cd services
+cd prototype/mode-a
 python3 final_season_payout.py --season-list season-list.json --payer dendra1dwz6zavyfl87wn724sgy3m8c3jhej3dsztu4al \
   --doubled-from-day 4 --rankings https://testnet-api.dendranetwork.com/final-season/v1/ranking \
   --node <the RPC address of that node>
@@ -39,7 +39,7 @@ The checks it runs are in `final_season_payout.py` (`--season-list`). The concen
 
 ## What was not paid
 
-Amendment 4 (`services/final_season_amendments/amendment-004.json`) lists, under `set_apart`, three
+Amendment 4 (`prototype/mode-a/final_season_amendments/amendment-004.json`) lists, under `set_apart`, three
 rows of days 22 and 23 that were not paid: for those days no relay deposit of the identity proves a kit
 recent enough, and a row is paid only on that proof. No new mechanism was added for them. `set_aside_udndr`
 in the list counts something else: amounts ranked to an address that could not be paid.

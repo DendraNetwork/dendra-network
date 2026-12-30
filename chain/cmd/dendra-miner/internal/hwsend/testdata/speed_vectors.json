@@ -83,7 +83,7 @@
    "want": ""
   },
   {
-   "name": "words split as Python splits",
+   "name": "word separators and non-text responses",
    "start": "",
    "notes": [
     [
@@ -99,7 +99,7 @@
      "{\"response\": [\"x\", \"y\"], \"eval_duration\": 1000000000}"
     ]
    ],
-   "want": "{\"m1\": {\"words_per_s\": 40.5, \"samples\": 1, \"at\": 1800000123}, \"m2\": {\"words_per_s\": 1.0, \"samples\": 1, \"at\": 1800000123}, \"m3\": {\"words_per_s\": 2.0, \"samples\": 1, \"at\": 1800000123}}"
+   "want": "{\"m1\": {\"words_per_s\": 40.5, \"samples\": 1, \"at\": 1800000123}}"
   },
   {
    "name": "the last twenty samples",

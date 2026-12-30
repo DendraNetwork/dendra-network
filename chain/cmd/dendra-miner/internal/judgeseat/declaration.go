@@ -2,6 +2,7 @@ package judgeseat
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -10,20 +11,19 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The readings of a miner's judge declaration (miner.py::JUDGE_DECLARED, JUDGE_NOT_DECLARED,
-// JUDGE_READ_UNKNOWN, JUDGE_READ_UNSUPPORTED) and the verb that reads it (JUDGE_READ_VERB).
+// Distinguish an unreadable declaration from an unsupported query and a seat explicitly turned off.
 const (
 	Declared        = "declared"
 	NotDeclared     = "not_declared"
 	ReadUnknown     = "unknown"
 	ReadUnsupported = "unsupported"
 	ReadVerb        = "miner-judge"
-	// TurnEvery is miner.py::JUDGE_TURN_S: at most one reading of the declaration per period, and at
+	// TurnEvery allows at most one declaration query per period, and at
 	// most one transaction per reading.
 	TurnEvery = 600 * time.Second
 )
 
-// readKeys is miner.py::JUDGE_READ_KEYS: the only fields a declaration's reading may carry.
+// readKeys lists the only fields allowed in a declaration.
 var readKeys = []string{"declared", "declared_height", "last_verdict_height", "missed_draws"}
 
 // Fields is the chain's answer about one miner's declaration, every field read.
@@ -41,16 +41,13 @@ func (f *Fields) doc() map[string]any {
 		"last_verdict_height": f.LastVerdictHeight, "missed_draws": f.MissedDraws}
 }
 
-// withNode puts the node flags before the "--" that ends the flags, as miner.py::_node and
-// modea/dendrad_argv.py::dendrad_argv place them.
+// withNode inserts node flags before the flag terminator.
 func withNode(node []string, flags []string, pos ...string) []string {
 	out := append(append(append([]string{}, flags...), node...), "--")
 	return append(out, pos...)
 }
 
-// ReadDeclaration is miner.py::read_judge_declaration: (state, fields, why). A dendrad whose help has
-// no `query jobs miner-judge` reads unsupported; an answer with a field outside readKeys is unknown, never
-// "not declared", which would send a second `true`. proto3 omits a false and the zeros: {} is not declared.
+// ReadDeclaration separates a missing declaration from a failed query.
 func ReadDeclaration(run Runner, cli *presence.KitCLI, node []string, mid string) (string, *Fields, string) {
 	switch cli.Has([]string{"query", "jobs"}, ReadVerb, "") {
 	case 0:
@@ -68,11 +65,7 @@ func ReadDeclaration(run Runner, cli *presence.KitCLI, node []string, mid string
 	}
 	var extra []string
 	for k := range d {
-		known := false
-		for _, r := range readKeys {
-			known = known || k == r
-		}
-		if !known {
+		if !slices.Contains(readKeys, k) {
 			extra = append(extra, k)
 		}
 	}
@@ -84,17 +77,14 @@ func ReadDeclaration(run Runner, cli *presence.KitCLI, node []string, mid string
 	if raw, present := d["declared"]; present {
 		b, isBool := raw.(bool)
 		if !isBool {
-			return ReadUnknown, nil, fmt.Sprintf("`declared` is not a boolean (%s)", pyRepr(raw))
+			return ReadUnknown, nil, "`declared` is not a boolean"
 		}
 		f.Declared = b
 	}
 	for _, k := range readKeys[1:] {
-		var n uint64
-		if raw, present := d[k]; present {
-			var ok bool
-			if n, ok = uintOf(raw); !ok {
-				return ReadUnknown, nil, fmt.Sprintf("`%s` is not an integer (%s)", k, pyRepr(raw))
-			}
+		n, ok := wire.ZeroUint(d, k)
+		if !ok {
+			return ReadUnknown, nil, fmt.Sprintf("`%s` is not an integer", k)
 		}
 		switch k {
 		case "declared_height":
@@ -111,10 +101,7 @@ func ReadDeclaration(run Runner, cli *presence.KitCLI, node []string, mid string
 	return NotDeclared, f, ""
 }
 
-// Action is miner.py::judge_action: "true" when a seat is wanted (role on, not draining) and the chain
-// holds no declaration, "false" when no seat is wanted and the chain holds one, "" otherwise. Nothing on a
-// chain not known to run epoch 15, for a miner the chain does not record with this key as operator, or against
-// a reading that is unknown or unsupported.
+// Action compares the desired seat with the declaration already on chain.
 func Action(acting string, roleOn, draining, registered bool, state string) string {
 	if acting != presence.EpochApplied || !registered || (state != Declared && state != NotDeclared) {
 		return ""
@@ -129,8 +116,7 @@ func Action(acting string, roleOn, draining, registered bool, state string) stri
 	return ""
 }
 
-// The chain's compiled values that a parameter at 0 selects (miner.py::JUDGE_MISSED_DRAWS_MAX_COMPILED,
-// JUROR_FRESHNESS_BLOCKS_COMPILED; keeper/judge.go::judgeMissedDrawsMax, keeper/miner_vitality.go::jurorFreshnessBlocks).
+// A zero parameter selects judgeMissedDrawsMax or jurorFreshnessBlocks in the jobs keeper.
 // The freshness is three days at the 5 s target interval of x/chaintime.
 const (
 	MissedDrawsMaxCompiled       = 3
@@ -142,9 +128,7 @@ var paramKeys = []string{"judge_missed_draws_max", "judge_verdict_window_blocks"
 // Limits are the chain's limits for a declared judge, as it applies them.
 type Limits struct{ MissedDrawsMax, WindowBlocks uint64 }
 
-// ReadLimits is miner.py::read_judge_limits: the cap is keeper/judge.go::effectiveJudgeMissedDrawsMax,
-// the window effectiveJudgeVerdictWindow, whose zero falls back on the juror freshness and then on the
-// compiled value. A field absent from a document that was read is the proto3 zero.
+// ReadLimits applies the chain's effective limits on missed draws.
 func ReadLimits(run Runner, node []string) (*Limits, string) {
 	a := run(withNode(node, []string{"query", "jobs", "params", "--output", "json"})...)
 	if !a.OK() {
@@ -156,13 +140,11 @@ func ReadLimits(run Runner, node []string) (*Limits, string) {
 	}
 	v := map[string]uint64{}
 	for _, k := range paramKeys {
-		if raw, present := p[k]; present {
-			n, ok := uintOf(raw)
-			if !ok {
-				return nil, fmt.Sprintf("`%s` is not an integer (%s)", k, pyRepr(raw))
-			}
-			v[k] = n
+		n, ok := wire.ZeroUint(p, k)
+		if !ok {
+			return nil, fmt.Sprintf("`%s` is not an integer", k)
 		}
+		v[k] = n
 	}
 	l := &Limits{MissedDrawsMax: v["judge_missed_draws_max"], WindowBlocks: v["judge_verdict_window_blocks"]}
 	if l.MissedDrawsMax == 0 {
@@ -177,7 +159,7 @@ func ReadLimits(run Runner, node []string) (*Limits, string) {
 	return l, ""
 }
 
-// Exclusion words (miner.py::EXCLUDED_MISSED, EXCLUDED_WINDOW, EXCLUSION_NONE, EXCLUSION_UNKNOWN).
+// Exclusion words.
 const (
 	ExcludedMissed   = "missed_draws"
 	ExcludedWindow   = "window"
@@ -185,7 +167,7 @@ const (
 	ExclusionUnknown = "unknown"
 )
 
-// within is keeper/judge.go::withinWindow as miner.py::judge_exclusion applies it: a date at or after
+// within applies the keeper's freshness window. A date at or after
 // the height gives an age below zero, within any window.
 func within(height int64, date, window uint64) bool {
 	if date >= uint64(height) {
@@ -194,9 +176,8 @@ func within(height int64, date, window uint64) bool {
 	return uint64(height)-date <= window
 }
 
-// Exclusion is miner.py::judge_exclusion: is this declared judge a jury candidate at height? The
-// chain's keeper/judge.go::eligibleAsJudgeAt on the values the chain answered, in its order; unknown when a
-// value was not read.
+// Exclusion checks eligibility in the order used by eligibleAsJudgeAt. Missing evidence leaves
+// the result unknown.
 func Exclusion(f *Fields, l *Limits, height *int64) (string, string) {
 	if f == nil {
 		return ExclusionUnknown, "a field of the declaration's reading is not known"
@@ -216,8 +197,7 @@ func Exclusion(f *Fields, l *Limits, height *int64) (string, string) {
 	return ExcludedWindow, fmt.Sprintf("neither its last verdict (height %d) nor its declaration (height %d) is within %d blocks of height %d", f.LastVerdictHeight, f.DeclaredHeight, l.WindowBlocks, *height)
 }
 
-// Ready is the three answers of miner.py::judge_answer_ready: True, False, or None when a reading was
-// not made.
+// Ready distinguishes an unavailable judge from a judge whose readiness could not be measured.
 type Ready int8
 
 const (
@@ -236,7 +216,7 @@ func (r Ready) word() string {
 	return "unknown"
 }
 
-// ReturnAction is miner.py::judge_return_action: "true" for a declared judge the chain no longer draws
+// ReturnAction returns "true" for a declared judge the chain no longer draws
 // whose role is on, that is not draining and whose judge can answer now, unless held; "" otherwise.
 func ReturnAction(acting string, roleOn, draining, registered bool, state, exclusion string, ready Ready, held bool) string {
 	if acting != presence.EpochApplied || !registered || state != Declared {
@@ -254,28 +234,12 @@ func ReturnAction(acting string, roleOn, draining, registered bool, state, exclu
 	return ""
 }
 
-// ChainHeight is miner.py::_chain_height: the latest height the node reports, or nil when it was not
+// ChainHeight returns the latest height the node reports, or nil when it was not
 // read (never 0 for "not read").
 func ChainHeight(run Runner, node []string) *int64 {
 	a := run(append([]string{"status"}, node...)...)
 	if !a.OK() {
 		return nil
 	}
-	d := jsonObject(a.Out)
-	if d == nil {
-		return nil
-	}
-	si := d["sync_info"]
-	if falsy(si) {
-		si = d["SyncInfo"]
-	}
-	raw, present := wire.Obj(si)["latest_block_height"]
-	if !present {
-		return nil
-	}
-	h, ok := pyInt(raw)
-	if !ok {
-		return nil
-	}
-	return &h
+	return wire.StatusHeight(jsonObject(a.Out))
 }

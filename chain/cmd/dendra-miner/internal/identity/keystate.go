@@ -9,16 +9,16 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 )
 
-// addressPattern is what `keys show -a` prints on success; its checksum is dendrad's (modea/keyring.py::_ADDRESS).
+// addressPattern is what `keys show -a` prints on success; its checksum is dendrad's.
 var addressPattern = regexp.MustCompile(`dendra1[0-9a-z]+`)
 
-// run is one `dendrad` call that reads the keyring: its exit code, or -1 when it could not be run (the
-// Python rc None: an executable not found, a timeout, an output over its bound), and both streams
-// (modea/keyring.py::run). The passphrase goes on stdin only.
+// run passes the passphrase only on stdin. It returns both streams and the exit code,
+// or -1 on launch failure, timeout or excessive output.
 func (k *Keyring) run(before string, args ...string) (int, string, string) {
 	out, stderr, err := chaincli.Command(before+k.Input(), args...)
 	if err == nil {
@@ -31,8 +31,7 @@ func (k *Keyring) run(before string, args ...string) (int, string, string) {
 	return -1, out, stderr + "\n" + err.Error()
 }
 
-// Explain is the keyring refusal a dendrad output carries, in words; "" when it carries none
-// (modea/keyring.py::explain).
+// Explain returns the keyring refusal in dendrad output, or an empty string.
 func Explain(text string) string {
 	if strings.Contains(text, "password must be at least") {
 		return fmt.Sprintf("the keyring passphrase is shorter than the %d characters dendrad requires", MinPassphrase)
@@ -45,7 +44,7 @@ func Explain(text string) string {
 	return ""
 }
 
-// LastLine is the last meaningful line of a dendrad output, at most 300 bytes (modea/keyring.py::last_line).
+// LastLine is the last meaningful line of a dendrad output, at most 300 bytes.
 func LastLine(text string) string {
 	var lines, keep []string
 	for _, ln := range strings.Split(text, "\n") {
@@ -77,11 +76,8 @@ func LastLine(text string) string {
 	return s
 }
 
-// ReadKey reads the key `name`: (KeyPresent, address), (KeyAbsent, why) or (KeyUnreadable, why). Absent
-// needs two readings that agree: dendrad's "not a valid name or address" (or "key not found") without a
-// passphrase refusal, and no `<name>.info` on the disk (modea/keyring.py::key_state). dendrad answers a
-// missing or wrong passphrase with the words of an absent key; taking it at its word would create a key in
-// place of the one it could not open.
+// ReadKey requires evidence from disk before declaring a key absent.
+// The CLI can report a missing key when the passphrase is wrong.
 func (k *Keyring) ReadKey(name string) (KeyState, string) {
 	rc, out, stderr := k.run("", append([]string{"keys", "show", name, "-a"}, k.Flags()...)...)
 	if m := addressPattern.FindString(out); rc == 0 && m != "" {
@@ -112,9 +108,7 @@ func (k *Keyring) ReadKey(name string) (KeyState, string) {
 	return KeyUnreadable, fmt.Sprintf("dendrad keys show %s exited %d: %s", name, rc, LastLine(text))
 }
 
-// ListKeys is every key, read by dendrad and compared with the disk. dendrad answers a wrong passphrase on
-// `keys list` with exit 0 and an empty list (measured): an answer that misses a key the disk holds is a
-// failed read, never "no key" (modea/keyring.py::list_keys).
+// ListKeys compares the CLI result with disk because a wrong passphrase can produce a successful empty listing.
 func (k *Keyring) ListKeys() ([]map[string]any, error) {
 	onDisk, err := KeyNames(k.Dir, k.Backend)
 	if err != nil {
@@ -128,18 +122,16 @@ func (k *Keyring) ListKeys() ([]map[string]any, error) {
 		return nil, Unreadable(fmt.Sprintf("dendrad keys list exited %d: %s", rc, LastLine(out+"\n"+stderr)))
 	}
 	var keys []map[string]any
-	var raw []any
-	if err := json.Unmarshal([]byte(out), &raw); err != nil || raw == nil && strings.TrimSpace(out) != "[]" {
+	if !utf8.ValidString(out) || json.Unmarshal([]byte(out), &keys) != nil || keys == nil {
 		return nil, Unreadable("dendrad keys list did not answer a JSON list")
 	}
 	read := map[string]bool{}
-	for _, v := range raw {
-		d, ok := v.(map[string]any)
-		if !ok {
-			return nil, Unreadable("dendrad keys list did not answer a JSON list")
+	for _, d := range keys {
+		name, ok := d["name"].(string)
+		if !ok || strings.TrimSpace(name) == "" || read[name] {
+			return nil, Unreadable("key list contains an invalid name")
 		}
-		keys = append(keys, d)
-		read[pyStr(d["name"])] = true
+		read[name] = true
 	}
 	var missing []string
 	for _, n := range onDisk {
@@ -150,9 +142,6 @@ func (k *Keyring) ListKeys() ([]map[string]any, error) {
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		return nil, Unreadable(fmt.Sprintf("the keyring holds %d key(s) and dendrad read %d: %s not read", len(onDisk), len(keys), strings.Join(missing, ", ")))
-	}
-	if keys == nil {
-		keys = []map[string]any{}
 	}
 	return keys, nil
 }

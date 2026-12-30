@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/stretchr/testify/require"
 )
 
 type declarationTransport func(*http.Request) (*http.Response, error)
@@ -57,9 +58,7 @@ func declarationCLI(t *testing.T) {
   exit 0
 fi
 H=AAAA`, 1)
-	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte(script), 0700))
 }
 
 func TestPublicDeclarationUsesOwnKeyAndReserve(t *testing.T) {
@@ -76,99 +75,44 @@ func TestPublicDeclarationUsesOwnKeyAndReserve(t *testing.T) {
 				signer = c.cfg.subsidyClient
 			}
 			address, err := c.fromAddress(signer)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			c.cfg.freeBudget = free
 			c.cfg.freeMaxInflight = 2
 			g := &gateway{cfg: c.cfg, payer: c, logf: c.logf,
 				quota: newQuotaState("", 100, 100, c.logf)}
 			g.quota.budgetDay = 2000
-			var height int64 = 20
-			committed, early := false, "0"
-			c.http.Transport = declarationTransport(func(r *http.Request) (*http.Response, error) {
-				out := httptest.NewRecorder()
-				out.Header().Set("x-cosmos-block-height", r.Header.Get("x-cosmos-block-height"))
-				switch r.URL.Path {
-				case bankBalances + address + "/by_denom":
-					fmt.Fprint(out, `{"balance":{"denom":"udndr","amount":"2000"}}`)
-				case verdictTxPath:
-					writeVerdictTx(out)
-				case "/cosmos/base/tendermint/v1beta1/blocks/latest":
-					fmt.Fprintf(out, `{"block":{"header":{"height":"%d"}}}`, height)
-				case jobsPath + "params":
-					fmt.Fprintf(out, `{"params":{"job_early_expiry_blocks":%q,"enforce_model_registry":false}}`, early)
-				case "/abci_query":
-					key, _ := hex.DecodeString(strings.TrimPrefix(r.URL.Query().Get("data"), "0x"))
-					var anchor [8]byte
-					binary.BigEndian.PutUint64(anchor[:], 10)
-					fmt.Fprintf(out, `{"result":{"response":{"code":0,"log":"","height":"%d","key":%q,"value":%q}}}`, height, base64.StdEncoding.EncodeToString(key), base64.StdEncoding.EncodeToString(anchor[:]))
-				case jobsPath + "job/job1", jobsPath + "job/job2", jobsPath + "job/job3":
-					id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-					fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"state":"open","fee":"1000"}}`, id, address)
-				case jobsPath + "assigned_committee/job1", jobsPath + "assigned_committee/job2", jobsPath + "assigned_committee/job3":
-					fmt.Fprint(out, `{"members":["primary","backup"]}`)
-				case jobsPath + "commit":
-					job := "job1"
-					key, _ := base64.StdEncoding.DecodeString(r.URL.Query().Get("pagination.key"))
-					if strings.HasPrefix(string(key), "job2") {
-						job = "job2"
-					}
-					if committed && strings.HasSuffix(string(key), "__backup") {
-						fmt.Fprintf(out, `{"commit":[{"job_id":%q}],"pagination":{}}`, job+"__backup")
-					} else {
-						fmt.Fprint(out, `{"commit":[],"pagination":{}}`)
-					}
-				default:
-					t.Fatalf("unexpected chain request %s", r.URL)
-				}
-				return out.Result(), nil
-			})
-			if err := c.openJob("job1", 1000, signer, ""); err != nil {
-				t.Fatal(err)
-			}
-			g.pollDeclarations(t.Context())
-			height++
-			g.pollDeclarations(t.Context()) // governed early expiry is disabled
-			if got := declarationBroadcasts(t); len(got) != 0 {
-				t.Fatalf("sent while disabled: %q", got)
-			}
-			committed, early = true, "10"
-			g.pollDeclarations(t.Context()) // a backup's commit bars the declaration
-			if got := declarationBroadcasts(t); len(got) != 0 {
-				t.Fatalf("sent for served job: %q", got)
-			}
-
-			committed = false
-			if err := c.openJob("job2", 1000, signer, ""); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("GW_DECLARATION_SIM", "text")
-			g.pollDeclarations(t.Context())
-			if got := declarationBroadcasts(t); len(got) != 0 {
-				t.Fatalf("used text as a gas estimate: %q", got)
-			}
-			t.Setenv("GW_DECLARATION_SIM", "")
-			height++
-			t.Setenv("GW_DECLARATION_GAS", "500001")
-			g.pollDeclarations(t.Context()) // one udndr above the reserve
-			if got := declarationBroadcasts(t); len(got) != 0 {
-				t.Fatalf("sent above the reserve: %q", got)
-			}
-			t.Setenv("GW_DECLARATION_GAS", "500000")
-			g.pollDeclarations(t.Context())
-			if got := declarationBroadcasts(t); len(got) != 0 {
-				t.Fatalf("retried at the same height: %q", got)
-			}
-			height++
-			if free {
-				g.quota.budgetDay = 1999
+			node := declarationNode{height: 20, early: "0"}
+			c.http.Transport = node.transport(t, address)
+			noBroadcast := func(why string) {
+				t.Helper()
 				g.pollDeclarations(t.Context())
 				if got := declarationBroadcasts(t); len(got) != 0 {
-					t.Fatalf("exceeded the free ledger: %q", got)
+					t.Fatalf("%s: %q", why, got)
 				}
+			}
+			require.NoError(t, c.openJob("job1", 1000, signer, ""))
+			g.pollDeclarations(t.Context())
+			node.height++
+			noBroadcast("sent while disabled")
+			node.committed, node.early = true, "10"
+			noBroadcast("sent for served job")
+
+			node.committed = false
+			require.NoError(t, c.openJob("job2", 1000, signer, ""))
+			t.Setenv("GW_DECLARATION_SIM", "text")
+			noBroadcast("used text as a gas estimate")
+			t.Setenv("GW_DECLARATION_SIM", "")
+			node.height++
+			t.Setenv("GW_DECLARATION_GAS", "500001")
+			noBroadcast("sent above the reserve")
+			t.Setenv("GW_DECLARATION_GAS", "500000")
+			noBroadcast("retried at the same height")
+			node.height++
+			if free {
+				g.quota.budgetDay = 1999
+				noBroadcast("exceeded the free ledger")
 				g.quota.budgetDay = 2000
-				height++
+				node.height++
 			}
 			g.pollDeclarations(t.Context())
 			if free && g.quota.spent != 612 {
@@ -177,7 +121,7 @@ func TestPublicDeclarationUsesOwnKeyAndReserve(t *testing.T) {
 			restarted := newChainClient(c.cfg, c.logf)
 			restarted.http, restarted.chainIDv = c.http, c.chainIDv
 			g.payer = restarted
-			height++
+			node.height++
 			g.pollDeclarations(t.Context())
 			got := declarationBroadcasts(t)
 			if len(got) != 1 || !strings.Contains(got[0], "--from "+signer+" ") || !strings.Contains(got[0], "--gas 800000 ") ||
@@ -185,14 +129,12 @@ func TestPublicDeclarationUsesOwnKeyAndReserve(t *testing.T) {
 				t.Fatalf("expected one ordered, fixed-gas declaration from the opening key after restart, got %q", got)
 			}
 
-			if err := restarted.openJob("job3", 1000, signer, ""); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, restarted.openJob("job3", 1000, signer, ""))
 			t.Setenv("GW_DECLARATION_SIM", "text")
 			raw, _ := os.ReadFile(os.Getenv("GW_LOG"))
 			previous := strings.Count(string(raw), "tx simulate -")
 			for range 5 {
-				height++
+				node.height++
 				g.pollDeclarations(t.Context())
 			}
 			raw, _ = os.ReadFile(os.Getenv("GW_LOG"))
@@ -211,9 +153,7 @@ func TestPublicUnknownDeclarationChargesFreeLedger(t *testing.T) {
 	c.cfg.freeBudget = true
 	c.cfg.freeMaxInflight = 1
 	address, err := c.fromAddress(c.cfg.subsidyClient)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	c.http.Transport = declarationTransport(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != bankBalances+address+"/by_denom" {
 			t.Fatalf("unexpected chain request %s", req.URL)
@@ -241,9 +181,7 @@ func TestPublicUnknownDeclarationChargesFreeLedger(t *testing.T) {
 		t.Errorf("%d seats are taken after a declaration, want the %d of the visitors", g.quota.busyAll, c.cfg.freeMaxInflight)
 	}
 	reloaded := ledger.reopen()
-	if err := reloaded.load(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, reloaded.load())
 	if reloaded.spent != c.cfg.gasReserve {
 		t.Fatalf("reloaded free ledger spent %d udndr, want %d", reloaded.spent, c.cfg.gasReserve)
 	}
@@ -252,9 +190,7 @@ func TestPublicUnknownDeclarationChargesFreeLedger(t *testing.T) {
 func declarationBroadcasts(t *testing.T) []string {
 	t.Helper()
 	raw, err := os.ReadFile(os.Getenv("GW_LOG"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var sent []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		if strings.HasPrefix(line, "tx jobs declare-unserved") && !strings.Contains(line, "--dry-run") {
@@ -274,22 +210,12 @@ func setupPrivateDeclaration(t *testing.T) (*gateway, *signerIndex, string, func
 	index, indexHandler := signerIndexFixture(t, c)
 	dir := filepath.Join(g.cfg.homeDir, "workload-receipts")
 	generation, err := journalGeneration(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	jobDir := filepath.Join(dir, deliveryID)
-	if err := os.Mkdir(jobDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := storeReply(jobDir, waitingReply()); err != nil {
-		t.Fatal(err)
-	}
-	if err := storeJournalJSON(dir, "budget", reservationBook{Version: 5, Jobs: map[string]signerReservation{}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(os.Getenv("GW_LOG"), []byte("tx jobs open-job\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Mkdir(jobDir, 0700))
+	require.NoError(t, storeReply(jobDir, waitingReply()))
+	require.NoError(t, storeJournalJSON(dir, "budget", reservationBook{Version: 5, Jobs: map[string]signerReservation{}}))
+	require.NoError(t, os.WriteFile(os.Getenv("GW_LOG"), []byte("tx jobs open-job\n"), 0600))
 	index.height = 51
 	c.http.Transport = declarationTransport(func(req *http.Request) (*http.Response, error) {
 		out := httptest.NewRecorder()
@@ -360,9 +286,7 @@ func TestPrivateDeclarationRespectsSettlementWindow(t *testing.T) {
 	g.cfg.dayBudget = 111
 	intent := acknowledgedSettlement{Hash: strings.Repeat("A", 64), Fee: 100, Cutoff: 40, Attempts: 1, Until: index.height}
 	dir := filepath.Join(root, deliveryID)
-	if err := storeJournalJSON(dir, "acknowledged-settlement", intent); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeJournalJSON(dir, "acknowledged-settlement", intent))
 	call(http.StatusAccepted)
 	if attempt, err := readDeclaration(dir); err != nil || attempt.Height != 0 {
 		t.Fatalf("declaration wrote an intent during the settlement window: %+v, %v", attempt, err)
@@ -387,9 +311,7 @@ func TestPrivateDeclarationStopsAfterThreeSimulations(t *testing.T) {
 		index.height++
 	}
 	raw, err := os.ReadFile(os.Getenv("GW_LOG"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	if count := strings.Count(string(raw), "tx simulate -"); count != 3 {
 		t.Fatalf("ran %d simulations for six requests, want three", count)
 	}
@@ -464,9 +386,7 @@ func TestPrivateDeclarationRetriesAnExpiredIntent(t *testing.T) {
 	g, index, root, call := setupPrivateDeclaration(t)
 	g.cfg.dayBudget = 111
 	saved := (workloadbudget.DeclarationAttempt{}).Start(index.height)
-	if err := storeJournalJSON(filepath.Join(root, deliveryID), "declaration", saved); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeJournalJSON(filepath.Join(root, deliveryID), "declaration", saved))
 	index.height += workloadbudget.DeclarationWindow
 	call(http.StatusOK)
 	if got := declarationBroadcasts(t); len(got) != 0 {
@@ -477,4 +397,51 @@ func TestPrivateDeclarationRetriesAnExpiredIntent(t *testing.T) {
 	if got := declarationBroadcasts(t); len(got) != 1 {
 		t.Fatalf("expired intent did not allow the remaining declaration attempt: %q", got)
 	}
+}
+
+type declarationNode struct {
+	height    int64
+	early     string
+	committed bool
+}
+
+func (n *declarationNode) transport(t *testing.T, address string) http.RoundTripper {
+	return declarationTransport(func(r *http.Request) (*http.Response, error) {
+		out := httptest.NewRecorder()
+		out.Header().Set("x-cosmos-block-height", r.Header.Get("x-cosmos-block-height"))
+		switch r.URL.Path {
+		case bankBalances + address + "/by_denom":
+			fmt.Fprint(out, `{"balance":{"denom":"udndr","amount":"2000"}}`)
+		case verdictTxPath:
+			writeVerdictTx(out)
+		case "/cosmos/base/tendermint/v1beta1/blocks/latest":
+			fmt.Fprintf(out, `{"block":{"header":{"height":"%d","chain_id":"dendra-mainnet"}}}`, n.height)
+		case jobsPath + "params":
+			fmt.Fprintf(out, `{"params":{"job_early_expiry_blocks":%q,"enforce_model_registry":false}}`, n.early)
+		case "/abci_query":
+			key, _ := hex.DecodeString(strings.TrimPrefix(r.URL.Query().Get("data"), "0x"))
+			var anchor [8]byte
+			binary.BigEndian.PutUint64(anchor[:], 10)
+			fmt.Fprintf(out, `{"result":{"response":{"code":0,"log":"","height":"%d","key":%q,"value":%q}}}`, n.height, base64.StdEncoding.EncodeToString(key), base64.StdEncoding.EncodeToString(anchor[:]))
+		case jobsPath + "job/job1", jobsPath + "job/job2", jobsPath + "job/job3":
+			id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			fmt.Fprintf(out, `{"job":{"job_id":%q,"client":%q,"state":"open","fee":"1000"}}`, id, address)
+		case jobsPath + "assigned_committee/job1", jobsPath + "assigned_committee/job2", jobsPath + "assigned_committee/job3":
+			fmt.Fprint(out, `{"members":["primary","backup"]}`)
+		case jobsPath + "commit":
+			job := "job1"
+			key, _ := base64.StdEncoding.DecodeString(r.URL.Query().Get("pagination.key"))
+			if strings.HasPrefix(string(key), "job2") {
+				job = "job2"
+			}
+			if n.committed && strings.HasSuffix(string(key), "__backup") {
+				fmt.Fprintf(out, `{"commit":[{"job_id":%q}],"pagination":{}}`, job+"__backup")
+			} else {
+				fmt.Fprint(out, `{"commit":[],"pagination":{}}`)
+			}
+		default:
+			t.Fatalf("unexpected chain request %s", r.URL)
+		}
+		return out.Result(), nil
+	})
 }

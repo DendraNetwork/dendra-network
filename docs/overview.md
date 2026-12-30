@@ -26,8 +26,7 @@ check the repository and the chain.
 ## Final Testnet Season
 
 The Final Testnet Season ended on 7 November 2026 at 23:59 UTC. It paid miners and judges testnet DNDR by a
-formula published in advance, on what the chain recorded and on the programme's published evidence, and anyone can
-recompute a ranked day with [`final_season_rank.py`](../services/final_season_rank.py). Each testnet DNDR the
+formula published in advance, on what the chain recorded and on the programme's published evidence. Each testnet DNDR the
 season paid becomes one mainnet DNDR, credited in the mainnet genesis to the address that received it, at most
 3 000 DNDR in total, taken from the community pocket. Faucet grants, transfers, on-chain job pay and the work
 subsidy of the testnet are not converted.
@@ -120,7 +119,7 @@ resolves within `audit_unwind_blocks` returns to the client, cut included. The m
 | Fact | Verify it yourself |
 |---|---|
 | **Supply starts at exactly 10,000,000 DNDR and can only fall.** `x/mint` is not in the binary, so no code path increases it; the soft burn on fees is the only thing that moves the total, and it moves it **down**. So the check is an **inequality, never an equality**: one denom, `0 < supply ≤ 10000000000000 udndr`, strictly below the genesis figure once any fee has burned, and never larger between two reads. Read it live. | `curl -s https://api.dendranetwork.com/rest/cosmos/bank/v1beta1/supply` should return exactly one entry, `denom: udndr`. Compare its `amount` against the genesis total `10000000000000` (in `https://api.dendranetwork.com/genesis.json`, `app_state.bank.supply`): it must be no larger, and strictly smaller once any fee has burned; the gap is the burn since genesis. Read it twice: it must never have grown. |
-| **The served genesis matches the one this repository pins.** The pinned digest, [`docker/GENESIS_SHA256`](../docker/GENESIS_SHA256), reaches you through the repository host, and `deploy/join.sh` refuses a served genesis that differs from it, so a truncated download and a forged genesis host are both caught. | `curl -s -o g.json https://api.dendranetwork.com/genesis.json && sha256sum g.json`, then compare with `GENESIS_SHA256` in `https://api.dendranetwork.com/network-info.txt` and with the line of this chain in `docker/GENESIS_SHA256` of your clone (`<chain_id>=<sha256>`); all three must agree. |
+| **The served genesis matches the one this repository pins.** The pinned digest, [`docker/GENESIS_SHA256`](../docker/GENESIS_SHA256), reaches you through the repository host, and `the node kit` refuses a served genesis that differs from it, so a truncated download and a forged genesis host are both caught. | `curl -s -o g.json https://api.dendranetwork.com/genesis.json && sha256sum g.json`, then compare with `GENESIS_SHA256` in `https://api.dendranetwork.com/network-info.txt` and with the line of this chain in `docker/GENESIS_SHA256` of your clone (`<chain_id>=<sha256>`); all three must agree. |
 | **The active validator set is read from the chain.** Bonded validators that are not jailed order the blocks; those that anchored a VRF key also contribute to the randomness beacon. The staking registry can also list a **jailed** validator, which keeps its stake but produces no blocks and contributes nothing to the beacon, so the active set is the one to read. Jail for downtime costs stake, which is why [`deploy/README.md`](../deploy/README.md#becoming-a-validator-read-this-first) states the cost of the role before you bond. | Active set: `curl -s https://api.dendranetwork.com/rpc/validators`, then read `result.total` and compare the `voting_power` values. Registry: `curl -s https://api.dendranetwork.com/rest/cosmos/staking/v1beta1/validators`, then read `status` and `jailed` on each; a validator in the active set is `BOND_STATUS_BONDED` with `jailed: false`. |
 | **A draw needs a validator VRF seed, counted block by block.** The launch genesis sets `committee_seed_source=1`, so a work assignment or a sampled audit draw happens only on a block where at least `committee_min_vrf_contributors` validators carried a VRF vote-extension ([`chain/x/jobs/keeper/audit_sampling.go`](../chain/x/jobs/keeper/audit_sampling.go), the `committee_seed_source == 1` branch), and only if those contributors carry at least two thirds of the committing power. Contributors are counted **per block**, so this reads as a rate: a validator contributes on the blocks its vote-extension reaches the proposer, and a jailed validator does not contribute. Jobs that found no seed are re-queued for a later block (the chain logs each deferral and emits an `audit_draw_deferred` event), and one whose retention reaches `audit_unwind_blocks` is refunded to its client. Deferral is **fail-closed** throughout: no retained payment released to the miner, no slash fired. | `dendrad query jobs committee-seed-health -o json`: compare `latest_contributors` against `committee_min_vrf_contributors`; a draw runs only when the first reaches the second, **for that block**. In `dendrad query jobs audit-deferred -o json`, `job_ids` lists the jobs the lottery selected whose jury was below the floor (`deferred_no_jury`); jobs deferred for want of a seed are not listed there, so read `dendrad query jobs held-summary -o json` (the retained total and the age of the oldest retention). `audits_opened` counts each job's first selection, whether deferred or anchored, plus human disputes. |
 | **The jury floor is set by a parameter.** An audit's jurors are drawn from the **declared judges** among the miners present in the job's frozen pool (availability proved in the current or previous window; a judge declares itself on chain and stays eligible while it answers), the jury excludes the miner under audit, and a verdict needs votes at the jury bar (`audit_min_quorum` when set, else the compiled floor, and at least two thirds of the anchored seats, `chain/x/jobs/keeper/antievasion.go::auditRelativeBar`), so an audit can only conclude once **at least `audit_min_quorum` declared judges are eligible and present, besides the miner under audit**. When an audit unwinds, the client gets the retained fee and protocol cut back and the miner keeps its stake. A stalled audit can unwind after `audit_unwind_blocks`. A sealed jury that finishes below the threshold can unwind sooner, and its votes may qualify the miner for a Reserve payment. Read the parameters from the chain. | `dendrad query jobs list-miner -o json`: `pagination.total` is the registered count, a ceiling on the present one · `dendrad query jobs miner-judge <miner_id>`: `declared` for one miner (no query lists the judges: read the miners you care about) · `dendrad query jobs params -o json`: read `audit_min_quorum` and `audit_unwind_blocks` · `dendrad query jobs held-summary -o json` shows what is retained and for how long. Over plain HTTP: `curl -s https://api.dendranetwork.com/rest/dendra/jobs/v1/miner` and `.../dendra/jobs/v1/params` |
@@ -272,33 +271,7 @@ carrier-grade NAT qualifies.
   balance, send DNDR. Keys stay in the browser. The same page is in this repository
   ([`wallet/web/index.html`](../wallet/web/index.html)) if you prefer to serve it yourself.
 
-**Content filter.** The gateway screens every prompt with a content filter before sealing it to the miner: a CPU
-regex stage (patterns kept out of the repository), and an LLM classifier stage built into
-[`services/content_filter.py`](../services/content_filter.py) that switches on with
-`DENDRA_GUARD_MODEL`.
-
-### Or run a separate local stack of your own
-
-This starts a **separate chain that is not connected to anything**: your own genesis, your own
-validator, no peers. It is for reading the code with something running in front of you, not for
-joining.
-
-```bash
-# `docker/Dockerfile.services` does `COPY --from=dendra.invalid/chain:build`, so the chain image must exist
-# before the services image is built. Compose does not order builds (`depends_on` orders start-up),
-# and a bare `up -d` on a clean machine fails with "pull access denied for dendra/chain", which points
-# at a registry when the missing piece is a local build step.
-docker compose build chain      # dendra/chain:latest (provides dendrad)
-docker compose build relay      # dendra/services:latest, which copies dendrad out of the image above
-docker compose up -d            # chain + relay + this local chain's faucet + gateway (content filter inlined) + reverse proxy
-```
-
-> **Run one or the other.** This stack binds `26657` and `26656`, ports a joining kit also uses.
-> It takes its chain id from `DENDRA_CHAIN_ID` and refuses to start without one; give it a name other
-> than a public network's, whose history it does not share.
-> The two run under different Docker project names, so a kit's "a node is already running" check
-> does not see this one, and the installation stops on a port already in use. If you started this stack
-> and then want to join, `docker compose down` first.
+**Content filter.** The gateway screens every prompt with a content filter before sealing it to the miner.
 
 ## Tokenomics (fixed supply, zero mint)
 
@@ -414,7 +387,7 @@ retention, so this stays checkable.
 
 On the public chat and API path the prompt reaches the Dendra gateway over HTTPS. The gateway runs the content filter,
 then seals the prompt to the serving miner's on-chain key with X25519 + HKDF-SHA256 + AES-256-GCM
-([`services/modea/crypto.py`](../services/modea/crypto.py)), and decrypts the answer it returns to you
+and decrypts the answer it returns to you
 over HTTPS.
 
 - **The gateway** reads the prompt, filters it, and encrypts it to the serving miner.
@@ -443,7 +416,6 @@ prompts.
 ```
 chain/               Cosmos SDK 0.54.4 chain (source of truth): x/{jobs,emission,modelregistry}, proto, genesis
 chain/cmd/           The binaries: the node, the services and the tools of the kits
-services/            Reference off-chain stack: gateway, miner, relay, client, judge glue, regex content-filter, exporter, faucet
 tokenomics/          Canonical economic model (tokenomics_v5)
 deploy/              Node / validator / miner kits + installers
 docker/              Dockerfiles, entrypoints, monitoring provisioning

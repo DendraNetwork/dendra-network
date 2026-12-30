@@ -1,6 +1,8 @@
 package presence
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -19,8 +21,7 @@ func (n *nodeChain) Run(args ...string) Answer {
 	return Answer{Out: "{}", Ran: true}
 }
 
-// Every read of the task carries the node flags before the "--" terminator, the epoch's included
-// (miner.py::read_plan_applied, read_jobs_version: [..., "--output", "json", *_node()]).
+// Every read of the task carries the node flags before the "--" terminator, the epoch's included.
 func TestReaderPutsNodeFlagsBeforeTheTerminator(t *testing.T) {
 	c := &nodeChain{}
 	read := Reader(c)
@@ -56,10 +57,45 @@ func TestGateFollowsTheRegistry(t *testing.T) {
 	}
 }
 
-// json.dumps with ensure_ascii escapes `DEL` (U+007F), as every character outside space to tilde.
-func TestPyQuoteEscapesDEL(t *testing.T) {
-	bs := string(rune(92))
-	if got, want := pyQuote("a"+string(rune(0x7f))+"b~ "), `"a`+bs+`u007fb~ "`; got != want {
-		t.Fatalf("pyQuote %q, want %q", got, want)
+func TestReceiptBytes(t *testing.T) {
+	p := Prover{Dir: t.TempDir()}
+	if !p.remember("A\x7f", Pending, pair{"epoch", 9}, pair{"earlier", []string{"a\n", "ö", "b\""}}, pair{"sends", 2}) {
+		t.Fatal("receipt write failed")
+	}
+	const want = `{"challenge": "A\u007f", "state": "pending", "epoch": 9, "earlier": ["a\n", "\u00f6", "b\""], "sends": 2}
+`
+	got, err := os.ReadFile(filepath.Join(p.Dir, RecordName))
+	if err != nil || string(got) != want {
+		t.Fatalf("receipt = %q, error %v", got, err)
+	}
+}
+
+func TestKitFlagRequiresTheRightVerb(t *testing.T) {
+	a := Answer{Ran: true, Out: "Usage:\r\n\n  dendrad tx jobs prove-availability [flags]\r", Err: "flags:\u2028  --kit-version uint"}
+	base := []string{"tx", "jobs"}
+	if Offers(a, base, "prove-availability", "--kit-version") != 1 || Offers(a, base, "prove", "--kit-version") != 0 {
+		t.Fatal("kit version flag attributed to the wrong verb")
+	}
+	if got := TxErr("header\runknown flag: --kit-version\nmore"); got != "unknown flag: --kit-version" {
+		t.Errorf("transaction error = %q", got)
+	}
+}
+
+func TestUpgradeNeedsValidHeightsAndVersions(t *testing.T) {
+	for _, tc := range []struct{ plan, modules string }{
+		{`{"height":"9223372036854775808"}`, `{}`},
+		{`{}`, `{"module_versions":[{"name":"jobs"}]}`},
+		{`{}`, `{"module_versions":[{"name":"jobs","version":"0"}]}`},
+		{`{}`, `{"module_versions":[{"name":"jobs","version":"1"},{"name":"jobs","version":"2"}]}`},
+	} {
+		run := func(args ...string) Answer {
+			if args[2] == "applied" {
+				return Answer{Ran: true, Out: tc.plan}
+			}
+			return Answer{Ran: true, Out: tc.modules}
+		}
+		if state, _, _ := ReadEpoch(run); state != EpochUnknown {
+			t.Errorf("%v gave %s", tc, state)
+		}
 	}
 }

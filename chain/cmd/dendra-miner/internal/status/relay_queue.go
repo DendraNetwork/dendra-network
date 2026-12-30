@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const relayOutageDelay = 2 * time.Minute
+const RelayOutageDelay = 2 * time.Minute
 
 // NotePresenceProof remembers an accepted proof independently of the last attempt.
 func (b *Board) NotePresenceProof(epoch, height uint64) {
@@ -47,7 +47,7 @@ func (b *Board) NoteRelayPoll(requests int, err error, now time.Time) {
 		if b.relayFailedSince.IsZero() {
 			b.relayFailedSince = now
 		}
-		if b.proofCoversWindow() && now.Sub(b.relayFailedSince) >= relayOutageDelay {
+		if b.proofCoversWindow() && now.Sub(b.relayFailedSince) >= RelayOutageDelay {
 			reading["warning"] = RelayQueueWarning(err.Error())
 		}
 	}

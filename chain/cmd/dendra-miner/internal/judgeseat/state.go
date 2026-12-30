@@ -8,16 +8,14 @@ import (
 
 func i64(v int64) *int64 { return &v }
 
-// MemWatch is memwatch.py::MemWatch: the mode of the judge decided on readings (Observe), with no input or
-// output of its own. It starts on demand except on a server whose ceiling is resident; under WSL it never
-// leaves on demand, since the Windows side is read only by the install survey.
+// MemWatch tracks whether the judge can keep its model loaded.
 type MemWatch struct {
 	conf          Settings
 	settingsError string
 	mode          string
 	modeSince     int64
 	modeWhy       string
-	gateState     string // "" is None: no gate decided yet
+	gateState     string // Empty until the first gate decision.
 	gateWhy       string
 	resident      *bool
 	wRef          *int64
@@ -33,7 +31,7 @@ type MemWatch struct {
 	limitFloor    *int64
 	loadS         any
 	unloads       int64
-	oomOwn        int64
+
 	oomJuror      int64
 	jurorOOMLast  *int64
 	strikes       int64
@@ -43,7 +41,6 @@ type MemWatch struct {
 	at            *int64
 }
 
-// NewMemWatch is MemWatch.__init__.
 func NewMemWatch(conf Settings, now float64, settingsError string) *MemWatch {
 	m := &MemWatch{conf: conf, settingsError: settingsError, mode: ModeOnDemand}
 	switch {
@@ -68,9 +65,7 @@ func NewMemWatch(conf Settings, now float64, settingsError string) *MemWatch {
 	return m
 }
 
-// Footprint is MemWatch.footprint: by preference the engine's own size of the loaded model, the drop of
-// MemAvailable around a load, the file plus its context cache, the declared figures, then the file alone (a
-// lower bound); a lower bound learned from a load that ran out of memory replaces any estimate below it.
+// Footprint prefers the loaded size reported by the engine over an estimate.
 func (m *MemWatch) Footprint() (*int64, string) {
 	if m.enginePs != nil {
 		return m.enginePs, "engine-ps"
@@ -101,8 +96,7 @@ func (m *MemWatch) setMode(mode, why string, now float64) {
 	m.modeWhy = why
 }
 
-// NoteJuror is MemWatch.note_juror: the juror's counters (its judge state), its last load and the loads it saw
-// run out of memory. It returns the new out-of-memory loads since the last reading, or 0.
+// NoteJuror records counters and the latest load, then returns the increase in out-of-memory events.
 func (m *MemWatch) NoteJuror(counters map[string]any) int64 {
 	if counters == nil {
 		return 0
@@ -135,9 +129,7 @@ func (m *MemWatch) NoteJuror(counters map[string]any) int64 {
 	return fresh
 }
 
-// NoteOOM is MemWatch.note_oom: a load ran out of memory, so on demand, and a pause that doubles at each
-// strike. Under a memory limit, with a footprint only estimated and within it, the limit is read as what
-// stopped the load and becomes the footprint's lower bound.
+// NoteOOM switches to on-demand loading and increases the delay after repeated failures.
 func (m *MemWatch) NoteOOM(now float64, who string) {
 	lim := m.conf.MemLimitMB
 	fp, src := m.Footprint()
@@ -151,8 +143,7 @@ func (m *MemWatch) NoteOOM(now float64, who string) {
 	m.setMode(ModeOnDemand, who+" ran out of memory loading the judge model", now)
 }
 
-// Observe is MemWatch.observe: one period. loaded is what the engine's /api/ps said (nil: not read). It
-// returns the actions: "unload" when the model must leave now.
+// Observe returns the actions for one period. A nil loaded means /api/ps could not be read.
 func (m *MemWatch) Observe(r Readings, loaded *bool, engineSize, fileMB *int64, now float64, kvMB, declaredMB *int64) []string {
 	m.at = i64(int64(now))
 	m.r = r
@@ -232,7 +223,6 @@ func (m *MemWatch) Observe(r Readings, loaded *bool, engineSize, fileMB *int64, 
 	return actions
 }
 
-// GateNow is MemWatch.gate_now.
 func (m *MemWatch) GateNow(r Readings, now float64) (string, string) {
 	if m.settingsError != "" {
 		return "closed", "the memory settings are written wrong: " + m.settingsError
@@ -248,8 +238,7 @@ func ptr[T any](p *T) any {
 	return *p
 }
 
-// Doc is MemWatch.doc: the `judge_memory` object of the daemon's heartbeat. Every field is written; null is
-// not read. settings_error names the memory settings written wrong (null when they read).
+// Doc writes every judge_memory field. Null means unread. Report invalid settings in settings_error.
 func (m *MemWatch) Doc() map[string]any {
 	fp, src := m.Footprint()
 	var gate, source, settingsError, ceiling any
@@ -279,5 +268,5 @@ func (m *MemWatch) Doc() map[string]any {
 		"swap_used_mb": ptr(r.SwapUsed), "swap_out_pages_period": ptr(m.swapOut),
 		"psi_some_avg10": ptr(r.PSISome10), "psi_full_avg10": ptr(r.PSIFull10),
 		"psi_some_avg300": ptr(r.PSISome300), "unloads": m.unloads,
-		"oom_seen": m.oomOwn + m.oomJuror, "pause_until": pause}
+		"oom_seen": m.oomJuror, "pause_until": pause}
 }

@@ -72,3 +72,36 @@ func TestAutoStakeSweepKeepsTheChosenTarget(t *testing.T) {
 		t.Fatalf("sweep keeps stake even with automatic staking off: %d %d %s", amount, code, line)
 	}
 }
+
+func TestInstallerReadsPolicyUnderStakeLock(t *testing.T) {
+	pointVerbsAt(t, "chain_id=\n")
+	previous := os.Args
+	defer func() { os.Args = previous }()
+	os.Args = []string{"dendra-miner", "stake", "check-policy"}
+	if err := applyNetwork("stake"); err != nil {
+		t.Errorf("local policy check requires a network: %v", err)
+	}
+	os.Args[2] = "add"
+	if err := applyNetwork("stake"); err == nil {
+		t.Error("funding accepted a broken network")
+	}
+	dir := t.TempDir()
+	args := []string{"check-policy", "--keydir", dir}
+	if got := captureMinerStdout(t, stakeCLI, args); got != "none\n" {
+		t.Fatalf("absent policy: %q", got)
+	}
+	if err := identity.WriteAutoStakePolicy(dir, identity.AutoStakePolicy{Mode: "target", Target: 2345678}); err != nil {
+		t.Fatal(err)
+	}
+	if got := captureMinerStdout(t, stakeCLI, args); got != "target 2345678\n" {
+		t.Fatalf("target: %q", got)
+	}
+	unlock, err := identity.LockStake(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if rc := stakeCLI(args); rc == 0 {
+		t.Fatal("read through an active withdrawal")
+	}
+}

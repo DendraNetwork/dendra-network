@@ -17,9 +17,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The reasoning of a job has its own allowance: it never uses the tokens the client asked for. The time starts with
-// the first token, so loading a model does not count, and stays well under the wait of the gateway (240 seconds). A
-// card that loses much of that time without an answer does not reason for a while, so as not to lose it on each job.
+// Reasoning has a separate time and token allowance. Start timing at the first token to exclude model loading.
 const (
 	reasoningTokens = 1024
 	reasoningRest   = 10 * time.Minute
@@ -32,14 +30,8 @@ var (
 	resting      sync.Map // of an engine's endpoint and model, the time until which it does not reason
 )
 
-// Answer serves a job: the model reasons first, and only its final answer is returned and counted. When the reasoning
-// is refused by the engine or passes its allowance, the job is asked again without it, within the same bound.
-func (e *Engine) Answer(prompt string, limit int, bound time.Duration) (string, int, int, error) {
-	return e.AnswerLive(prompt, limit, bound, nil)
-}
-
-// AnswerLive is Answer, and tells what the model is doing while it does it. A nil tell hears nothing, and the engine gets
-// the same requests as before. The answer returned is the only one: the words told are the same, or were withdrawn.
+// AnswerLive reports progress through tell. Only the final answer counts against the client's token limit.
+// If reasoning fails or takes too long, the direct attempt shares the original deadline.
 func (e *Engine) AnswerLive(prompt string, limit int, bound time.Duration, tell Tell) (string, int, int, error) {
 	if e.Name == "mock" {
 		return e.direct(prompt, limit, bound, tell)
@@ -94,9 +86,7 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration, words *te
 	defer cancel()
 	tokens := reasoningTokens + limit
 	if e.NumCtx > 0 {
-		// A context that fills loses the question, so the generation stops before. The template adds to the prompt, and
-		// text rarely takes more than a token for two bytes. The engine's "shift" would do the same, but it reloads the
-		// model each time a request without it, such as a probe, follows one with it.
+		// Stop generation before the context fills and the question falls out.
 		tokens = min(tokens, e.NumCtx-64-len(prompt)/2)
 	}
 	if tokens <= reasoningTokens {
@@ -108,6 +98,13 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration, words *te
 	if err != nil {
 		return "", 0, 0, err
 	}
+	// Reserve time for a direct answer. The engine timeout uses whole seconds.
+	firstWord := min(120*time.Second, bound/2)
+	if bound < time.Second {
+		firstWord = bound
+	}
+	silence := time.AfterFunc(firstWord, cancel)
+	defer silence.Stop()
 	resp, err := openStream(ctx, strings.TrimRight(e.Endpoint, "/")+"/api/generate", body)
 	if err != nil {
 		return "", 0, 0, err
@@ -154,6 +151,7 @@ func (e *Engine) reason(prompt string, limit int, bound time.Duration, words *te
 		}
 		if last.Response != "" {
 			patience.Stop()
+			silence.Stop()
 			response.WriteString(last.Response)
 			words.write(last.Response)
 			visible++

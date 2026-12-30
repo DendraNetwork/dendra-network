@@ -9,12 +9,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
-// MarkerJudge is the model an epoch marker names: the judge in force at the reading (an epoch marker must name a
-// judge model active at its height, x/jobs/keeper/job_models.go::commitModelAllowed), the sha256 of its first
-// weights artifact (its first adapter when it has no weights) and the digest of its compute configuration, as the
-// registry holds them. A marker is no inference: it anchors the root of a list of reveals, so every miner names
-// the same judge with the same values, whether it runs the judge or not. A judge whose record does not read, or
-// none in force, is an error, and the marker names no model.
+// MarkerJudge uses the active judge even on a miner that does not run it. A marker requires no inference.
 func MarkerJudge(c Chain) (id, weights, config string, err error) {
 	reg, err := ReadRegistry(c)
 	if err != nil {

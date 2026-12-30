@@ -13,15 +13,13 @@ import (
 )
 
 // MinerID is the identifier the chain derives from an account address: the chain's own function
-// (x/jobs/types/miner_id.go::MinerIDForAccount), which modea/miner_id.py::miner_id_for_account mirrors.
+// (x/jobs/types/miner_id.go::MinerIDForAccount).
 func MinerID(address string) (string, error) { return jobstypes.MinerIDForAccount(address) }
 
-// blockedModules are the module accounts the chain refuses to credit
-// (final_season_address.py::BLOCKED_MODULES, chain/app/app_config.go blockAccAddrs).
+// Exclude module accounts that the chain cannot credit.
 var blockedModules = []string{"fee_collector", "distribution", "bonded_tokens_pool", "not_bonded_tokens_pool", "nft"}
 
-// PayableAddress is "" when addr is an account that can receive a transfer, else why not
-// (final_season_address.py::payable_address, which decide_owner applies to the owner).
+// PayableAddress returns an empty string for a payable account or the reason for refusal.
 func PayableAddress(addr string) string {
 	hrp, raw, err := bech32.DecodeAndConvert(addr)
 	if err != nil || hrp != "dendra" {
@@ -43,10 +41,8 @@ func PayableAddress(addr string) string {
 // RegistryReader reads one miner's registry record; Registry is the chain's.
 type RegistryReader func(mid string) Registration
 
-// DecideOwner is the owner this miner runs under ("" = it registers itself), or an *OwnerError
-// (miner.py::decide_owner). mid is the identity this start resumed or the name given, addr this
-// machine's key. The registry decides when the volume and the setting disagree, because a miner that
-// exists on chain is a fact and a setting is a wish; an unread registry decides nothing.
+// DecideOwner returns an empty owner for self-registration. When the saved identity and settings
+// disagree, use the on-chain operator record. A failed registry read cannot settle the conflict.
 func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Writer) (string, error) {
 	configured = strings.TrimSpace(configured)
 	if configured != "" {
@@ -90,11 +86,7 @@ func DecideOwner(mid, addr, configured string, read RegistryReader, log io.Write
 	return "", nil
 }
 
-// Align returns the identifier the chain will accept, renaming the keyring key to match
-// (miner.py::align_identity). The chain derives it from the key that signs create-miner: this
-// machine's key, or in owner mode the owner's address. It runs before any key file is named after the
-// identifier. It never guesses: when the derivation fails, or the derived name is taken by another address,
-// or the rename does not read back, it keeps the current name and says why.
+// Align renames the signing key before deriving any identity filenames.
 func (k *Keyring) Align(name, addr, owner string, log io.Writer) string {
 	from := owner
 	if from == "" {

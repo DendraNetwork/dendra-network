@@ -1,7 +1,6 @@
 # The Go relay image (G77): dendra-relay alone, one static binary, on an empty base: no shell, no Python, no package
 # manager. Built off the host and pinned by digest (`dendra_host.sh image relay`), it runs on the mainnet host under
-# dendra/ops/hote/mainnet-host/compose/relay.yml. The testnet stack keeps its Python relay (docker/Dockerfile.services)
-# until its own switch; nothing that image reads changes here.
+# dendra/ops/hote/mainnet-host/compose/relay.yml.
 # Build context = repository root:
 #   docker build -f docker/Dockerfile.relay-go -t <registry>/dendra-relay:<version> .
 #

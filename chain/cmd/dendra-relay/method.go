@@ -7,7 +7,6 @@ import (
 	"strconv"
 )
 
-// The page repeats byte for byte the one the Python relay answers with, whose doctype keyword is in capitals.
 const doctypeWord = "DOCTYPE"
 
 func unsupportedMethod(w http.ResponseWriter, r *http.Request) {

@@ -139,95 +139,113 @@ func exitCLI(args []string) int {
 	undrain := flags.Bool("undrain", false, "allow the miner to work or join again")
 	yes := flags.Bool("yes", false, "leave the network once the miner service is stopped")
 	signed := flags.String("signed", "", "the owner's signed delete-miner JSON file, or - for stdin (with --yes)")
-	refuse := func(err error) int {
-		fmt.Fprintln(os.Stderr, "exit refused:", err)
-		return exitRefused
-	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitStopped
 		}
 		return exitRefused
 	}
-	actions := 0
-	for _, action := range []bool{*drain, *undrain, *yes} {
-		if action {
-			actions++
-		}
-	}
-	if flags.NArg() != 0 || actions != 1 || (*signed != "" && !*yes) {
-		return refuse(errors.New("choose --drain, --undrain, or --yes after stopping the miner service"))
+	if flags.NArg() != 0 || selected(*drain, *undrain, *yes) != 1 || *signed != "" && !*yes {
+		return exitRefusal(errors.New("choose --drain, --undrain, or --yes after stopping the miner service"))
 	}
 	release, err := lockMinerFile(*dir, ".miner-exit.lock")
 	if err != nil {
-		return refuse(err)
+		return exitRefusal(err)
 	}
 	defer release()
-	d := filepath.Join(*dir, "drain")
 	record, err := readExitRecord(*dir)
 	if err != nil {
-		return refuse(err)
+		return exitRefusal(err)
 	}
-	if *drain {
-		if record != nil {
-			return refuse(errors.New("an exit is already recorded; read it with " + hostcmd.Stopped("exit --yes") + " while the miner is stopped"))
-		}
-		var nonce [32]byte
-		rand.Read(nonce[:])
-		if err := wire.PrivateWrite(d, []byte(fmt.Sprintf("%x", nonce))); err != nil {
-			return refuse(err)
-		}
-		fmt.Println("Drain requested. Keep the miner running while existing work finishes.")
-		fmt.Println("When that work is finished, " + leave() + ".")
-		return exitStopped
-	}
-	if *undrain {
-		if record != nil && !record.Confirmed {
-			return refuse(errors.New("an exit transaction may still land; run " + hostcmd.Stopped("exit --yes") + " to check it"))
-		}
-		// Remove the completed exit record last. A restart during this command still sees the block.
-		if err := removeIfPresent(d); err != nil {
-			return refuse(err)
-		}
-		if err := removeIfPresent(exitRecordPath(*dir)); err != nil {
-			return refuse(err)
-		}
-		fmt.Println("Drain cleared. The miner may work or join again.")
-		return exitStopped
+
+	if *drain || *undrain {
+		return changeDrain(*dir, record, *drain)
 	}
 	stopRelease, err := lockMinerRun(*dir)
 	if err != nil {
-		return refuse(fmt.Errorf("the miner is still running (%w): %s", err, leave()))
+		return exitRefusal(fmt.Errorf("the miner is still running (%w): %s", err, leave()))
 	}
 	defer stopRelease()
 	acknowledged := minerStopAcknowledged(*dir)
 	if !acknowledged && record == nil {
-		return refuse(errors.New("no stop acknowledgement for this drain; start the miner, run " + hostcmd.Miner("exit --drain") + ", wait for its work to finish, then " + leave()))
+		return exitRefusal(errors.New("no stop acknowledgement for this drain; start the miner, run " +
+			hostcmd.Miner("exit --drain") + ", wait for its work to finish, then " + leave()))
 	}
 	settings, err := config.Load(*conf)
 	if err != nil {
-		return refuse(err)
+		return exitRefusal(err)
 	}
 	network, err := config.LoadNetwork(*networks, settings.Network)
 	if err != nil {
-		return refuse(err)
+		return exitRefusal(err)
 	}
 	mid, _ := identity.Resume(identity.MigrateResolvedIdentity(*dir), "")
 	if !safeKey.MatchString(mid) || !strings.HasPrefix(mid, "dm1") {
-		return refuse(errors.New("the key directory has no resolved miner identity"))
+		return exitRefusal(errors.New("the key directory has no resolved miner identity"))
 	}
 	if record != nil && (record.Miner != mid || record.Chain != network.ChainID) {
-		return refuse(errors.New("the exit record belongs to a different miner or chain"))
+		return exitRefusal(errors.New("the exit record belongs to a different miner or chain"))
 	}
 	node, local := settings.Nodes(network)
 	chaincli.Choose(minerNodes(node, local, network.ChainID, nil))
 	defer chaincli.Choose(nil)
 	chainID, err := pinnedChain(network.ChainID, node)
 	if err != nil {
-		return refuse(err)
+		return exitRefusal(err)
 	}
 	c := &chaincli.Chain{ID: mid, Node: node, ChainID: chainID}
-	reg := identity.Registry(c, mid)
+	return leaveChain(*dir, *signed, network.MinGasPrice, c, record, acknowledged)
+}
+
+func selected(options ...bool) int {
+	n := 0
+	for _, on := range options {
+		if on {
+			n++
+		}
+	}
+	return n
+}
+
+func exitRefusal(err error) int {
+	fmt.Fprintln(os.Stderr, "exit refused:", err)
+	return exitRefused
+}
+
+func changeDrain(dir string, record *exitRecord, drain bool) int {
+	d := filepath.Join(dir, "drain")
+	if drain {
+		if record != nil {
+			return exitRefusal(errors.New("an exit is already recorded; read it with " + hostcmd.Stopped("exit --yes") +
+				" while the miner is stopped"))
+		}
+		var nonce [32]byte
+		rand.Read(nonce[:])
+		if err := wire.PrivateWrite(d, []byte(fmt.Sprintf("%x", nonce))); err != nil {
+			return exitRefusal(err)
+		}
+		fmt.Println("Drain requested. Keep the miner running while existing work finishes.")
+		fmt.Println("When that work is finished, " + leave() + ".")
+		return exitStopped
+	}
+
+	if record != nil && !record.Confirmed {
+		return exitRefusal(errors.New("an exit transaction may still land; run " + hostcmd.Stopped("exit --yes") +
+			" to check it"))
+	}
+	// Remove the completed exit record last. A restart during this command still sees the block.
+	if err := removeIfPresent(d); err != nil {
+		return exitRefusal(err)
+	}
+	if err := removeIfPresent(exitRecordPath(dir)); err != nil {
+		return exitRefusal(err)
+	}
+	fmt.Println("Drain cleared. The miner may work or join again.")
+	return exitStopped
+}
+
+func leaveChain(dir, signed, gasPrice string, c *chaincli.Chain, record *exitRecord, acknowledged bool) int {
+	reg := identity.Registry(c, c.ID)
 	if reg.State == identity.RegistryUnread {
 		fmt.Fprintln(os.Stderr, "exit could not read the miner registration:", reg.Why)
 		return exitUnproven
@@ -240,29 +258,29 @@ func exitCLI(args []string) int {
 			code, cok := wire.ZeroUint(tx, "code")
 			if hok && h > 0 && cok && strings.EqualFold(wire.Text(tx["txhash"]), record.TxHash) {
 				if code != 0 {
-					return exitRejected(*dir, "delete-miner was included and failed: "+wire.Text(tx["raw_log"]))
+					return exitRejected(dir, "delete-miner was included and failed: "+wire.Text(tx["raw_log"]))
 				}
-				return confirmExit(*dir, c, record, h)
+				return confirmExit(dir, c, record, h)
 			}
 		}
 	}
 	if reg.State == identity.RegistryAbsent {
-		fmt.Fprintln(os.Stderr, "exit unverified: the registration is absent, but no successful delete-miner inclusion was read")
+		fmt.Fprintln(os.Stderr, "exit unverified: the registration is absent, but no successful delete-miner "+
+			"inclusion was read")
 		return exitUnproven
 	}
 	if record != nil {
 		if record.Confirmed {
-			return refuse(errors.New("the chain lists this miner again; clear the previous exit with --undrain first"))
+			return exitRefusal(errors.New("the chain lists this miner again; clear the previous exit with --undrain first"))
 		}
 		if !acknowledged {
-			return refuse(errors.New("the pending exit has no miner stop acknowledgement; rebroadcast refused"))
+			return exitRefusal(errors.New("the pending exit has no miner stop acknowledgement; rebroadcast refused"))
 		}
-		return broadcastExit(*dir, c, record, reg.Creator, false)
+		return broadcastExit(dir, c, record, reg.Creator, false)
 	}
-	return submitExit(*dir, *signed, network.MinGasPrice, c, reg)
+	return submitExit(dir, signed, gasPrice, c, reg)
 }
 
-// leave is the end of the exit, which runs once the drained miner is stopped.
 func leave() string {
 	return "stop the miner with " + hostcmd.Service("stop", "miner", "") + " and leave the network with " + hostcmd.Stopped("exit --yes")
 }
@@ -286,10 +304,7 @@ func submitExit(dir, signed, gasPrice string, c *chaincli.Chain, reg identity.Re
 		if err != nil {
 			return refuse(err.Error())
 		}
-		var fee []string
-		if price != "" {
-			fee = []string{"--gas-prices", price}
-		}
+		fee := []string{"--gas-prices", price}
 		prepared := identity.PrepareOwnerTx(deleteMiner, []string{c.ID}, reg.Creator, c.ChainID, c.NodeFlags(), fee, c.ID)
 		if !prepared.OK {
 			return refuse(strings.TrimSpace(prepared.Why + " " + prepared.ChainSaid))

@@ -82,7 +82,7 @@ func redoWorld(t *testing.T) (*sealedFake, *redoEngine) {
 	pc := digest([]byte(redoSalt+"|"+redoPrompt)) + ":" + answerCommitment(redoSalt, redoPrimaryAnswer)
 	f.set("commit-job1__dm1primary", fmt.Sprintf(`{"commit":{"prompt_commit":%q,"result_commit":%q,"model_id":"text-a"}}`, pc, featureEmbed(redoPrimaryAnswer)))
 	t.Setenv("DENDRA_MODEL_ID", "text-a") // the juror's work model, the primary's
-	// The adjudication is a paid message (chaincli.TxRetry): outside the running testnet it needs a gas price.
+	// The adjudication is a paid message (chaincli.TxRetry): it needs a gas price.
 	t.Setenv("DENDRA_MIN_GAS_PRICES", "0.025udndr")
 	return f, newRedoEngine(t)
 }
@@ -320,7 +320,7 @@ func TestAWaitingRedoKeepsTheJobOpenAfterTheAuditSeatConcludes(t *testing.T) {
 	}
 }
 
-// The adjudication pays a fee: outside the running testnet, with no gas price, it is refused before signing, and the
+// The adjudication pays a fee: with no gas price, it is refused before signing, and the
 // judge's log names the cause instead of an unreadable broadcast.
 func TestAnAdjudicationWithNoGasPriceSaysWhy(t *testing.T) {
 	f, _ := redoWorld(t)

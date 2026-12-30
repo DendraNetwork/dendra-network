@@ -114,7 +114,7 @@ func TestMinerSkipsIneligibleSettlements(t *testing.T) {
 		"mode zero":            `"query jobs params"*) echo '{"params":{"verification_mode":"0","fee_burn_bps":"500","protocol_fee_bps":"1500"}}' ;;`,
 		"node catching up":     status("dendra", 1000, true),
 		"chain not past delay": status("dendra", settlementDelayBlocks, false),
-		"other network":        status("dendra-testnet", 1000, false),
+		"other network":        status("dendra-other", 1000, false),
 		"simulation refused":   `"tx jobs settle-semantic"*"--dry-run"*) echo 'gas estimate: 120000' >&2; exit 1 ;;`,
 		"fee above cap":        `"tx jobs settle-semantic"*"--dry-run"*) echo 'gas estimate: 1000001' >&2 ;;`,
 		"no gas estimate":      `"tx jobs settle-semantic"*"--dry-run"*) echo 'simulated' >&2 ;;`,
@@ -133,9 +133,9 @@ func TestMinerSkipsIneligibleSettlements(t *testing.T) {
 func TestMinerDoesNotSettleOutsideTheMainnet(t *testing.T) {
 	m, sent := settlementFixture(t, `
 case "$*" in
-  status*) echo '{"node_info":{"network":"dendra-testnet"},"sync_info":{"latest_block_height":"1000","catching_up":false}}'; exit ;;
+  status*) echo '{"node_info":{"network":"dendra-other"},"sync_info":{"latest_block_height":"1000","catching_up":false}}'; exit ;;
 esac`)
-	m.chain.ChainID = "dendra-testnet"
+	m.chain.ChainID = "dendra-other"
 	m.settleAnswers(time.Now())
 	if got := callCount(t, sent); got != 0 {
 		t.Fatalf("settlement broadcast %d times on another chain", got)
@@ -219,7 +219,7 @@ func TestSettlementMarkerNamesChainMinerAndJob(t *testing.T) {
 	dir := t.TempDir()
 	base := settlementMarker(dir, "dendra", "m1", "w123")
 	for _, other := range []string{
-		settlementMarker(dir, "dendra-testnet", "m1", "w123"),
+		settlementMarker(dir, "dendra-other", "m1", "w123"),
 		settlementMarker(dir, "dendra", "m2", "w123"),
 		settlementMarker(dir, "dendra", "m1", "w124"),
 	} {

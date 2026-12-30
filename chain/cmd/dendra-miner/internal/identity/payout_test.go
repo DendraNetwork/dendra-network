@@ -42,7 +42,7 @@ case "$*" in
       p="$(payout "$@")"
       if [ -z "$p" ] && [ -f "$D/reg" ]; then p="$(sed -n 's/.*"payout_address":"\([^"]*\)".*/\1/p' "$D/reg")"; fi
       c="`+address+`"; [ -f "$D/creator" ] && c="$(cat "$D/creator")"
-      printf '{"miner":{"creator":"%s","operator":"`+address+`","region":"us","stake":"1000","payout_address":"%s"}}\n' "$c" "$p" > "$D/reg"
+      printf '{"miner":{"miner_id":"dm1x","creator":"%s","operator":"`+address+`","region":"us","stake":"1000","payout_address":"%s"}}\n' "$c" "$p" > "$D/reg"
     fi
     echo '{"txhash":"`+hash+`","code":0}' ;;
   *) exit 9 ;;
@@ -61,7 +61,7 @@ func payoutRegistrar(payout string, log *bytes.Buffer) *Registrar {
 }
 
 func record(creator, payout string) string {
-	return `{"miner":{"creator":"` + creator + `","operator":"` + address + `","region":"us","stake":"1000","payout_address":"` + payout + `"}}`
+	return `{"miner":{"miner_id":"dm1x","creator":"` + creator + `","operator":"` + address + `","region":"us","stake":"1000","payout_address":"` + payout + `"}}`
 }
 
 func txCalls(t *testing.T, dir, sub string) []string {
@@ -263,7 +263,7 @@ func TestOwnerFallbackLeavesAChosenPayout(t *testing.T) {
 		{"operator-named", owner, true, 2, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			rec := `{"miner":{"creator":"` + owner + `","operator":"` + c.operator + `","region":"us","stake":"1000","payout_address":"` + chosen + `"}}`
+			rec := `{"miner":{"miner_id":"dm1x","creator":"` + owner + `","operator":"` + c.operator + `","region":"us","stake":"1000","payout_address":"` + chosen + `"}}`
 			dir := fake(t, `case "$*" in
   "query jobs get-miner"*) echo '`+rec+`' ;;
   "query bank balances"*) echo '{"balances":[{"denom":"udndr","amount":"5"}]}' ;;
@@ -306,7 +306,7 @@ func TestOwnerWaitNeedsTheRecordedWallet(t *testing.T) {
 esac`)
 			record := func(payout string) {
 				t.Helper()
-				rec := `{"miner":{"creator":"` + wallet + `","operator":"` + address + `","region":"eu","stake":"1000"`
+				rec := `{"miner":{"miner_id":"dm1x","creator":"` + wallet + `","operator":"` + address + `","region":"eu","stake":"1000"`
 				if payout != "" {
 					rec += `,"payout_address":"` + payout + `"`
 				}

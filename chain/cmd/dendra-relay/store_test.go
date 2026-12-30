@@ -1,8 +1,6 @@
 package main
 
-// Translated from test_relay_store.py: a sealed reveal must survive a relay restart. Cases (8) and
-// (9) are the ones that turn red on a volatile store or a count-based eviction. A restart is a new
-// relay over the same directory, which is what a fresh process is.
+// A restart opens the same directory. Sealed reveals must survive until expiry even under space pressure.
 
 import (
 	"fmt"
@@ -15,7 +13,7 @@ import (
 )
 
 func TestStoreRoundTrip(t *testing.T) {
-	// test_relay_store.py (1): what is written reads back byte for byte.
+	// What is written reads back byte for byte.
 	dir := filepath.Join(t.TempDir(), "a")
 	s, err := openDiskStore(dir, storeKinds)
 	if err != nil {
@@ -37,7 +35,7 @@ func TestStoreRoundTrip(t *testing.T) {
 }
 
 func TestStoreFIFOOrderSurvivesRestart(t *testing.T) {
-	// test_relay_store.py (2): eviction stays oldest first.
+	// Eviction stays oldest first.
 	s, err := openDiskStore(filepath.Join(t.TempDir(), "b"), storeKinds)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +57,7 @@ func TestStoreFIFOOrderSurvivesRestart(t *testing.T) {
 }
 
 func TestStoreLoadDiscardsNothingOnCount(t *testing.T) {
-	// test_relay_store.py (3): only age evicts, at load and at deposit.
+	// Only age evicts, at load and at deposit.
 	s, err := openDiskStore(filepath.Join(t.TempDir(), "c"), storeKinds)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +88,7 @@ func TestStoreLoadDiscardsNothingOnCount(t *testing.T) {
 }
 
 func TestStoreHostileKeysNeverReachTheFilesystem(t *testing.T) {
-	// test_relay_store.py (4): the key decides nothing about the path; the names are digests.
+	// The key decides nothing about the path; the names are digests.
 	s, err := openDiskStore(filepath.Join(t.TempDir(), "d"), storeKinds)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +126,7 @@ func TestStoreHostileKeysNeverReachTheFilesystem(t *testing.T) {
 }
 
 func TestStoreUnwritableFailsClosed(t *testing.T) {
-	// test_relay_store.py (5) and (10): no silent memory fallback.
+	// No silent memory fallback.
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(blocker, []byte("this is a file"), 0o600); err != nil {
 		t.Fatal(err)
@@ -141,7 +139,7 @@ func TestStoreUnwritableFailsClosed(t *testing.T) {
 }
 
 func TestStoreCorruptRecordIgnoredAndCounted(t *testing.T) {
-	// test_relay_store.py (6): content is never guessed.
+	// Content is never guessed.
 	dir := filepath.Join(t.TempDir(), "e")
 	s, err := openDiskStore(dir, storeKinds)
 	if err != nil {
@@ -174,7 +172,7 @@ func TestStoreCorruptRecordIgnoredAndCounted(t *testing.T) {
 }
 
 func TestStoreRemove(t *testing.T) {
-	// test_relay_store.py (7): a second remove does not raise.
+	// A second remove does not raise.
 	s, err := openDiskStore(filepath.Join(t.TempDir(), "f"), storeKinds)
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +186,7 @@ func TestStoreRemove(t *testing.T) {
 }
 
 func TestRevealSurvivesRestart(t *testing.T) {
-	// test_relay_store.py (8): the relay reloads its reveals at startup; a relay without the boot
+	// The relay reloads its reveals at startup; a relay without the boot
 	// starts empty and this fails, which is the executed proof.
 	r := newTestRelay(t, nil)
 	sealed := []byte(`{"client_eph_pk":"aa","nonce":"bb","ct":"cc"}`)
@@ -208,7 +206,7 @@ func TestRevealSurvivesRestart(t *testing.T) {
 }
 
 func TestBudgetRefusesInsteadOfErasing(t *testing.T) {
-	// test_relay_store.py (9): no eviction by count or size; the new deposit is the one refused.
+	// No eviction by count or size; the new deposit is the one refused.
 	proof := []byte(`{"ct":"proof-audit-open"}`)
 	r := newTestRelay(t, nil)
 	one := costOf("traffic0", []byte{0})
@@ -244,7 +242,7 @@ func TestBudgetRefusesInsteadOfErasing(t *testing.T) {
 }
 
 func TestAgeEvictionMakesRoom(t *testing.T) {
-	// test_relay_store.py (9d, 9e, 9e2): expired entries are evicted, erased from disk, and their
+	// Expired entries are evicted, erased from disk, and their
 	// bytes are given back.
 	r := newTestRelay(t, nil)
 	unit := costOf("old0", []byte("x"))
@@ -284,7 +282,7 @@ func TestAgeEvictionMakesRoom(t *testing.T) {
 }
 
 func TestBudgetUnitIsTheByte(t *testing.T) {
-	// test_relay_store.py (13): a large deposit is refused by bytes while the store holds few
+	// A large deposit is refused by bytes while the store holds few
 	// entries, a small one still fits, and every entry is charged its overhead.
 	r := newTestRelay(t, nil)
 	small := bytesOf('s', 100)
@@ -324,7 +322,7 @@ func TestBudgetUnitIsTheByte(t *testing.T) {
 }
 
 func TestTotalRebuiltFromRecords(t *testing.T) {
-	// test_relay_store.py (14): after a restart the bytes charged equal the records reloaded.
+	// After a restart the bytes charged equal the records reloaded.
 	r := newTestRelay(t, nil)
 	for i := 0; i < 3; i++ {
 		r.put("req", fmt.Sprintf("r%d", i), bytesOf('R', 200))
@@ -345,7 +343,7 @@ func TestTotalRebuiltFromRecords(t *testing.T) {
 }
 
 func TestReplacementChargedDifference(t *testing.T) {
-	// test_relay_store.py (15): a rotated pub costs what it holds now; an identical retry is free.
+	// A rotated pub costs what it holds now; an identical retry is free.
 	r := newTestRelay(t, nil)
 	if err := r.put("pub", "m1", bytesOf('p', 300)); err != nil {
 		t.Fatal(err)
@@ -376,7 +374,7 @@ func TestReplacementChargedDifference(t *testing.T) {
 }
 
 func TestConflictBeforeFull(t *testing.T) {
-	// test_relay_store.py (16): a deposit that can never be accepted says 409, never 507.
+	// A deposit that can never be accepted says 409, never 507.
 	r := newTestRelay(t, nil)
 	small := bytesOf('s', 100)
 	r.put("req", "small0", small)
@@ -391,7 +389,7 @@ func TestConflictBeforeFull(t *testing.T) {
 }
 
 func TestReadKindBudgetFromEnv(t *testing.T) {
-	// test_relay_store.py (17): the environment raises the budget, never lowers it, and every
+	// The environment raises the budget, never lowers it, and every
 	// value that would not raise it is reported.
 	floor := kindBudgetFloor
 	cases := map[string]struct {
@@ -420,7 +418,7 @@ func TestReadKindBudgetFromEnv(t *testing.T) {
 }
 
 func TestAlarmSaidOnceAndTakenBack(t *testing.T) {
-	// test_relay_store.py (18): at 80% the kind is listed in /stats and the log says it once; under
+	// At 80% the kind is listed in /stats and the log says it once; under
 	// 75% the log takes it back; the count bound is published.
 	r := newTestRelay(t, nil)
 	unit := costOf("a0", []byte("z"))
@@ -532,7 +530,7 @@ func captureStdout(t *testing.T, fn func()) string {
 }
 
 func TestStartupAlarmLines(t *testing.T) {
-	// test_relay_store.py (19c): a store reloaded above the alarm is named at startup, and the
+	// A store reloaded above the alarm is named at startup, and the
 	// first deposit does not say it a second time.
 	r := newTestRelay(t, nil)
 	unit := costOf("v0", bytesOf('V', 50))
@@ -556,7 +554,7 @@ func TestStartupAlarmLines(t *testing.T) {
 }
 
 func TestRetentionCannotBeShortened(t *testing.T) {
-	// test_relay_store.py (9f, 9g): the environment lengthens the retention, never shortens it
+	// The environment lengthens the retention, never shortens it
 	// below the floor.
 	cfg := loadConfig(mapGetter{"DENDRA_RELAY_RETENTION": "1"}.Get, ".")
 	if cfg.retention < retentionFloor {
@@ -569,7 +567,7 @@ func TestRetentionCannotBeShortened(t *testing.T) {
 }
 
 func TestBrokenStoreRefusesToServe(t *testing.T) {
-	// test_relay_store.py (10): without a writable store, the relay refuses to serve.
+	// Without a writable store, the relay refuses to serve.
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	os.WriteFile(blocker, []byte("file"), 0o600)
 	r := newTestRelay(t, nil)
@@ -583,7 +581,7 @@ func TestBrokenStoreRefusesToServe(t *testing.T) {
 }
 
 func TestNoStoreValueDisablesPersistence(t *testing.T) {
-	// test_relay_store.py (11): no value of DENDRA_RELAY_STORE makes the relay volatile. The
+	// No value of DENDRA_RELAY_STORE makes the relay volatile. The
 	// loader folds every blank or exotic value onto the default directory, never onto nothing.
 	for _, val := range []string{"", "0", "off", "none", "false", ":memory:"} {
 		cfg := loadConfig(mapGetter{"DENDRA_RELAY_STORE": val}.Get, "/exe")
@@ -599,8 +597,7 @@ type mapGetter map[string]string
 func (m mapGetter) Get(k string) string { return m[k] }
 
 func TestNoIdentifierLeaksThroughStats(t *testing.T) {
-	// test_relay_hardening.py::test_NO_identifier_leaks_through_the_counters, held here too since
-	// this file builds the fullest store: no fragment of a deposited key may appear in /stats.
+	// Fill the store and check that no fragment of a deposited key appears in /stats.
 	r := newTestRelay(t, nil)
 	jid, mid := "job1785333936418", "miner7"
 	r.put("pub", jid+"__"+mid, []byte(`{"pub":"ab"}`))

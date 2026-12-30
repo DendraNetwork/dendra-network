@@ -67,7 +67,6 @@ func subject(query string, but ...map[string]bool) (out []string) {
 	return out
 }
 
-// firstLetters is what is compared of a word: "floods" and "flooding" are about the same thing.
 func firstLetters(w string) string {
 	for i := range w {
 		if utf8.RuneCountInString(w[:i]) == 5 {
@@ -77,8 +76,7 @@ func firstLetters(w string) string {
 	return w
 }
 
-// about counts the words that the beginning of a text holds. Nothing further is used of it, and a stranger's text can grow
-// eleven times once folded.
+// Count words only at the start of the text.
 func about(text string, words []string) (n int) {
 	text = Fold(text[:min(len(text), 8<<10)])
 	starts := map[string]bool{}

@@ -102,7 +102,7 @@ func TestDigestPolicyReadsTheNetworkFloor(t *testing.T) {
 	h.tick(board, now.Add(10*time.Hour), func(string) {})
 	check("KIT_MIN without its deadline: unreadable", false, true)
 
-	// The environment, when it names a floor, is read first (the testnet kit sets it from the same file).
+	// The environment, when it names a floor, is read first.
 	served = version + "KIT_MIN=" + digestKit + "\nKIT_DEADLINE=2020-01-01T00:00:00Z\n"
 	h.tick(board, now.Add(12*time.Hour), func(string) {})
 	t.Setenv("DENDRA_KIT_MIN", fmt.Sprint(judgeAnswerDigestKit-1))

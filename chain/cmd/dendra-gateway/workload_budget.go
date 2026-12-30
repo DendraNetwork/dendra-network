@@ -446,7 +446,11 @@ func (c *chainClient) consumeWorkload(m *txMeter, address, op, amount string, si
 		}
 	}
 	if op == "settle-semantic" && m.primary != "" {
-		if err := c.unpaidPrimaryAt(r.Job, m.primary, address, r.Fee, h.Head); err != nil {
+		model := m.quotedModel
+		if m.delivery != nil {
+			model = m.delivery.Model
+		}
+		if err := c.unpaidPrimaryAt(r.Job, m.primary, address, model, r.Fee, h.Head); err != nil {
 			return err
 		}
 	}

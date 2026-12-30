@@ -144,7 +144,7 @@ case "$1,$2,$3" in
  status,*,*) echo '{"node_info":{"network":"dendra-bench"},"sync_info":{"latest_block_height":"'"$height"'","latest_block_time":"2031-01-01T00:00:00Z","catching_up":false}}' ;;
  query,jobs,get-miner)
    case "$*" in *"--height "*) [ -f "$D/pinned-unread" ] && exit 1 ;; esac
-   echo "{\"miner\":{\"creator\":\"%s\",\"operator\":\"%s\",\"stake\":\"$stake\"}}" ;;
+   echo "{\"miner\":{\"miner_id\":\"dm1bench\",\"creator\":\"%s\",\"operator\":\"%s\",\"stake\":\"$stake\"}}" ;;
  query,auth,account)
    [ -f "$D/seq-unread" ] && { echo '{"account":{}}'; exit 0; }
    echo '{"account":{"address":"%s","account_number":"9","sequence":"4"}}' ;;

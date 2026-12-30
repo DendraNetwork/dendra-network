@@ -17,9 +17,7 @@ var (
 	tomlSectionLine = regexp.MustCompile(`^\s*(\[\[?)\s*([A-Za-z0-9_.-]+)\s*(\]\]?)\s*(#.*)?$`)
 )
 
-// tomlString is s as a TOML basic string. Only the characters of the values node-init writes are taken (addresses,
-// peers, hashes, prices, paths): a quote, a backslash or a control character would need an escape, and is refused
-// instead of escaped.
+// Escape configuration values as TOML basic strings.
 func tomlString(s string) (string, error) {
 	if !tomlSafeString.MatchString(s) {
 		return "", fmt.Errorf("%q holds a character node-init does not write into a TOML string", s)
@@ -31,11 +29,7 @@ func tomlInt(n uint64) string { return strconv.FormatUint(n, 10) }
 
 func tomlBool(b bool) string { return strconv.FormatBool(b) }
 
-// applyTOML writes sets into content, a configuration file the node's own `init` wrote (CometBFT's config.toml or the
-// SDK's app.toml), line by line: the line of each key in its section is replaced, every other line is kept as it is,
-// comments included. A key that is absent from its section, or present twice, is a refusal: the template of this
-// dendrad is not the one node-init was written for, and appending a key it may not read would be a silent default.
-// It answers the new content and one line per value that changed ("[p2p] seeds: old -> new"), none when nothing did.
+// applyTOML edits the node's generated configuration in place.
 func applyTOML(name string, content []byte, sets []tomlSet) ([]byte, []string, error) {
 	lines := strings.Split(string(content), "\n")
 	type place struct{ section, key string }

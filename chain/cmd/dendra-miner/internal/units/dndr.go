@@ -1,6 +1,4 @@
-// Package units writes amounts the way the kit shows them (R277): in DNDR, with the decimals the amount needs, never
-// in udndr. The chain counts 1 DNDR as 1 000 000 udndr; the udndr is written only in a technical log line, in
-// parentheses after the DNDR (Technical).
+// Package units displays chain amounts in DNDR without losing fractional units.
 package units
 
 import (
@@ -8,7 +6,7 @@ import (
 	"strings"
 )
 
-// PerDNDR is the number of udndr in one DNDR (the chain's six decimals, R277).
+// PerDNDR converts displayed DNDR to the chain's integer unit.
 const PerDNDR = 1_000_000
 
 // DNDR writes an amount of udndr as DNDR: the whole part, then the decimals that are not zero, then " DNDR".

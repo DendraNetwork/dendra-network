@@ -70,9 +70,9 @@ func TestChangedNetworkFileIsRefused(t *testing.T) {
 
 // The signature names its network: the file and signature of one network copied under another name are refused.
 func TestAnotherNetworksSignatureIsRefused(t *testing.T) {
-	nets := signedTree(t, "testnet")
+	nets := signedTree(t, "other")
 	for _, suffix := range []string{".conf", ".conf.sig"} {
-		b, err := os.ReadFile(filepath.Join(nets, "testnet"+suffix))
+		b, err := os.ReadFile(filepath.Join(nets, "other"+suffix))
 		if err != nil {
 			t.Fatal(err)
 		}

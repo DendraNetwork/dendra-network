@@ -1,11 +1,4 @@
-// Package judgerole decides the judge role of a miner running judge=auto: the port of what deploy/join.sh
-// decides for a miner without --judge or --no-judge (its default seat, its disk floor, its survey seat), on the
-// gate of deploy/hw_probe.sh. Three answers, never two: on, off (a reading says no: the seat withdraws a
-// declaration) and unread (nothing was read: no seat opens, nothing is declared or withdrawn, the role is read
-// again later). The one voluntary difference with join.sh is that unread: a gate, a disk or a survey that join.sh
-// could not read gives it JUDGE=0, and its daemon then withdraws the declaration (miner.py::judge_action).
-//
-// Each rule names the shell function it ports. Benches run the shipped scripts on fabricated inputs and compare.
+// Package judgerole evaluates hardware, disk space and memory for automatic judge selection.
 package judgerole
 
 import (
@@ -14,9 +7,7 @@ import (
 	"strings"
 )
 
-// The figures of deploy/hw_probe.sh the gate reads: the list of judge models the environment may only narrow
-// (_JUDGE_ALLOW_HARD), the judge model of the CPU (MOE_CPU_MODEL), the RAM it needs (MOE_CPU_MIN_RAM_MB) and the
-// floor that RAM never goes under. judgerole_test.go compares each with the line of the shipped probe.
+// Keep these limits consistent with the installer's hardware probe.
 const (
 	JudgeAllowHard  = "mistral-nemo,qwen3:30b-a3b-instruct-2507-q4_K_M"
 	DefaultModel    = "qwen3:30b-a3b-instruct-2507-q4_K_M"
@@ -63,9 +54,7 @@ func minRAMMB(getenv func(string) string) int64 {
 	return HardMinRAMMB
 }
 
-// allowList is hw_probe.sh's JUDGE_ALLOW: the hard list, narrowed by DENDRA_JUDGE_ALLOWLIST, kept in the order the
-// operator wrote it. An empty intersection is an empty list: nothing is allowed, and the defaults are not
-// restored.
+// The operator may narrow the list of eligible models.
 func allowList(getenv func(string) string) string {
 	want := getenv(AllowlistEnv)
 	if want == "" {
@@ -86,9 +75,7 @@ func allowed(list, model string) bool {
 	return model != "" && strings.Contains(","+list+",", ","+model+",")
 }
 
-// ReadGate is the gate of deploy/hw_probe.sh (CAN_JUDGE and the --can-judge mode). ramMB is `free -m`'s
-// total in MiB, nil when it was not read: the gate then decides nothing (unknown), since an unread gate is not a
-// pass. Read, it is true when the RAM reaches MOE_CPU_MIN_RAM_MB and the judge model is on the allow-list.
+// ReadGate checks whether this host is eligible to judge.
 func ReadGate(ramMB *int64, getenv func(string) string) (Gate, string) {
 	if ramMB == nil {
 		return GateUnknown, "the system RAM was not read, so whether this machine reaches the judge's floor is unknown"
@@ -107,9 +94,7 @@ func ReadGate(ramMB *int64, getenv func(string) string) (Gate, string) {
 	return GateTrue, fmt.Sprintf("%d MiB of system RAM reaches the judge's floor of %d MiB, with %s", *ramMB, min, model)
 }
 
-// FloorGB is check_prereqs's disk floor: DENDRA_MIN_DISK_GB_JUDGE, 32 when empty. A value that is no number is not
-// read (nil): join.sh compares it with an error the shell drops, which lets any disk through, and a floor that
-// cannot be read must not pass anything here.
+// FloorGB follows the installer's minimum free space for a judge.
 func FloorGB(getenv func(string) string) *int64 {
 	raw := getenv(FloorEnv)
 	if raw == "" {

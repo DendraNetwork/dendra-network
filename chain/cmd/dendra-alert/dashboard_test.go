@@ -403,9 +403,6 @@ func TestDashboardLinesAreTheLinesOfTheNetworkCommand(t *testing.T) {
 	if v := at(t, m, "capacity", "kits").([]any); len(v) != 2 || fmt.Sprint(v[0]) != "map[kit:4 nodes:map[known:true value:57]]" {
 		t.Errorf("kits are %v", v)
 	}
-	if v := at(t, m, "season", "ungraded_ranked_days"); fmt.Sprint(v) != "[0 1 6]" {
-		t.Errorf("ungraded days are %v", v)
-	}
 }
 
 func TestDashboardActiveMiners(t *testing.T) {
@@ -464,7 +461,6 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 	t.Run("omitted fields are zeros", func(t *testing.T) {
 		x := newDashFixture(t, dashListenAddr)
 		x.fake.body("/capacity", `{"onchain":{"measured":true,"present":0},"verified":{"judge_roles":{}}}`)
-		x.fake.body("/final-season/v1/status", `{"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`)
 		x.fake.body("/rest/cosmos/gov/v1/proposals", `{}`)
 		x.fake.body("/rest/dendra/jobs/v1/params", `{"params":{"min_stake":"1000000"}}`)
 		x.fake.body("/network-info.txt", "CONSENSUS_EPOCH=15\n")
@@ -473,13 +469,11 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 			t.Errorf("omitted fields must read in full: %v", at(t, m, "unreadable"))
 		}
 		for _, p := range [][]string{{"capacity", "live_nodes"}, {"capacity", "proven_nodes"},
-			{"capacity", "present"}, {"capacity", "judges_active"}, {"min_kit_version"}, {"season", "day"},
+			{"capacity", "present"}, {"capacity", "judges_active"}, {"min_kit_version"},
 			{"info", "kit_version"}, {"info", "kit_min"}} {
 			same(t, strings.Join(p, "."), at(t, m, p...), known0)
 		}
 		same(t, "kits", at(t, m, "capacity", "kits"), []any{})
-		same(t, "ended", at(t, m, "season", "ended"), false)
-		same(t, "ungraded days", at(t, m, "season", "ungraded_ranked_days"), []any{})
 		same(t, "kit_deadline", at(t, m, "info", "kit_deadline"), map[string]any{"known": true, "value": nil})
 	})
 
@@ -515,7 +509,7 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 	t.Run("nothing reachable", func(t *testing.T) {
 		x := newDashFixture(t, dashListenAddr)
 		for _, p := range []string{"/rpc/status", "/capacity", "/network-info.txt", "/rest/cosmos/gov/v1/proposals",
-			"/final-season/v1/status", "/rest/dendra/jobs/v1/params"} {
+			"/rest/dendra/jobs/v1/params"} {
 			x.fake.fail(p, 500)
 		}
 		m := x.apiJSON()
@@ -524,12 +518,9 @@ func TestDashboardJSONKeepsUnknownDistinctFromZero(t *testing.T) {
 		same(t, "interval_seconds", at(t, m, "chain", "interval_seconds"), nil)
 		same(t, "epoch", at(t, m, "info", "epoch"), unknown)
 		same(t, "min kit", at(t, m, "min_kit_version"), unknown)
-		same(t, "day", at(t, m, "season", "day"), unknown)
-		same(t, "ended", at(t, m, "season", "ended"), nil)
-		same(t, "ungraded days", at(t, m, "season", "ungraded_ranked_days"), nil)
 		same(t, "proposals read", at(t, m, "proposals", "read"), false)
-		if n := len(at(t, m, "unreadable").([]any)); n != 6 {
-			t.Errorf("%d unreadable sources, want 6", n)
+		if n := len(at(t, m, "unreadable").([]any)); n != 5 {
+			t.Errorf("%d unreadable sources, want 5", n)
 		}
 	})
 
@@ -561,10 +552,6 @@ func TestDashboardUnknownMarksFollowTheQuestionMarks(t *testing.T) {
 		{"null live nodes", "/capacity", `{"live_nodes":null,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"4":3}}}`},
 		{"null kit count", "/capacity", `{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"4":null}}}`},
 		{"kit key not a number", "/capacity", `{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"x":3}}}`},
-		{"null ended", "/final-season/v1/status", `{"day":3,"ended":null,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`},
-		{"null day", "/final-season/v1/status", `{"day":null,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`},
-		{"no end time", "/final-season/v1/status", `{"day":3,"ended":false,"ungraded_ranked_days":[]}`},
-		{"ungraded list absent", "/final-season/v1/status", `{"day":3,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"}}`},
 		{"proposal of another status", "/rest/cosmos/gov/v1/proposals", `{"proposals":[{"id":"9","title":"t","status":"PROPOSAL_STATUS_PASSED","voting_end_time":"2026-11-05T16:00:00Z"}]}`},
 		{"proposal without end time", "/rest/cosmos/gov/v1/proposals", `{"proposals":[{"id":"9","title":"t","status":"PROPOSAL_STATUS_VOTING_PERIOD"}]}`},
 		{"more than one page", "/rest/cosmos/gov/v1/proposals", `{"proposals":[],"pagination":{"next_key":"AAEC"}}`},

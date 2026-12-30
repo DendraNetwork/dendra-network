@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,9 +39,7 @@ func (c *chain) judgeJobs(flags ...string) ([]judgeJob, error) {
 	return c.judgeJobsFrom(nil, flags...)
 }
 
-// judgeJobsFrom reads the job listing through shared, so that the reveal worker of the same process uses the same
-// walk (jobwalk.Shared); a listing at a fixed height (flags) is never shared. A page that fails is asked for again,
-// and an unread listing names dendrad's answer (jobwalk.Walk).
+// Share current listings only. A fixed height requires a separate walk.
 func (c *chain) judgeJobsFrom(shared *jobwalk.Shared, flags ...string) ([]judgeJob, error) {
 	var jobs []judgeJob
 	// The live voting pass needs the primary. A withdrawal at a fixed height
@@ -76,9 +76,7 @@ func (c *chain) judgeJobsFrom(shared *jobwalk.Shared, flags ...string) ([]judgeJ
 	return jobs, nil
 }
 
-// judgeJobOf reads one job row of x/jobs, from the listing (`from` list-job) or from get-job: its id, its state and
-// the markers the pass reads in it, its primary (required on a dispute still open, except at a withdrawal's fixed
-// height) and its dispute height.
+// Decode the same job fields for seat queries and full listings.
 func judgeJobOf(row object, from string, withdrawalSnapshot bool) (judgeJob, error) {
 	id, _ := firstField(row, "job_id", "jobId").(string)
 	state, _ := firstField(row, "state", "State").(string)
@@ -94,7 +92,26 @@ func judgeJobOf(row object, from string, withdrawalSnapshot bool) (judgeJob, err
 	if disputed && !resolved && !withdrawalSnapshot && !judgeJobID.MatchString(primary) {
 		return judgeJob{}, errors.New("disputed job has no readable primary")
 	}
-	height, _ := pythonInt(firstField(row, "dispute_height", "disputeHeight"))
+	// Genesis subtracts the age of an imported dispute from the initial height.
+	var height int
+	raw, present := row["dispute_height"]
+	if alias, ok := row["disputeHeight"]; ok {
+		if present {
+			return judgeJob{}, errors.New("ambiguous dispute height")
+		}
+		raw, present = alias, true
+	}
+	if present {
+		s, _ := raw.(string)
+		if n, ok := raw.(json.Number); ok {
+			s = n.String()
+		}
+		var err error
+		height, err = strconv.Atoi(s)
+		if err != nil || strings.HasPrefix(s, "+") {
+			return judgeJob{}, errors.New("invalid dispute height")
+		}
+	}
 	return judgeJob{id: id, primary: primary, state: state, height: height, disputed: disputed && !resolved, resolved: resolved}, nil
 }
 
@@ -102,23 +119,13 @@ func judgeJobOf(row object, from string, withdrawalSnapshot bool) (judgeJob, err
 // again: the query arrives with an upgrade of the chain, and asking on every pass of 4 s would be one more call each.
 const judgeSeatsRecheck = 10 * time.Minute
 
-// judgeSeatsUnknown is what dendrad prints when the query is not known, from the shipped code: a dendrad built before
-// it (cobra: `unknown command "judge-seats" for "dendrad query jobs"`), a chain that does not route it over the
-// CometBFT RPC (cosmos-sdk baseapp/abci.go::Query: "unknown query path", which client/query.go::sdkErrorToGRPCError
-// gives as codes.Unknown), or over gRPC (grpc-go server.go: codes.Unimplemented, "unknown method JudgeSeats").
+// Recognize a missing seat query separately from an unavailable node.
 var judgeSeatsUnknown = regexp.MustCompile(`unknown command "judge-seats"|unknown query path|code = Unimplemented\b`)
 
 // errJudgeSeatsUnknown says that the chain or the local dendrad does not know the JudgeSeats query.
 var errJudgeSeatsUnknown = errors.New("JudgeSeats is not known here")
 
-// judgeSeatJobs is the jobs this identity holds an open seat on, from the JudgeSeats query (chain branch of the
-// judges: x/jobs/keeper/query_judge_seats.go, proto/dendra/jobs/v1/query.proto; autocli command `query jobs
-// judge-seats [miner_id] --start-after <next_key>`), each job read once with get-job so that the pass sees the same
-// row as from the listing. The kit holds no generated client for the query: it goes through dendrad's autocli, so a
-// dendrad built before the query answers errJudgeSeatsUnknown, like a chain that does not route it. The answer is
-// all the seats or an error: a page that does not read, a seat that names no job, a page key that does not move, or a
-// seated job that does not read. A job gone since its seat was listed (NotFound) is left out, as the query itself
-// leaves out a job that is gone or resolved.
+// judgeSeatJobs follows the seat cursor. A job may disappear between listing its seat and fetching it.
 func (c *chain) judgeSeatJobs() ([]judgeJob, error) {
 	var ids []string
 	seen := map[string]bool{}
@@ -195,14 +202,7 @@ func (c *chain) judgeSeatJobs() ([]judgeJob, error) {
 	return jobs, nil
 }
 
-// listJobs is the jobs a judge pass looks at. It is the one place the pass learns its seats. The JudgeSeats query
-// gives the jobs this identity is seated on (judgeSeatJobs); a chain or a dendrad that does not know it is answered
-// by the walk of the whole listing, read once for the judge and the reveal worker of this process (w.walks, its
-// pages replayed by jobwalk.Walk), and is asked again judgeSeatsRecheck later. A JudgeSeats that the chain knows but
-// that does not read also gives the walk, for this pass only, and its cause is printed once until it changes.
-//
-// With the seats, a job this identity holds no seat on is not looked at: the ledger counts no "not-seated" for it,
-// and the reveal worker walks the listing on its own.
+// listJobs falls back to a shared full walk when the chain or the CLI lacks the seat query.
 func (w *judgeWorker) listJobs() ([]judgeJob, error) {
 	return w.takeList(w.askList(time.Now().Before(w.seatsOff)))
 }
@@ -216,7 +216,6 @@ type jobList struct {
 	seatsErr   error
 }
 
-// askList reads the list and changes nothing in the worker: relist runs it beside the sealed duties.
 func (w *judgeWorker) askList(walk bool) jobList {
 	l := jobList{seatsAsked: !walk}
 	if l.seatsAsked {
@@ -265,9 +264,7 @@ func (c *chain) judgeRead(sub, key string, flags ...string) (object, bool, error
 	return d, false, err
 }
 
-// judgeSeatsState is the state of a job's seats for the judging loop, from this judge's answers on its two juries
-// (judgeSeatOn): the audit jury's, as before the redo jury was read, except that a seat on the redo jury makes it
-// "seated". judgeWorker.watchSeats keeps the answers and reads again those that are not definite.
+// Track both juries when the same dispute assigns two seats.
 func judgeSeatsState(audit, redo string) string {
 	switch {
 	case audit == "seated" || redo == "seated":
@@ -407,11 +404,7 @@ func openJudgeIdentity(id, dir string) (chain, []byte, error) {
 	return c, sk, nil
 }
 
-// judgeModel picks the judge model in this order: the command line, the judge model in force on the chain
-// (`x/modelregistry/keeper/is_active.go::CurrentOfKind`, read through `query modelregistry current-models`),
-// DENDRA_JUDGE_MODEL_ID, the compiled default. The model in force is the one a job opened now would be
-// frozen on; a job opened earlier keeps its own (`judge_model_id` on the job), which the per-job reader
-// of the kit owns. An unreadable answer is an error, never an absence.
+// judgeModel resolves the current judge. Older jobs retain the judge selected when they opened.
 func (c *chain) judgeModel(explicit string) (string, string, error) {
 	if explicit != "" {
 		return explicit, "cli", nil

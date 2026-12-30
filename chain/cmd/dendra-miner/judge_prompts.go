@@ -2,14 +2,7 @@ package main
 
 import "strings"
 
-// The wording and examples are part of the model input contract.
-//
-// Each stage is one chat call, its rules in the system turn and its data fenced in the user turn
-// (judge_hardening.go::judgeChatTurns). The coherence and relevance rules are the calibrated texts below without
-// their data lines. The same-fact rules are bounded by the question (decision 5) and the multiplicity rules read
-// the question alone (decision 4); the prompt that showed the model the audited answer and asked whether it was
-// acceptable is removed, and no switch restores it. None of these texts is calibrated in this form: the gate before
-// the divergence guard is lifted (the harness with a model, the injection bench, the honest distributed run) is still to be read.
+// Prompt wording and examples affect model input. Keep each stage in its own chat call.
 
 const judgeSameRules = "A QUESTION, a REFERENCE and a CANDIDATE answer to it. Say whether the CANDIDATE gives the SAME\n" +
 	"ANSWER TO THE QUESTION as the REFERENCE.\n" +

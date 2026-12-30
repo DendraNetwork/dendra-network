@@ -15,17 +15,15 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wallet"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// `dendra-miner wallet` is the miner's wallet on its own machine, the wallet that owns the miner and is paid its
-// income: create shows a new phrase once and keeps only its address, sign signs the owner's registration with the
-// words typed, recover guides the three losses. Every word is shown and typed on the interactive terminal only; none is
-// written, logged, put in the environment or sent to an output that is not a terminal.
+// Show and accept recovery words only on the owner's interactive terminal.
 func init() { verbs["wallet"] = walletCLI }
 
 const walletUsage = `usage: dendra-miner wallet create [--address-out FILE]
        dendra-miner wallet sign [--config FILE] [--networks DIR] [--keydir DIR]
-       dendra-miner wallet recover [--case machine|passphrase|wallet] [--config FILE]`
+       dendra-miner wallet recover [--case machine|passphrase|wallet] [--config FILE] [--networks DIR] [--keydir DIR]`
 
 func walletCLI(args []string) int {
 	if len(args) == 0 {
@@ -44,10 +42,7 @@ func walletCLI(args []string) int {
 	return exitRefused
 }
 
-// walletTerminal is the terminal the words may be shown or typed on, or the refusal: a rented host (decision 4), or
-// no interactive terminal.
-// walletConfine is the process confinement before a word is shown or read (internal/confine: not dumpable, no core
-// file, the memory locked against the swap), and a line on the terminal when the memory could not be locked.
+// walletTerminal checks the host and terminal before allowing access to recovery words.
 var walletConfine = func(t wallet.Terminal) {
 	if r := confine.Apply(true); !r.Mlockall {
 		fmt.Fprintln(t, "Note: the memory of this process could not be locked against the swap (the memlock limit is too low). The words stay in this process only, which ends right after.")
@@ -188,14 +183,12 @@ func walletRecoverCLI(args []string, getenv func(string) string, out io.Writer) 
 	flags := flag.NewFlagSet("wallet recover", flag.ContinueOnError)
 	which := flags.String("case", "", "machine, passphrase or wallet")
 	conf := flags.String("config", config.DefaultPath, "settings file")
+	networks := flags.String("networks", config.NetworkDir, "directory of the kit's network files")
+	keydir := flags.String("keydir", identity.DefaultKeyDir, "identity keys directory")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		return exitRefused
 	}
-	// The settings are read when there are some: the commands then carry this miner's own values.
-	owner, network := "", "mainnet"
-	if s, err := config.Load(*conf); err == nil {
-		owner, network = s.Owner, s.Network
-	}
+	s, _ := config.Load(*conf)
 	if *which == "" {
 		t, done, err := wallet.OpenTerminal()
 		if err != nil {
@@ -219,23 +212,100 @@ func walletRecoverCLI(args []string, getenv func(string) string, out io.Writer) 
 	}
 	switch *which {
 	case "machine", "passphrase":
-		fmt.Fprint(out, recoverMachineText(*which, owner, network))
+		fmt.Fprint(out, recoveryAdvice(*which, s, *networks, *keydir))
 		return 0
 	case "wallet":
+		owner := ""
+		if s != nil {
+			owner = s.Owner
+		}
 		return recoverWallet(getenv, owner, out)
 	}
 	fmt.Fprintln(os.Stderr, "wallet recover: the case is machine, passphrase or wallet")
 	return exitRefused
 }
 
-// recoverMachineText is the guided recovery of a lost machine or a lost passphrase: the miner, its stake and its
-// income belong to the wallet, so a new machine key takes the operator's place with an update-miner the wallet signs.
-func recoverMachineText(which, owner, network string) string {
-	ownerArg := owner
-	if ownerArg == "" {
-		ownerArg = "<the wallet address you wrote down with the words>"
+// Recovery uses public identifiers only. Opening a keyring would need the very passphrase that may be lost.
+func recoveryAdvice(which string, s *config.Settings, networks, keydir string) string {
+	backup := `
+Keep the original keys volume and passphrase file. The payout wallet cannot replace the creator's key.
+Find this card's encrypted backup. From the release folder in a Linux or WSL shell, check it with:
+  ` + hostcmd.VerifyBackup() + `
+Check that the report names this card's volume and includes its keyring passphrase file. Restore the matching backup before starting a miner on a new machine.
+`
+	unknown := func(why string) string {
+		return "The creator of the stake is unknown. " + why + " Check the original settings, card and network." + backup
 	}
-	// A new machine starts with one card and this one's place says nothing about it.
+	// An existing wallet may still have the network recorded by an older kit.
+	if s == nil || (s.Network != "mainnet" && s.Network != "testnet") {
+		return unknown("The miner settings are missing or invalid.")
+	}
+	for _, setting := range s.Effective() {
+		if setting.Key == "network" && setting.Source != "file" {
+			return unknown("The settings do not name a network.")
+		}
+	}
+	mid := identity.ResolvedIdentity(keydir)
+	keys := identity.MachineKeys(identity.KeyringDirFor(keydir))
+	if mid == "" || len(keys) != 1 {
+		return unknown("Expected a saved miner ID and one machine address.")
+	}
+	n, err := config.LoadNetwork(networks, s.Network)
+	if err != nil {
+		return unknown("The signed network file could not be verified.")
+	}
+	runner, err := chaincli.NewRunner()
+	if err != nil {
+		return unknown("The chain reader is unavailable.")
+	}
+	chaincli.Use(runner)
+	node, _ := s.Nodes(n)
+	c := &chaincli.Chain{Node: node, ChainID: n.ChainID}
+	status, err := c.Read("status")
+	info := wire.Obj(status["node_info"])
+	if info == nil {
+		info = wire.Obj(status["NodeInfo"])
+	}
+	if err != nil || wire.Text(info["network"]) != n.ChainID {
+		return unknown("The node did not confirm the configured chain.")
+	}
+	reply, err := c.Query("get-miner", mid)
+	record := wire.Obj(reply["miner"])
+	if err != nil || wire.Text(record["miner_id"]) != mid || wire.Text(record["operator"]) != keys[0] {
+		return unknown("The registry did not confirm this miner ID and operator.")
+	}
+	creator := wire.Text(record["creator"])
+	derived, err := identity.MinerID(creator)
+	if err != nil || derived != mid {
+		return unknown("The registered creator does not match the saved miner ID.")
+	}
+	if creator == keys[0] {
+		return "This machine's key created the miner and controls its stake." + backup
+	}
+	payout := payoutOf(s.Wallet, s.Owner, io.Discard)
+	if creator != s.Owner || wire.Text(record["payout_address"]) != payout || config.PayoutAddressWhy(payout) != "" {
+		return unknown("The registered creator or payout differs from the settings.")
+	}
+	cap := "auto"
+	if !s.StakeAuto {
+		cap = fmt.Sprint(s.StakeMax)
+	}
+	opts := []string{"--wallet", payout, "--stake-max", cap, "--judge", s.Judge}
+	if !s.AutoStake {
+		opts = append(opts, "--no-auto-stake")
+	}
+	if s.CPUJudgeOnly() {
+		opts = append(opts, "--no-gpu")
+	}
+	// An alternate keys directory or an unnamed container cannot identify a volume to retire.
+	if keydir != identity.DefaultKeyDir || identity.KeyringDirFor(keydir) != filepath.Join(keydir, "cosmos") || hostcmd.Here().Container != "dendra-miner-"+s.Network+"-miner-1" {
+		which = "machine"
+	}
+	return recoverMachineText(which, s.Owner, s.Network, opts...)
+}
+
+// recoverMachineText formats the replacement steps only after the registry confirms the wallet as creator.
+func recoverMachineText(which, owner, network string, options ...string) string {
 	here := hostcmd.Where{}
 	if which == "passphrase" {
 		here = hostcmd.Here()
@@ -244,41 +314,30 @@ func recoverMachineText(which, owner, network string) string {
 		here.Container = "dendra-miner-" + network + "-miner-1"
 	}
 	var b strings.Builder
-	if which == "machine" {
-		fmt.Fprintln(&b, "The machine is lost: the miner, its stake and its income belong to the wallet, not to the machine.")
-		fmt.Fprintln(&b, "A new machine takes its place; the old machine's key stops being the operator.")
-		fmt.Fprintln(&b, "")
-		fmt.Fprintln(&b, "1. On the new machine, from a clone of the release, install the miner naming the same wallet, with")
-		fmt.Fprintln(&b, "   the --model, --judge and --stake-max of the first install:")
-	} else {
-		fmt.Fprintln(&b, "The passphrase file is lost: this machine's key cannot be opened again, and nobody needs it to.")
-		fmt.Fprintln(&b, "This machine gets a new key, which takes the operator's place; the stake stays bonded to the wallet.")
-		fmt.Fprintln(&b, "")
-		fmt.Fprintln(&b, "1. The old keys volume cannot be opened without its passphrase, and the installer refuses while it is")
-		fmt.Fprintln(&b, "   there. If the passphrase may be found again, copy the volume first; then stop the miner and remove it:")
-		fmt.Fprintln(&b, "     "+here.Compose("down"))
-		fmt.Fprintln(&b, "     "+here.Docker("volume rm "+here.KeysVolume()))
-		fmt.Fprintln(&b, "   and install the miner again, naming the same wallet, with the --model, --judge and --stake-max of")
-		fmt.Fprintln(&b, "   the first install:")
+	fmt.Fprintf(&b, "The chain confirms that wallet %s created the miner and controls its stake. Keep the old keys and any backup.\n", owner)
+	fmt.Fprintln(&b, "On a fresh machine, check the plan from the release folder:")
+	fresh := hostcmd.Where{}
+	fmt.Fprintln(&b, "  "+fresh.Install("--network "+network+" --owner "+owner+" --owner-signs")+" "+strings.Join(options, " "))
+	fmt.Fprintln(&b, "Check the wallet, stake limit and hardware before applying the plan. Stop the old miner if it still runs.")
+	if which == "passphrase" {
+		fmt.Fprintln(&b, "Only if reusing the original slot, first verify a separate backup and recover any funds on the old machine key.")
+		fmt.Fprintln(&b, "After that, to retire that slot before reinstalling, run from its Compose directory:")
+		fmt.Fprintln(&b, "  "+here.Compose("down"))
+		fmt.Fprintln(&b, "  "+here.Docker("volume rm "+here.KeysVolume()))
 	}
-	fmt.Fprintln(&b, "     "+here.Install("--network "+network+" --owner "+ownerArg+" --yes"))
-	fmt.Fprintln(&b, "2. The miner starts, makes its new key and prepares the update-miner that names it the operator.")
-	fmt.Fprintln(&b, "3. Sign it with the wallet, on that machine's own terminal (the 24 words are typed, never shown):")
-	fmt.Fprintln(&b, "     "+here.Miner("wallet sign"))
-	fmt.Fprintln(&b, "   or sign it offline with the wallet's own key, as the miner's log shows (owner mode).")
-	fmt.Fprintln(&b, "4. Once the chain records the new key as the operator, the miner mines again; its stake and its")
-	fmt.Fprintln(&b, "   payout address did not change.")
+	fmt.Fprintln(&b, "On the replacement, check that the transaction is update-miner for the same miner and payout. Reject create-miner.")
+	fmt.Fprintln(&b, "Sign offline as the log explains, or on your own trusted machine:")
+	fmt.Fprintln(&b, "  "+here.Miner("wallet sign"))
 	return b.String()
 }
 
-// recoverWallet checks words on paper against this miner's wallet, on the terminal, and says how to rebuild the wallet
-// from them. The key is derived for the address and cleared at once.
+// Check the owner's written recovery words against the installed wallet on the terminal.
 func recoverWallet(getenv func(string) string, owner string, out io.Writer) int {
 	fmt.Fprintln(out, "The wallet is its 24 words: a lost device or app loses nothing while the paper is safe.")
 	fmt.Fprintln(out, "Rebuild it from the words in the site's wallet, https://app.dendranetwork.com/wallet/ (Import a wallet), or with")
 	fmt.Fprintln(out, "  dendrad keys add wallet --recover")
-	fmt.Fprintln(out, "on a computer you trust. If the paper is lost too, nobody can rebuild the wallet: the miner goes")
-	fmt.Fprintln(out, "on mining and being paid where its payout address says, but its stake cannot be withdrawn.")
+	fmt.Fprintln(out, "on a computer you trust. If the paper is lost too, nobody can rebuild the wallet: the miner")
+	fmt.Fprintln(out, "keeps its registered payout. Only the account that created the miner can withdraw its stake.")
 	t, done, err := walletTerminal(getenv)
 	if err != nil {
 		fmt.Fprintln(out, "The words are not checked here:", err)
@@ -304,9 +363,9 @@ func recoverWallet(getenv func(string) string, owner string, out io.Writer) int 
 	case owner == "":
 		fmt.Fprintf(t, "These words are the wallet %s. This machine names no owner, so it is not compared.\n", addr)
 	case strings.EqualFold(addr, owner):
-		fmt.Fprintf(t, "These words are the wallet %s, the owner of this miner: the paper is right.\n", addr)
+		fmt.Fprintf(t, "These words are the wallet %s, the configured owner: the paper is right.\n", addr)
 	default:
-		fmt.Fprintln(t, "These words identify a wallet that is not the owner of this miner. Check the paper for a different wallet or a copied word. Run "+hostcmd.Miner("wallet recover --case wallet")+" and check that the paper matches.")
+		fmt.Fprintln(t, "These words identify a wallet that is not the owner named in the settings. Check the paper for a different wallet or a copied word. Run "+hostcmd.Miner("wallet recover --case wallet")+" and check that the paper matches.")
 		return exitFailed
 	}
 	return 0

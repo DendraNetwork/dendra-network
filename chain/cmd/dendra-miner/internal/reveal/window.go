@@ -7,29 +7,10 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The window of a reveal (G127). A juror can only use the primary's reveal while it may still vote, and the
-// chain dates that from the jury's seating height (`query jobs audit-committee`, anchored_height, written
-// beside the seats by x/jobs/keeper/miner_vitality.go::anchorCommittee) and from its params:
-//
-//   - a sealed jury (x/jobs/keeper/audit_round.go): a juror seals while anchored < h <= commit_end, with
-//     commit_end = anchored + verdict_commit_blocks for round 1. A replacement round opens when that phase
-//     closes, at h = commit_end exactly (audit_round.go::closeCommitPhase, `h > at` opens nothing), for
-//     verdict_commit_blocks more, up to audit_max_rounds rounds. Round r therefore ends at
-//     anchored + r x verdict_commit_blocks, and no juror seals after anchored + audit_max_rounds x
-//     verdict_commit_blocks;
-//   - a jury in the open (epoch 15 rules): its verdicts are tallied at anchored + audit_resolve_timeout, and a
-//     tally below the bar defers without bound (audit_sampling.go::resolveDisputedAudit), so a late reveal
-//     still counts until the job is resolved: the job leaving the disputed set is the end, and the first tally
-//     is the deadline the alerts read.
-//
-// No duration is written here: the end is a height, read on the chain. The rules are read once per jury, at
-// the worker's first sight of it, and kept with it (Worker.dateWindow), since the chain copies the params in
-// force at the seating into the jury (audit_round.go::openSealedRound). The round itself is not queryable, so a
-// vote that changes the params between a seating and that first sight dates the jury with the new ones: a
-// residual limit. Last is also an upper bound: when no replacement round opens,
-// the real end is the first commit end, and a deposit between the two reaches a juror that can no longer seal.
+// A sealed jury's last possible commit height assumes every replacement round opens.
+// The worker sees parameters at first sight, which may have changed since seating.
+// An open jury can defer its first tally. Keep revealing until the dispute ends.
 
-// Rules are the params that date a jury's window.
 type Rules struct {
 	Sealed         bool
 	CommitBlocks   uint64
@@ -37,9 +18,7 @@ type Rules struct {
 	ResolveTimeout uint64
 }
 
-// ReadRules reads the params, or says why they were not read. An omitted field is the proto3 zero; a field of
-// the wrong shape, or a sealed jury without a phase or a round, is not a value (the chain's Validate refuses
-// both, x/jobs/types/params.go).
+// ReadRules accepts omitted protobuf zeros but rejects malformed or unusable phase lengths.
 func ReadRules(c *chaincli.Chain) (*Rules, string) {
 	d, err := c.Query("params")
 	if err != nil {
@@ -115,9 +94,7 @@ func (w Window) Target(h uint64) uint64 {
 	return min(w.Anchored+r*w.Span, w.Last)
 }
 
-// Open says whether a deposit made at h can still be used. A sealed juror seals up to the last commit end
-// included; a deposit is made only while at least that block is ahead (h < Last). A jury in the open is
-// closed by the job leaving the disputed set, which the worker reads on its own.
+// Open reports whether a juror can still use a deposit at this height.
 func (w Window) Open(h uint64) bool { return !w.Sealed || h < w.Last }
 
 // The phases of a reveal, as the status names them.
@@ -160,9 +137,7 @@ func (w Window) Phase(h uint64) string {
 	return PhaseOnTime
 }
 
-// capDelay bounds a back-off of d seconds so that a last attempt always comes before the deadline: at most half
-// the time left (remaining blocks at the block time this worker measured), and at most the poll while no block
-// time is measured. A job without a deadline keeps its back-off.
+// Cap the retry delay so one final attempt can still meet the deadline.
 func capDelay(d float64, remaining uint64, deadline bool, blockSecs, poll float64) float64 {
 	if !deadline {
 		return d

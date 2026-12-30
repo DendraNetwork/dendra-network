@@ -11,7 +11,7 @@ import (
 
 // G51: the signed network file declares the minimum gas price the kit pays at (min_gas_price), with the
 // node's grammar (chaincli.GasPrice). Absent, the key leaves the price undeclared, which chaincli refuses
-// outside the running testnet; a malformed or zero value is refused at the reading of the file.
+// for a paid transaction. a malformed or zero value is refused at the reading of the file.
 func TestNetworkFileDeclaresTheGasPrice(t *testing.T) {
 	dir := t.TempDir()
 	write := func(text string) {

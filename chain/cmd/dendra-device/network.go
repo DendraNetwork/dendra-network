@@ -19,11 +19,7 @@ import (
 // never executed, and the chain id it declares is compared with the one the node answers before
 // anything is signed: a file that points at a node of another chain is refused.
 
-// networkInfoURLs are the network-info files of the networks the client knows by name.
-var networkInfoURLs = map[string]string{
-	"mainnet": "https://api.dendranetwork.com/network-info.txt",
-	"testnet": "https://testnet-api.dendranetwork.com/network-info.txt",
-}
+const mainnetInfoURL = "https://api.dendranetwork.com/network-info.txt"
 
 // maxInfoBytes bounds the network-info file: a real one is a few hundred bytes.
 const maxInfoBytes = 64 * 1024
@@ -211,18 +207,13 @@ func discover(ctx context.Context, c *http.Client, infoURL string) (*network, er
 	return resolveNetwork(infoURL, info)
 }
 
-// infoURLFor is the address of the network-info file for a name (mainnet, testnet) or, when the
-// operator gave an address, that address.
+// An explicit address takes precedence over the public endpoint.
 func infoURLFor(name, explicit string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
 	}
-	if name == "" {
-		name = "mainnet"
+	if name != "" && name != "mainnet" {
+		return "", fmt.Errorf("unknown network %q (use mainnet or --info-url)", name)
 	}
-	u, ok := networkInfoURLs[name]
-	if !ok {
-		return "", fmt.Errorf("unknown network %q (mainnet, testnet, or --info-url)", name)
-	}
-	return u, nil
+	return mainnetInfoURL, nil
 }

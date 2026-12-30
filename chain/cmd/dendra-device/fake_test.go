@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -104,6 +105,7 @@ type fakeNet struct {
 
 	declaredChain string // what network-info says
 	nodeChain     string // what the node serves
+	jobModel      string // the model the node gives to every job, instead of the one it was opened with
 	minGas        string
 	optimistic    bool
 	enforced      bool
@@ -322,7 +324,7 @@ func (f *fakeNet) serveREST(w http.ResponseWriter, r *http.Request, p string, bo
 			jsonOut(w, 404, map[string]any{"message": "not found"})
 			return
 		}
-		jsonOut(w, 200, map[string]any{"job": map[string]any{"job_id": j.id, "client": j.creator, "fee": strconv.FormatUint(j.fee, 10), "state": j.state, "model_id": j.model}})
+		jsonOut(w, 200, map[string]any{"job": map[string]any{"job_id": j.id, "client": j.creator, "fee": strconv.FormatUint(j.fee, 10), "state": j.state, "model_id": cmp.Or(f.jobModel, j.model)}})
 	case strings.HasPrefix(p, "/dendra/jobs/v1/commit/"):
 		c, ok := f.commits[strings.TrimPrefix(p, "/dendra/jobs/v1/commit/")]
 		if !ok {
@@ -497,13 +499,32 @@ func (f *fakeNet) broadcast(w http.ResponseWriter, body []byte) {
 		refuse(5, "insufficient funds for fee")
 		return
 	}
+	pending := pendingTx{tx: tx, raw: raw, addr: addrS, fee: fee, hash: hash, seq: sigs[0].Sequence, limit: limit}
+	isSettle := f.acceptBroadcast(pending)
+	if f.dropReply || (isSettle && f.dropSettleReplies) {
+		f.dropReply = false
+		http.Error(w, "upstream reset", http.StatusBadGateway)
+		return
+	}
+	if f.lieAtCheck != nil && f.lieAtCheck(isSettle) {
+		refuse(5, "insufficient fee")
+		return
+	}
+	jsonOut(w, 200, map[string]any{"tx_response": map[string]any{"txhash": hash, "code": 0, "raw_log": ""}})
+}
+
+func (f *fakeNet) acceptBroadcast(p pendingTx) bool {
 	f.accepted++
-	f.mempool = append(f.mempool, pendingTx{tx: tx, raw: raw, addr: addrS, fee: fee, hash: hash, seq: sigs[0].Sequence, limit: limit})
-	f.sentUdndr += fee
-	for _, m := range tx.GetMsgs() {
-		if v, ok := m.(*jobstypes.MsgOpenJob); ok {
+	f.mempool = append(f.mempool, p)
+	f.sentUdndr += p.fee
+	isSettle := false
+	for _, m := range p.tx.GetMsgs() {
+		switch v := m.(type) {
+		case *jobstypes.MsgSettleSemantic:
+			isSettle = true
+		case *jobstypes.MsgOpenJob:
 			f.sentUdndr += v.Fee
-			ot := openTruth{hash: hash, jid: v.JobId, addr: addrS, seq: sigs[0].Sequence, limit: limit}
+			ot := openTruth{hash: p.hash, jid: v.JobId, addr: p.addr, seq: p.seq, limit: p.limit}
 			if f.snapshotOpened != nil {
 				ot.closedBefore = f.snapshotOpened()
 			}
@@ -515,22 +536,8 @@ func (f *fakeNet) broadcast(w http.ResponseWriter, body []byte) {
 	} else {
 		f.mine()
 	}
-	isSettle := false
-	for _, m := range tx.GetMsgs() {
-		if _, ok := m.(*jobstypes.MsgSettleSemantic); ok {
-			isSettle = true
-		}
-	}
-	if f.dropReply || (isSettle && f.dropSettleReplies) {
-		f.dropReply = false
-		http.Error(w, "upstream reset", http.StatusBadGateway)
-		return
-	}
-	if f.lieAtCheck != nil && f.lieAtCheck(isSettle) {
-		refuse(5, "insufficient fee")
-		return
-	}
-	jsonOut(w, 200, map[string]any{"tx_response": map[string]any{"txhash": hash, "code": 0, "raw_log": ""}})
+
+	return isSettle
 }
 
 // tick counts the requests made since a transaction entered the mempool and brings the block when

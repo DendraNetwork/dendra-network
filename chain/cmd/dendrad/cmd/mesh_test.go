@@ -9,7 +9,7 @@ import (
 
 func TestManualAddressWithoutWitness(t *testing.T) {
 	const manual = "peer.example:28000"
-	t.Setenv("CHAIN_ID", "dendra-testnet")
+	t.Setenv("CHAIN_ID", "dendra")
 	t.Setenv("DENDRA_ROUTER_RESULT", "")
 	for _, tc := range []struct{ name, mode, pins, configured, env, flag, want string }{
 		{"join environment", "on", "", "", manual, "", manual},

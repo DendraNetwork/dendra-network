@@ -45,7 +45,7 @@ case "$1,$2,$3" in
      echo 'Error: rpc error: code = NotFound desc = miner not found' >&2
      exit 1
    fi
-   echo '{"miner":{"creator":"%s","operator":"dendra1operator","stake":"100"}}'
+   echo '{"miner":{"miner_id":"dm1bench","creator":"%s","operator":"dendra1operator","stake":"100"}}'
    ;;
  tx,encode,-) echo YmVuY2ggc2lnbmVkIHR4 ;;
  tx,broadcast,-)
@@ -154,7 +154,7 @@ status,*,*) echo '{"sync_info":{"latest_block_height":"80"}}' ;;
 keys,show,dm1bench) echo dendra1bench ;;
 query,jobs,get-miner)
  if [ -f '%s' ]; then echo 'Error: rpc error: code = NotFound desc = miner not found' >&2; exit 1; fi
- echo '{"miner":{"creator":"dendra1bench","operator":"dendra1bench"}}' ;;
+ echo '{"miner":{"miner_id":"dm1bench","creator":"dendra1bench","operator":"dendra1bench"}}' ;;
 tx,jobs,delete-miner) echo '%s' ;;
 tx,simulate,-) echo '{"gas_info":{"gas_used":"200000"}}' ;;
 query,auth,account)
@@ -264,7 +264,7 @@ func TestExitBroadcastDecisions(t *testing.T) {
 case "$1,$2" in
 tx,broadcast) cat >/dev/null; echo '{"txhash":"%s",%s}' ;;
 query,tx) echo '{"txhash":"%s","height":"77"}' ;;
-*) echo '{"miner":{"creator":"%s"}}' ;;
+*) echo '{"miner":{"miner_id":"dm1bench","creator":"%s","operator":"dendra1bench"}}' ;;
 esac
 `, hash, tc.reply, hash, owner)
 			if err := os.WriteFile(bin, []byte(script), 0700); err != nil {

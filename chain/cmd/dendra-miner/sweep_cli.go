@@ -14,13 +14,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/units"
 )
 
-// The `sweep` verb (R278): this machine's key registers the miner and stakes out of its own balance, the chain paying
-// it while its stake is under the role's minimum (identity.StakeHold); what it holds beyond the stake still missing
-// and the fees goes to the owner's wallet when the owner runs `dendra-miner sweep --yes`. Without --yes it shows the
-// transfer and sends nothing. It never takes what the auto-stake still needs: while auto-stake runs and the stake of
-// a miner this key created is under StakeHold, the difference stays on the key. The fees of the miner's later
-// messages stay on it too (identity.FeeReserve). A miner not registered yet sweeps nothing: its registration carries
-// the stake the chain requires out of this balance.
+// Reserve registration costs, required stake and future fees before sweeping any balance.
 func init() { verbs["sweep"] = sweepCLI }
 
 // sweepInput is what one sweep reads: the settings, this machine's address, the registry record, the stake of the
@@ -36,9 +30,7 @@ type sweepInput struct {
 	Balance               int64
 }
 
-// sweepPlan is the amount to send, the line that says why, and the exit code when nothing is sent: 0 with an amount
-// to send, or nothing to send; exitRefused for a setting or a stake that forbids it; exitUnproven for a reading that
-// failed (an unread value is never a pass).
+// Show the amount and retained balance before requesting confirmation.
 func sweepPlan(in sweepInput) (uint64, string, int) {
 	if in.Wallet == "" {
 		return 0, "the settings file names no wallet (wallet=): there is no owner's wallet to send this machine's balance to", exitRefused
@@ -139,8 +131,6 @@ func sweepRun(keydir string, yes bool, w io.Writer) int {
 	return sweepWith(c, addr, s, identity.ReadAutoStakePolicy(keydir), yes, w, os.Stderr)
 }
 
-// sweepWith is the sweep of the identity c.ID, whose key is addr, on the settings s: the readings, the plan, and with
-// yes the transfer. Its refusals go to errw.
 func sweepWith(c *chaincli.Chain, addr string, s *config.Settings, policy identity.AutoStakePolicy, yes bool, w, errw io.Writer) int {
 	refuse := func(code int, line string) int {
 		fmt.Fprintln(errw, "sweep: "+line)

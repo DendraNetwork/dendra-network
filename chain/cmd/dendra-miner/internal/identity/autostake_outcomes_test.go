@@ -1,7 +1,6 @@
 package identity
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,22 +245,6 @@ func TestAutoStakeLeavesAnExistingPayeeBelowTarget(t *testing.T) {
 				t.Fatalf("unexpected payout change: %q", sends)
 			}
 		})
-	}
-}
-
-func TestPyIntShapes(t *testing.T) {
-	for _, tc := range []struct {
-		in   any
-		want int64
-		ok   bool
-	}{
-		{nil, 0, true}, {"", 0, true}, {true, 1, true}, {false, 0, true},
-		{" 5 ", 5, true}, {"1_000", 1000, true}, {json.Number("3000000000"), 3000000000, true}, {"-5", -5, true},
-		{"0x10", 0, false}, {"1.5", 0, false}, {[]any{}, 0, false}, {map[string]any{}, 0, false}, {float64(3), 0, false},
-	} {
-		if got, ok := pyInt(tc.in); got != tc.want || ok != tc.ok {
-			t.Errorf("pyInt(%T %v) = %d, %v; want %d, %v", tc.in, tc.in, got, ok, tc.want, tc.ok)
-		}
 	}
 }
 

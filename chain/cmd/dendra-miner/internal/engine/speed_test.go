@@ -10,8 +10,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hwsend"
 )
 
-// G109: each generation the engine answers notes its speed, which the hardware report then carries
-// (step_hwsend_bench.py, case hwsend:engine-speed-writer); before, a Go miner sent null.
+// The hardware report carries the speed recorded during generation.
 func TestGenerateNotesTheEngineSpeed(t *testing.T) {
 	hwsend.ResetSpeeds()
 	defer hwsend.ResetSpeeds()

@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -85,6 +84,7 @@ type privateDelivery struct {
 
 func (d *privateDelivery) reply(m *txMeter, receipt workloadReceipt) (workloadReply, error) {
 	receipt.Model = d.Model
+	receipt.RequestedModel = d.Opening.RequestedModel
 	receipt.Reopenings = d.Opening.Reopenings
 	receipt.UnknownBroadcast = receipt.UnknownBroadcast || d.Opening.UnknownBroadcast
 	m.updateReceipt(&receipt)
@@ -99,10 +99,14 @@ func (d *privateDelivery) reply(m *txMeter, receipt workloadReceipt) (workloadRe
 	if receipt.ChainCode == nil {
 		receipt.ChainCode = d.Opening.ChainCode
 	}
+	meta := map[string]string{"job_id": m.workloadID}
+	if receipt.RequestedModel != "" {
+		meta["requested_model"] = receipt.RequestedModel
+	}
 	body, err := json.Marshal(map[string]any{
 		"model":    d.Model,
 		"choices":  []completionChoice{{Message: choiceMessage{Role: "assistant", Content: d.Answer}}},
-		"dendra":   map[string]string{"job_id": m.workloadID},
+		"dendra":   meta,
 		"workload": receipt,
 	})
 	if err != nil {
@@ -139,7 +143,8 @@ func (m *txMeter) observePrimary(row map[string]any) {
 	if n, ok := uintField(row["out_tok"]); ok {
 		m.outputTokens = &n
 	}
-	if speed, ok := row["tokens_per_second"].(float64); ok && speed >= 0 && !math.IsNaN(speed) && !math.IsInf(speed, 0) {
+	raw, _ := row["tokens_per_second"].(json.Number)
+	if speed, err := raw.Float64(); err == nil && speed >= 0 {
 		m.tokensPerSecond = &speed
 	}
 }
@@ -174,22 +179,22 @@ func (n *networkJobs) finishPrivate(p *pendingResult, answer *string, client str
 	if m.outputTokens != nil {
 		repOut = *m.outputTokens
 	}
-	out := max64(1, int64(runeLen(*answer))/4)
+	out := max(1, int64(runeLen(*answer))/4)
 	result := &jobResult{
 		screened: true, JID: p.Job, Committee: p.Committee, Beacon: p.Beacon, Answer: answer, InTok: p.Input,
-		OutTok: min64(p.Limit, out), Truncated: out >= p.Limit, RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &p.Fee,
+		OutTok: min(p.Limit, out), Truncated: out >= p.Limit, RepInTok: repIn, RepOutTok: repOut, FeeEscrow: &p.Fee,
 	}
 	if m.reservation == nil {
 		result.Settle = &settleOut{Reason: workloadbudget.DeferredSettlement + "a new signer reservation is needed"}
 		return result, nil
 	}
 	settled := &settleOut{Reason: workloadbudget.WaitingForPrimary}
-	reward := max64(1, p.Fee/int64(len(p.Committee)))
+	reward := max(1, p.Fee/int64(len(p.Committee)))
 	for attempt := 0; attempt < freeSettleTries; attempt++ {
 		if attempt > 0 {
 			time.Sleep(3 * time.Second)
 		}
-		if !n.chain.waitPrivateCommit(p.Job, p.Primary) {
+		if !n.chain.waitPrivateCommit(p.Job, p.Primary, p.Model) {
 			if attempt > 0 {
 				settled.Reason = workloadbudget.DeferredSettlement + "primary commit could not be confirmed again"
 			}

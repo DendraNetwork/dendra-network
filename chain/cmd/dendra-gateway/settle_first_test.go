@@ -79,8 +79,8 @@ func TestUnknownSettlementBeforeTheAnswerIsFollowed(t *testing.T) {
 			t.Fatalf("%d settlements while the first may still enter a block", n)
 		}
 	}
-	t.Run("the queue is full", func(t *testing.T) {
-		b := newSettleBench(t, t.TempDir(), nil)
+	clockedSettlement(t, "the queue is full", func(t *testing.T) {
+		b := startSettleBench(t, t.TempDir(), nil, true)
 		b.fillQueue()
 		stopped := b.lostFirst()
 		asked(t, b)
@@ -95,8 +95,8 @@ func TestUnknownSettlementBeforeTheAnswerIsFollowed(t *testing.T) {
 		}
 		b.money("a fee nobody read counts the reservation whole", b.fee()+4*700, 0)
 	})
-	t.Run("the folder cannot be written", func(t *testing.T) {
-		b := newSettleBench(t, t.TempDir(), nil)
+	clockedSettlement(t, "the folder cannot be written", func(t *testing.T) {
+		b := startSettleBench(t, t.TempDir(), nil, true)
 		b.noFolder()
 		stopped := b.lostFirst()
 		asked(t, b)
@@ -115,8 +115,8 @@ func TestUnknownSettlementBeforeTheAnswerIsFollowed(t *testing.T) {
 		}
 		b.money("a fee nobody read counts the reservation whole", b.fee()+4*700, 0)
 	})
-	t.Run("the folder is written again", func(t *testing.T) {
-		b := newSettleBench(t, t.TempDir(), nil)
+	clockedSettlement(t, "the folder is written again", func(t *testing.T) {
+		b := startSettleBench(t, t.TempDir(), nil, true)
 		at := b.noFolder()
 		stopped := b.lostFirst()
 		asked(t, b)
@@ -133,8 +133,8 @@ func TestUnknownSettlementBeforeTheAnswerIsFollowed(t *testing.T) {
 			t.Errorf("files %v after the payment", files)
 		}
 	})
-	t.Run("the job is not read after a settlement", func(t *testing.T) {
-		b := newSettleBench(t, t.TempDir(), nil)
+	clockedSettlement(t, "the job is not read after a settlement", func(t *testing.T) {
+		b := startSettleBench(t, t.TempDir(), nil, true)
 		b.fillQueue()
 		b.quicken()
 		b.set("commit", "")
@@ -152,8 +152,8 @@ func TestUnknownSettlementBeforeTheAnswerIsFollowed(t *testing.T) {
 			return n.quickMetered("hi", 100, 1, 32, client, "", 5)
 		},
 	} {
-		t.Run("the caller pays "+name, func(t *testing.T) {
-			b := newSettleBench(t, t.TempDir(), nil)
+		clockedSettlement(t, "the caller pays "+name, func(t *testing.T) {
+			b := startSettleBench(t, t.TempDir(), nil, true)
 			stopped := b.lostFirst()
 			r, err := ask(b.g.jobs.(*networkJobs), "payer")
 			if err != nil || r.Settle == nil || !r.Settle.Unknown || r.Settle.Settled {

@@ -11,9 +11,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// A query leaves under the address of this miner, for sites that keep it. The model chooses its words, and a person may have
-// written a secret above. What opens a wallet, an account or a card never leaves. A name or a street can: only the model can
-// tell whether the question needs it.
+// A query discloses the miner's network address to the search provider.
 
 const (
 	phraseRun = 10 // words of a recovery phrase in a row; the shortest phrase has 12, and some may be missing

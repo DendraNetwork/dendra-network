@@ -28,12 +28,10 @@
 # applied installation is removed before an installation starts, since install.sh moves the clone to the package's
 # tag before the mainnet installer decides anything. Returning to the previous package installs its release again.
 #
-# No governed upgrade here. The manifest may still name the upgrade plan of the release's tree
-# (DENDRA_UPGRADE_PLAN, written by build.sh), but --after-upgrade is a testnet gesture that the Go miner's installer
-# refuses, so it is passed to no installation: a mainnet release is crossed by deploy/mainnet-miner/kit_update.sh.
+# The manifest can name an upgrade plan. The mainnet kit handles upgrades through kit_update.sh.
 # Exit 3 is not a failure, and it covers two cases. install.sh writes the word of its last action into
-# DENDRA_INSTALL_RESULT_FILE: `join_unmeasured` is join.sh's 3 (the containers run, and the miner had neither
-# registered nor failed within join.sh's bound and keeps registering), so the install is applied and its logs
+# DENDRA_INSTALL_RESULT_FILE: `join_unmeasured` is the installer's 3 (the containers run, and the miner had neither
+# registered nor failed within the installer's bound and keeps registering), so the install is applied and its logs
 # are followed; any other word, or none, is a 3 before anything was started (the host or its role could not be
 # read), which waits like a failure and is reported as "not decided", not as "failed".
 #
@@ -132,12 +130,13 @@ hr_compose_cards(){
     status=1
   fi
   for project in "${projects[@]}"; do
-    if [ "$#" = 2 ] && ! grep -Fxq "$project" <<< "$2"; then
+    if [ "$#" -ge 2 ] && ! grep -Fxq "$project" <<< "$2"; then
       # Slot zero also owns the node and CPU engine. Restart the installed services that can run without its card.
       if [ "$project" = "$PROJECT" ]; then
         local services service id
         services="$(docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --filter label=com.docker.compose.oneoff=False --format '{{.ID}} {{.Label "com.docker.compose.service"}}')" || return 2
         for service in node-net node upnp node-observer ollama-cpu miner; do
+          [ "$service" != miner ] || [ ! -e "$3/app/stopped-0" ] || continue
           id="$(awk -v service="$service" '$2 == service {print $1}' <<< "$services")"
           [ -n "$id" ] || continue
           [[ $id =~ ^[0-9a-f]{12}$ ]] && docker start "$id" || status=2
@@ -222,7 +221,8 @@ hr_install(){ # hr_install <install.sh arguments...> -- in a process group of it
     kill -0 "$INSTALL_PID" 2>/dev/null || break
     sleep 0.1
   done
-  if kill -0 "$INSTALL_PID" 2>/dev/null && ! hr_leads_group "$INSTALL_PID"; then
+  # A helper that exited before the group read has a status for wait to collect.
+  if ! hr_leads_group "$INSTALL_PID" && kill -0 "$INSTALL_PID" 2>/dev/null; then
     kill -TERM "$INSTALL_PID" 2>/dev/null; wait "$INSTALL_PID" 2>/dev/null; INSTALL_PID=""
     hr_wait "refused: install.sh did not start in a process group of its own, so a stop could not reach what it starts. Nothing more was done."
   fi
@@ -287,7 +287,7 @@ case "$LIGHT" in 0|1) : ;; *) hr_wait "refused: the configuration's LIGHT is nei
 case "$OWNER_SIGNS" in 0|1) : ;; *) hr_wait "refused: the configuration's OWNER_SIGNS is neither 0 nor 1. Nothing was started." ;; esac
 case "$WALLET" in dendra1*) : ;; *) hr_wait "refused: the configuration names no owner address. Nothing was started." ;; esac
 # The package records card readings for the next restart. The signed kit checks them again.
-card_reading='GPU-[0-9a-f-]+:(text-(8|12|24|32|48)gb|unsupported|unread)'
+card_reading='GPU-[0-9a-f-]+:(text-8gb|text-12gb|text-24gb|text-32gb|text-48gb|unsupported|unread)'
 if [ "$MODEL" = auto ] || ! [[ $MODEL =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ || $MODEL =~ ^$card_reading(,$card_reading)+$ ]]; then
   hr_wait "refused: the configuration names no usable model. Apply the flight sheet to read the cards again."
 fi
@@ -328,7 +328,14 @@ hr_result(){ # the word install.sh wrote for its last action, or nothing: one li
   case "$w" in ""|*[!a-z_]*) printf '' ;; *) printf '%s' "$w" ;; esac
 }
 hr_say "automatic update: by this package. HiveOS keeps the release of the flight sheet, so nothing updates by itself on a rig. Each day this log says whether a newer release is out. To update, $HR_UPDATE_HINT."
-hr_say "role $ROLE, light $LIGHT, owner address $WALLET, card reading $MODEL, network mainnet (network-info: ${URL:-the public one})"
+# Older packages can restart an existing rig without the display table.
+# Only the signed installer selects the model and authorizes a pull.
+shown="see the installer for the model"
+if [ -r "$HERE/lib/hardware-policy.sh" ]; then
+  # shellcheck source=deploy/mainnet-miner/hardware-policy.sh
+  shown="$(source "$HERE/lib/hardware-policy.sh" && kit_card_names "$MODEL")" || shown="unrecognized"
+fi
+hr_say "role $ROLE, light $LIGHT, owner address $WALLET, card reading $shown, network mainnet (network-info: ${URL:-the public one})"
 if [ "$OWNER_SIGNS" = 1 ]; then
   hr_say "owner registration: sign offline on your own computer. After installation, follow the commands in the miner's log."
 fi
@@ -394,7 +401,7 @@ hr_resume(){
     hr_say "degraded: the installed card slots could not be read."
     return 2
   fi
-  if [ -n "$root" ]; then hr_compose_cards start "$expected" || status=$?
+  if [ -n "$root" ]; then hr_compose_cards start "$expected" "$root" || status=$?
   else hr_compose_cards start || status=$?; fi
   [ "$status" != 1 ] || return 1
   if [ -n "$root" ]; then
@@ -420,8 +427,14 @@ hr_same_release(){
     git -C "$1" diff --quiet "refs/tags/$DENDRA_REF" -- deploy/mainnet-miner/kit_update.sh
 }
 hr_check_cards(){
-  local repo="${DENDRA_DIR:-$HOME/dendra-network-mainnet}"
+  local repo="${DENDRA_DIR:-$HOME/dendra-network-mainnet}" root
   hr_same_release "$repo" || return 0
+  # A package restart can follow a reboot. Only the fallback needs restarting.
+  if root="$(hive_mainnet_dir)" && [ -n "$root" ] && [ -f "$root/schedule-tick.sh" ] &&
+     grep -Fxqs scheduler=package "$root/kit-update.schedule" && flock -n "$root/.kit-update.loop" true; then
+    ( source "$repo/deploy/mainnet-miner/update-schedule.sh" && CHAINDIR="$root" schedule_loop on ) ||
+      hr_say "The maintenance loop did not restart. Start cron and restart this package."
+  fi
   local INSTALL="$repo/deploy/mainnet-miner/kit_update.sh"
   hr_install --check-cards --network mainnet
   [ "$_rc" = 0 ] || hr_say "The card check will retry on the next visit."
@@ -433,13 +446,33 @@ hr_look(){
   hr_same_release "$repo" && root="$(hive_mainnet_dir)" && [ -n "$root" ] || return 0
   grep -qE '^[[:space:]]*--look\)' "$repo/deploy/mainnet-miner/kit_update.sh" || return 0
   local INSTALL="$repo/deploy/mainnet-miner/kit_update.sh"
-  hr_install --look --network mainnet
   record="$root/kit-update.result"
-  result="$(sed -n 's/^result=//p' "$record" 2>/dev/null | head -n 1)"
+  local nonce known="$root/kit-update.known" version at last="" pass
+  nonce="$(tr -d - < /proc/sys/kernel/random/uuid)"
+  local data saved date_seen
+  for pass in previous today; do
+    if [ "$pass" = previous ]; then [ ! -e "$known" ] || continue
+    else hr_install --look --network mainnet --look-id "$nonce"; fi
+    data="$(cat "$record" 2>/dev/null)"
+    result="$(sed -n 's/^result=//p' <<< "$data")"
+    [[ $result == current || $result == available ]] || continue
+    if [ "$pass" = today ] && { [ "$_rc" != 0 ] || [ -z "$nonce" ] || ! grep -Fxq "look=$nonce" <<< "$data"; }; then
+      result=unconfirmed; continue
+    fi
+    at="$(sed -n 's/^at=//p' <<< "$data")"
+    version="$(sed -n 's/^candidate=//p' <<< "$data")"
+    if [[ $version =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && $at =~ ^[0-9-]+T[0-9:]+Z$ ]]; then
+      printf '%s %s\n' "$version" "$at" > "$known.new" && mv -fT "$known.new" "$known"
+    else result=incomplete; fi
+  done
+  if [ -f "$known" ] && read -r saved date_seen < "$known" &&
+     [[ $saved =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && $date_seen =~ ^[0-9-]+T[0-9:]+Z$ ]]; then
+    last=" Last known release: $saved at $date_seen."
+  fi
   case "$result" in
-    available) hr_say "automatic update: $(sed -n 's/^candidate=//p' "$record" | head -n 1) is out, and this rig runs $DENDRA_REF. To update, $HR_UPDATE_HINT." ;;
-    current) hr_say "automatic update: $DENDRA_REF is the newest release." ;;
-    *) hr_say "automatic update: the newest release could not be read today (${result:-no answer}). The end of $root/kit-update.log says why. The next look is tomorrow." ;;
+    available) hr_say "automatic update: $version is out, and this rig runs $DENDRA_REF. To update, $HR_UPDATE_HINT. Checked at $at." ;;
+    current) hr_say "automatic update: $DENDRA_REF is the newest release. Checked at $at." ;;
+    *) hr_say "automatic update: the newest release could not be read today (${result:-no answer}).$last The end of $root/kit-update.log says why. The next look is tomorrow." ;;
   esac
 }
 # The installed updater may already have applied this package's release. Match every flight-sheet
@@ -506,7 +539,7 @@ else
   case "$_rc" in
     0) : ;;
     3) if [ "$(hr_result)" = join_unmeasured ]; then
-         hr_say "install.sh exited 3: the miner's containers run, and within join.sh's bound it neither registered nor failed: not measured, not a failure. It keeps registering; its logs follow, and its status says where it stands: docker compose -p $PROJECT exec miner dendra-miner status --json"
+         hr_say "install.sh exited 3: the miner's containers run, and within the installer's bound it neither registered nor failed: not measured, not a failure. It keeps registering; its logs follow, and its status says where it stands: docker compose -p $PROJECT exec miner dendra-miner status --json"
        else
          hr_wait "install.sh exited 3 without starting the miner ($(_w="$(hr_result)"; printf '%s' "${_w:-no action recorded}")): whether this rig can join was not decided -- read its output above, fix the cause, then restart the miner. It is not retried on its own."
        fi ;;

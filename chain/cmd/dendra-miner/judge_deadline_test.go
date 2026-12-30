@@ -103,6 +103,11 @@ var deadlineKey = []byte(strings.Repeat("k", 32))
 
 // deadlineReveal is the reveal of job1 as the primary seals it for this judge.
 func deadlineReveal(t *testing.T) object {
+	plain, _ := json.Marshal(object{"prompt": redoPrompt, "answer": redoPrimaryAnswer, "psalt": redoSalt})
+	return sealedJudgeInput(t, plain, 12)
+}
+
+func sealedJudgeInput(t *testing.T, plain []byte, size int) object {
 	t.Helper()
 	mine, err := ecdh.X25519().NewPrivateKey(deadlineKey)
 	if err != nil {
@@ -115,9 +120,11 @@ func deadlineReveal(t *testing.T) object {
 		t.Fatal(err)
 	}
 	block, _ := aes.NewCipher(key)
-	gcm, _ := cipher.NewGCM(block)
+	gcm, err := cipher.NewGCMWithNonceSize(block, size)
+	if err != nil {
+		t.Fatal(err)
+	}
 	nonce := []byte(strings.Repeat("n", gcm.NonceSize()))
-	plain, _ := json.Marshal(object{"prompt": redoPrompt, "answer": redoPrimaryAnswer, "psalt": redoSalt})
 	return object{"client_eph_pk": hex.EncodeToString(theirs.PublicKey().Bytes()), "nonce": hex.EncodeToString(nonce),
 		"ct": hex.EncodeToString(gcm.Seal(nil, nonce, plain, nil))}
 }

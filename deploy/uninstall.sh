@@ -99,6 +99,7 @@
 #      is never "nothing to remove"
 set -u
 
+# Older installs can still have keys and settings in the original kit layout.
 YES=0; DELETE_KEYS=0; KEEP_NODE=0; KEEP_REG=0; PP_FD=""; NETWORK=testnet; GDIR=""
 while [ $# -gt 0 ]; do case "$1" in
   --network) NETWORK="${2:-}"; case "$NETWORK" in mainnet|testnet) : ;; *) echo "[uninstall] --network takes mainnet or testnet"; exit 2;; esac; shift 2;;
@@ -367,8 +368,9 @@ EOF
   for v in "${search_volumes[@]}"; do add "docker volume rm $v   (web search)"; done
   for v in "${search_images[@]}"; do add "docker image rm $v   (web engine, kept if another container uses it)"; done
   managed_cron=0
+  cron_id="$(printf '%s' "$(realpath -m -- "$GDIR")" | sha256sum | cut -c1-32)"
   if [ -n "$GCHAIN" ] && [ -r "$GKIT/update-cron.sh" ] &&
-     [[ $GCRON_LINES == *"# dendra-kit-update:$NETWORK:"* || $GCRON_LINES == *"# dendra-node-watch:$NETWORK:"* || ${_t:-} == *"mainnet-miner/network-boot.sh $GCHAIN"* ]]; then
+     grep -Eq " # dendra-(kit-update|node-watch|memory):$NETWORK:$cron_id$" <<< "${_t:-}"; then
     managed_cron=1
     add "Remove the kit schedule for $GDIR"
   fi
@@ -431,6 +433,9 @@ EOF
       unknown) unmeasurable "The registration of $blocked_project could not be read ($blocked_why). Read it again or pass --keep-registration." ;;
     esac
   fi
+  if [ -n "$GCHAIN" ]; then
+    : >> "$GCHAIN/.kit-removed" || fail "cannot record the removal. Check write access to $GCHAIN and retry."
+  fi
   remove_app=0
   if [ -n "$GCHAIN" ] && [ -f /etc/systemd/system/dendra-miner-app.service ] &&
      grep -Fxq "ExecStart=$GCHAIN/app/dendra-miner app --installation $GCHAIN" /etc/systemd/system/dendra-miner-app.service; then
@@ -453,8 +458,11 @@ EOF
     source "$REPO/deploy/mainnet-miner/app-cron.sh" || fail "cannot read the app schedule helper"
     app_cron_entry "$GCHAIN" remove || fail "cannot remove the miner app schedule"
     remove_app=1
+  elif [ -n "$GCHAIN" ] && [ -f "$GCHAIN/app/session-only" ]; then
+    remove_app=1
   fi
   if [ "$remove_app" = 1 ]; then
+    rm -f -- "$GCHAIN/app/session-only" "$GCHAIN/app/vote-alert-state.json" || fail "cannot remove the app session and vote alert records. Check access to $GCHAIN/app."
     # The app's alert setting goes below. The .env line it replaced must not send alerts again after a reinstall.
     alert_line='^(# Refused alert address: |[ \t]*(export[ \t]+)?DENDRA_MINER_ALERT_URL[ \t]*=)'
     if [ -e "$GCHAIN/app/alerts.env" ] && [ -n "$(sed -nE "/$alert_line/p" "$GCHAIN/.env")" ]; then
@@ -584,9 +592,11 @@ if [ -e "$MINER_KIT/gpu" ] || [ -r "$MINER_KIT/slots.sh" ]; then
   done
 fi
 NODE_NAMES="$(printf '%s\n%s\n' "$NODE_PROJ" "$NODE_DEFAULT" | grep -v '^$' | sort -u)"
+# shellcheck disable=SC2086  # a list of names, one per word
 MINER_NAMES="$(printf '%s\n%s\n%s\n' "$MINER_PROJ" "$MINER_DEFAULT" "$(printf '%s\n' $SLOT_NAMES)" | grep -v '^$' | sort -u)"
 # The order of the miner projects' removal: the slots k first, the highest first, then any other project of the
 # kit, then slot 0 last, alone with --rmi all, since the slots run the images slot 0 runs.
+# shellcheck disable=SC2086  # a list of names, one per word
 MINER_DOWN="$(printf '%s\n' $MINER_PROJ | awk '/^dendra-miner-g[0-9]+$/ { k = substr($0, 15); print "1 " k " " $0; next }
   $0 == "dendra-miner" { print "3 0 " $0; next } NF { print "2 0 " $0 }' | sort -k1,1n -k2,2nr | awk '{ print $3 }')"
 KEYS_VOL=""; MODEL_VOLS=""; NODE_VOLS=""
@@ -653,8 +663,8 @@ kit_cron_lines(){
 CRON=absent; CRON_ALL=""; CRON_MINE=""
 if command -v crontab >/dev/null 2>&1; then
   _ce="$(mktemp)"
-  if CRON_ALL="$(crontab -l 2>"$_ce")"; then CRON=read
-  elif grep -qi 'no crontab' "$_ce" 2>/dev/null; then CRON=read; CRON_ALL=""
+  if CRON_ALL="$(crontab -l 2>"$_ce")"; then CRON="read"
+  elif grep -qi 'no crontab' "$_ce" 2>/dev/null; then CRON="read"; CRON_ALL=""
   else CRON=unread; fi
   rm -f "$_ce"
   [ "$CRON" = read ] && CRON_MINE="$(printf '%s\n' "$CRON_ALL" | kit_cron_lines owned)"
@@ -747,7 +757,7 @@ if [ -n "$KEYS_VOL" ]; then
     if [ -z "$_all" ]; then
       REG_WHY="exit-miner.sh --status printed no registration (exit $_rrc): $(printf '%s\n' "$_ro" | grep . | tail -1)"
     else
-      REG_READ=read; _aside_unread=0
+      REG_READ="read"; _aside_unread=0
       while IFS= read -r _l; do
         [ -n "$_l" ] || continue
         _v="$(_reg_vol "$(_reg_field slot "$_l")")"

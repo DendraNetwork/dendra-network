@@ -10,7 +10,7 @@
 #          from the miner's own heartbeat (modea/heartbeat.py, the file STATUS_FILE_DEFAULT inside the miner's
 #          container): create-commit transactions since the miner's process started, anchored when their
 #          commitment was then read on the chain, refused when the chain answered them with a non-zero code
-#          (miner._COMMITS says what neither counts).
+#          (miner_daemon._COMMITS says what neither counts).
 # The health goes in `ver` because the HiveOS dashboard shows `ver` and does not show unknown fields.
 # The primary miner is the one of the Compose project h-run.sh starts (dendra-miner-mainnet).
 # The Go miner exposes miner-health.last.json through status --hourly. The dashboard shows `health ok`,

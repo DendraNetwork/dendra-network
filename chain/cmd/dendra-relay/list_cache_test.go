@@ -1,10 +1,6 @@
 package main
 
-// Translated from tests/test_relay_list_cache.py: the /list cache and the store version that
-// invalidates it. The scenarios hold that each mutation path of the relay (a write, an age
-// eviction, a boot reload) changes what the next /list says, and that an unchanged store answers
-// from the cache, a 304 included. The structural syntax-tree check of the suite reads the Python source;
-// here the bump is one method called under the store lock, and the scenarios are the check.
+// Writes, eviction and reload invalidate /list under the store lock. Unchanged listings can return 304.
 
 import (
 	"encoding/json"
@@ -38,8 +34,7 @@ func reqKeysOf(t *testing.T, r *relay, suffix string) []string {
 }
 
 func TestListCacheEveryMutationIsListed(t *testing.T) {
-	// tests/test_relay_list_cache.py::test_shipped_relay_lists_every_mutation, scenarios write,
-	// eviction and boot.
+	// Exercise every mutation path, including eviction and reload.
 	r := newTestRelay(t, nil)
 	base := t.TempDir()
 
@@ -106,8 +101,6 @@ func TestListCacheEveryMutationIsListed(t *testing.T) {
 }
 
 func TestListCacheUnchangedStoreServedFromCache(t *testing.T) {
-	// tests/test_relay_list_cache.py::test_unchanged_store_is_served_from_the_cache_and_
-	// revalidates_with_304.
 	r := newTestRelay(t, nil)
 	r.put("req", "j1__mA", []byte("x"))
 	r.put("req", "j2__mB", []byte("x"))
@@ -156,7 +149,6 @@ func TestListCacheUnchangedStoreServedFromCache(t *testing.T) {
 }
 
 func TestListCacheBoundedInEntriesAndBytes(t *testing.T) {
-	// tests/test_relay_list_cache.py::test_cache_is_bounded_in_entries_and_bytes.
 	r := newTestRelay(t, nil)
 	for i := 0; i < 20; i++ {
 		r.put("req", fmt.Sprintf("j%d__m%d", i, i), []byte("x"))
@@ -201,7 +193,7 @@ func TestListCacheBoundedInEntriesAndBytes(t *testing.T) {
 }
 
 func TestListCacheConcurrentWritesAndReads(t *testing.T) {
-	// tests/test_relay_list_cache.py::test_concurrent_writes_and_reads_end_on_the_store: readers
+	// Readers
 	// and writers run together, and the cache never disagrees with the store it copies.
 	r := newTestRelay(t, nil)
 	stop := make(chan struct{})
@@ -249,7 +241,7 @@ func TestListCacheConcurrentWritesAndReads(t *testing.T) {
 }
 
 func TestListCacheStatsKeysKept(t *testing.T) {
-	// tests/test_relay_list_cache.py::test_stats_names_the_list_cache_and_keeps_every_key: the
+	// The
 	// keys /stats served before the cache existed, and the cache counters beside them.
 	r := newTestRelay(t, nil)
 	r.put("req", "j1__mA", []byte("x"))

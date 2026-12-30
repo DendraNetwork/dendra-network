@@ -9,12 +9,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// Memory is the first named channel of G73 section 1.1: the daemon's memory decision for the judge. The
-// Python daemon writes it into its heartbeat (miner.py::memwatch_for publishes `judge_memory`) and the
-// juror reads it back from that file (memwatch.py::daemon_decision). Here the Watcher publishes the same
-// document in memory and the judge task reads it (judge_memory.go::judgeDaemonMemory): one process, no file.
-// The document is kept as the JSON bytes the heartbeat would hold, so the judge reads exactly what it read
-// from the file, numbers included.
+// Memory carries the watcher's decision to the judge as heartbeat JSON to preserve numeric values.
 type Memory struct {
 	mu  sync.Mutex
 	doc []byte
@@ -51,9 +46,7 @@ func (m *Memory) Decision() map[string]any {
 	return d
 }
 
-// Judge is what the judge task of this process says of itself: the model it resolved at its start, while it
-// runs. It replaces the reading of a running judge_worker.py in /proc (miner_selftest.py::judge_worker_model):
-// in one process, the task that judges is the one that publishes.
+// Judge publishes the model resolved at startup while the judge task runs.
 type Judge struct {
 	mu    sync.Mutex
 	model string
@@ -82,8 +75,7 @@ func (j *Judge) Model() (string, string) {
 	return j.model, ""
 }
 
-// Drain is the second named channel: the drain signal of the key directory (miner.py::DRAIN_FILE,
-// drain_state), read once per pass and published, so that the seat and the daemon act on one reading. An
+// Drain shares one reading per pass so the seat and daemon act on the same signal. An
 // unreadable directory keeps the state it had.
 type Drain struct {
 	ID, Dir string
@@ -106,8 +98,7 @@ func (d *Drain) log(s string) {
 	}
 }
 
-// Start is main's first reading, before the first registration attempt (`_draining = drain_state(a.keydir,
-// False)`), said once when it drains.
+// Start checks for a drain request before the first registration attempt.
 func (d *Drain) Start() bool {
 	now := presence.Drain(d.Dir, false)
 	d.mu.Lock()
@@ -119,8 +110,7 @@ func (d *Drain) Start() bool {
 	return now
 }
 
-// Check is main::_drain_check: the file read again, a change said once. It says whether the state changed,
-// which wakes the seat.
+// Check reports a change once so the seat can wake up.
 func (d *Drain) Check() bool {
 	d.mu.Lock()
 	before := d.draining

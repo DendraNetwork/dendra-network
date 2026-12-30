@@ -14,6 +14,8 @@ import (
 // alertState is what one pass leaves for the next: the last block height seen and when it last moved,
 // how many passes in a row each check could not read, the alerts that are firing, and the board.
 type alertState struct {
+	/*
+	*/
 	Blocks  blockState             `json:"blocks"`
 	Halt    *blockState            `json:"halt,omitempty"`
 	Unknown map[string]int         `json:"unknown"`

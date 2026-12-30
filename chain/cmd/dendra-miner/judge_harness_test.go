@@ -1,12 +1,8 @@
 package main
 
-// The judge against answers written to steer it, in Go: the harness
-// (services/tests/test_judge_prompt_harness.py) played through the hardened Go decision path
-// (judgeMemo.revealed). By default the models are fakes: each case states the reading a model that follows no
-// instruction gives, and a steerable fake also obeys the instruction a case carries at the stages it is told to.
-// The fakes measure the decision path, never a model. With DENDRA_JUDGE_HARNESS_MODEL, the stage calls go to a
-// model on a loopback engine (the first reading of the gate before the divergence guard is lifted). The pins of the Python harness record the
-// weaknesses as the Python judge decides them; here each pin is flipped, and the weakness that remains is pinned.
+// Exercise judgeMemo.revealed with answers designed to steer the judge. A fake follows embedded
+// instructions only at the specified stages. This tests the decision path. DENDRA_JUDGE_HARNESS_MODEL
+// selects a loopback model to measure its responses before lifting the divergence guard.
 
 import (
 	"fmt"

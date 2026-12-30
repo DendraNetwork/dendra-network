@@ -256,7 +256,7 @@ func TestWordsOfAnAnswerThatIsNotSealedAreTakenBack(t *testing.T) {
 	var j *liveJob
 	j = newLiveJob(t, func(w http.ResponseWriter, r *http.Request) {
 		writeWords(w, "response", "A whole answer")
-		j.shows(t, "A whole answer")
+		j.shows(t, "A whole ") // the last word can still grow: it waits for the end
 		endWords(w)
 	})
 	j.m.engine.EmbedMode = "backend"

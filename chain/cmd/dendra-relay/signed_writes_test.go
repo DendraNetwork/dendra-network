@@ -1,8 +1,6 @@
 package main
 
-// Translated from tests/test_relay_signed_writes.py: the relay's signed-write policy through real
-// HTTP in all three regimes. off changes nothing, observe measures without refusing, enforce
-// actually refuses — and every regime is watched doing the others' job nothing.
+// Check all three modes over HTTP. Observe records violations and enforce rejects them.
 
 import (
 	"encoding/base64"
@@ -30,7 +28,7 @@ func swHeaders(t *testing.T, k testKey, kind, key string, body []byte, miner str
 }
 
 func TestSignedWritesOffChangesNothing(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_off_changes_nothing: an unsigned deposit passes
+	// An unsigned deposit passes
 	// exactly as before.
 	r := newTestRelay(t, func(c *config) { c.signMode = "off" })
 	srv := testServer(t, r)
@@ -44,7 +42,6 @@ func TestSignedWritesOffChangesNothing(t *testing.T) {
 }
 
 func TestSignedWritesObserveMeasuresWithoutRefusing(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_observe_measures_without_refusing.
 	k := newTestKey(t)
 	r := newTestRelay(t, func(c *config) {
 		c.signMode = "observe"
@@ -67,7 +64,7 @@ func TestSignedWritesObserveMeasuresWithoutRefusing(t *testing.T) {
 }
 
 func TestSignedWritesEnforceRefusesUnsigned(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_enforce_refuses_an_unsigned_deposit: the refusal
+	// The refusal
 	// names the missing headers, so a client that is merely too old is not sent looking at its key
 	// material.
 	r := newTestRelay(t, func(c *config) { c.signMode = "enforce" })
@@ -82,7 +79,7 @@ func TestSignedWritesEnforceRefusesUnsigned(t *testing.T) {
 }
 
 func TestSignedWritesEnforceAcceptsHonest(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_enforce_accepts_an_honest_write: a guard that
+	// A guard that
 	// refuses everything is not a guard; the witness matters as much as the case.
 	k := newTestKey(t)
 	r := newTestRelay(t, func(c *config) {
@@ -102,7 +99,7 @@ func TestSignedWritesEnforceAcceptsHonest(t *testing.T) {
 }
 
 func TestSignedWritesEnforceRefusesUnattributable(t *testing.T) {
-	// The case of tests/test_relay_signed_writes.py where a signature attributes to no miner: the key is
+	// A signature can be valid without identifying a miner. The key is
 	// valid and the signature verifies, but the registry does not say this address may write for this
 	// miner. With no readable registry at all, the answer is the same.
 	k := newTestKey(t)
@@ -128,8 +125,7 @@ func TestSignedWritesEnforceRefusesUnattributable(t *testing.T) {
 }
 
 func TestSignedWritesEnforceRefusesAnotherWrite(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_enforce_refuses_a_signature_made_for_ANOTHER_write:
-	// the signature travels with its write and authorises no other. This is the impersonation the
+	// The signature authorizes just one write. This prevents impersonation permitted by a
 	// shared token allows: writing under someone else's key.
 	k := newTestKey(t)
 	r := newTestRelay(t, func(c *config) { c.signMode = "enforce" })
@@ -149,7 +145,6 @@ func TestSignedWritesEnforceRefusesAnotherWrite(t *testing.T) {
 }
 
 func TestSignedWritesEnforceRefusesSomeoneElsesKey(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_enforce_refuses_someone_elses_key.
 	k := newTestKey(t)
 	other := newTestKey(t)
 	headers := swHeaders(t, k, "res", "j1__dm1abc", []byte(`{"result":"ok"}`), "dm1abc", 77)
@@ -163,7 +158,7 @@ func TestSignedWritesEnforceRefusesSomeoneElsesKey(t *testing.T) {
 }
 
 func TestSignedWritesIncompleteHeaderSet(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_enforce_refuses_an_INCOMPLETE_header_set: each field
+	// Each field
 	// is load-bearing; dropping any single one must refuse, and say which.
 	k := newTestKey(t)
 	for _, field := range signedHeaders {
@@ -182,8 +177,7 @@ func TestSignedWritesIncompleteHeaderSet(t *testing.T) {
 }
 
 func TestSignedWritesUnreadableSignatureKeepsServing(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_an_unreadable_signature_does_not_BRING_DOWN_the_
-	// relay: malformed input arrives unauthenticated; it is a verdict, never an outage.
+	// Malformed signatures arrive before authentication. Reject them and keep serving.
 	k := newTestKey(t)
 	r := newTestRelay(t, func(c *config) {
 		c.signMode = "enforce"
@@ -205,7 +199,7 @@ func TestSignedWritesUnreadableSignatureKeepsServing(t *testing.T) {
 }
 
 func TestSignedWritesModePublishedNextToCounters(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_the_mode_is_published_NEXT_TO_its_counters: a plain
+	// A plain
 	// signed_ok: 0 means opposite things under off and under enforce.
 	r := newTestRelay(t, func(c *config) { c.signMode = "observe" })
 	if st := signatureStatsOf(t, r); st["mode"] != "observe" {
@@ -214,7 +208,7 @@ func TestSignedWritesModePublishedNextToCounters(t *testing.T) {
 }
 
 func TestSignedWritesUnknownModeRefusesToStart(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_an_unknown_mode_refuses_to_START: a typo must not
+	// A typo must not
 	// silently mean off, which is a disarmed guard nobody can see.
 	cfg := loadConfig(mapGetter{"DENDRA_RELAY_SIGN": "enfoce"}.Get, ".")
 	if cfg.startErr == "" {
@@ -223,10 +217,7 @@ func TestSignedWritesUnknownModeRefusesToStart(t *testing.T) {
 }
 
 func TestSignedWritesRevealAttribution(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_enforce_ACCEPTS_the_primary_that_writes_its_own_
-	// reveal, test_enforce_REFUSES_the_recipient_that_writes_someone_elses_reveal, and
-	// test_the_attribution_rule_is_UNIFORM_across_kinds: the last segment of the key names the
-	// author, for every kind, with no exception.
+	// The last key segment names the author across all kinds, including reveals.
 	prim := newTestKey(t)
 	juror := newTestKey(t)
 	registry := map[string]string{"dm1primary": prim.address, "dm1juror": juror.address}
@@ -271,9 +262,7 @@ func TestSignedWritesRevealAttribution(t *testing.T) {
 }
 
 func TestSignedWritesControlOnRes(t *testing.T) {
-	// tests/test_relay_signed_writes.py::test_the_same_writer_is_accepted_on_a_kind_whose_key_
-	// names_it: the control. Identical identity and signing code on res, where the key segment is
-	// the writer: accepted. Without it the reveal cases could read as a broken signature path.
+	// Accept the same signer on res to isolate attribution failures from signature failures.
 	k := newTestKey(t)
 	r := newTestRelay(t, func(c *config) {
 		c.signMode = "enforce"

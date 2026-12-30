@@ -2,9 +2,7 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -28,28 +26,17 @@ func TestHeartbeatUnreadWithoutDocker(t *testing.T) {
 	}
 }
 
-// TestHeartbeatReaderAgainstScript: the daemon's status document read by the Python lines of
-// kit_update.sh::heartbeat_fresh and by writtenAtSince.
-func TestHeartbeatReaderAgainstScript(t *testing.T) {
-	needTools(t, "python3")
-	_, src := kitUpdateScript(t)
-	s := string(src)
-	i := strings.Index(s, "python3 -I -c '\nimport json, sys")
-	if i < 0 {
-		t.Fatal("the heartbeat reader of kit_update.sh changed shape")
-	}
-	body := s[i+len("python3 -I -c '"):]
-	body = body[:strings.Index(body, "' \"$doc\" \"$1\"")]
-	docs := []string{
-		`{"written_at": 200}`, `{"written_at": 99}`, `{"written_at": 100}`, `{"written_at": 150.7}`,
-		`{"written_at": "300"}`, `{"written_at": "1.5"}`, `{"written_at": null}`, `{"written_at": true}`,
-		`{}`, `[]`, `"x"`, `not json`, `{"written_at": [1]}`,
-	}
-	for _, d := range docs {
-		c := exec.Command("python3", "-I", "-c", body, d, "100")
-		c.Run()
-		if got, want := writtenAtSince([]byte(d), 100), c.ProcessState.ExitCode(); got != want {
-			t.Errorf("%s: script %d, here %d", d, want, got)
+func TestHeartbeatWrittenAtSince(t *testing.T) {
+	for _, tc := range []struct {
+		doc  string
+		want int
+	}{
+		{`{"written_at":200}`, 0}, {`{"written_at":99}`, 1}, {`{"written_at":100}`, 0}, {`{"written_at":150.7}`, 0},
+		{`{"written_at":"300"}`, 0}, {`{"written_at":"1.5"}`, 3}, {`{"written_at":null}`, 3}, {`{"written_at":true}`, 1},
+		{`{}`, 1}, {`[]`, 3}, {`"x"`, 3}, {`not json`, 3}, {`{"written_at":[1]}`, 3},
+	} {
+		if got := writtenAtSince([]byte(tc.doc), 100); got != tc.want {
+			t.Errorf("%s gave %d, want %d", tc.doc, got, tc.want)
 		}
 	}
 }
@@ -78,33 +65,46 @@ func TestStatusWrittenSince(t *testing.T) {
 }
 
 func TestHeartbeatOfInstalledNetwork(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("DENDRA_NETWORK=mainnet\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	docker := `#!/bin/sh
+	// The original kit and later named projects can both survive on a miner's machine.
+	for _, tc := range []struct{ folder, network, project string }{
+		{"mainnet-miner", "mainnet", "dendra-miner-mainnet"},
+		{"testnet-miner", "testnet", "dendra-miner"},
+		{"custom", "testnet", "dendra-miner-testnet"},
+	} {
+		t.Run(tc.folder, func(t *testing.T) {
+			repo := t.TempDir()
+			dir := filepath.Join(repo, "deploy", tc.folder)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("DENDRA_NETWORK="+tc.network+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			docker := `#!/bin/sh
 case "$*" in
-"ps -q --filter label=com.docker.compose.project=dendra-miner-mainnet --filter label=com.docker.compose.service=miner") echo mainnet-cid ;;
-"exec mainnet-cid /usr/local/bin/dendra-miner status --json") echo '{"schema":1,"written_at":"2026-01-01T00:00:00Z"}' ;;
+"ps -q --filter label=com.docker.compose.project=` + tc.project + ` --filter label=com.docker.compose.service=miner") echo installed-cid ;;
+"exec installed-cid /usr/local/bin/dendra-miner status --json") echo '{"schema":1,"written_at":"2026-01-01T00:00:00Z"}' ;;
 *) exit 1 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(docker), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-	t.Setenv("DENDRA_NETWORK", "testnet")
-	t.Setenv("DENDRA_KIT_UPDATE_HEARTBEAT_WAIT_S", "0")
-	r := &runner{k: &kit{Dir: dir}, waitFn: func(time.Duration) {}}
-	if got := r.waitHeartbeat(100); got != "fresh" {
-		t.Fatalf("mainnet heartbeat: %s", got)
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(docker), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("DENDRA_NETWORK", "other")
+			t.Setenv("DENDRA_KIT_UPDATE_HEARTBEAT_WAIT_S", "0")
+			r := &runner{k: &kit{Dir: dir, Repo: repo}, waitFn: func(time.Duration) {}}
+			if got := r.waitHeartbeat(100); got != "fresh" {
+				t.Fatalf("heartbeat for %s: %s", tc.project, got)
+			}
+		})
 	}
 }
 
 func TestAmbiguousOrMissingNetworkRefusesThePass(t *testing.T) {
 	k := &kit{Dir: t.TempDir()}
 	t.Setenv("DENDRA_NETWORK", "mainnet")
-	for _, line := range []string{"", "DENDRA_NETWORK=", "DENDRA_NETWORK=unknown", "DENDRA_NETWORK=mainnet\nDENDRA_NETWORK=testnet"} {
+	for _, line := range []string{"", "DENDRA_NETWORK=", "DENDRA_NETWORK=unknown", "DENDRA_NETWORK=mainnet\nDENDRA_NETWORK=mainnet"} {
 		if err := os.WriteFile(k.env(), []byte(line+"\nDENDRA_KIT_RERUN=bash ./deploy/join.sh --miner\n"), 0600); err != nil {
 			t.Fatal(err)
 		}

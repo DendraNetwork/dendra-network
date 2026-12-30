@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
+	"github.com/stretchr/testify/require"
 )
 
 const signerAddress = "dendra1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
@@ -96,29 +97,30 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 			fmt.Fprint(w, `{"members":["dm1","dm2"]}`)
 		case r.URL.Path == "/dendra/jobs/v1/commit/"+deliveryID+"__dm2":
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
-			fmt.Fprintf(w, `{"commit":{"job_id":%q,"kind":"infer","result_commit":%q}}`, deliveryID+"__dm2", strings.Repeat("b", 64))
+			fmt.Fprintf(w, `{"commit":{"job_id":%q,"model_id":"bench-text","kind":"infer","result_commit":%q}}`, deliveryID+"__dm2", strings.Repeat("b", 64))
 		case r.URL.Path == "/dendra/jobs/v1/commit/"+deliveryID+"__dm1":
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
 			if idx.missingPrimary {
 				http.NotFound(w, r)
 				return
 			}
-			fmt.Fprintf(w, `{"commit":{"job_id":%q,"kind":"infer","result_commit":%q}}`, deliveryID+"__dm1", strings.Repeat("a", 64))
+			fmt.Fprintf(w, `{"commit":{"job_id":%q,"model_id":"bench-text","kind":"infer","result_commit":%q}}`, deliveryID+"__dm1", strings.Repeat("a", 64))
 		case r.URL.Path == "/dendra/jobs/v1/job/"+deliveryID && !idx.refund:
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
-			fmt.Fprintf(w, `{"job":{"job_id":%q,"client":%q,"fee":"100","state":"open"}}`, deliveryID, signerAddress)
+			fmt.Fprintf(w, `{"job":{"job_id":%q,"model_id":"bench-text","client":%q,"fee":"100","state":"open"}}`, deliveryID, signerAddress)
 		case r.URL.Path == "/dendra/jobs/v1/job/"+deliveryID && idx.refund:
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
-			fmt.Fprintf(w, `{"job":{"job_id":%q,"client":%q,"fee":"100","state":"open+expired+refunded"}}`, deliveryID, signerAddress)
+			fmt.Fprintf(w, `{"job":{"job_id":%q,"model_id":"bench-text","client":%q,"fee":"100","state":"open+expired+refunded"}}`, deliveryID, signerAddress)
 		case strings.Contains(r.URL.Path, "/balances/"):
 			w.Header().Set("x-cosmos-block-height", fmt.Sprint(height))
 			fmt.Fprintf(w, `{"balance":{"denom":"udndr","amount":%q}}`, idx.balance)
 		case strings.HasSuffix(r.URL.Path, "/blocks/latest"):
 			fmt.Fprintf(w, `{"block":{"header":{"height":"%d","time":%q,"chain_id":"workload-test"}}}`, height, idx.headTime.Format(time.RFC3339Nano))
 		case strings.HasSuffix(r.URL.Path, "/account_info/"+signerAddress):
-			h := fmt.Sprint(height)
-			if r.Header.Get("x-cosmos-block-height") != h {
-				t.Error("account snapshot is not pinned")
+			// A block can come between the quote and this read: a node still answers at the height it is asked for.
+			h := r.Header.Get("x-cosmos-block-height")
+			if pinned, err := strconv.ParseInt(h, 10, 64); err != nil || pinned < 1 || pinned > height {
+				t.Errorf("account snapshot asked at %q, head %d: want a height the chain has", h, height)
 			}
 			w.Header().Set("x-cosmos-block-height", h)
 			json.NewEncoder(w).Encode(map[string]any{"info": map[string]any{"address": signerAddress, "sequence": sequence, "pub_key": key}})
@@ -129,61 +131,8 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 				w.WriteHeader(503)
 				return
 			}
-			rows := []any{}
-			if idx.debit != 0 || opened {
-				when := clock.Truncate(time.Second)
-				if idx.previousDay {
-					when = when.AddDate(0, 0, -1)
-				}
-				amount := idx.debit
-				messages := []any{}
-				if opened {
-					amount += 101
-					messages = append(messages, map[string]string{"@type": "/dendra.jobs.v1.MsgOpenJob", "creator": signerAddress, "job_id": deliveryID, "fee": "100"})
-				}
-				signer := map[string]any{"public_key": key, "sequence": "0"}
-				event := map[string]any{"type": "coin_spent", "attributes": []any{
-					map[string]string{"key": "spender", "value": signerAddress},
-					map[string]string{"key": "amount", "value": fmt.Sprint(amount) + "udndr"},
-				}}
-				rows = append(rows, map[string]any{
-					"code": 0, "timestamp": when, "txhash": strings.Repeat("A", 64), "height": "40",
-					"events": []any{event},
-					"tx":     map[string]any{"body": map[string]any{"messages": messages}, "auth_info": map[string]any{"signer_infos": []any{signer}}},
-				})
-			}
-			if idx.settlement && !idx.lagging {
-				job := idx.settlementJob
-				if job == "" {
-					job = deliveryID
-				}
-				for i, at := range append([]int64{43}, idx.laterSettlementHeights...) {
-					hash := strings.Repeat(string(rune('B'+i)), 64)
-					rows = append(rows, map[string]any{
-						"code": idx.settlementCode, "timestamp": clock.Truncate(time.Second), "txhash": hash, "height": fmt.Sprint(at),
-						"events": []any{map[string]any{"type": "coin_spent", "attributes": []any{map[string]string{"key": "spender", "value": signerAddress}, map[string]string{"key": "amount", "value": "7udndr"}}}},
-						"tx":     map[string]any{"auth_info": map[string]any{"signer_infos": []any{map[string]any{"public_key": key, "sequence": fmt.Sprint(i + 1)}}}, "body": map[string]any{"messages": []any{map[string]string{"@type": "/dendra.jobs.v1.MsgSettleSemantic", "creator": signerAddress, "job_id": job}}}},
-					})
-				}
-			}
-			if idx.declaration {
-				raw, _ := json.Marshal(rows[len(rows)-1])
-				row := strings.NewReplacer(
-					"MsgSettleSemantic", "MsgDeclareUnserved",
-					strings.Repeat("C", 64), strings.Repeat("D", 64),
-					`"sequence":"2"`, `"sequence":"3"`,
-				).Replace(string(raw))
-				rows = append(rows, json.RawMessage(row))
-			}
-			var first, last int64
-			query, signer := r.URL.Query().Get("query"), "coin_spent.spender='"+signerAddress+"' AND "
-			_, err := fmt.Sscanf(query, signer+"tx.height = %d", &first)
-			if last = first; err != nil {
-				_, err = fmt.Sscanf(query, signer+"tx.height >= %d AND tx.height <= %d", &first, &last)
-			}
-			if err != nil {
-				t.Error("unbound history query", err)
-			}
+			rows := idx.transactions(clock, key, opened)
+			first, last := historyRange(t, r, signerAddress)
 			total, _ := strconv.Atoi(sequence)
 			found := []any{}
 			for _, row := range rows {
@@ -203,15 +152,79 @@ func signerIndexFixture(t *testing.T, c *chainClient) (*signerIndex, http.Handle
 	})
 }
 
+func (idx *signerIndex) transactions(clock time.Time, key map[string]string, opened bool) []any {
+	rows := []any{}
+	if idx.debit != 0 || opened {
+		when := clock.Truncate(time.Second)
+		if idx.previousDay {
+			when = when.AddDate(0, 0, -1)
+		}
+		amount := idx.debit
+		messages := []any{}
+		if opened {
+			amount += 101
+			messages = append(messages, map[string]string{"@type": "/dendra.jobs.v1.MsgOpenJob", "creator": signerAddress, "job_id": deliveryID, "fee": "100"})
+		}
+		signer := map[string]any{"public_key": key, "sequence": "0"}
+		event := map[string]any{"type": "coin_spent", "attributes": []any{
+			map[string]string{"key": "spender", "value": signerAddress},
+			map[string]string{"key": "amount", "value": fmt.Sprint(amount) + "udndr"},
+		}}
+		rows = append(rows, map[string]any{
+			"code": 0, "timestamp": when, "txhash": strings.Repeat("A", 64), "height": "40",
+			"events": []any{event},
+			"tx":     map[string]any{"body": map[string]any{"messages": messages}, "auth_info": map[string]any{"signer_infos": []any{signer}}},
+		})
+	}
+	if idx.settlement && !idx.lagging {
+		job := idx.settlementJob
+		if job == "" {
+			job = deliveryID
+		}
+		for i, at := range append([]int64{43}, idx.laterSettlementHeights...) {
+			hash := strings.Repeat(string(rune('B'+i)), 64)
+			rows = append(rows, map[string]any{
+				"code": idx.settlementCode, "timestamp": clock.Truncate(time.Second), "txhash": hash, "height": fmt.Sprint(at),
+				"events": []any{map[string]any{"type": "coin_spent", "attributes": []any{map[string]string{"key": "spender", "value": signerAddress}, map[string]string{"key": "amount", "value": "7udndr"}}}},
+				"tx":     map[string]any{"auth_info": map[string]any{"signer_infos": []any{map[string]any{"public_key": key, "sequence": fmt.Sprint(i + 1)}}}, "body": map[string]any{"messages": []any{map[string]string{"@type": "/dendra.jobs.v1.MsgSettleSemantic", "creator": signerAddress, "job_id": job}}}},
+			})
+		}
+	}
+	if idx.declaration {
+		raw, _ := json.Marshal(rows[len(rows)-1])
+		row := strings.NewReplacer(
+			"MsgSettleSemantic", "MsgDeclareUnserved",
+			strings.Repeat("C", 64), strings.Repeat("D", 64),
+			`"sequence":"2"`, `"sequence":"3"`,
+		).Replace(string(raw))
+		rows = append(rows, json.RawMessage(row))
+	}
+	return rows
+}
+
+// A history query must name this signer and one complete height or range.
+func historyRange(t *testing.T, r *http.Request, address string) (int64, int64) {
+	t.Helper()
+	q := r.URL.Query().Get("query")
+	heights, ok := strings.CutPrefix(q, "coin_spent.spender='"+address+"' AND tx.height ")
+	var from, to int64
+	if ok {
+		if n, err := fmt.Sscanf(heights, "= %d", &from); n == 1 && err == nil && heights == fmt.Sprintf("= %d", from) {
+			return from, from
+		}
+		if n, err := fmt.Sscanf(heights, ">= %d AND tx.height <= %d", &from, &to); n == 2 && err == nil && heights == fmt.Sprintf(">= %d AND tx.height <= %d", from, to) {
+			return from, to
+		}
+	}
+	t.Fatalf("unbound history query %q", q)
+	return 0, 0
+}
+
 func reserveFixture(t *testing.T, c *chainClient, id string) *txMeter {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(c.cfg.homeDir, "workload-receipts", id), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(c.cfg.homeDir, "workload-receipts", id), 0700))
 	m := &txMeter{workloadID: id, openUntil: 42, debitUntil: 42, openingQuote: func() (int64, error) { return 42, nil }}
-	if err := c.reserveWorkload(m, 100); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.reserveWorkload(m, 100))
 	return m
 }
 
@@ -267,9 +280,7 @@ func TestSignerKeepsOpeningAcrossMidnight(t *testing.T) {
 	c := privateOpeningFixture(t, "ok")
 	idx := installSignerIndex(t, c)
 	m := reserveFixture(t, c, deliveryID)
-	if err := c.openJobMetered(deliveryID, 100, "payer", "bench-text", m); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.openJobMetered(deliveryID, 100, "payer", "bench-text", m))
 	root := filepath.Join(c.cfg.homeDir, "workload-receipts")
 	prior, err := readJobReservation(root, deliveryID)
 	if err != nil || prior.Calls != 1 {
@@ -277,15 +288,12 @@ func TestSignerKeepsOpeningAcrossMidnight(t *testing.T) {
 	}
 	// Restore the reservation and its indexed opening as they would be seen the next day.
 	prior.Day = time.Now().UTC().AddDate(0, 0, -1).Format(time.DateOnly)
-	if err = storeJournalJSON(root, "budget", prior); err != nil {
-		t.Fatal(err)
-	}
+	err = storeJournalJSON(root, "budget", prior)
+	require.NoError(t, err)
 	idx.previousDay = true
 	c.cfg.dayBudget = c.cfg.gasReserve
 	recovered, err := readJobReservation(root, deliveryID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	m.reservation = &recovered
 	m.delivery = &privateDelivery{Model: "bench-text", Answer: "42"}
 	if err = c.openJobMetered(deliveryID, 100, "payer", "bench-text", m); err == nil {
@@ -321,12 +329,8 @@ func TestSimultaneousSignerReservations(t *testing.T) {
 			for i := 0; i < 12; i++ {
 				id := fmt.Sprintf("w%032x", i)
 				dir := filepath.Join(c.cfg.homeDir, "workload-receipts", id)
-				if err := os.MkdirAll(dir, 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := storeReply(dir, unsentReply(id)); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.MkdirAll(dir, 0700))
+				require.NoError(t, storeReply(dir, unsentReply(id)))
 				go func() {
 					<-start
 					results <- c.reserveWorkload(&txMeter{workloadID: id, openUntil: 42, debitUntil: 42}, 100)
@@ -353,9 +357,7 @@ func TestParallelSettlementUsesRemainingReserve(t *testing.T) {
 	c.cfg.dayBudget = 2 * cost
 	other := reserveFixture(t, c, deliveryID)
 	own := reserveFixture(t, c, "w1123456789abcdef0123456789abcdef")
-	if err := c.openJobMetered(deliveryID, 100, "payer", "bench-text", other); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.openJobMetered(deliveryID, 100, "payer", "bench-text", other))
 	// The confirmed opening of the first job already contributes to the day's debits.
 	if err := c.openJobMetered(own.workloadID, 100, "payer", "bench-text", own); err != nil {
 		t.Fatal("counted an indexed opening twice", idx, err)
@@ -392,18 +394,12 @@ func TestSignerUnindexedOpeningHoldsEscrow(t *testing.T) {
 	c.cfg.dayBudget = 2*cost - 1
 	root := filepath.Join(c.cfg.homeDir, "workload-receipts")
 	a := "w0123456789abcdef0123456789abcd0a"
-	if err := os.MkdirAll(filepath.Join(root, a), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(root, a), 0700))
 	day := time.Now().UTC().Format(time.DateOnly)
 	book := reservationBook{Version: 4, Jobs: map[string]signerReservation{a: {Address: signerAddress, Job: a, Day: day, Fee: 100, Gas: g, Head: 41, Spent: 0, Today: 0, Until: 42, Calls: 1}}}
-	if err := storeJournalJSON(root, "budget", book); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeJournalJSON(root, "budget", book))
 	b := "w0123456789abcdef0123456789abcd0b"
-	if err := os.MkdirAll(filepath.Join(root, b), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(root, b), 0700))
 	err := c.reserveWorkload(&txMeter{workloadID: b, openUntil: 42, debitUntil: 42}, 100)
 	if err == nil {
 		t.Fatalf("admitted a second job: day budget %d < 2 x %d with an unindexed signed opening", c.cfg.dayBudget, cost)
@@ -414,9 +410,7 @@ func TestSignerUnindexedOpeningHoldsEscrow(t *testing.T) {
 	// A gas-only recovery also needs its formerly indexed opening in the current snapshot.
 	entry := book.Jobs[a]
 	entry.SettlementOnly = true
-	if err := book.save(root, entry); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, book.save(root, entry))
 	if err := c.reserveWorkload(&txMeter{workloadID: b, openUntil: 42, debitUntil: 42}, 100); err == nil {
 		t.Fatal("gas-only entry concealed a missing indexed opening")
 	}
@@ -428,25 +422,18 @@ func TestSignerFourthSettlementRefused(t *testing.T) {
 	c := privateOpeningFixture(t, "ok")
 	installSignerIndex(t, c)
 	m := reserveFixture(t, c, deliveryID)
-	if err := c.openJobMetered(deliveryID, 100, "payer", "bench-text", m); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.openJobMetered(deliveryID, 100, "payer", "bench-text", m))
 	root := filepath.Join(c.cfg.homeDir, "workload-receipts")
 	book, err := readBook(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	r := book.Jobs[deliveryID]
 	r.Calls = 1 + workloadbudget.PricedSettlements
-	if err = book.save(root, r); err != nil {
-		t.Fatal(err)
-	}
+	err = book.save(root, r)
+	require.NoError(t, err)
 	m.reservation = &r
 	m.delivery = &privateDelivery{Model: "bench-text", Answer: "42"}
 	before, err := os.ReadFile(os.Getenv("GW_LOG"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	result, err := c.settleMetered(deliveryID, 100, "payer", 8000, m)
 	after, readErr := os.ReadFile(os.Getenv("GW_LOG"))
 	if readErr != nil {
@@ -486,15 +473,9 @@ func TestSignerMissingBookWithUnresolvedJob(t *testing.T) {
 	reserveFixture(t, c, deliveryID)
 	root := filepath.Join(c.cfg.homeDir, "workload-receipts")
 	body, err := json.Marshal(map[string]any{"workload": workloadReceipt{JobID: deliveryID, Interrupted: true, OpenUntil: 42, DebitUntil: 43}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := storeReply(filepath.Join(root, deliveryID), workloadReply{410, body}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(root, "budget")); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, storeReply(filepath.Join(root, deliveryID), workloadReply{410, body}))
+	require.NoError(t, os.Remove(filepath.Join(root, "budget")))
 	err = c.reserveWorkload(&txMeter{workloadID: "w0123456789abcdef0123456789abcd0b", openUntil: 42, debitUntil: 42}, 100)
 	if err == nil || !strings.Contains(err.Error(), "previous workload debit still unresolved") {
 		t.Fatalf("missing budget with live receipt: %v", err)
@@ -533,14 +514,10 @@ func TestSignerConfigSpendingLimits(t *testing.T) {
 func TestSignerCreditsOnlyObservedRefund(t *testing.T) {
 	c := privateOpeningFixture(t, "ok")
 	idx := installSignerIndex(t, c)
-	if err := os.WriteFile(os.Getenv("GW_LOG"), []byte("tx jobs open-job\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(os.Getenv("GW_LOG"), []byte("tx jobs open-job\n"), 0600))
 	id := "w1123456789abcdef0123456789abcdef"
 	root := filepath.Join(c.cfg.homeDir, "workload-receipts")
-	if err := os.MkdirAll(filepath.Join(root, id), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Join(root, id), 0700))
 	reserve := func() error { return c.reserveWorkload(&txMeter{workloadID: id, openUntil: 42}, 100) }
 	cost := 100 + 4*c.cfg.gasReserve
 	c.cfg.dayBudget = cost + 1
@@ -567,13 +544,9 @@ func TestIndexedSettlementReleasesPendingReserve(t *testing.T) {
 	book := reservationBook{Version: 5, Jobs: map[string]signerReservation{
 		deliveryID: {Address: signerAddress, Job: deliveryID, Day: time.Now().UTC().Format(time.DateOnly), Fee: 100, Gas: b.g.cfg.gasReserve, Head: 42, Until: 44, Calls: 2},
 	}}
-	if err := storeJournalJSON(b.root, "budget", book); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeJournalJSON(b.root, "budget", book))
 	dir := filepath.Join(b.root, deliveryID)
-	if err := storeJournalJSON(dir, "reply", privateJournalEntry{waitingReply(), &pendingResult{Job: deliveryID}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeJournalJSON(dir, "reply", privateJournalEntry{waitingReply(), &pendingResult{Job: deliveryID}}))
 	reserve := func() error {
 		return b.g.payer.reserveWorkload(&txMeter{workloadID: id, openUntil: 46}, 100)
 	}

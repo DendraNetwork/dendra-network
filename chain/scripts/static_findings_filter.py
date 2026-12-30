@@ -56,6 +56,32 @@ UNSTABLE_GOSEC_SITES = {
         "gosec v2.23.0 is not deterministic on G703 here: the path joins the searcher's own folder and today's date, "
         "and the taint rule reported the os.Lstat and os.OpenFile calls in two runs on two merged trees and in "
         "neither of two later runs on the same trees, their function unchanged (2026-12-23).")),
+    ("G701", "cmd/dendra-telemetry/judge_stages.go", "judgeProblems"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G701 here: the SQL taint rule has no sanitizer and reported "
+        "this statement in one of five runs on the tree of the wave of 2026-12-27; its text is a constant and "
+        "every value is a bound parameter.")),
+    ("G701", "cmd/dendra-telemetry/kit_updates.go", "readVisits"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G701 here: the SQL taint rule has no sanitizer and reported "
+        "this statement in one of five runs on the tree of the wave of 2026-12-27; its text is a constant and "
+        "every value is a bound parameter.")),
+    ("G701", "cmd/dendra-telemetry/kit_updates.go", "store.visitSnapshot"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G701 here: the SQL taint rule has no sanitizer and reported "
+        "this statement in one of five runs on the tree of the wave of 2026-12-27; its text is a constant and "
+        "every value is a bound parameter.")),
+    ("G703", "cmd/dendra-miner/internal/minerapp/pause.go", "installation.pause"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the path joins the app's own folders and fixed "
+        "names, and the taint rule reported it in some of five runs on the tree of the wave of 2026-12-27 "
+        "only.")),
+    ("G703", "cmd/dendra-miner/internal/minerapp/alerts.go", "installation.updateVerdict"): dict(max_rank=2, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the path joins the app's own folders and fixed "
+        "names, and the taint rule reported it in some of five runs on the tree of the wave of 2026-12-27 "
+        "only.")),
+    ("G702", "cmd/dendra-miner/internal/chaincli/runner.go", "Runner.once"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G702 here: the taint rule has no sanitizer and reported the "
+        "exec.CommandContext call in one of two runs ten minutes apart on 2026-12-29, its function unchanged.")),
+    ("G703", "cmd/dendra-updater/mainnet_judge.go", "installedMiner.restoreJudge"): dict(max_rank=1, reason=(
+        "gosec v2.23.0 is not deterministic on G703 here: the path joins the kit's own folder and a fixed name, and "
+        "the taint rule reported the os.Remove call in one of four runs of 2026-12-29, its function unchanged.")),
     ("G703", "cmd/dendra-gateway/settle_queue.go", "settleQueue.putAway"): dict(max_rank=3, reason=(
         "gosec v2.23.0 is not deterministic on G703 here: the path joins the gateway's own folder and a checked job "
         "number, and the taint rule reported the os.Remove, os.MkdirAll and os.Rename calls in three of six runs on "

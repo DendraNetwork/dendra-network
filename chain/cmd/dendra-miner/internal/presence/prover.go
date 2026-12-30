@@ -9,20 +9,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/asciijson"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/selftest"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/lines"
 )
 
 // RecordName stores the pending or settled challenge in the key directory across restarts.
 const RecordName = "availability-last.json"
 
-// CheckEvery is how often the challenge is read (miner.py::AVAIL_CHECK_S).
 const CheckEvery = 30 * time.Second
 
-// Record states, as written by miner.py::prove_availability_once.
+// States recorded for an availability proof.
 const (
 	Proven        = "proven"
 	WindowClosed  = "window_closed"
@@ -31,21 +32,16 @@ const (
 	Pending = "pending"
 )
 
-// A pending receipt (or a proven one the chain does not show) is only sent again by the rule below. Sending the
-// same proof twice costs a fee and a sequence number: the chain records the epoch once.
+// Wait before resending a proof missing from the chain.
 const (
 	// ResendAfter is how long a send is given to be included before it may be sent again.
 	ResendAfter = 120 * time.Second
-	// MaxSends is the most proofs one challenge may leave on their way, the first one included. A send counts
-	// unless it is certain that nothing reached the chain's mempool; the count lives in the receipt and is kept
-	// when a refusal ends it.
+	// MaxSends counts the first proof and retries across restarts.
 	MaxSends = 3
 	// SendRetry is the pause of this process after a send that certainly went nowhere, before the next try.
 	SendRetry = 60 * time.Second
 )
 
-// Chain is what a proof needs of the chain CLI: raw reads (their exit code decides between a failed read and
-// an unreadable answer), the node flags, one signed message and its fate.
 type Chain interface {
 	Run(args ...string) Answer
 	NodeFlags() []string
@@ -53,21 +49,17 @@ type Chain interface {
 	Fate(out string) (uint64, bool)
 }
 
-// Prover proves one identity's availability: miner.py::prove_availability_once and, with Pass, the
-// daemon's _presence_turn.
+// Prover handles one identity's availability challenges.
 type Prover struct {
 	ID, Dir string
 	VSK     []byte
 	Chain   Chain
-	// Probe is the test inference that must answer right before every proof (a Recorder's Run, over Serving).
+	// Probe is the test inference that must answer right before every proof.
 	Probe func() Reading
-	// Prove is the VRF proof of the challenge (x/jobs/vrf.Prove).
 	Prove func(sk, alpha []byte) ([]byte, error)
 	// Hold is a reason not to attempt a proof now, read before the clock (draining); "" lets it go.
 	Hold func() string
-	// Allowed is read once the clock lets a proof go: false and "" stops silently (a miner the chain is known
-	// not to record, miner.py::registration_allows_proof), false and a reason is noted (an encryption
-	// key that differs from the anchored one).
+	// Allowed runs only when a proof is due. An empty reason suppresses the refusal notice.
 	Allowed func() (bool, string)
 	Note    func(name string, value map[string]any)
 	Log     func(string)
@@ -99,9 +91,7 @@ func (p *Prover) log(s string) {
 
 func (p *Prover) read(args ...string) Answer { return Reader(p.Chain)(args...) }
 
-// Reader is every read of the presence task: the chain's node flags inserted before a "--" terminator, as
-// miner.py passes *_node() to each of its queries (the challenge, read_plan_applied,
-// read_jobs_version). The prover and the epoch reader share it, so no read of the task leaves the node out.
+// Reader inserts node flags before the terminator on both challenge and epoch queries.
 func Reader(c Chain) func(...string) Answer {
 	return func(args ...string) Answer {
 		i := len(args)
@@ -116,8 +106,7 @@ func Reader(c Chain) func(...string) Answer {
 	}
 }
 
-// Pass is miner.py::main::_presence_turn: never without a VRF key, never while held, the challenge
-// read on its clock (CheckEvery, or at once when forced), and the kit flags read right before the proof.
+// Pass polls for a challenge only when the key, gate and clock allow it.
 func (p *Prover) Pass(now time.Time, force bool, kitFlags func() []string) {
 	if len(p.VSK) == 0 {
 		if !p.missingVRFWarned {
@@ -152,8 +141,7 @@ func (p *Prover) Pass(now time.Time, force bool, kitFlags func() []string) {
 	p.Once(now, flags)
 }
 
-// Once is miner.py::prove_availability_once. It returns the settled challenge (proven, or whose window
-// closed), or the previous one; a challenge it did not settle is asked again at the next turn.
+// Once returns the last settled challenge so the next turn can retry unsettled proofs.
 func (p *Prover) Once(now time.Time, kitFlags []string) string {
 	if len(p.VSK) == 0 {
 		return p.Last
@@ -163,7 +151,7 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 	a := p.read("query", "jobs", "get-avail-challenge", "--output", "json")
 	if !a.OK() {
 		why := "the challenge query failed"
-		if detail := clip(strings.TrimSpace(a.Err), 200); detail != "" {
+		if detail := wire.Clip(strings.TrimSpace(a.Err), 200); detail != "" {
 			why += ": " + detail
 		}
 		p.skipped(clock(), why)
@@ -171,8 +159,9 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 	}
 	answer, err := wire.Parse([]byte(a.Out))
 	if err != nil {
-		why := clip(err.Error(), 200)
-		p.log(fmt.Sprintf("[daemon] %s availability challenge unreadable: %s. The node may be behind. Run "+hostcmd.Miner("selftest --only C1,C2,C4")+" and check that blocks advance.", p.ID, why))
+		why := wire.Clip(err.Error(), 200)
+		p.log(fmt.Sprintf("[daemon] %s availability challenge unreadable: %s. The node may be behind. Run "+
+			hostcmd.Miner("selftest --only C1,C2,C4")+" and check that blocks advance.", p.ID, why))
 		p.note(map[string]any{"at": clock().Unix(), "result": "challenge unreadable", "why": why})
 		return p.Last
 	}
@@ -185,19 +174,16 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		p.skipped(clock(), "the challenge is not text")
 		return p.Last
 	}
-	if chal == "" {
+	if chal == "" || chal == p.Last {
 		return p.Last
 	}
-	if chal == p.Last {
-		return p.Last
-	}
-	// Serialize receipt checks and submission across the daemon and standalone presence processes.
-	// A pending or previously proven challenge needs a readable inclusion before its fate is known.
+	// Serialize receipt checks and submission with standalone proof attempts.
 	if p.Dir == "" {
 		p.skipped(clock(), "no presence record directory")
 		return p.Last
 	}
-	lock, release := selftest.OneAtATime(selftest.Env{"DENDRA_SELFTEST_LOCK": filepath.Join(p.Dir, ".presence.lock")}, p.Dir)
+	lock, release := selftest.OneAtATime(selftest.Env{"DENDRA_SELFTEST_LOCK": filepath.Join(p.Dir, ".presence.lock")},
+		p.Dir)
 	if lock != selftest.Held {
 		release()
 		p.skipped(clock(), "the presence record could not be locked")
@@ -209,65 +195,15 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		p.skipped(clock(), "the presence record is unreadable")
 		return p.Last
 	}
-	sends := 0
-	var earlier []string
-	if rec["challenge"] == chal {
-		switch rec["state"] {
-		case WindowClosed:
-			p.Last = chal
-			return chal
-		case Proven, Pending:
-			// Three answers from the chain, never two: a transaction is included, the chain says it has none of
-			// them, or a lookup failed. Every hash this challenge was sent under is asked about. Only the second
-			// answer can lead to a new send, after ResendAfter, MaxSends times at most.
-			look := p.lookupAll(rec)
-			switch look.State {
-			case TxIncluded:
-				if look.Accepted {
-					if rec["state"] != Proven {
-						p.remember(chal, Proven, pair{"epoch", rec["epoch"]}, pair{"height", look.Height}, pair{"txhash", look.Hash})
-						p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
-					}
-					p.reportProof(rec["epoch"], look.Height)
-					p.Last = chal
-					return chal
-				}
-			case TxAbsent:
-				if !p.resendDue(rec, clock()) {
-					p.note(map[string]any{"at": clock().Unix(), "result": "waiting", "challenge": prefix12(chal), "why": "the previous proof is not on the chain yet"})
-					return p.Last
-				}
-			default:
-				p.skipped(clock(), "the previous proof has no readable inclusion")
-				return p.Last
-			}
-			earlier = receiptHashes(rec)
-		case KitBelowFloor:
-			// The receipt keeps the hashes of the sends that were on their way: one of them may have landed.
-			if look := p.lookupAll(rec); look.State == TxIncluded && look.Accepted {
-				p.remember(chal, Proven, pair{"epoch", rec["epoch"]}, pair{"height", look.Height}, pair{"txhash", look.Hash})
-				p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
-				p.reportProof(rec["epoch"], look.Height)
-				p.Last = chal
-				return chal
-			}
-			earlier = receiptHashes(rec)
-		}
-		sends = receiptSends(rec)
-		if sends >= MaxSends {
-			if p.limitSaid != chal {
-				p.limitSaid = chal
-				p.log(fmt.Sprintf("[daemon] %s availability proof for challenge %s... was sent %d times and no inclusion was seen: no more is sent for this challenge (limit %d). The node may be behind. Run "+hostcmd.Miner("selftest --quick")+" and check that blocks advance.", p.ID, prefix12(chal), sends, MaxSends))
-			}
-			p.note(map[string]any{"at": clock().Unix(), "result": "resend limit reached", "challenge": prefix12(chal), "why": fmt.Sprintf("%d proofs sent", sends)})
-			return p.Last
-		}
+	attempt := proofAttempt{challenge: chal, clock: clock}
+	if rec["challenge"] == chal && !p.resumeProof(rec, &attempt) {
+		return p.Last
 	}
 	if p.failedSendFor == chal && clock().Sub(p.failedSendAt) < SendRetry {
 		return p.Last
 	}
-	epoch, eok := windowNumber(answer, "epoch")
-	blocks, bok := windowNumber(answer, "avail_epoch_blocks")
+	epoch, eok := wire.ZeroUint63(answer, "epoch")
+	blocks, bok := wire.ZeroUint63(answer, "avail_epoch_blocks")
 	if !eok || !bok || blocks <= 0 || epoch >= math.MaxInt64/blocks {
 		p.skipped(clock(), "the challenge epoch or length is unreadable")
 		return p.Last
@@ -288,19 +224,83 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		return p.Last
 	}
 	if state == Closed {
-		if rec["challenge"] == chal && rec["state"] == Proven {
-			// The chain was told in time; a receipt that proved it is not rewritten as a closed window.
-			p.Last = chal
-			return chal
+		// Preserve a receipt that already proved this challenge.
+		if rec["challenge"] != chal || rec["state"] != Proven {
+			p.windowClosed(clock(), chal, epoch, next, fmt.Sprintf("epoch %d accepts proofs up to block %d, the chain is "+
+				"at %d", epoch, epoch*blocks+*deadline, *height))
 		}
-		p.windowClosed(clock(), chal, epoch, next, fmt.Sprintf("epoch %d accepts proofs up to block %d, the chain is at %d", epoch, epoch*blocks+*deadline, *height))
 		p.Last = chal
 		return chal
 	}
-	// The model answers, or no presence: right before the proof, never cached. A probe that did not answer is
-	// retried after ProbeRetry, within the same window.
-	if !p.failedAt.IsZero() && clock().Sub(p.failedAt) < ProbeRetry {
+	attempt.epoch, attempt.next = epoch, next
+	proof, seconds := p.probeProof(chal, clock)
+	if len(proof) == 0 {
 		return p.Last
+	}
+	return p.sendProof(attempt, proof, seconds, kitFlags)
+}
+
+type proofAttempt struct {
+	challenge string
+	clock     func() time.Time
+	epoch     int64
+	next      *int64
+	sends     int
+	earlier   []string
+}
+
+// Check all saved hashes before counting another send against the limit.
+func (p *Prover) resumeProof(rec map[string]any, a *proofAttempt) bool {
+	chal, clock := a.challenge, a.clock
+	switch rec["state"] {
+	case WindowClosed:
+		p.Last = chal
+		return false
+	case Proven, Pending, KitBelowFloor:
+		look := p.lookupAll(rec)
+		if look.State == TxIncluded && look.Accepted {
+			if rec["state"] != Proven {
+				p.remember(chal, Proven, pair{"epoch", rec["epoch"]}, pair{"height", look.Height}, pair{"txhash", look.Hash})
+				p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": look.Height, "challenge": prefix12(chal)})
+			}
+			p.reportProof(rec["epoch"], look.Height)
+			p.Last = chal
+			return false
+		}
+		// An upgraded kit can retry a floor refusal even when the previous hash is unreadable.
+		if rec["state"] != KitBelowFloor && look.State != TxIncluded {
+			if look.State != TxAbsent {
+				p.skipped(clock(), "the previous proof has no readable inclusion")
+				return false
+			}
+			if !p.resendDue(rec, clock()) {
+				p.note(map[string]any{"at": clock().Unix(), "result": "waiting", "challenge": prefix12(chal),
+					"why": "the previous proof is not on the chain yet"})
+				return false
+			}
+
+		}
+		a.earlier = receiptHashes(rec)
+	}
+	sends := receiptSends(rec)
+	a.sends = sends
+	if sends >= MaxSends {
+		if p.limitSaid != chal {
+			p.limitSaid = chal
+			p.log(fmt.Sprintf("[daemon] %s availability proof for challenge %s... was sent %d times and no inclusion was "+
+				"seen: no more is sent for this challenge (limit %d). The node may be behind. Run "+
+				hostcmd.Miner("selftest --quick")+" and check that blocks advance.", p.ID, prefix12(chal), sends, MaxSends))
+		}
+		p.note(map[string]any{"at": clock().Unix(), "result": "resend limit reached", "challenge": prefix12(chal),
+			"why": fmt.Sprintf("%d proofs sent", sends)})
+		return false
+	}
+	return true
+}
+
+func (p *Prover) probeProof(chal string, clock func() time.Time) ([]byte, float64) {
+	if !p.failedAt.IsZero() && clock().Sub(p.failedAt) < ProbeRetry {
+		return nil, 0
 	}
 	r := Checked(p.Probe)
 	if r.State != Answered {
@@ -310,32 +310,47 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 		if held {
 			result = HeldPrefix
 		}
-		p.note(map[string]any{"at": clock().Unix(), "result": result, "probe": r.State, "probe_s": r.Seconds, "challenge": prefix12(chal), "why": r.Why})
+		p.note(map[string]any{"at": clock().Unix(), "result": result, "probe": r.State, "probe_s": r.Seconds,
+			"challenge": prefix12(chal), "why": r.Why})
 		if p.saidFor != chal && held {
 			p.saidFor = chal
-			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: no test request was sent (%s). Tried again every %d s while the window is open; said once per challenge. Check the engine with "+hostcmd.Miner("selftest --serve-guard")+" and look for the model on the card.", p.ID, prefix12(chal), r.Why, int(ProbeRetry.Seconds())))
+			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: no test request was sent (%s). "+
+				"Tried again every %d s while the window is open; said once per challenge. Check the engine with "+
+				hostcmd.Miner("selftest --serve-guard")+" and look for the model on the card.", p.ID, prefix12(chal), r.Why,
+				int(ProbeRetry.Seconds())))
 		}
 		if p.saidFor != chal {
 			p.saidFor = chal
-			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: the served model did not answer a test request (%s: %s). A miner whose model does not answer is not present: no proof is sent. Tried again every %d s while the window is open; said once per challenge. Check the engine with "+hostcmd.Miner("selftest --serve-guard")+" and look for the model on the card.", p.ID, prefix12(chal), r.State, r.Why, int(ProbeRetry.Seconds())))
+			p.log(fmt.Sprintf("[daemon] %s availability not proven for challenge %s...: the served model did not answer "+
+				"a test request (%s: %s). A miner whose model does not answer is not present: no proof is sent. Tried again "+
+				"every %d s while the window is open; said once per challenge. Check the engine with "+
+				hostcmd.Miner("selftest --serve-guard")+" and look for the model on the card.", p.ID, prefix12(chal), r.State,
+				r.Why, int(ProbeRetry.Seconds())))
 		}
-		return p.Last
+		return nil, 0
 	}
 	p.failedAt = time.Time{}
 	if p.Prove == nil {
 		p.skipped(clock(), "no VRF prover")
-		return p.Last
+		return nil, 0
 	}
 	proof, err := p.Prove(p.VSK, []byte(chal))
 	if err != nil {
 		p.skipped(clock(), "the VRF proof failed")
-		return p.Last
+		return nil, 0
 	}
 	if len(proof) == 0 {
-		p.note(map[string]any{"at": clock().Unix(), "result": "no proof produced", "challenge": prefix12(chal), "why": "the VRF tool returned no proof"})
-		return p.Last
+		p.note(map[string]any{"at": clock().Unix(), "result": "no proof produced", "challenge": prefix12(chal),
+			"why": "the VRF tool returned no proof"})
+		return nil, 0
 	}
-	// Reserve the challenge before signing. An interrupted broadcast can land even without a reply.
+	return proof, r.Seconds
+}
+
+func (p *Prover) sendProof(a proofAttempt, proof []byte, seconds float64, kitFlags []string) string {
+	chal, epoch, clock := a.challenge, a.epoch, a.clock
+	earlier, sends := a.earlier, a.sends
+	// Reserve a send before signing. An interrupted broadcast may still land.
 	prior, hadPrior := p.receiptBytes()
 	sends++
 	if !p.rememberPending(chal, epoch, "", earlier, clock().Unix(), sends) {
@@ -366,11 +381,12 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 			}
 			p.failedSendAt, p.failedSendFor = clock(), chal
 		default:
-			p.note(map[string]any{"at": clock().Unix(), "result": "inclusion unverified", "challenge": prefix12(chal), "why": why})
+			p.note(map[string]any{"at": clock().Unix(), "result": "inclusion unverified", "challenge": prefix12(chal),
+				"why": why})
 			return p.Last
 		}
 		if strings.Contains(text, "proof too late") {
-			p.windowClosed(clock(), chal, epoch, next, "the chain said: "+clip(why, 200))
+			p.windowClosed(clock(), chal, epoch, a.next, "the chain said: "+wire.Clip(why, 200))
 			p.Last = chal
 			return chal
 		}
@@ -388,20 +404,28 @@ func (p *Prover) Once(now time.Time, kitFlags []string) string {
 				floor = append(floor, pair{"earlier", earlier})
 			}
 			p.remember(chal, KitBelowFloor, append(floor, pair{"sends", sends})...)
-			p.note(map[string]any{"at": clock().Unix(), "result": "kit below the chain's floor", "challenge": prefix12(chal), "why": clip(why, 200)})
-			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the chain's min_kit_version. Update the kit with "+hostcmd.Update("")+". Check "+hostcmd.Miner("status --json")+" for the next proof. This process sends no proof for this challenge again.", p.ID, prefix12(chal), clip(why, 200)))
+			p.note(map[string]any{"at": clock().Unix(), "result": "kit below the chain's floor", "challenge": prefix12(chal),
+				"why": wire.Clip(why, 200)})
+			p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s): this kit is below the "+
+				"chain's min_kit_version. Update the kit with "+hostcmd.Update("")+". Check "+
+				hostcmd.Miner("status --json")+" for the next proof. This process sends no proof for this challenge again.",
+				p.ID, prefix12(chal), wire.Clip(why, 200)))
 			p.Last = chal
 			return chal
 		}
 		p.note(map[string]any{"at": clock().Unix(), "result": "refused", "challenge": prefix12(chal), "why": why})
-		p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s) -> not marked proven, will retry. Check the node connection and run "+hostcmd.Miner("status --json")+" to check the next proof.", p.ID, prefix12(chal), why))
+		p.log(fmt.Sprintf("[daemon] %s availability proof refused for challenge %s... (%s) -> not marked proven, will "+
+			"retry. Check the node connection and run "+hostcmd.Miner("status --json")+" to check the next proof.", p.ID,
+			prefix12(chal), why))
 		return p.Last
 	}
 	txhash := wire.Text(tx["txhash"])
 	p.remember(chal, Proven, pair{"epoch", epoch}, pair{"height", h}, pair{"txhash", txhash})
-	p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": h, "challenge": prefix12(chal), "probe_s": r.Seconds})
+	p.note(map[string]any{"at": clock().Unix(), "result": "proven", "height": h, "challenge": prefix12(chal),
+		"probe_s": seconds})
 	p.reportProof(uint64(epoch), h)
-	p.log(fmt.Sprintf("[daemon] %s availability PROVEN (VRF) for challenge %s... (the served model answered a test request in %s s)", p.ID, prefix12(chal), pyFloat(r.Seconds)))
+	p.log(fmt.Sprintf("[daemon] %s availability proven (VRF) for challenge %s... (the served model answered a test "+
+		"request in %.1f s)", p.ID, prefix12(chal), seconds))
 	p.Last = chal
 	return chal
 }
@@ -411,8 +435,7 @@ func (p *Prover) skipped(at time.Time, why string) {
 	p.log(fmt.Sprintf("[daemon] %s availability proof skipped (%s). Check registration and presence with "+hostcmd.Miner("selftest --only C3,C4")+" before the next challenge.", p.ID, why))
 }
 
-// TxState is what the chain says of one transaction hash. Its zero value is the failure: a lookup that did not
-// answer says nothing about the transaction.
+// An unreadable transaction cannot be treated as absent.
 type TxState int
 
 const (
@@ -429,12 +452,10 @@ type TxLookup struct {
 	State    TxState
 	Height   uint64
 	Accepted bool
-	// Hash is the transaction an included answer is about.
-	Hash string
+	Hash     string
 }
 
-// LookupTx asks the chain for one transaction. Absent needs the chain's own "not found" for this exact hash (or
-// no hash at all): a node that is down, a timeout, a disabled index or any other error is Unread.
+// LookupTx requires a definitive negative response to report absence.
 func LookupTx(read func(...string) Answer, hash string) TxLookup {
 	if !wire.HashPattern.MatchString(hash) {
 		return TxLookup{State: TxAbsent}
@@ -457,8 +478,7 @@ func LookupTx(read func(...string) Answer, hash string) TxLookup {
 	return TxLookup{State: TxIncluded, Height: height, Accepted: code == 0, Hash: hash}
 }
 
-// receiptHashes are the transaction hashes the receipt knows for its challenge: the last send's, then the
-// earlier ones. Each is a hash that may still land.
+// receiptHashes includes earlier attempts that may still land.
 func receiptHashes(rec map[string]any) []string {
 	var all []string
 	add := func(h string) {
@@ -480,10 +500,8 @@ func receiptHashes(rec map[string]any) []string {
 	return all
 }
 
-// lookupAll asks the chain about every hash of the receipt. An accepted inclusion of any of them wins; else one
-// lookup that failed makes the whole answer unread; else a refused inclusion of the last send; else, with no hash
-// at all, none that the chain knows, or only refused earlier ones, the proof is absent (the last send is still due
-// its wait).
+// lookupAll prefers any accepted proof, then an unreadable lookup, then the last send's refusal.
+// An earlier refusal alone cannot end the wait for the last send.
 func (p *Prover) lookupAll(rec map[string]any) TxLookup {
 	hashes := receiptHashes(rec)
 	if len(hashes) == 0 {
@@ -524,9 +542,7 @@ func (p *Prover) rememberPending(chal string, epoch int64, hash string, earlier 
 	return p.remember(chal, Pending, append(f, pair{"sent_at", at}, pair{"sends", sends})...)
 }
 
-// neverBroadcast says that a failed send certainly reached no node: the answer is no transaction, and either its
-// text is one of the CLI's refusals before the broadcast (the simulation of --gas auto, the key, a connection that
-// was refused) or it is an error with no gas estimate. Any other failure may have left a transaction in a mempool.
+// neverBroadcast recognizes only failures that certainly preceded broadcast.
 func neverBroadcast(out string, broadcast bool) bool {
 	low := strings.ToLower(out)
 	if broadcast || strings.Contains(low, "txhash") {
@@ -540,9 +556,7 @@ func neverBroadcast(out string, broadcast bool) bool {
 			return true
 		}
 	}
-	// With --gas auto the CLI writes "gas estimate: N" once the simulation has answered and before it signs and
-	// broadcasts (cosmos-sdk client/tx::BroadcastTx, reached by the autocli message command through
-	// GenerateOrBroadcastTxCLI). A failure that prints an error and no estimate came before the broadcast.
+	// The gas estimate separates simulation failures from potentially broadcast transactions.
 	if !strings.Contains(low, "gas estimate:") {
 		for _, line := range strings.Split(low, "\n") {
 			if strings.HasPrefix(strings.TrimSpace(line), "error:") {
@@ -568,9 +582,7 @@ func (p *Prover) restore(prior []byte, had bool) bool {
 	return os.Remove(path) == nil
 }
 
-// receiptSends is how many proofs the receipt stands for: a pending or proven receipt written without a
-// count and stands for one, any other state for none; a count that cannot be read stands for the limit, so
-// nothing more is sent on it.
+// Account for older receipts that lack a send count.
 func receiptSends(rec map[string]any) int {
 	v, present := rec["sends"]
 	if !present {
@@ -586,9 +598,6 @@ func receiptSends(rec map[string]any) int {
 	return int(n)
 }
 
-// resendDue says whether ResendAfter has passed since the receipt was written. The time is the receipt's
-// sent_at, or the file's modification time for a receipt without one; a time that cannot be told, or that
-// lies in the future (a clock set back), counts as passed: the limit on sends bounds the cost.
 func (p *Prover) resendDue(rec map[string]any, at time.Time) bool {
 	var sent time.Time
 	if n, ok := wire.UintValue(rec["sent_at"]); ok && n <= math.MaxInt64 {
@@ -599,15 +608,13 @@ func (p *Prover) resendDue(rec map[string]any, at time.Time) bool {
 	return sent.IsZero() || at.Sub(sent) >= ResendAfter || at.Before(sent)
 }
 
-// TxErr is miner.py::_tx_err: the CLI usage error, else the parsed refusal reason, else the head of
-// the answer.
 func TxErr(out string) string {
-	for _, ln := range pySplitLines(out) {
+	for ln := range lines.Nonempty(out) {
 		s := strings.TrimSpace(ln)
 		low := strings.ToLower(s)
 		for _, p := range []string{"unknown shorthand flag", "unknown flag", "flag needs an argument", "unknown command", "bad flag syntax", "invalid argument"} {
 			if strings.HasPrefix(low, p) {
-				return clip(s, 200)
+				return wire.Clip(s, 200)
 			}
 		}
 	}
@@ -615,10 +622,10 @@ func TxErr(out string) string {
 		if v, present := d["raw_log"]; !present {
 			return ""
 		} else if s, isText := v.(string); isText {
-			return clip(strings.TrimSpace(s), 200)
+			return wire.Clip(strings.TrimSpace(s), 200)
 		}
 	}
-	return clip(strings.TrimSpace(clip(out, 200)), 200)
+	return wire.Clip(strings.TrimSpace(wire.Clip(out, 200)), 200)
 }
 
 func (p *Prover) record() map[string]any {
@@ -670,10 +677,10 @@ func (p *Prover) remember(chal, state string, data ...pair) bool {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(pyQuote(f.k) + ": ")
+		b.WriteString(asciijson.Quote(f.k) + ": ")
 		switch x := f.v.(type) {
 		case string:
-			b.WriteString(pyQuote(x))
+			b.WriteString(asciijson.Quote(x))
 		case nil:
 			b.WriteString("null")
 		case []string:
@@ -682,7 +689,7 @@ func (p *Prover) remember(chal, state string, data ...pair) bool {
 				if n > 0 {
 					b.WriteString(", ")
 				}
-				b.WriteString(pyQuote(h))
+				b.WriteString(asciijson.Quote(h))
 			}
 			b.WriteString("]")
 		case *int64:
@@ -707,7 +714,6 @@ func (p *Prover) remember(chal, state string, data ...pair) bool {
 	return true
 }
 
-// windowClosed is miner.py::_window_closed: recorded, noted and said once.
 func (p *Prover) windowClosed(at time.Time, chal string, epoch int64, next *int64, why string) {
 	p.remember(chal, WindowClosed, pair{"epoch", epoch}, pair{"next_at", next})
 	var nextAt any
@@ -718,11 +724,10 @@ func (p *Prover) windowClosed(at time.Time, chal string, epoch int64, next *int6
 	p.log(fmt.Sprintf("[daemon] %s availability window closed for challenge %s... (%s): no proof is sent for it; next challenge at block %s. Check the node and proof with "+hostcmd.Miner("selftest --only C1,C4")+".", p.ID, prefix12(chal), why, nextText(next)))
 }
 
-// DrainName is the drain signal in the key directory (miner.py::DRAIN_FILE).
+// DrainName is the drain signal in the key directory.
 const DrainName = "drain"
 
-// Drain is miner.py::drain_state: true when the drain file exists (a dangling link counts), false
-// when it does not, prev when that could not be told.
+// Drain treats a dangling link as present and keeps the previous state on read errors.
 func Drain(dir string, prev bool) bool {
 	_, err := os.Lstat(filepath.Join(dir, DrainName))
 	if err == nil {
@@ -732,52 +737,4 @@ func Drain(dir string, prev bool) bool {
 		return false
 	}
 	return prev
-}
-
-// DrainHold is the Hold of a prover whose drain is read in dir: no proof while draining.
-func DrainHold(dir string) func() string {
-	draining := false
-	return func() string {
-		draining = Drain(dir, draining)
-		if draining {
-			return "draining"
-		}
-		return ""
-	}
-}
-
-// pyQuote is Python's json.dumps of a string (ensure_ascii).
-func pyQuote(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			b.WriteString(`\"`)
-		case '\\':
-			b.WriteString(`\\`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\b':
-			b.WriteString(`\b`)
-		case '\f':
-			b.WriteString(`\f`)
-		default:
-			switch {
-			case r < 0x20 || (r >= 0x7f && r < 0x10000):
-				fmt.Fprintf(&b, `\u%04x`, r)
-			case r >= 0x10000:
-				r -= 0x10000
-				fmt.Fprintf(&b, `\u%04x\u%04x`, 0xd800+(r>>10), 0xdc00+(r&0x3ff))
-			default:
-				b.WriteRune(r)
-			}
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
 }

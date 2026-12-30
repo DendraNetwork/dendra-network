@@ -19,9 +19,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// The search tool is SearXNG as its authors publish it, started from the image that the kit names, with settings and nothing
-// else. It runs beside the searcher, without network, and reads the pages of the web engines. Those pages are strangers', so
-// what it says is held to a form here, and one that does not keep to it costs the web engines, never the open sources.
+// Run the search tool through its local socket.
 
 const (
 	toolTime   = 5500 * time.Millisecond // for one engine: the tool gives up by itself after 5 s
@@ -45,7 +43,6 @@ const (
 	ToolReady   = "ready"
 )
 
-// enginePages are the two pages of each web engine by the names that the search tool gives them, and the site they are on.
 var enginePages = map[string]struct{ web, news, host string }{
 	"brave":      {"brave", "brave.news", searchdoor.Brave},
 	"bing":       {"bing", "bing news", searchdoor.Bing},
@@ -79,9 +76,7 @@ func meaning(text string) answer {
 	return unread
 }
 
-// markets gives a language the country that the engines want with it. Without one they take the country from the address of
-// the machine, and the results would show where it is. The tool must know each of them, or it names none: it has "nb" and not "no"
-// (dendra/onchain-staging/dendra_searcher_test.sh asks it for them all).
+// Choose the market explicitly so results cannot disclose the machine's location.
 var markets = []string{
 	"ar-EG", "bg-BG", "bn-BD", "ca-ES", "cs-CZ", "da-DK", "de-DE", "el-GR", "es-ES", "et-EE", "fa-IR", "fi-FI", "fr-FR", "he-IL",
 	"hi-IN", "hr-HR", "hu-HU", "id-ID", "it-IT", "ja-JP", "ko-KR", "lt-LT", "lv-LV", "ms-MY", "nb-NO", "nl-NL", "pl-PL", "pt-BR",
@@ -106,7 +101,6 @@ func market(lang, page string) string {
 
 var imageDigest = regexp.MustCompile(`@(sha256:[0-9a-f]{64})$`)
 
-// tool is the searcher's side of the search tool.
 type tool struct {
 	socket string
 	lease  string // the door's socket that opens one engine
@@ -237,7 +231,6 @@ func (t *tool) search(ctx context.Context, text, page, language string) (said to
 	return said, err
 }
 
-// of lists the results that the page asked for gave, under the name of its engine. Those that carry another name are dropped.
 func (said toolSaid) of(page, engine string) (out []websearch.Result) {
 	for _, r := range said.Results {
 		if r.Engine != page {

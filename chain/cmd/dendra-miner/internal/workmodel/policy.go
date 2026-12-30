@@ -17,20 +17,8 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// classes are the card classes of the genesis models: the card memory that reaches the class (mb) and the memory the
-// model of the class asks of a card that is free (need, the budget of the model: its weights, its KV cache, the
-// embedder and the engine's load overhead, deploy/hw_probe.sh::MODEL_BUDGET, held to it by a test).
-var classes = []struct {
-	mb   int64
-	id   string
-	need int64
-}{
-	{48170, "text-48gb", 30075},
-	{32113, "text-32gb", 23639},
-	{24085, "text-24gb", 18172},
-	{12043, "text-12gb", 9000},
-	{8029, "text-8gb", 6977},
-}
+// The offline reading establishes the card budget before a registry read.
+var classes = cardClasses()
 
 func modelFor(mb int64) string {
 	for _, c := range classes {
@@ -131,14 +119,14 @@ func Record(dir string, d hw.Detail) error {
 }
 
 type Decision struct {
-	State, Model string
-	Pressure     bool
-	missing      bool
-	cached       bool
-	neverRead    bool
-	ceiling      int64
-	available    int64
-	expected     string
+	State, Model, Fetch, Warning string
+	Pressure                     bool
+	missing                      bool
+	cached                       bool
+	neverRead                    bool
+	ceiling                      int64
+	available                    int64
+	expected                     string
 }
 
 // physical returns the smallest card class and a digest of the selected fingerprints.
@@ -246,7 +234,7 @@ func repair() string { return hostcmd.Update("") }
 func ownClass(ceiling int64) string {
 	for _, c := range classes[:len(classes)-1] {
 		if ceiling >= c.mb {
-			return fmt.Sprintf(" This card belongs to %s, which needs %d MiB. Free that much to get it back.", c.id, c.need)
+			return fmt.Sprintf(" %s needs %d MiB. Free that much to use it.", c.id, c.need)
 		}
 	}
 	return ""
@@ -275,6 +263,11 @@ func (d Decision) Notice() string {
 func (d Decision) Refusal(configured, initializer string) string {
 	fix := "run " + repair() + " and check that both models match"
 	switch d.State {
+	case "unknown":
+		if d.expected != "" && configured == d.expected && initializer == d.expected {
+			return ""
+		}
+		return d.Notice()
 	case "decided":
 		if configured == d.Model && initializer == d.Model {
 			return ""
@@ -289,7 +282,7 @@ func (d Decision) Refusal(configured, initializer string) string {
 		if !d.missing && d.expected != "" && (configured != d.expected || initializer != d.expected) {
 			return modelMismatch(d.expected, configured, initializer, fix)
 		}
-		if !d.missing && configured == initializer && (configured == "text-8gb" || (configured == "text-12gb" && (d.ceiling == 0 || modelFor(d.ceiling) != "text-8gb"))) {
+		if !d.missing && configured == initializer && small(configured) && fitsTotal(configured, d.ceiling) {
 			return ""
 		}
 		return "The kit could not verify this card's memory for the work model. The driver may still be starting. Check nvidia-smi, then run " + repair() + " and check the selected model."
@@ -299,10 +292,8 @@ func (d Decision) Refusal(configured, initializer string) string {
 func modelMismatch(want, configured, initializer, fix string) string {
 	// Only echo class names from the policy, never arbitrary settings.
 	name := func(id string) string {
-		for _, c := range classes {
-			if id == c.id {
-				return id
-			}
+		if Lookup(id).ID != "" {
+			return id
 		}
 		return "unknown"
 	}

@@ -1,18 +1,4 @@
-// Package selftest is the miner's self-test (`dendra-miner selftest`), the port of
-// services/miner_selftest.py, and the serve guard of services/serve_guard.py (G73 step 3).
-//
-// Every check answers the shape of miner_selftest.py::result: {"id", "name", "state", "measured", "reason",
-// "fix"}, and `state` is one of the three words of miner_selftest.py::`STATES`. `ok` and `ko` are readings;
-// `unmeasured` means the reading itself failed, and is never folded into either of the other two.
-//
-// What differs from the Python reference, each named in the bench README (README-step-s3.md):
-//   - the exit code: 0 every check ok, 1 at least one ko, 3 no ko but something unmeasured or no check at all
-//     (the Python answers 2 there); 2 stays a refusal (arguments, or another self-test holding the lock);
-//   - the daemon's heartbeat is the state document of internal/status: the processes of C9 are its tasks, and
-//     the heartbeat's fields are read from its blocks (C9 and C12);
-//   - C3, C10 and C11 and the advice are not ported yet: each answers unmeasured with its reason;
-//   - C13 (fidelity, F26) exists only here, and is skipped with its reason until F26 publishes its references:
-//     an unknown fidelity is reported and blocks nothing, so it is out of the exit code.
+// Package selftest checks miner health and model placement before work starts.
 package selftest
 
 import (
@@ -20,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 	"io"
 	"strings"
 	"sync"
@@ -29,17 +16,14 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The three states of a check (miner_selftest.py::`STATES`).
+// The three states of a check.
 const (
 	OK         = "ok"
 	KO         = "ko"
 	Unmeasured = "unmeasured"
 )
 
-// States are the three words, in the reference's order.
-var States = []string{OK, KO, Unmeasured}
-
-// Result is one check's answer (miner_selftest.py::result).
+// Result is one check's answer.
 type Result struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -55,15 +39,13 @@ func result(id, name, state, measured, reason, fix string) Result {
 
 // Exit codes of the verb, those of run_verb.go: three answers, never two.
 const (
-	ExitOK         = 0
-	ExitKO         = 1
-	ExitRefused    = 2
+	ExitOK = 0
+	ExitKO = 1
+
 	ExitUnmeasured = 3
 )
 
-// Aggregate is the exit code of a run (miner_selftest.py::aggregate): 0 every check ok, 1 at least one ko,
-// 3 otherwise. A state that is none of the three words counts as unmeasured, and zero results is 3: a run
-// that checked nothing proved nothing. The Python answers 2 where this answers 3 (a named difference).
+// Aggregate gives failures precedence over incomplete checks. Unknown states count as unmeasured.
 func Aggregate(results []Result) int {
 	if len(results) == 0 {
 		return ExitUnmeasured
@@ -82,7 +64,7 @@ func Aggregate(results []Result) int {
 	return ExitOK
 }
 
-// Counts are the results per state (miner_selftest.py::counts); an unknown state counts as unmeasured.
+// Counts are the results per state; an unknown state counts as unmeasured.
 func Counts(results []Result) map[string]int {
 	c := map[string]int{OK: 0, KO: 0, Unmeasured: 0}
 	for _, r := range results {
@@ -96,20 +78,19 @@ func Counts(results []Result) map[string]int {
 	return c
 }
 
-// Names are the checks, in their order (miner_selftest.py::`NAMES`), and C13.
+// Names lists the checks, including C13.
 var Names = map[string]string{"C1": "node RPC", "C2": "node caught up", "C3": "registration and keys",
 	"C4": "availability (presence)", "C5": "work queue", "C6": "relay key copy and signed write", "C7": "model",
 	"C8": "signed capacity report", "C9": "processes and heartbeat", "C10": "judge engine",
 	"C11": "judge role (declared)", "C12": "judge memory", "C13": "fidelity"}
 
-// Order is the order checks run in (miner_selftest.py::`CHECKS`), C13 last.
+// Order sets the sequence of checks, C13 last.
 var Order = []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13"}
 
-// Env is the environment a run reads, as miner_selftest.py reads ctx.env. The verb passes the process
-// environment; the `run` integration passes what its settings imply.
+// Env carries either the command's process environment or the daemon's resolved settings.
 type Env map[string]string
 
-// Get is env.get(name, fallback): a name set to "" is a value.
+// Get uses the fallback only for an unset variable.
 func (e Env) Get(name, fallback string) string {
 	if v, ok := e[name]; ok {
 		return v
@@ -117,7 +98,7 @@ func (e Env) Get(name, fallback string) string {
 	return fallback
 }
 
-// Or is env.get(name) or fallback: a name set to "" takes the fallback.
+// Or uses the fallback for an unset or empty variable.
 func (e Env) Or(name, fallback string) string {
 	if v := e[name]; v != "" {
 		return v
@@ -127,7 +108,6 @@ func (e Env) Or(name, fallback string) string {
 
 func (e Env) judgeOn() bool { return e.Get("DENDRA_MINER_JUDGE", "0") == "1" }
 
-// Options are the flags of a run (miner_selftest.py::parse_args).
 type Options struct {
 	// Only names the checks to run; nil runs every check, an empty set runs none.
 	Only            map[string]bool
@@ -143,9 +123,8 @@ type Options struct {
 	ID              string
 	Keydir          string
 	HeightWait      time.Duration
-	// StatusPath is the state document, the daemon's heartbeat of the Python reference.
-	StatusPath string
-	Compose    string
+	StatusPath      string
+	Compose         string
 }
 
 // Skipped is a check not run, and why.
@@ -154,9 +133,7 @@ type Skipped struct {
 	Why string `json:"why"`
 }
 
-// Ctx is what the checks share (miner_selftest.py::Ctx): the environment, the options, and the readings one
-// check makes for the next, each read once. Its caches are locked: a check stopped at the deadline may still
-// be running.
+// Ctx shares readings across checks in a single run.
 type Ctx struct {
 	Opts      Options
 	Env       Env
@@ -205,10 +182,7 @@ func (c *Ctx) readStatus() (wire.Object, *int64) {
 	return c.status, c.height
 }
 
-// heartbeat is the state document, read once (miner_selftest.py::Ctx reads hb.read() at its start). The
-// document lives in the data volume and outlives the process that wrote it, where the Python heartbeat lives
-// in the container's /tmp and dies with it (modea/heartbeat.py::status_path): a document written more than
-// status.MaxAge ago, or as far ahead in the future, is not a reading of now, and is not read.
+// The state file survives restarts. Ignore readings more than status.MaxAge away in either direction.
 func (c *Ctx) heartbeat() (*status.Document, string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -239,11 +213,9 @@ var checks = map[string]check{
 	"C12": c12JudgeMemory,
 }
 
-// crash is what a Python check raises outside its readers: the run reports it unmeasured, as
-// miner_selftest.py::run_checks does with any exception a check raises.
+// crash reports a check that failed outside its readers as unmeasured.
 type crash struct{ what string }
 
-// Report is the document of a run (miner_selftest.py::document).
 type Report struct {
 	Schema         int            `json:"schema"`
 	Tool           string         `json:"tool"`
@@ -259,7 +231,7 @@ type Report struct {
 	AdviceUnread   string         `json:"advice_unread"`
 }
 
-// Run runs the checks (miner_selftest.py::run_checks) and returns the document. The deadline is kept here:
+// Run executes the checks and returns the document. The deadline is kept here:
 // a check still running at the deadline is unmeasured, and every check after it is unmeasured without running.
 func Run(parent context.Context, opts Options, env Env) *Report {
 	return run(parent, opts, env, time.Now, checks)
@@ -316,7 +288,6 @@ func nonNilResults(r []Result) []Result {
 	return r
 }
 
-// skipWhy is the reason a check is skipped, or "" (miner_selftest.py::run_checks).
 func skipWhy(id string, opts Options, env Env) string {
 	switch {
 	case id == "C7" && opts.Quick:
@@ -336,9 +307,7 @@ func skipWhy(id string, opts Options, env Env) string {
 	return ""
 }
 
-// c13Unpublished is why C13 (fidelity, F26, R115) is skipped: until F26 publishes its signed reference answers
-// there is nothing to replay, and an unknown fidelity is reported without blocking anything (G73 section 5.3), so
-// it stays out of the exit code and the counts.
+// Fidelity cannot be measured until signed reference answers are available.
 const c13Unpublished = "fidelity: no signed reference answer is published yet (F26), so there is nothing to replay; " +
 	"an unknown fidelity blocks nothing"
 
@@ -377,8 +346,8 @@ func seconds(d time.Duration) string {
 	return strings.TrimSuffix(strings.TrimRight(fmt.Sprintf("%.6f", d.Seconds()), "0"), ".")
 }
 
-// identityOf is the miner identity a run reads (miner_selftest.py::Ctx._identity): --id, then the identity
-// the daemon resolved (keyring.py::resolved_identity_file), then DENDRA_SIGN_KEY or MINER_ID.
+// identityOf returns the miner identity a run reads: --id, then the identity
+// the daemon resolved, then DENDRA_SIGN_KEY or MINER_ID.
 func identityOf(opts Options, env Env) (string, string) {
 	if opts.ID != "" {
 		return opts.ID, "--id"
@@ -397,7 +366,6 @@ func identityOf(opts Options, env Env) (string, string) {
 // SLOT0Compose reaches slot 0's compose project where the kit did not name the slot.
 const SLOT0Compose = "docker compose -p dendra-miner-mainnet "
 
-// slotCompose is the command that reaches this slot's compose project, in the fixes the report prints.
 func slotCompose() string {
 	if w := hostcmd.Here(); w.Container != "" {
 		return w.Compose("") + " "
@@ -411,7 +379,7 @@ const (
 )
 
 // Retarget replaces slot 0's compose command by prefix in every text of the report
-// (miner_selftest.py::retarget). Nothing changes without a prefix.
+// Nothing changes without a prefix.
 func (r *Report) Retarget(prefix string) {
 	if prefix == "" {
 		return
@@ -424,7 +392,7 @@ func (r *Report) Retarget(prefix string) {
 	}
 }
 
-// TextLines is the report for a person (miner_selftest.py::text_lines).
+// TextLines is the report for a person.
 func (r *Report) TextLines() []string {
 	var out []string
 	for _, x := range r.Checks {
@@ -455,20 +423,19 @@ func (r *Report) TextLines() []string {
 	return append(out, line)
 }
 
-// WriteHost writes the line protocol deploy/testnet-miner/miner_health.sh reads (miner_selftest.py::main,
-// --host): the document on one line, the report as text, and a last line with the counts.
+// WriteHost emits a single JSON line, the text report and a final line of counts for miner_health.sh.
 func (r *Report) WriteHost(w io.Writer) {
 	b, _ := json.Marshal(r)
 	fmt.Fprintln(w, "DENDRA_SELFTEST_JSON "+string(b))
 	for _, line := range r.TextLines() {
-		fmt.Fprintln(w, "DENDRA_SELFTEST_TEXT "+line)
+		fmt.Fprintln(w, "DENDRA_SELFTEST_TEXT "+workmodel.Display(line))
 	}
 	s := r.Summary
 	fmt.Fprintf(w, "DENDRA_SELFTEST_END rc=%d ok=%d ko=%d unmeasured=%d checks=%d\n", r.RC, s[OK], s[KO], s[Unmeasured], s["checks"])
 }
 
-// ParseOnly reads --only (miner_selftest.py::parse_args): names separated by commas, case and spaces ignored,
-// an unknown name refused. C13 is a name here and not in the Python.
+// ParseOnly reads --only: names separated by commas, case and spaces ignored,
+// an unknown name refused.
 func ParseOnly(v string) (map[string]bool, error) {
 	only := map[string]bool{}
 	var bad []string

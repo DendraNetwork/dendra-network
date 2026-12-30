@@ -1,7 +1,4 @@
-// Package identity holds what one miner identity is made of: the keyring it signs with, its sealed secret
-// keys, and the identity the tasks receive (Opened). Step 0 of G73 moved the existing readers here; step 2
-// adds the key states, the identity resolution, registration, the owner mode and the `keys` verb (G73
-// section 2, section 5.1, section 5.2).
+// Package identity manages the miner's keys, registration and stake.
 package identity
 
 import (
@@ -16,39 +13,34 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
-// PassphraseFile is where the passphrase is mounted (modea/keyring.py::PASSPHRASE_FILE).
+// PassphraseFile is where the passphrase is mounted.
 const PassphraseFile = "/run/dendra-secrets/keyring-passphrase"
 
-// MinPassphrase is dendrad's own floor (modea/keyring.py::MIN_LENGTH, client/input: "password must be at
-// least 8 characters").
 const MinPassphrase = 8
 
-// The backends and their directories (modea/keyring.py::`DIRS`).
+// The backends and their directories.
 const (
 	BackendTest = "test"
 	BackendFile = "file"
 )
 
-// Keyring is the keyring this process uses, decided from the disk (modea/keyring.py::Keyring).
 type Keyring struct {
-	Backend string // test or file
-	Dir     string // the keyring directory dendrad is pointed at
-	Pass    string // the passphrase, "" when none was found
-	Source  string // file, env or none
-	State   string // the disk state: test, file or none
-	// PassFile is the passphrase file looked at, for the messages.
+	Backend  string // test or file
+	Dir      string // the keyring directory dendrad is pointed at
+	Pass     string // the passphrase, "" when none was found
+	Source   string // file, env or none
+	State    string // test, file or none on disk
 	PassFile string
 	Warnings []string
 }
 
 // Flags are the keyring flags every call that reads a key carries: the directory is always named, since
-// the backend was chosen by looking at it (modea/keyring.py::Keyring.flags).
+// the backend was chosen by looking at it.
 func (k *Keyring) Flags() []string {
 	return []string{"--keyring-backend", k.Backend, "--keyring-dir", k.Dir}
 }
 
-// Input is what a call is handed on stdin: the passphrase once per prompt for `file`, nothing for `test`
-// (modea/keyring.py::Keyring.stdin, STDIN_COPIES = 2).
+// Input is what a call is handed on stdin: the passphrase once per prompt for `file`, nothing for `test`.
 func (k *Keyring) Input() string {
 	if k.Backend != BackendFile || k.Pass == "" {
 		return ""
@@ -57,7 +49,7 @@ func (k *Keyring) Input() string {
 }
 
 // SealWith is the passphrase the key files are written under: the keyring's in `file` mode; under `test`,
-// only one given explicitly by DENDRA_MINER_PASSPHRASE (modea/keyring.py::Keyring.seal_with).
+// only one given explicitly by DENDRA_MINER_PASSPHRASE.
 func (k *Keyring) SealWith() string {
 	if k.Backend == BackendFile || k.Source == "env" {
 		return k.Pass
@@ -65,12 +57,11 @@ func (k *Keyring) SealWith() string {
 	return ""
 }
 
-// OpenWith is the passphrase a key file is opened with: whatever passphrase is available
-// (modea/keyring.py::Keyring.open_with).
+// OpenWith is the passphrase a key file is opened with: whatever passphrase is available.
 func (k *Keyring) OpenWith() string { return k.Pass }
 
 // DefaultDir is the keyring directory dendrad would use: DENDRA_KEYRING_DIR, else DENDRA_HOME, else
-// ~/.dendra (modea/keyring.py::default_dir).
+// ~/.dendra.
 func DefaultDir() string {
 	if d := strings.TrimSpace(os.Getenv("DENDRA_KEYRING_DIR")); d != "" {
 		return d
@@ -82,8 +73,7 @@ func DefaultDir() string {
 	return filepath.Join(home, ".dendra")
 }
 
-// KeyringDirFor is the keyring directory of a keys directory: DENDRA_KEYRING_DIR, else <keydir>/cosmos
-// (modea/keyring.py::_keyring_dir_for).
+// KeyringDirFor is the keyring directory of a keys directory: DENDRA_KEYRING_DIR, else <keydir>/cosmos.
 func KeyringDirFor(keydir string) string {
 	if d := strings.TrimSpace(os.Getenv("DENDRA_KEYRING_DIR")); d != "" {
 		return d
@@ -93,9 +83,7 @@ func KeyringDirFor(keydir string) string {
 
 func backendDir(backend string) string { return "keyring-" + backend }
 
-// regularFiles lists the regular files of path, following links as os.path.isfile does; nil when path does
-// not exist. A directory that exists and cannot be listed is unreadable: an unlisted keyring is not an empty
-// one (modea/keyring.py::_files).
+// A missing directory is empty. A directory that cannot be listed is unreadable.
 func regularFiles(path string) ([]string, error) {
 	rows, err := os.ReadDir(path)
 	if os.IsNotExist(err) {
@@ -114,7 +102,6 @@ func regularFiles(path string) ([]string, error) {
 	return out, nil
 }
 
-// holds lists what a backend directory holds that makes it a keyring (modea/keyring.py::_holds).
 func holds(dir, backend string) ([]string, error) {
 	files, err := regularFiles(filepath.Join(dir, backendDir(backend)))
 	if err != nil {
@@ -130,7 +117,7 @@ func holds(dir, backend string) ([]string, error) {
 }
 
 // DiskState is test, file, both or none: a directory that exists but is empty counts as absent, since
-// `dendrad keys list` creates one on an empty keyring directory (modea/keyring.py::disk_state).
+// `dendrad keys list` creates one on an empty keyring directory.
 func DiskState(dir string) (string, error) {
 	t, err := holds(dir, BackendTest)
 	if err != nil {
@@ -151,8 +138,7 @@ func DiskState(dir string) (string, error) {
 	return "none", nil
 }
 
-// KeyNames are the names of the keys a backend directory holds, from its `<name>.info` files
-// (modea/keyring.py::key_names).
+// KeyNames are the names of the keys a backend directory holds, from its `<name>.info` files.
 func KeyNames(dir, backend string) ([]string, error) {
 	files, err := holds(dir, backend)
 	if err != nil {
@@ -167,9 +153,7 @@ func KeyNames(dir, backend string) ([]string, error) {
 	return out, nil
 }
 
-// passphrase reads the passphrase from its file, else from DENDRA_MINER_PASSPHRASE, else none. A file that
-// exists and cannot be used is a refusal: it is a passphrase that was meant to be there, and reading it as
-// none would choose the clear keyring for a new key (modea/keyring.py::read_passphrase).
+// An unusable passphrase file must never cause a fallback to an unencrypted keyring.
 func passphrase() (value, source, path string, err error) {
 	path = config.Env("DENDRA_KEYRING_PASSPHRASE_FILE", PassphraseFile)
 	fromEnv := os.Getenv("DENDRA_MINER_PASSPHRASE")
@@ -196,12 +180,7 @@ func passphrase() (value, source, path string, err error) {
 // ReadPassphrase is the passphrase alone, its source (file, env or none) and the file looked at.
 func ReadPassphrase() (string, string, string, error) { return passphrase() }
 
-// OpenKeyring decides the keyring from the disk, never from a setting (modea/keyring.py::resolve):
-//
-//	keyring-test holds keys, keyring-file nothing   -> test
-//	keyring-file holds anything                      -> file, and the passphrase is required
-//	both hold something                              -> refused: two keyrings are two possible identities
-//	neither holds anything                           -> file when the passphrase file is there, test otherwise
+// OpenKeyring chooses the backend from disk. Conflicting keyrings require a refusal.
 func OpenKeyring(dir string) (*Keyring, error) {
 	state, err := DiskState(dir)
 	if err != nil {
@@ -243,8 +222,7 @@ func OpenKeyring(dir string) (*Keyring, error) {
 	return k, nil
 }
 
-// ResolveKeyring is OpenKeyring for the readers of step 0 (the daemon and the judge): the backend and the
-// passphrase.
+// ResolveKeyring returns the backend and passphrase for the daemon and judge.
 func ResolveKeyring(dir string) (string, string, error) {
 	k, err := OpenKeyring(dir)
 	if err != nil {
@@ -253,18 +231,13 @@ func ResolveKeyring(dir string) (string, string, error) {
 	return k.Backend, k.Pass, nil
 }
 
-// KeyState is the state of one key in the keyring: present, absent or unreadable, never two states
-// (miner.py::keys_addr, modea/keyring.py::key_state). Only Absent may lead to a creation
-// (ObtainKey). The Python "not run" (dendrad could not be started) is Unreadable here, with its reason:
-// the Python callers treat it as not absent, and so does every caller here.
+// KeyState permits creation only on proven absence. A failed dendrad launch leaves the key unreadable.
 type KeyState int
 
 const (
 	// KeyUnreadable is the state of a key that could not be read: a passphrase refused, absent or wrong.
 	KeyUnreadable KeyState = iota
-	// KeyAbsent is a key that two readings agree is not there.
 	KeyAbsent
-	// KeyPresent is a key that was read.
 	KeyPresent
 )
 

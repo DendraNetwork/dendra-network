@@ -22,33 +22,19 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The `stake` verb is what the miner app's Stake page runs inside the miner's container (internal/minerapp):
-//
-//	stake read                    the stake figures the page shows, as one JSON document
-//	stake add <udndr> [--yes]     add-stake from this machine's key, the creator of the miner
-//	stake withdraw <udndr> [--yes] unbond-stake: the amount waits stake.unbonding_seconds, then the chain pays the creator
-//
-// Without --yes an add or a withdraw only says what it would do. Every answer is one JSON line (schema 1), whatever the
-// outcome, so that the app shows the refusal in the page. The daemon never calls this file: add and withdraw are
-// signed here, by the operator of the page, and nowhere else (stake_cli_test.go::TestStakeMessagesAreTheStakeVerbsOnly).
-// Only the creator of the miner moves its stake (x/jobs/keeper/msg_server_stake.go::stakeOwner): a miner an owner
-// wallet created is refused here, the owner signs it. Each amount is held to 0 < amount <= cap, the cap being what the
-// balance or the stake allows (stakePlan), and an amount that is not read, or not digits, is refused.
+// The app receives one JSON reply. Only the creator can move stake and a send requires explicit confirmation.
 func init() { verbs["stake"] = stakeCLI }
 
-// stakeSchema is the version of the documents the verb prints.
 const stakeSchema = 1
 
 type stakeWithdrawal = identity.StakeWithdrawal
 
-// stakeUnbonding is stake.unbonding_seconds and stake.max_unbonding_entries (x/jobs/types/params_stake.go).
 type stakeUnbonding struct {
 	Seconds, MaxEntries uint64
 	Read                bool
 }
 
-// parseUnbonding reads `dendrad query jobs params --output json`. Both fields are never 0 on the chain, and the JSON
-// omits a zero: an absent field is an unread one, never a number.
+// parseUnbonding requires both nonzero chain parameters.
 func parseUnbonding(out []byte) stakeUnbonding {
 	d, err := wire.Parse(out)
 	if err != nil {
@@ -66,8 +52,6 @@ func parseUnbonding(out []byte) stakeUnbonding {
 	return stakeUnbonding{Seconds: sec, MaxEntries: max, Read: true}
 }
 
-// stakeInput is what one add or withdraw reads: the record, the stake the chain requires, the balance of the key
-// that signs and the unbonding parameters, each with whether it was read.
 type stakeInput struct {
 	Op          string // "add" or "withdraw"
 	Amount      uint64
@@ -94,8 +78,7 @@ type stakeDecision struct {
 	CapWithdr uint64 // the most a withdraw may carry: the stake
 }
 
-// stakeCaps are the two caps of 0 < amount <= cap: an add is held to the balance less identity.FeeReserve (the fee
-// of the message and of the later ones stay on the key), a withdraw to the stake the record holds.
+// stakeCaps reserves fees on additions and bounds withdrawals by bonded stake.
 func stakeCaps(in stakeInput) (add, withdraw uint64) {
 	if in.BalanceRead && in.Balance > int64(identity.FeeReserve) {
 		add = uint64(in.Balance) - identity.FeeReserve
@@ -106,8 +89,7 @@ func stakeCaps(in stakeInput) (add, withdraw uint64) {
 	return add, withdraw
 }
 
-// stakePlan decides one add or withdraw. A reading that failed is never a pass (exitUnproven), a setting or a rule
-// that forbids it is exitRefused.
+// stakePlan distinguishes unread inputs from policy refusals.
 func stakePlan(in stakeInput) stakeDecision {
 	add, withdraw := stakeCaps(in)
 	refuse := func(code int, why string) stakeDecision {
@@ -176,8 +158,7 @@ func stakePlan(in stakeInput) stakeDecision {
 	return d
 }
 
-// stakeDoc is what `stake read` prints. A number the verb did not read is absent from the document and named in
-// Unread: the page shows "?", never a zero.
+// stakeDoc preserves the difference between a missing reading and zero.
 type stakeDoc struct {
 	Schema          int                       `json:"schema"`
 	MinerID         string                    `json:"miner_id"`
@@ -213,8 +194,7 @@ type stakeReply struct {
 	Warning string `json:"warning,omitempty"`
 	Result  string `json:"result,omitempty"`
 	Why     string `json:"why,omitempty"`
-	// Unknown is true when the transaction reached the broadcast and the chain did not prove its fate: it may be in a
-	// block, so the caller must read the stake again before it sends again.
+	// Unknown means a broadcast may still land.
 	Unknown bool `json:"unknown,omitempty"`
 }
 
@@ -248,12 +228,33 @@ func stakeCLI(args []string) int {
 			n++
 		}
 		policyArgs, rest = rest[:n], rest[n:]
-	case "read", "clear-pause":
+	case "read", "clear-pause", "check-policy":
 	default:
 		return usage()
 	}
 	if flags.Parse(rest) != nil || flags.NArg() != 0 || (*yes && (op == "read" || op == "auto-stake")) {
 		return usage()
+	}
+	// The verified installer image can check an older, stopped slot without opening a key or contacting a node.
+	if op == "check-policy" {
+		if *yes || *keydir == "" {
+			return usage()
+		}
+		unlock, err := identity.LockStake(*keydir)
+		if err != nil {
+			return stakeRefused(os.Stdout, exitRefused, err.Error()+". Wait for the stake operation to finish and retry.")
+		}
+		defer unlock()
+		policy := identity.ReadAutoStakePolicy(*keydir)
+		switch policy.Mode {
+		case "":
+			fmt.Println("none")
+		case identity.AutoStakeTarget:
+			fmt.Println(policy.Mode, policy.Target)
+		default:
+			fmt.Println(policy.Mode)
+		}
+		return exitStopped
 	}
 	s, err := config.Load(settingsForVerbs)
 	if err != nil {
@@ -297,8 +298,6 @@ func stakeCLI(args []string) int {
 	return stakeSend(c, addr, s, *keydir, op, amount, *yes, os.Stdout)
 }
 
-// stakeClearPause settles an unconfirmed add or withdrawal from the chain. For a withdrawal whose outcome
-// remains unknown, it shows the stake before and now and requires --yes and a readable stake to lift the pause.
 func stakeClearPause(c *chaincli.Chain, addr string, s *config.Settings, keydir string, yes bool, w io.Writer) int {
 	refuse := func(why string) int { return stakeRefused(w, exitRefused, why) }
 	var addNote string
@@ -448,15 +447,13 @@ func parseStakeAmount(text string) (uint64, bool) {
 	return n, true
 }
 
-// stakeBudget bounds one send of the verb, readings included (chaincli.StakeSendBudget); a variable so a bench can
-// shorten it. stakeExit ends the process when the budget runs out.
+// stakeBudget bounds the send including the initial readings.
 var (
 	stakeBudget = chaincli.StakeSendBudget
 	stakeExit   = os.Exit
 )
 
-// sendWatch writes the one answer of a send. When the budget runs out first it answers for the send, says whether
-// the broadcast had begun, and ends the process; the send's own answer, if it comes later, is not printed.
+// sendWatch writes exactly one reply even when the timer wins.
 type sendWatch struct {
 	mu        sync.Mutex
 	w         io.Writer
@@ -507,8 +504,6 @@ func stakeRefused(w io.Writer, code int, why string) int {
 	return code
 }
 
-// stakeReadings reads what a plan and a document need: the record, the role's stake, the balance of addr and the
-// unbonding parameters.
 func stakeReadings(c *chaincli.Chain, addr string, s *config.Settings, keydir string, height uint64) (stakeInput, []stakeWithdrawal) {
 	in := stakeInput{ID: c.ID, Address: addr}
 	in.Record = identity.RegistryAfterStakeAdd(c, c.ID, keydir, height)
@@ -522,8 +517,6 @@ func stakeReadings(c *chaincli.Chain, addr string, s *config.Settings, keydir st
 	now, _ := identity.BlockTime(c)
 	in.BlockTime = now
 	for _, e := range journal {
-		// An entry whose time has passed is paid (or held by an open obligation, which only the chain knows): it no
-		// longer counts toward the entries the queue holds for this miner, which the plan checks.
 		if now == 0 || e.Completes == 0 || e.Completes > now {
 			in.Queued++
 		}
@@ -586,9 +579,9 @@ func stakeRead(c *chaincli.Chain, addr string, s *config.Settings, keydir string
 	return exitStopped
 }
 
-// stakeSend is one add or withdraw of the identity c.ID, whose key is addr: the readings, the plan, and with yes the
-// transaction, then the proof that the chain recorded it.
-func stakeSend(c *chaincli.Chain, addr string, s *config.Settings, keydir, op string, amount uint64, yes bool, w io.Writer) int {
+// stakeSend locks confirmed sends through reconciliation and the final reply.
+func stakeSend(c *chaincli.Chain, addr string, s *config.Settings, keydir, op string,
+	amount uint64, yes bool, w io.Writer) int {
 	var settledAt uint64
 	if yes {
 		unlock, err := identity.LockStake(keydir)
@@ -615,133 +608,146 @@ func stakeSend(c *chaincli.Chain, addr string, s *config.Settings, keydir, op st
 	}
 	watch := newSendWatch(w, budget)
 	defer watch.stop()
-	reply := func(r stakeReply, code int) int {
-		if _, encoded := watch.answer(r); !encoded {
-			return exitFailed
-		}
-		return code
-	}
 	if !d.OK {
-		return reply(stakeReply{Why: d.Why}, d.Code)
+		return watch.reply(stakeReply{Why: d.Why}, d.Code)
 	}
 	if !yes {
-		return reply(stakeReply{OK: true, Plan: d.Plan, Warning: d.Warning}, exitStopped)
+		return watch.reply(stakeReply{OK: true, Plan: d.Plan, Warning: d.Warning}, exitStopped)
 	}
 	if op == "add" {
-		a, err := identity.BeginStakeAdd(c, keydir, addr, amount)
-		if err != nil {
-			return reply(stakeReply{Plan: d.Plan, Why: "the add-stake could not be prepared: " + err.Error()}, exitRefused)
-		}
-		watch.broadcast.Store(true)
-		result := a.Send(c, keydir, "add-stake")
-		notSent := errors.Is(result.Err, chaincli.ErrMessageRefused)
-		if notSent || result.Height > 0 {
-			_ = identity.EndStakeAdd(keydir, result.Height)
-		}
-		if result.Executed {
-			return reply(stakeReply{OK: true, Sent: true, Plan: d.Plan, Result: fmt.Sprintf("Recorded at height %d.", result.Height)}, exitStopped)
-		}
-		why := identity.FirstLine(result.Output)
-		if result.Err != nil {
-			why = result.Err.Error()
-		}
-		if notSent {
-			return reply(stakeReply{Plan: d.Plan, Why: "the add-stake was not sent (" + why + ")"}, exitFailed)
-		}
-		if result.Height > 0 {
-			return reply(stakeReply{Plan: d.Plan, Why: fmt.Sprintf("the add-stake failed at height %d", result.Height)}, exitFailed)
-		}
-		// Keep the verb's unknown outcome when the node refused admission without a result in a block.
-		return reply(stakeReply{Plan: d.Plan, Unknown: true, Why: "the add-stake has an unknown outcome (" + why + "): run " + hostcmd.Miner("stake clear-pause") + " and read the stake again before retrying"}, exitFailed)
+		return watch.addStake(c, keydir, in, d.Plan)
 	}
+	return watch.withdrawStake(c, keydir, in, journal, d.Plan)
+}
+
+func (watch *sendWatch) reply(r stakeReply, code int) int {
+	if _, encoded := watch.answer(r); !encoded {
+		return exitFailed
+	}
+	return code
+}
+
+func (watch *sendWatch) addStake(c *chaincli.Chain, keydir string, in stakeInput, plan string) int {
+	a, err := identity.BeginStakeAdd(c, keydir, in.Address, in.Amount)
+	if err != nil {
+		return watch.reply(stakeReply{Plan: plan, Why: "the add-stake could not be prepared: " + err.Error()}, exitRefused)
+	}
+	watch.broadcast.Store(true)
+	result := a.Send(c, keydir, "add-stake")
+	notSent := errors.Is(result.Err, chaincli.ErrMessageRefused)
+	if notSent || result.Height > 0 {
+		_ = identity.EndStakeAdd(keydir, result.Height)
+	}
+	if result.Executed {
+		return watch.reply(stakeReply{OK: true, Sent: true, Plan: plan, Result: fmt.Sprintf("Recorded at height %d.",
+			result.Height)}, exitStopped)
+	}
+	why := identity.FirstLine(result.Output)
+	if result.Err != nil {
+		why = result.Err.Error()
+	}
+	if notSent {
+		return watch.reply(stakeReply{Plan: plan, Why: "the add-stake was not sent (" + why + ")"}, exitFailed)
+	}
+	if result.Height > 0 {
+		return watch.reply(stakeReply{Plan: plan, Why: fmt.Sprintf("the add-stake failed at height %d", result.Height)},
+			exitFailed)
+	}
+	// Keep the verb's unknown outcome when the node refused admission without a result in a block.
+	return watch.reply(stakeReply{Plan: plan, Unknown: true, Why: "the add-stake has an unknown outcome (" + why +
+		"): run " + hostcmd.Miner("stake clear-pause") + " and read the stake again before retrying"}, exitFailed)
+}
+
+func (watch *sendWatch) withdrawStake(c *chaincli.Chain, keydir string, in stakeInput, journal []stakeWithdrawal,
+	plan string) int {
+	amount := in.Amount
 	notSent := func() { _ = identity.EndStakeWithdrawal(keydir) } // a withdrawal proven not sent lifts its marker
 	policyNote := ""
-	if op == "withdraw" {
-		if _, err := identity.ReadStakeWithdrawals(keydir); err != nil {
-			return reply(stakeReply{Plan: d.Plan, Why: "the withdrawal journal could not be read"}, exitRefused)
-		}
-		marker := identity.WithdrawalMarker{Amount: amount, At: in.BlockTime}
-		if in.Record.Stake >= 0 {
-			marker.Before, marker.BeforeRead = uint64(in.Record.Stake), true
-		}
-		if err := identity.BeginStakeWithdrawal(keydir, marker); err != nil {
-			why := "the automatic staking pause could not be saved: " + err.Error()
-			if _, exists, _ := identity.ReadWithdrawalMarker(keydir); exists {
-				why = "an earlier withdrawal is not confirmed and the chain did not settle it: run " + hostcmd.Miner("stake clear-pause") + " to read what the chain holds and lift the pause, then send this withdrawal again"
-			}
-			return reply(stakeReply{Plan: d.Plan, Why: why}, exitRefused)
-		}
-		// The settings are lowered before the broadcast: lowering can never stake the withdrawn funds again, so it is
-		// safe whatever becomes of the transaction. Put back only when the transaction is proven not sent.
-		next, says := identity.PolicyAfterWithdrawal(in.Policy, uint64(in.Record.Stake)-amount, in.Role.RoleMin, in.RoleRead)
-		if says != "" {
-			raw, existed, err := identity.SnapshotAutoStakePolicy(keydir)
-			if err == nil {
-				err = identity.WriteAutoStakePolicy(keydir, next)
-			}
-			if err != nil {
-				_ = identity.EndStakeWithdrawal(keydir)
-				return reply(stakeReply{Plan: d.Plan, Why: "the automatic staking settings could not be lowered, so nothing was sent: " + err.Error()}, exitRefused)
-			}
-			notSent = func() {
-				_ = identity.EndStakeWithdrawal(keydir)
-				_ = identity.RestoreAutoStakePolicy(keydir, raw, existed)
-			}
-			policyNote = " " + says
-		}
+	if _, err := identity.ReadStakeWithdrawals(keydir); err != nil {
+		return watch.reply(stakeReply{Plan: plan, Why: "the withdrawal journal could not be read"}, exitRefused)
 	}
+	marker := identity.WithdrawalMarker{Amount: amount, At: in.BlockTime}
+	if in.Record.Stake >= 0 {
+		marker.Before, marker.BeforeRead = uint64(in.Record.Stake), true
+	}
+	if err := identity.BeginStakeWithdrawal(keydir, marker); err != nil {
+		why := "the automatic staking pause could not be saved: " + err.Error()
+		if _, exists, _ := identity.ReadWithdrawalMarker(keydir); exists {
+			why = "an earlier withdrawal is not confirmed and the chain did not settle it: run " +
+				hostcmd.Miner("stake clear-pause") + " to read what the chain holds and lift the pause, then send this " +
+				"withdrawal again"
+		}
+		return watch.reply(stakeReply{Plan: plan, Why: why}, exitRefused)
+	}
+	// Lower the target before broadcast so a withdrawal cannot immediately fund a new addition.
+	next, says := identity.PolicyAfterWithdrawal(in.Policy, uint64(in.Record.Stake)-amount, in.Role.RoleMin, in.RoleRead)
+	if says != "" {
+		raw, existed, err := identity.SnapshotAutoStakePolicy(keydir)
+		if err == nil {
+			err = identity.WriteAutoStakePolicy(keydir, next)
+		}
+		if err != nil {
+			_ = identity.EndStakeWithdrawal(keydir)
+			return watch.reply(stakeReply{Plan: plan, Why: "the automatic staking settings could not be lowered, so " +
+				"nothing was sent: " + err.Error()}, exitRefused)
+		}
+		notSent = func() {
+			_ = identity.EndStakeWithdrawal(keydir)
+			_ = identity.RestoreAutoStakePolicy(keydir, raw, existed)
+		}
+		policyNote = " " + says
+	}
+
 	watch.broadcast.Store(true)
 	out, err := c.TxRetry("unbond-stake", []string{c.ID, strconv.FormatUint(amount, 10)}, nil, func(out string) bool {
 		return strings.Contains(out, "account sequence mismatch")
 	})
 	doc, code, parsed := chaincli.Transaction(out)
 	cached := parsed && chaincli.InMempoolCache(doc, code)
-	if op == "withdraw" && parsed && (code == 0 || cached) {
+	if parsed && (code == 0 || cached) {
 		// The hash of the broadcast goes into the marker, so that a later pass can read the chain and settle it.
 		_ = identity.RecordStakeWithdrawalTx(keydir, wire.Text(doc["txhash"]))
 	}
 	if err != nil {
 		if errors.Is(err, chaincli.ErrMessageRefused) {
-			if op == "withdraw" {
-				notSent()
-			}
-			return reply(stakeReply{Plan: d.Plan, Why: "the transaction was not sent (" + err.Error() + ")"}, exitFailed)
+			notSent()
+			return watch.reply(stakeReply{Plan: plan, Why: "the transaction was not sent (" + err.Error() + ")"}, exitFailed)
 		}
-		return reply(stakeReply{Plan: d.Plan, Unknown: true, Why: "the transaction may have been sent (" + err.Error() + "): " + identity.FirstLine(out) + ": read the stake again before you send it again"}, exitFailed)
+		return watch.reply(stakeReply{Plan: plan, Unknown: true, Why: "the transaction may have been sent (" +
+			err.Error() + "): " + identity.FirstLine(out) + ": read the stake again before you send it again"}, exitFailed)
 	}
 	height, ok := c.Fate(out)
 	if !ok {
-		if op == "withdraw" && parsed && code != 0 && !cached {
+		if parsed && code != 0 && !cached {
 			notSent()
 		}
-		return reply(stakeReply{Plan: d.Plan, Unknown: true, Why: "the transaction is not recorded as executed (" + identity.FirstLine(out) + "): read the stake again before you send it again"}, exitFailed)
+		return watch.reply(stakeReply{Plan: plan, Unknown: true, Why: "the transaction is not recorded as executed (" +
+			identity.FirstLine(out) + "): read the stake again before you send it again"}, exitFailed)
 	}
 	result := fmt.Sprintf("Recorded at height %d.", height)
-	if op == "withdraw" {
-		now, _ := identity.BlockTime(c)
-		entry := stakeWithdrawal{Amount: amount, Height: height, At: now}
-		if doc, code, ok := chaincli.Transaction(out); ok && code == 0 {
-			entry.Tx = wire.Text(doc["txhash"])
-			if r, err := c.Read("query", "tx", entry.Tx, "--output", "json"); err == nil {
-				entry.Completes = completionTime(r)
-			}
+
+	now, _ := identity.BlockTime(c)
+	entry := stakeWithdrawal{Amount: amount, Height: height, At: now}
+
+	if parsed && code == 0 {
+		entry.Tx = wire.Text(doc["txhash"])
+		if r, err := c.Read("query", "tx", entry.Tx, "--output", "json"); err == nil {
+			entry.Completes = completionTime(r)
 		}
-		journal = append(journal, entry)
-		if err := writeStakeJournal(keydir, journal); err != nil {
-			result += " The withdrawal list of this machine could not be written: " + err.Error()
-		} else if err := identity.EndStakeWithdrawal(keydir); err != nil {
-			result += " Automatic staking remains paused because the withdrawal marker could not be cleared."
-		}
-		if entry.Completes > 0 {
-			result += " The chain pays it after " + utcDate(entry.Completes) + "."
-		}
-		result += policyNote
 	}
-	return reply(stakeReply{OK: true, Sent: true, Plan: d.Plan, Result: result}, exitStopped)
+	journal = append(journal, entry)
+	if err := writeStakeJournal(keydir, journal); err != nil {
+		result += " The withdrawal list of this machine could not be written: " + err.Error()
+	} else if err := identity.EndStakeWithdrawal(keydir); err != nil {
+		result += " Automatic staking remains paused because the withdrawal marker could not be cleared."
+	}
+	if entry.Completes > 0 {
+		result += " The chain pays it after " + utcDate(entry.Completes) + "."
+	}
+	result += policyNote
+	return watch.reply(stakeReply{OK: true, Sent: true, Plan: plan, Result: result}, exitStopped)
 }
 
-// completionTime is the completion_time of the stake_unbonding event of a transaction result
-// (x/jobs/keeper/msg_server_stake.go::UnbondStake), or 0 when the result carries none.
 func completionTime(tx wire.Object) int64 { return identity.CompletionTime(tx) }
 
 func utcDate(unix int64) string { return time.Unix(unix, 0).UTC().Format("2006-01-02 15:04 UTC") }

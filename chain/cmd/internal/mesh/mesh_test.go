@@ -256,7 +256,7 @@ func TestWitnessRequestUsesAdvertisedFamily(t *testing.T) {
 // TestFullNodeHandshakeDeadlines runs against the fifth public node inside the isolated mesh bench.
 func TestFullNodeHandshakeDeadlines(t *testing.T) {
 	if os.Getenv("DENDRA_ISOLATED_HANDSHAKE_BENCH") != "1" {
-		t.Skip("requires dendra_mesh_test.py")
+		t.Skip("requires an isolated node at 198.51.100.15:26656 and DENDRA_ISOLATED_HANDSHAKE_BENCH=1")
 	}
 	for _, phase := range []string{"secret connection", "node info"} {
 		t.Run(phase, func(t *testing.T) {

@@ -257,12 +257,11 @@ func (j *journal) settlement(jid string) (settlementHistory, error) {
 }
 
 func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out io.Writer) (err error) {
-	action := "nothing sent"
-	retry := false
+	r := settlementReview{device: d, jid: jid, out: out, action: "nothing sent"}
 	defer func() {
 		if err != nil {
-			err = fmt.Errorf("%w. %s", err, action)
-			if retry {
+			err = fmt.Errorf("%w. %s", err, r.action)
+			if r.retry {
 				err = fmt.Errorf("%w. Check the journal and node before retrying settle %s", err, jid)
 			}
 		}
@@ -277,44 +276,97 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 	if !h.opened {
 		return errors.New("the journal has no confirmed opening. To resolve it, run ask with the same key and journal")
 	}
+
+	r.history = h
+	defer func() { clear(r.savedAnswer) }()
+	if err := r.readAnswer(); err != nil {
+		return err
+	}
+	if err := r.checkOpening(ctx); err != nil {
+		return err
+	}
+	if r.job.paid() {
+		return r.checkPayment(ctx)
+	}
+	if !r.job.open() || h.settled {
+		r.retry = false
+		return fmt.Errorf("read state %q and settled=%t in the journal. Check the job with `dendrad query jobs get-job %s` and compare it with the recorded settlement", r.job.State, h.settled, jid)
+	}
+	if !r.verified {
+		r.retry = false
+		if err := r.restoreAnswer(ctx); err != nil {
+			return err
+		}
+	}
+	r.retry = true
+	if err := r.checkAttempts(ctx); err != nil {
+		return err
+	}
+	return r.send(ctx, gasPrice)
+}
+
+// The review belongs to one settle command. Its action and retry advice
+// describe the last step reached even when a later read fails.
+type settlementReview struct {
+	device         *device
+	jid            string
+	out            io.Writer
+	history        settlementHistory
+	deliveryMiners string
+	savedAnswer    []byte
+	verified       bool
+	delivery       keptDelivery
+	job            jobRecord
+	account        account
+	openedHeight   uint64
+	retry          bool
+	action         string
+}
+
+func (r *settlementReview) showSavedAnswer() error {
+	d, jid, h := r.device, r.jid, r.history
+	if h.otherWords != "" {
+		d.warnOfOtherWords(jid, h.otherWords)
+	}
+	if err := printAnswer(r.out, string(r.savedAnswer), false); err != nil {
+		return fmt.Errorf("print saved answer: %w. Read the answer in %q", err, d.journal.jobFile(jid, ".answer"))
+	}
+	d.removeDelivery(jid)
+	return nil
+}
+
+func (r *settlementReview) readAnswer() error {
+	d, jid, h := r.device, r.jid, r.history
+	var err error
 	// Older deliveries only recorded the miners acknowledged by the relay.
 	deliveryMiners := h.prepared
 	if deliveryMiners == "" {
 		deliveryMiners = h.delivered
 	}
-	var savedAnswer []byte
-	showSavedAnswer := func() error {
-		if h.otherWords != "" {
-			d.warnOfOtherWords(jid, h.otherWords)
-		}
-		if err := printAnswer(out, string(savedAnswer), false); err != nil {
-			return fmt.Errorf("print saved answer: %w. Read the answer in %q", err, d.journal.jobFile(jid, ".answer"))
-		}
-		d.removeDelivery(jid)
-		return nil
-	}
+
+	r.deliveryMiners = deliveryMiners
 	if deliveryMiners != "" {
-		savedAnswer, err = d.journal.readJobFile(jid, ".answer")
+		r.savedAnswer, err = d.journal.readJobFile(jid, ".answer")
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("read saved answer at %q: %w. Expected a readable private answer file or no file. Move the obstruction aside or restore private read access, then run settle %s",
 				d.journal.jobFile(jid, ".answer"), err, jid)
 		}
-		defer clear(savedAnswer)
-		if savedAnswer != nil && h.client != "" {
-			if err := showSavedAnswer(); err != nil {
+
+		if r.savedAnswer != nil && h.client != "" {
+			if err := r.showSavedAnswer(); err != nil {
 				return err
 			}
 		}
 	}
 
-	verified := h.saved || h.shownOnTerminal || len(h.attempts) != 0 || (h.verified && deliveryMiners == "")
-	var delivery keptDelivery
-	if !verified && savedAnswer == nil {
+	r.verified = h.saved || h.shownOnTerminal || len(h.attempts) != 0 || (h.verified && deliveryMiners == "")
+
+	if !r.verified && r.savedAnswer == nil {
 		if h.client != d.addr || deliveryMiners == "" {
 			why := fmt.Sprintf("read journal client %q and delivery miners %q without a usable answer", h.client, deliveryMiners)
 			return d.noAnswerToSettle(jid, why, h.escrow, 0)
 		}
-		delivery, err = d.journal.readDelivery(jid, deliveryMiners)
+		r.delivery, err = d.journal.readDelivery(jid, deliveryMiners)
 		if err != nil {
 			var modeErr *privateFileModeError
 			if errors.As(err, &modeErr) {
@@ -329,29 +381,36 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 		}
 	}
 
-	retry = true
+	return nil
+}
+
+func (r *settlementReview) readJob(ctx context.Context) (jobRecord, error) {
+	d, jid, h := r.device, r.jid, r.history
+	r.retry = true
+	job, err := d.node.job(ctx, jid)
+	if err != nil {
+		return job, err
+	}
+	if job.Client != d.addr || job.ModelID != h.model || job.Fee != h.escrow {
+		r.retry = false
+		return job, fmt.Errorf("read client %q, model %q and escrow %d udndr, expected %q, %q and %d udndr. Compare the opening with the job on a trusted node and use its opening key and journal",
+			job.Client, job.ModelID, job.Fee, d.addr, h.model, h.escrow)
+	}
+	return job, nil
+}
+
+func (r *settlementReview) checkOpening(ctx context.Context) error {
+	d, h := r.device, r.history
+	r.retry = true
 	id, err := d.node.chainID(ctx)
 	if err != nil {
 		return err
 	}
 	if id != h.chain || id != d.net.ChainID {
-		retry = false
+		r.retry = false
 		return fmt.Errorf("node chain %q, expected journal chain %q and network chain %q. Select the chain recorded in the journal", id, h.chain, d.net.ChainID)
 	}
-	read := func() (jobRecord, error) {
-		retry = true
-		r, err := d.node.job(ctx, jid)
-		if err != nil {
-			return r, err
-		}
-		if r.Client != d.addr || r.ModelID != h.model || r.Fee != h.escrow {
-			retry = false
-			return r, fmt.Errorf("read client %q, model %q and escrow %d udndr, expected %q, %q and %d udndr. Compare the opening with the job on a trusted node and use its opening key and journal",
-				r.Client, r.ModelID, r.Fee, d.addr, h.model, h.escrow)
-		}
-		return r, nil
-	}
-	first, err := read()
+	first, err := r.readJob(ctx)
 	if err != nil {
 		return err
 	}
@@ -364,7 +423,7 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 		return err
 	}
 	if open.Code != 0 || acct.Sequence <= h.opening.seq {
-		retry = open.Code == 0
+		r.retry = open.Code == 0
 		return fmt.Errorf("opening code %d and account sequence %d, expected code 0 and sequence past %d. Check the opening on a trusted node and use ask to resolve any pending opening", open.Code, acct.Sequence, h.opening.seq)
 	}
 	if h.client == "" {
@@ -377,79 +436,83 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 			return err
 		}
 		if err := d.verifySequenceTx(raw, id, acct.Number, h.opening.seq); err != nil {
-			retry = false
+			r.retry = false
 			return fmt.Errorf("cannot verify the journal opening under this key: %w. Check the signed opening and use its key", err)
 		}
-		if savedAnswer != nil {
-			if err := showSavedAnswer(); err != nil {
+		if r.savedAnswer != nil {
+			if err := r.showSavedAnswer(); err != nil {
 				return err
 			}
 		}
 	}
-	rec, err := read()
+	rec, err := r.readJob(ctx)
 	if err != nil {
 		return err
 	}
 	if first.State != rec.State {
 		return fmt.Errorf("job state changed from %q to %q between reads, expected a consistent record", first.State, rec.State)
 	}
-	confirm := func(state, action string) error {
-		if verified && savedAnswer == nil && h.client == d.addr && deliveryMiners != "" {
-			d.removeDelivery(jid)
+
+	r.job, r.account, r.openedHeight = rec, acct, uint64(open.Height)
+	return nil
+}
+
+func (r *settlementReview) confirm(state, action string) error {
+	d, jid, h := r.device, r.jid, r.history
+	if r.verified && r.savedAnswer == nil && h.client == d.addr && r.deliveryMiners != "" {
+		d.removeDelivery(jid)
+	}
+	if !h.settled && !h.reported {
+		if err := d.record(jid, "settled", reportedPayment); err != nil {
+			return err
 		}
-		if !h.settled && !h.reported {
-			if err := d.record(jid, "settled", reportedPayment); err != nil {
-				return err
-			}
+	}
+	_, err := fmt.Fprintf(r.out, "job %s: the node reports payment in state %q. %s. The settlement block bytes were not checked\n", jid, state, action)
+	return err
+}
+
+func (r *settlementReview) checkPayment(ctx context.Context) error {
+	d, h := r.device, r.history
+	for _, st := range h.attempts {
+		res, err := d.node.txByHash(ctx, st.hash)
+		if err != nil && !errors.Is(err, errNotFound) {
+			return err
 		}
-		_, err := fmt.Fprintf(out, "job %s: the node reports payment in state %q. %s. The settlement block bytes were not checked\n", jid, state, action)
+		if err == nil && res.Code == 0 && r.account.Sequence > st.seq {
+			return r.confirm(r.job.State, "nothing sent")
+		}
+	}
+	if len(h.attempts) == 0 {
+		r.retry = false
+		return errors.New("the job is marked paid without a confirmed local settlement. Check the payment on a trusted node")
+	}
+	return errors.New("the job is marked paid without a confirmed local settlement")
+}
+
+func (r *settlementReview) restoreAnswer(ctx context.Context) error {
+	d, jid, h := r.device, r.jid, r.history
+	if r.savedAnswer != nil {
+		return d.recordSavedAnswer(jid, recoveredSavedAnswer)
+	}
+	v, err := d.recoverAnswer(ctx, jid, h.model, r.delivery)
+	if err != nil {
+		return d.noAnswerToSettle(jid, err.Error(), r.job.Fee, r.openedHeight)
+	}
+	if saved, err := d.keepAnswer(jid, v); err != nil {
+		if !saved {
+			return fmt.Errorf("%w. To recover the answer, restore write access to the private answer file and retry with the original relay", err)
+		}
 		return err
 	}
-	if rec.paid() {
-		for _, st := range h.attempts {
-			res, err := d.node.txByHash(ctx, st.hash)
-			if err != nil && !errors.Is(err, errNotFound) {
-				return err
-			}
-			if err == nil && res.Code == 0 && acct.Sequence > st.seq {
-				return confirm(rec.State, "nothing sent")
-			}
-		}
-		if len(h.attempts) == 0 {
-			retry = false
-			return errors.New("the job is marked paid without a confirmed local settlement. Check the payment on a trusted node")
-		}
-		return errors.New("the job is marked paid without a confirmed local settlement")
+	if err := printAnswer(r.out, v.answer, false); err != nil {
+		return fmt.Errorf("print saved answer: %w. Read the answer in %q", err, d.journal.jobFile(jid, ".answer"))
 	}
-	if !rec.open() || h.settled {
-		retry = false
-		return fmt.Errorf("read state %q and settled=%t in the journal. Check the job with `dendrad query jobs get-job %s` and compare it with the recorded settlement", rec.State, h.settled, jid)
-	}
-	if !verified {
-		switch {
-		case savedAnswer != nil:
-			retry = false
-			if err := d.recordSavedAnswer(jid, recoveredSavedAnswer); err != nil {
-				return err
-			}
-		default:
-			retry = false
-			v, err := d.recoverAnswer(ctx, jid, h.model, delivery)
-			if err != nil {
-				return d.noAnswerToSettle(jid, err.Error(), rec.Fee, uint64(open.Height))
-			}
-			if saved, err := d.keepAnswer(jid, v); err != nil {
-				if !saved {
-					return fmt.Errorf("%w. To recover the answer, restore write access to the private answer file and retry with the original relay", err)
-				}
-				return err
-			}
-			if err := printAnswer(out, v.answer, false); err != nil {
-				return fmt.Errorf("print saved answer: %w. Read the answer in %q", err, d.journal.jobFile(jid, ".answer"))
-			}
-		}
-	}
-	retry = true
+
+	return nil
+}
+
+func (r *settlementReview) checkAttempts(ctx context.Context) error {
+	d, jid, h, acct := r.device, r.jid, r.history, r.account
 	proved := false
 	for _, st := range h.attempts {
 		res, err := d.node.txByHash(ctx, st.hash)
@@ -480,40 +543,46 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 		}
 	}
 	if proved {
-		rec, err := read()
+		rec, err := r.readJob(ctx)
 		if err != nil {
 			return err
 		}
 		if !rec.open() {
-			retry = false
+			r.retry = false
 			return fmt.Errorf("the escrow is no longer open (read %q). Check the job with `dendrad query jobs get-job %s`", rec.State, jid)
 		}
 	}
+
+	return nil
+}
+
+func (r *settlementReview) send(ctx context.Context, gasPrice string) error {
+	d, jid, h, acct := r.device, r.jid, r.history, r.account
 	limit, err := h.feeLimit(acct.Sequence)
 	if err != nil {
-		retry = false
+		r.retry = false
 		return fmt.Errorf("%w. Check the recorded budget and signed fees in the journal", err)
 	}
 	price, err := d.gasPrice(ctx, gasPrice)
 	if err != nil {
 		if gasPrice != "" {
-			retry = false
+			r.retry = false
 			return fmt.Errorf("%w. Supply a valid --gas-price", err)
 		}
 		return err
 	}
 	st, err := d.signAndSend(ctx, jid, "settle", []sdk.Msg{settleMsg(d.addr, jid, h.escrow, settleThresholdBps)}, price, limit, &acct.Sequence, false)
 	if st.Attempted {
-		action = fmt.Sprintf("settlement %s may have been sent", st.Hash)
+		r.action = fmt.Sprintf("settlement %s may have been sent", st.Hash)
 	}
 	if d.jerr != nil {
-		retry = false
+		r.retry = false
 		return fmt.Errorf("%w. Restore write access to the journal", err)
 	}
 	if err != nil {
 		return err
 	}
-	action = "sent settlement " + st.Hash
+	r.action = "sent settlement " + st.Hash
 	res, err := d.node.included(ctx, st.Hash, openTxWait, time.Second)
 	if err != nil {
 		return err
@@ -521,7 +590,7 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 	if res.Code != 0 {
 		return fmt.Errorf("settlement failed in its block (code %d)", res.Code)
 	}
-	rec, err = read()
+	rec, err := r.readJob(ctx)
 	if err != nil {
 		return err
 	}
@@ -532,7 +601,7 @@ func (d *device) resumeSettlement(ctx context.Context, jid, gasPrice string, out
 	if !rec.paid() || acct.Sequence <= st.Sequence {
 		return fmt.Errorf("read state %q and sequence %d, expected a paid job and sequence past %d", rec.State, acct.Sequence, st.Sequence)
 	}
-	return confirm(rec.State, "sent settlement")
+	return r.confirm(rec.State, "sent settlement")
 }
 
 func (d *device) noAnswerToSettle(jid, why string, escrow, openedHeight uint64) error {

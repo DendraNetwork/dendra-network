@@ -6,8 +6,7 @@ import (
 	"strings"
 )
 
-// The causes of a keyring refusal, in the words of modea/keyring.py (the `cause` of each KeyringError
-// subclass), so that a reader of either implementation sees the same few words.
+// Stable cause names let callers distinguish keyring refusals.
 const (
 	CauseAmbiguous            = "two keyrings"                                     // KeyringAmbiguous
 	CausePassphraseMissing    = "passphrase missing"                               // PassphraseMissing
@@ -17,16 +16,15 @@ const (
 	CauseUnreadable           = "keyring unreadable"                               // KeyringUnreadable
 	CauseRecoveryPending      = "an earlier recovery phrase not written down"      // RecoveryPending
 	CauseAnotherKey           = "another key in the keyring, no identity resolved" // the M3 guard, Go only
-	// The causes below are Go only too (G73 step 2 review, R1 and R2).
-	CauseKeyLost          = "an identity resolved, its key absent"  // the M3 guard, the keyring lost
-	CauseKeyDirUnwritable = "the recovery phrase cannot be kept"    // checked before a creation
-	CausePhraseNotKept    = "a new key without its recovery phrase" // found after a creation
+	CauseKeyLost              = "an identity resolved, its key absent"             // the M3 guard, the keyring lost
+	CauseKeyDirUnwritable     = "the recovery phrase cannot be kept"               // checked before a creation
+	CausePhraseNotKept        = "a new key without its recovery phrase"            // found after a creation
 )
 
 const secretsHint = "the kit mounts DENDRA_SECRETS_DIR from the installation's .env at /run/dendra-secrets. " +
 	"Restore the keyring-passphrase file that belongs with this key volume"
 
-// Hints, as modea/keyring.py writes them. A {word} is filled from the error (KeyringError.Fill), so that a
+// Hints use fields from the error (KeyringError.Fill) so that a
 // command given is complete, with no value left to replace; {keydir} defaults to DefaultKeyDir.
 var hints = map[string]string{
 	CauseAmbiguous: "keyring-test and keyring-file both hold keys: keep the one that holds this miner's address, " +
@@ -67,7 +65,6 @@ type KeyringError struct {
 
 func (e *KeyringError) Error() string { return e.Cause + ": " + e.Why }
 
-// Hint says what to do.
 func (e *KeyringError) Hint() string {
 	h := hints[e.Cause]
 	fill := map[string]string{"keydir": DefaultKeyDir}
@@ -82,7 +79,6 @@ func (e *KeyringError) Hint() string {
 	return h
 }
 
-// Unreadable is a KeyringError of cause CauseUnreadable.
 func Unreadable(why string) error { return &KeyringError{Cause: CauseUnreadable, Why: why} }
 
 // CauseOf is the cause of a keyring refusal, or "" for another error.
@@ -94,8 +90,7 @@ func CauseOf(err error) string {
 	return ""
 }
 
-// OwnerError is an owner mode that cannot run as configured: nothing is renamed, created or registered
-// (miner.py::OwnerModeError).
+// OwnerError stops startup before renaming, creating or registering an identity.
 type OwnerError struct{ Why string }
 
 func (e *OwnerError) Error() string { return e.Why }

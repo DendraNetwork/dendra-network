@@ -37,9 +37,7 @@ var Pick = func(n, k int) ([]int, error) {
 	return out, nil
 }
 
-// Create makes a new wallet on t: it shows its 24 words and its address once, asks Asked of them back, and returns the
-// address only. The words go to t and nowhere else; the key is derived for the address and cleared at once. Nothing
-// is signed here: a new wallet holds no funds, so its registration is signed later (Sign), once it is funded.
+// Create shows the recovery words and verifies that the owner recorded them.
 func Create(t Terminal) (string, error) {
 	words, err := NewPhrase()
 	if err != nil {
@@ -71,7 +69,6 @@ func Create(t Terminal) (string, error) {
 	return "", ErrNotWritten
 }
 
-// show writes the phrase on the terminal, numbered, four to a line.
 func show(t Terminal, words []string, addr string) {
 	fmt.Fprintln(t, "")
 	fmt.Fprintln(t, "The 24 words of your new wallet. Write them down on paper, in order, now. They are shown on")

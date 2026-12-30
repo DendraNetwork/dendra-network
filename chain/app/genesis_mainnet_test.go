@@ -214,7 +214,7 @@ func newMainnetFixture(t *testing.T) *mainnetFixture {
 	return f
 }
 
-// stableBytes is final_season_payout.py::stable_bytes: sorted keys, one space of indent, one trailing newline.
+// stableBytes sorts keys and uses one space of indentation and one trailing newline.
 func stableBytes(t *testing.T, v any) []byte {
 	t.Helper()
 	bz, err := json.MarshalIndent(v, "", " ")
@@ -1136,9 +1136,9 @@ func TestMainnetConversionListReaderRefusesThePayer(t *testing.T) {
 	require.ErrorContains(t, err, "season's payer")
 }
 
-// The list in the format of final_season_payout.py::stable_bytes (sorted keys, one space of indent) is read,
-// its entries in the order of their addresses. The disposable chain script reads bytes written by that Python
-// function itself (dendra/onchain-staging/dendra_mainnet_genesis_disposable_test.sh).
+// Read the published format with sorted keys and one-space indentation.
+// The file hash covers the exact bytes, including the final newline.
+// Check that the resulting entries follow address order.
 func TestMainnetConversionListReadsThePythonBytes(t *testing.T) {
 	f := newMainnetFixture(t)
 	py := stableBytes(t, f.list)

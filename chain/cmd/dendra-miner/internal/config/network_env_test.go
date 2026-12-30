@@ -71,9 +71,9 @@ func TestNetworkEnvSettingsNodeWinsOverTheDeclaration(t *testing.T) {
 // The declaration pins the chain id: one the environment names otherwise is a refusal, not an override.
 func TestNetworkEnvRefusesAnotherChainIDInTheEnvironment(t *testing.T) {
 	conf, nets := fabricated(t, "network=net9\n", "net9", declared)
-	_, err := NetworkEnv(conf, nets, envOf(map[string]string{ChainIDEnv: "dendra-testnet"}))
+	_, err := NetworkEnv(conf, nets, envOf(map[string]string{ChainIDEnv: "dendra-other"}))
 	var e *Error
-	if !errors.As(err, &e) || e.Key != "network" || !strings.Contains(e.Why, "dendra-testnet") {
+	if !errors.As(err, &e) || e.Key != "network" || !strings.Contains(e.Why, "dendra-other") {
 		t.Fatalf("got %v; want a refusal naming the environment's chain id", err)
 	}
 	got, err := NetworkEnv(conf, nets, envOf(map[string]string{ChainIDEnv: "dendra-9"}))

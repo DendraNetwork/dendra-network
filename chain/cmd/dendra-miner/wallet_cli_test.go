@@ -240,13 +240,13 @@ func TestWalletRefusesARentedHost(t *testing.T) {
 
 // Decision 7: the guided recovery covers the three losses, with this miner's own values in its commands.
 func TestWalletRecoverCoversTheThreeCases(t *testing.T) {
-	s := newSignTree(t)
+	s, _ := recoveryTree(t, "wallet")
 	for _, c := range []string{"machine", "passphrase"} {
 		var out bytes.Buffer
-		if rc := walletRecoverCLI([]string{"--case", c, "--config", s.conf}, os.Getenv, &out); rc != 0 {
+		if rc := walletRecoverCLI([]string{"--case", c, "--config", s.conf, "--networks", s.nets, "--keydir", s.keydir}, os.Getenv, &out); rc != 0 {
 			t.Fatalf("%s: %d", c, rc)
 		}
-		for _, want := range []string{"--network net9 --owner " + s.owner, "docker exec -it dendra-miner-net9-miner-1 dendra-miner wallet sign", "stake"} {
+		for _, want := range []string{"--network mainnet --owner " + s.owner, "docker exec -it dendra-miner-mainnet-miner-1 dendra-miner wallet sign", "stake"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%s does not say %q:\n%s", c, want, out.String())
 			}

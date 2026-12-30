@@ -270,22 +270,7 @@ func (k *installedMiner) watch() error {
 			}
 			return checked(k.docker("start", id))
 		}
-		if err := k.confirmApplied(rec); err != nil {
-			return err
-		}
-		rec.Phase = "applied"
-		b, err := json.Marshal(rec)
-		if err != nil {
-			return err
-		}
-		if err := writeAtomic(filepath.Join(k.dir, "node-pin.json"), b, 0600); err != nil {
-			return err
-		}
-		if err := k.recordUpgrade(rec); err != nil {
-			return err
-		}
-		fmt.Printf("The local node applied release %s at block %d.\n", rec.Tag, rec.Plan.Height)
-		return nil
+		return k.finishNodeUpgrade(rec)
 	}
 	var plan localPlan
 	online := c.State.Running && c.State.Status == "running"
@@ -307,31 +292,8 @@ func (k *installedMiner) watch() error {
 		}
 		return nil
 	}
-	current, err := k.nodeFile(id, "/app/built-for/CONSENSUS_EPOCH")
+	epoch, halt, err := k.nodeEpochAndHalt(id)
 	if err != nil {
-		return err
-	}
-	line, _, _ := strings.Cut(string(current), "\n")
-	epoch, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
-	if err != nil || epoch <= 0 {
-		return errors.New("unreadable node image epoch")
-	}
-	raw, err := k.nodeFile(id, "/data/state/data/upgrade-info.json")
-	var halt localPlan
-	if err == nil {
-		halt, err = parseLocalPlan(raw)
-		if err != nil {
-			return err
-		}
-		n, err := strconv.ParseInt(governedName.FindStringSubmatch(halt.Name)[1], 10, 64)
-		if err != nil {
-			return err
-		}
-		// The SDK keeps the preceding halt record.
-		if n <= epoch {
-			halt = localPlan{}
-		}
-	} else if !os.IsNotExist(err) {
 		return err
 	}
 	if !online {
@@ -339,9 +301,6 @@ func (k *installedMiner) watch() error {
 			return errors.New("the stopped node has no halt matching the locally voted plan")
 		}
 		plan = rec.Plan
-	}
-	if plan.Name == "" {
-		return errors.New("local node unavailable and no new SDK halt record")
 	}
 	n, err := strconv.ParseInt(governedName.FindStringSubmatch(plan.Name)[1], 10, 64)
 	if err != nil || n-1 != epoch {
@@ -353,15 +312,69 @@ func (k *installedMiner) watch() error {
 	if halt.Name == "" && rec.Plan == plan && rec.Phase == "staged" {
 		return nil
 	}
-	tag := ""
-	if rec.Plan == plan && rec.Phase == "applying" {
-		tag = rec.Tag
-	}
 	if online && halt.Name == "" && rec.Plan != plan {
 		// A signed image can appear after the node halts. Keep the vote independently of release availability.
 		if err := k.recordUpgrade(watchedUpgrade{Plan: plan, Phase: "voted"}); err != nil {
 			return err
 		}
+	}
+	return k.pullNodeUpgrade(plan, rec, halt.Name != "")
+}
+
+func (k *installedMiner) finishNodeUpgrade(rec watchedUpgrade) error {
+	if err := k.confirmApplied(rec); err != nil {
+		return err
+	}
+	rec.Phase = "applied"
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(filepath.Join(k.dir, "node-pin.json"), b, 0600); err != nil {
+		return err
+	}
+	if err := k.recordUpgrade(rec); err != nil {
+		return err
+	}
+	fmt.Printf("The local node applied release %s at block %d.\n", rec.Tag, rec.Plan.Height)
+	return nil
+}
+
+func (k *installedMiner) nodeEpochAndHalt(id string) (int64, localPlan, error) {
+	current, err := k.nodeFile(id, "/app/built-for/CONSENSUS_EPOCH")
+	if err != nil {
+		return 0, localPlan{}, err
+	}
+	line, _, _ := strings.Cut(string(current), "\n")
+	epoch, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64)
+	if err != nil || epoch <= 0 {
+		return 0, localPlan{}, errors.New("unreadable node image epoch")
+	}
+	raw, err := k.nodeFile(id, "/data/state/data/upgrade-info.json")
+	var halt localPlan
+	if err == nil {
+		halt, err = parseLocalPlan(raw)
+		if err != nil {
+			return 0, localPlan{}, err
+		}
+		n, err := strconv.ParseInt(governedName.FindStringSubmatch(halt.Name)[1], 10, 64)
+		if err != nil {
+			return 0, localPlan{}, err
+		}
+		// The SDK keeps the preceding halt record.
+		if n <= epoch {
+			halt = localPlan{}
+		}
+	} else if !os.IsNotExist(err) {
+		return 0, localPlan{}, err
+	}
+	return epoch, halt, nil
+}
+
+func (k *installedMiner) pullNodeUpgrade(plan localPlan, rec watchedUpgrade, halted bool) error {
+	tag := ""
+	if rec.Plan == plan && rec.Phase == "applying" {
+		tag = rec.Tag
 	}
 	pin, err := k.resolve(k.repo, k.env.values["DENDRA_RELEASE_SIGNERS_SHA256"], plan.Name, tag)
 	if err != nil {
@@ -377,7 +390,7 @@ func (k *installedMiner) watch() error {
 		return err
 	}
 	rec = watchedUpgrade{Plan: plan, Tag: pin.Tag, Image: pin.Reference, Phase: "staged"}
-	if halt.Name == "" {
+	if !halted {
 		return k.recordUpgrade(rec)
 	}
 	if err := k.confirmHalt(rec); err != nil {

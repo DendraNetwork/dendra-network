@@ -1,23 +1,18 @@
 # Dendra miner for the mainnet, on the Go miner image (docker/Dockerfile.miner-go).
-# The miner reads one settings file, mounted read-only (internal/config/config.go::DefaultPath), instead of the
-# variables the testnet kit forwards one by one; the network it joins is named there. The engine runs on this machine.
-# This file stands apart from deploy/testnet-miner/docker-compose.yml, which keeps the Python image until the switch.
-#
-# One project and one set of volumes per network. The testnet kit (deploy/testnet-miner/docker-compose.yml) is the
-# project dendra-miner with the volume miner-keys; this file must never reach those names, or the two networks
-# would share one keyring. DENDRA_NETWORK is written to the .env beside the settings file by install.sh, one
-# directory per chain id; every volume below is named with it, so that a different `-p` cannot merge them either.
+# The miner reads its settings from a read-only mount (internal/config/config.go::DefaultPath).
+# The installer writes DENDRA_NETWORK to the .env beside the settings file, one directory per
+# chain id. Each volume carries the network name so projects cannot share a keyring by accident.
 #
 name: dendra-miner-${DENDRA_NETWORK:?the network is not named (DENDRA_NETWORK, written by install.sh in the .env)}${DENDRA_SLOT_SUFFIX:-}
 
-# Logs are rotated, as in the testnet kit (a chosen size, not a measured one).
+# Rotate logs to bound disk use.
 x-logging: &logging
   driver: json-file
   options:
     max-size: "20m"
     max-file: "5"
 
-# The engine, pinned by the digest of its multi-platform index, the one the testnet kit and docker/Dockerfile.cloud run.
+# The engine is pinned by its multi-platform index digest.
 x-ollama-image: &ollama-image "ollama/ollama:0.34.4@sha256:8262851b2846b87c649eddf3e76beb270c52f4d1bc94559f47efde16b0841551"
 
 # The installer writes the verified image digest into the project environment.
@@ -100,7 +95,7 @@ services:
   ollama-cpu:
     # Old env files can render the project. Only a surveyed judge can load a model.
     cpus: "${DENDRA_JUDGE_CPUS:-0.01}"
-    mem_limit: "${DENDRA_JUDGE_MEMORY:-6m}"
+    mem_limit: &judge-memory "${DENDRA_JUDGE_MEMORY:-6m}"
     image: *ollama-image
     logging: *logging
     profiles: ["judge"]
@@ -143,8 +138,7 @@ services:
   # first line of `ollama show --modelfile` that names a blob, the blob internal/engine/weights.go::ReadWeights reads) must have the
   # decided sha256, the file in the engine's store is read once and must hash to it, and the model is copied under the
   # id (`ollama cp`), the name the miner serves and checks against the registry (internal/models/serve.go). An id
-  # without a pin is refused on the mainnet; on another network it is pulled under its own name, the testnet's
-  # registry naming its models by their engine tags.
+  # without a pin is refused on the mainnet.
   # DENDRA_MODEL_ID is the models= line of the settings file, written beside it by the installer: compose refuses to
   # start without it, rather than pulling an empty name. Every value reaches the shell through the environment, so
   # the shell holds no compose variable ($$ is a dollar sign for the shell).
@@ -298,14 +292,34 @@ services:
         if [ "$$DENDRA_NETWORK" = mainnet ] && [ "$${DENDRA_CPU_JUDGE:-0}" != 1 ]; then
           if [ "$${DENDRA_WORK_MODEL_PAUSED:-}" = 1 ] || ! IFS= read -r id < "$${DENDRA_CARD_CHOICE:-/data/hw/work-model.pull}"; then id=unread; fi
         fi
+        # A one-off model-init run can verify an announced model without
+        # changing the active receipt. It goes through the same pins below.
+        if [ "$$DENDRA_NETWORK" = mainnet ] && [ -n "$${DENDRA_PREPARE_MODEL:-}" ]; then
+          id="$$DENDRA_PREPARE_MODEL"
+        fi
+        display() {
+          while IFS='|' read -r key name; do
+            if [ "$$key" = "$$1" ]; then printf '%s' "$$name"; return; fi
+          done <<NAMES
+        text-8gb|Gemma 4 E4B
+        text-12gb|Gemma 4 12B
+        text-24gb|Qwen3.8 27B Q4
+        text-32gb|Qwen3.8 27B Q6
+        text-48gb|Qwen3.8 27B Q8
+        NAMES
+          printf '%s' "$$1"
+        }
+        readable="$$(display "$$id")"
+        # The environment block holds the original genesis rows. Generated
+        # successor rows follow those rows in this same input to the verifier.
         while read -r p_id p_tag p_sha p_more; do
           [ -n "$$p_id" ] || continue
           if [ -z "$$p_tag" ] || [ -n "$$p_more" ] || ! hex64 "$$p_sha"; then
             stop "a line of DENDRA_MODEL_PINS is not an id, an engine tag and a sha256 of 64 lowercase hex digits ($$p_id $$p_tag $$p_sha $$p_more)."
           fi
-          ids="$${ids:+$$ids, }$$p_id"
+          ids="$${ids:+$$ids, }$$(display "$$p_id")"
           [ "$$p_id" = "$$id" ] || continue
-          [ -z "$$tag" ] || stop "DENDRA_MODEL_PINS pins $$id twice."
+          [ -z "$$tag" ] || stop "DENDRA_MODEL_PINS pins $$readable twice."
           tag="$$p_tag"; sha="$$p_sha"
         done <<PINS
         $$DENDRA_MODEL_PINS
@@ -353,33 +367,33 @@ services:
         elif [ "$$DENDRA_NETWORK" = mainnet ] && { [ "$$id" = insufficient ] || [ "$$id" = unread ]; }; then
           say "The kit has no work model to pull for this card, so check the NVIDIA driver and run \`$$update\`."
         elif [ -z "$$tag" ]; then
-          [ "$$DENDRA_NETWORK" != mainnet ] || stop "$$id is not a work model of the mainnet: the kit pins $$ids, so run \`$$update\` to restore the selected model."
-          say "pulling $$id: network $$DENDRA_NETWORK pins no weights for it, the miner checks them against its registry"
+          [ "$$DENDRA_NETWORK" != mainnet ] || stop "$$readable is not a work model of the mainnet: the kit pins $$ids, so run \`$$update\` to restore the selected model."
+          say "pulling $$readable: network $$DENDRA_NETWORK pins no weights for it, the miner checks them against its registry"
           ollama pull "$$id" || stop "the pull of $$id failed: run \`$$install\` once the network is back."
         else
-          say "pulling the decided weights of $$id: the engine tag $$tag, model layer sha256 $$sha"
+          say "pulling the decided weights of $$readable: the engine tag $$tag, model layer sha256 $$sha"
           prev_tag="$$(manifest "$$tag" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$tag could not be located."
-          prev_id="$$(manifest "$$id" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$id could not be located."
+          prev_id="$$(manifest "$$id" "$$DENDRA_ENGINE_STORE")" || stop "the manifest of $$readable could not be located."
           fetch_pinned "$$DENDRA_ENGINE_STORE" "$$tag" "$$sha" "$$index" $$mans || stop "the pull of $$tag failed. See the model source messages above."
           got="$$(layer "$$tag")"
-          [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the decided $$sha: these are not the weights of $$id; update the kit with \`$$update\`, whose pins are the decided ones."
+          [ "$$got" = "$$sha" ] || stop "the engine tag $$tag names the model layer $${got:-?}, not the decided $$sha: these are not the weights of $$readable; update the kit with \`$$update\`, whose pins are the decided ones."
           blob="$$DENDRA_ENGINE_STORE/models/blobs/sha256-$$sha"
           [ -f "$$blob" ] || stop "the model layer of $$tag is not in the engine's store ($$blob)."
           say "reading the model layer once to check its sha256"
           sum="$$(sha256sum < "$$blob")" || stop "the model layer $$blob could not be read."
           sum="$${sum%% *}"
-          [ "$$sum" = "$$sha" ] || stop "the model layer of $$tag in the engine's store has sha256 $$sum, not the decided $$sha: the file is damaged; remove it with \`$$remove $$tag\` (and $$id the same way if it is listed), then run \`$$install\`."
+          [ "$$sum" = "$$sha" ] || stop "the model layer of $$tag in the engine's store has sha256 $$sum, not the decided $$sha: the file is damaged; remove it with \`$$remove $$tag\` (and $$readable the same way if it is listed), then run \`$$install\`."
           same "$$tag" "$$DENDRA_ENGINE_STORE" $$mans
-          ollama cp "$$tag" "$$id" || stop "the copy of $$tag under $$id failed (ollama cp)."
+          ollama cp "$$tag" "$$id" || stop "the copy of $$tag under $$readable failed (ollama cp)."
           got="$$(layer "$$id")"
-          [ "$$got" = "$$sha" ] || stop "$$id names the model layer $${got:-?} after the copy, not the decided $$sha."
+          [ "$$got" = "$$sha" ] || stop "$$readable names the model layer $${got:-?} after the copy, not the decided $$sha."
           same "$$id" "$$DENDRA_ENGINE_STORE" $$mans
           same_copy "$$tag" "$$id" "$$DENDRA_ENGINE_STORE"
           if [ "$$DENDRA_NETWORK" = mainnet ]; then
             [ -n "$$prev_tag" ] || record_manifest "$$tag"
             [ -n "$$prev_id" ] || record_manifest "$$id"
           fi
-          say "$$id is served with its decided weights ($$tag, sha256 $$sha, and its decided manifest)"
+          say "$$readable has been verified with its decided weights ($$tag, sha256 $$sha, and its decided manifest)"
         fi
         if [ "$$embed" = "$$e_tag" ]; then
           fetch_pinned "$$DENDRA_ENGINE_STORE" "$$embed" "$$e_sha" "$$DENDRA_EMBED_INDEX_PIN" $$DENDRA_EMBED_MANIFEST || stop "the pull of the embedder $$embed failed."
@@ -508,7 +522,15 @@ services:
           [ "$$c_sum" = "$$c_copy" ] || stop "the engine's manifest of $$2 differs from the verified manifest of $$1."
         }
         floor="$${DENDRA_MOE_CPU_MIN_RAM_MB:-26000}"
-        [ "$$floor" -ge 24000 ] 2>/dev/null || floor=24000
+        # Installed settings must pass the same check as the installer. Standalone
+        # hardware checks keep the floor reported by hw_probe.sh.
+        if [ -n "$$DENDRA_HOST_SETTINGS" ]; then
+          bad_floor() { stop "DENDRA_MOE_CPU_MIN_RAM_MB='$$floor' is invalid. Set a whole number from 24000 to 999999999 MiB or remove the override for 26000 and rerun the installer."; }
+          case "$$floor" in 0*|*[!0-9]*|??????????*) bad_floor ;; esac
+          [ "$$floor" -ge 24000 ] || bad_floor
+        else
+          [ "$$floor" -ge 24000 ] 2>/dev/null || floor=24000
+        fi
         ram=""
         if [ -r "$$DENDRA_MEMINFO" ]; then
           while read -r key kb unit; do
@@ -601,9 +623,12 @@ services:
       DENDRA_KIT_DIR: "${DENDRA_KIT_DIR:-}"
       DENDRA_WSL_DISTRO: "${DENDRA_WSL_DISTRO:-}"
       DENDRA_INIT_MODEL: "${DENDRA_MODEL_ID:?name the installed work model}"
+      DENDRA_JUDGE_MEMORY: *judge-memory
       DENDRA_JUDGE_UPDATE_LOCK: /data/config/jury-lock
       DENDRA_TELEMETRY_MACHINE_DIR: "/data/telemetry-link"
+      DENDRA_RIG_ID: "${DENDRA_RIG_ID:-}"
       DENDRA_LIVE_CAPACITY_DIR: "/data/state"
+      DENDRA_NODE_WHY: "${DENDRA_NODE_WHY:-}"
       DENDRA_CARD_LABEL: "g${DENDRA_CARD_SLOT:-0}"
       DENDRA_NODE_DISK_FREE_GIB: "${DENDRA_NODE_DISK_FREE_GIB:-}"
       DENDRA_NODE_DISK_NEED_GIB: "${DENDRA_NODE_DISK_NEED_GIB:-}"
@@ -623,6 +648,9 @@ services:
       DENDRA_MOE_CPU_MIN_RAM_MB: "${DENDRA_MOE_CPU_MIN_RAM_MB:-}"
       DENDRA_MOE_CPU_MODEL: "${DENDRA_MOE_CPU_MODEL:-}"
       DENDRA_JUDGE_ALLOWLIST: "${DENDRA_JUDGE_ALLOWLIST:-}"
+      DENDRA_TUNING_DIR: "/data/state/tuning"
+      DENDRA_TUNING_APPLY: "${DENDRA_TUNING_APPLY:-off}"
+      DENDRA_TUNING_CARDS: "${DENDRA_TUNING_CARDS:-}"
       DENDRA_MIN_DISK_GB: "${DENDRA_MIN_DISK_GB:-}"
       DENDRA_MIN_DISK_GB_JUDGE: "${DENDRA_MIN_DISK_GB_JUDGE:-}"
       DENDRA_WSL_HOST_MOUNT: "${DENDRA_WSL_HOST_MOUNT:-}"

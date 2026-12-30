@@ -1,6 +1,6 @@
 package main
 
-// Translated from test_relay_concurrency.py: two guards that only hold under concurrency — atomic
+// Concurrent requests exercise two guarantees, atomic
 // write-once, and the silent socket — plus the third case, that a 409 is a delivery. All three run
 // the shipped code paths, never a restatement of them.
 
@@ -13,7 +13,7 @@ import (
 )
 
 func TestConcurrencyWriteOnceRace(t *testing.T) {
-	// test_relay_concurrency.py case 1: two concurrent deposits of different bytes on one fresh
+	// Two concurrent deposits of different bytes on one fresh
 	// key: exactly one is accepted, the other is a conflict, and RAM and disk hold the same
 	// artifact after the race.
 	r := newTestRelay(t, nil)
@@ -66,7 +66,7 @@ func TestConcurrencyWriteOnceRace(t *testing.T) {
 }
 
 func TestConcurrencySilentSocketDropped(t *testing.T) {
-	// test_relay_concurrency.py case 2: a connection that sends nothing is dropped, not held, and
+	// A connection that sends nothing is dropped, not held, and
 	// the timeout value falls back to the default on a zero or an unreadable value.
 	r := newTestRelay(t, func(c *config) { c.timeout = 2 })
 	srv := &http.Server{Addr: "127.0.0.1:0", Handler: r,
@@ -105,7 +105,7 @@ func TestConcurrencySilentSocketDropped(t *testing.T) {
 }
 
 func TestConcurrencyConflictIsADelivery(t *testing.T) {
-	// test_relay_concurrency.py case 3, over HTTP: every seal draws a fresh ephemeral key, so a
+	// Every seal draws a fresh ephemeral key, so a
 	// retry of a reveal deposit comes back 409, and reading it as a failure would make a worker
 	// report fewer deliveries than there are readable reveals. The status is a delivery: the first
 	// ok, the re-seal a conflict with the artifact intact, the identical bytes an ok again.

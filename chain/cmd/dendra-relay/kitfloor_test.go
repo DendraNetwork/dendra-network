@@ -1,10 +1,6 @@
 package main
 
-// Translated from tests/test_kit_floor.py: the forms of the kit floor, its three states, and the
-// comparison at the deadline — one second before it the floor applies to nothing, at the deadline
-// and one second after it the floor applies. The mutation harness of the suite (mutated copies of
-// the module must each fail a named case) is a bench of the bench and is not translated; the
-// properties the mutations protect are the cases themselves, which this file holds directly.
+// The kit floor starts at the deadline. Check both adjacent seconds to catch boundary errors.
 
 import (
 	"strings"
@@ -18,7 +14,6 @@ const kitDeadlineText = "2031-05-06T07:08:09Z"
 var kitDeadlineSeconds = float64(time.Date(2031, 5, 6, 7, 8, 9, 0, time.UTC).Unix())
 
 func TestKitMinForms(t *testing.T) {
-	// tests/test_kit_floor.py, the MIN_OK and MIN_BAD tables.
 	ok := map[string]int64{
 		"1": 1, "3": 3, " 3 ": 3, "999999999": 999999999,
 	}
@@ -41,7 +36,6 @@ func TestKitMinForms(t *testing.T) {
 }
 
 func TestKitDeadlineForms(t *testing.T) {
-	// tests/test_kit_floor.py, the DEADLINE_OK and DEADLINE_BAD tables.
 	if got, err := parseKitDeadline(kitDeadlineText); err != nil || got != kitDeadlineSeconds {
 		t.Fatalf("deadline %q -> %v, %v", kitDeadlineText, got, err)
 	}
@@ -63,7 +57,7 @@ func TestKitDeadlineForms(t *testing.T) {
 }
 
 func TestKitPolicyThreeStates(t *testing.T) {
-	// tests/test_kit_floor.py: dormant, half, armed — and every broken half errors.
+	// Dormant, half, armed — and every broken half errors.
 	if p := kitPolicyFromEnv("", ""); p.floor != 0 || p.deadlineTS != 0 || p.err != "" {
 		t.Fatalf("dormant: %+v", p)
 	}
@@ -90,7 +84,7 @@ func TestKitPolicyThreeStates(t *testing.T) {
 }
 
 func TestKitFloorAtTheDeadline(t *testing.T) {
-	// tests/test_kit_floor.py: the comparison at the deadline, included.
+	// The comparison at the deadline, included.
 	floor, ts := int64(3), kitDeadlineSeconds
 	if got, err := floorInForce(floor, ts, ts-1); err != nil || got != 0 {
 		t.Fatalf("D-1 applies %d", got)
@@ -113,7 +107,7 @@ func TestKitFloorAtTheDeadline(t *testing.T) {
 }
 
 func TestVerdictKitPolicy(t *testing.T) {
-	// test_relay_access.py (D1): a policy in error refuses to start; a dormant one starts and says
+	// A policy in error refuses to start; a dormant one starts and says
 	// so; an armed one is announced as such.
 	if v := verdictKitPolicy(kitPolicy{err: "half set"}, 0); v.outcome != "REFUSE" {
 		t.Fatalf("a policy in error: %+v", v)

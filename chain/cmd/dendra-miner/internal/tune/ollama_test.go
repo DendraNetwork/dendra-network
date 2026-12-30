@@ -46,6 +46,14 @@ func (f *fakeOllama) do(method, url string, body []byte, _ map[string]string, _ 
 const okGenerate = `{"model":"text-24gb","response":"2, 3, 5, 7","done":true,"eval_count":40,"eval_duration":2000000000}`
 const okPS = `{"models":[{"name":"text-24gb","model":"text-24gb","size":19000000000,"size_vram":18874368000}]}`
 
+func TestKitModelWithImplicitTag(t *testing.T) {
+	f := &fakeOllama{generate: okGenerate, ps: strings.ReplaceAll(okPS, "text-24gb", "text-24gb:latest")}
+	r := OllamaRunner{Endpoint: "http://engine", Model: "text-24gb", NumCtx: 4096, Do: f.do}
+	if s, err := r.Run(Settings{}, "primes?"); err != nil || s.PeakMB != 18000 {
+		t.Fatalf("the kit requested an untagged model: %+v %v", s, err)
+	}
+}
+
 func TestOllamaRunnerSendsTheMinersRequestPlusTheSetting(t *testing.T) {
 	f := &fakeOllama{generate: okGenerate, ps: okPS}
 	r := OllamaRunner{Endpoint: "http://engine:11434/", Model: "text-24gb", NumCtx: 4096, Do: f.do}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	neturl "net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -30,6 +31,10 @@ var frontHeightRE = regexp.MustCompile(`^[0-9]{1,19}$`)
 func loadFrontConfig(get func(string) string, c *config) error {
 	raw := get(setFrontURL)
 	c.frontURL = raw
+	c.checkpoint = get(setCheckpoint)
+	if c.checkpoint != "" && (!filepath.IsAbs(c.checkpoint) || !strings.HasSuffix(raw, "/status")) {
+		return fmt.Errorf("read checkpoint path %q, set %s to an absolute path and use a front URL ending in /status", c.checkpoint, setCheckpoint)
+	}
 	if raw == "" {
 		return nil
 	}
@@ -80,6 +85,9 @@ func (a *app) checkFront(ctx context.Context) checkResult {
 	}
 	var doc struct {
 		Result *struct {
+			NodeInfo struct {
+				Network string `json:"network"`
+			} `json:"node_info"`
 			SyncInfo *struct {
 				Height any `json:"latest_block_height"`
 			} `json:"sync_info"`
@@ -95,5 +103,12 @@ func (a *app) checkFront(ctx context.Context) checkResult {
 	if !ok || !frontHeightRE.MatchString(h) {
 		return fail(fmt.Sprintf("latest_block_height is not a string of digits (read %v)", clean(fmt.Sprint(doc.Result.SyncInfo.Height), 40)))
 	}
-	return checkResult{Note: fmt.Sprintf("the front answers with a node at height %s", h)}
+	if doc.Result.NodeInfo.Network != chainID {
+		return fail("the node did not identify the configured chain")
+	}
+	result := checkResult{Note: fmt.Sprintf("the front answers with a node at height %s", h)}
+	if a.cfg.checkpoint != "" {
+		a.checkCheckpoint(ctx, &result)
+	}
+	return result
 }

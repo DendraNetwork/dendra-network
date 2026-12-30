@@ -104,21 +104,9 @@ func (t *tagObject) one(k string) string {
 	return ""
 }
 
-// namesItself is the check of kit_update.sh (the lines "tag=<name>" and "type=commit" among the header's
-// tag and type fields): a signature covers the header, not the name a forge publishes the object under.
+// The signature covers the header. The forge can publish the object under any name.
 func (t *tagObject) namesItself(name string) bool {
-	hasTag, hasType := false, false
-	for _, v := range t.Header["tag"] {
-		if f := strings.Fields(v); len(f) > 0 && f[0] == name {
-			hasTag = true
-		}
-	}
-	for _, v := range t.Header["type"] {
-		if f := strings.Fields(v); len(f) > 0 && f[0] == "commit" {
-			hasType = true
-		}
-	}
-	return hasTag && hasType
+	return t.one("tag") == name && t.one("type") == "commit"
 }
 
 // gitSignature verifies the tag's own signature (namespace git) and answers the line of the signers

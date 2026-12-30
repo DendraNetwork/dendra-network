@@ -15,7 +15,7 @@ func seed() []byte {
 	return m
 }
 
-// Known answers computed with an independent implementation (Python hmac and hashlib), so the
+// Known answers computed independently with HMAC and SHA-256, so the
 // derivation is pinned against a second reading of the same text.
 func TestDeriveJobSecretKnownAnswers(t *testing.T) {
 	for index, want := range map[uint64]string{

@@ -507,9 +507,7 @@ func (f *fetcher) request(ctx context.Context, address, byteRange, accept string
 
 var errInterruptedSource = errors.New("model source connection interrupted")
 
-// goAwayText opens the message of a server GOAWAY that closed the connection. The x/net error type is
-// deprecated and the standard library's bundled transport returns an unexported twin, so the message
-// is the one surface both share.
+// Decode the reason the server closed its HTTP/2 connection.
 const goAwayText = "http2: server sent GOAWAY and closed the connection"
 
 func isGoAway(err error) bool {

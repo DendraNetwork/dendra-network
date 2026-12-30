@@ -77,8 +77,13 @@ offer_cards(){ # <settings of the first card> <recorded cards> <cards without a 
     stake="Each card locks the stake the chain asks of a miner. The amount could not be read here."
   fi
   say "  $stake"
-  say "  The kit takes that stake from the card's own pay. It takes nothing from your wallet or from another card."
-  [[ $days == '?' || $days == 0 ]] || say "  A stake you take back is yours again after $days days."
+  say "  Automatic staking can use the balance of this card's key, including transfers, above the fee reserve. It takes nothing from your wallet or another card."
+  if [[ $days != '?' && $days != 0 ]]; then
+    say "  The chain gives this estimate if no open job delays the return and no penalty applies."
+    say "  A stake you take back is yours again after $days days."
+  else
+    say "  The chain's withdrawal delay could not be read. An open job can extend it. Check the Stake page before withdrawing."
+  fi
   if [ "$now" != '?' ] && [ "$now" != 0 ]; then
     say "  The key of a new card starts empty. The card starts to work once you have sent $now DNDR and a little for the fee to that key."
   fi
@@ -175,7 +180,7 @@ select_card_slots(){
     elif model="$(kit_model_for_mb "$mb")"; then
       SLOT_MODELS[$uuid]="$model"; SLOT_VRAM[$uuid]="$mb"
     else
-      say "Card $uuid has no supported model at $mb MiB and will be left out. A work card needs at least 8029 MiB total. Check the installed cards with nvidia-smi."
+      say "Card $uuid has no supported model at $mb MiB and will be left out. A work card needs at least $(kit_smallest_card_mb) MiB total. Check the installed cards with nvidia-smi."
       SLOT_MODELS[$uuid]=absent
       continue
     fi

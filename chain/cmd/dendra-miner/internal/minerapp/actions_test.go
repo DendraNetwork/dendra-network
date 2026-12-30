@@ -195,7 +195,7 @@ func TestJudgeRequestSurvivesAppReplacement(t *testing.T) {
 	put(t, s.access, "kit-clone", filepath.Join(root, "clone"))
 	put(t, kit, "control.sh", `set -eu
 touch "$RIG/judge-running"
-while [ ! -e "$RIG/judge-release" ]; do sleep 0.01; done
+while [ -d "$RIG" ] && [ ! -e "$RIG/judge-release" ]; do sleep 0.01; done
 sed -i 's/^judge=.*/judge=off/' "$RIG/dendra-miner.conf"
 `)
 	if _, err := s.install.queueJudge(context.Background(), 0, firstID, "card-a", "off"); err != nil {

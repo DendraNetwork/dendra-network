@@ -1,10 +1,9 @@
 package main
 
-// Translated from test_relay_carrier.py and tests/test_relay_carrier_verifier.py.
 //
-// From test_relay_carrier.py: the carrier refuses a real chain-id, and the document captured from
+// The carrier refuses a real chain ID, and the document captured from
 // the signing binary on a live chain verifies when rebuilt under the dedicated chain-id and fails
-// under the real one. From test_relay_carrier_verifier.py: the adapter that joins carrier and
+// under the real one. The adapter that joins carrier and
 // canon — an honest write is accepted, a lie about any signed field is refused, and absurd input
 // answers false instead of panicking.
 
@@ -62,7 +61,7 @@ func carrierVerifies(pub, sig64, doc []byte) bool {
 }
 
 func TestCarrierRefusesARealChainID(t *testing.T) {
-	// test_relay_carrier.py (1): the carrier refuses to build under a real chain-id.
+	// The carrier refuses to build under a real chain-id.
 	digest := make([]byte, 32)
 	copy(digest, carrierMEMO)
 	for _, cid := range []string{"dendra", "dendra-1", "cosmoshub-4", "", "dendra/relaywrite/v1"} {
@@ -79,7 +78,7 @@ func TestCarrierRefusesARealChainID(t *testing.T) {
 }
 
 func TestCarrierVerifiesTheCapturedSignature(t *testing.T) {
-	// test_relay_carrier.py (2): the captured signature, rebuilt here.
+	// The captured signature, rebuilt here.
 	capPub, err := base64.StdEncoding.Strict().DecodeString(carrierPubB64)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +136,7 @@ func TestCarrierVerifiesTheCapturedSignature(t *testing.T) {
 }
 
 func TestCarrierDomainSeparationIsArithmetic(t *testing.T) {
-	// test_relay_carrier.py (3): the same signature under the real chain-id fails, and one altered
+	// The same signature under the real chain-id fails, and one altered
 	// signed field breaks it.
 	doc, err := aminoDoc(carrierMEMO, carrierGW, carrierAN, carrierSEQ, domainChainID, "1", "udndr")
 	if err != nil {
@@ -174,7 +173,7 @@ func TestCarrierDomainSeparationIsArithmetic(t *testing.T) {
 }
 
 func TestCarrierRefusedShapes(t *testing.T) {
-	// test_relay_carrier.py (4): malformed documents are refused by name.
+	// Malformed documents are refused by name.
 	digest := make([]byte, 32)
 	if _, err := aminoDocForDigest(bytesOf(0, 31), carrierGW, carrierAN, carrierSEQ, domainChainID); err == nil {
 		t.Fatalf("a 31-byte digest was accepted")
@@ -250,7 +249,6 @@ func carrierWrite(sk *secp256k1.PrivKey, pub []byte, kind, key string, body []by
 }
 
 func TestCarrierVerifierAcceptsAnHonestWrite(t *testing.T) {
-	// test_relay_carrier_verifier.py::test_an_honest_write_is_accepted.
 	sk, pub := carrierKeyPair()
 	message, sig, err := carrierWrite(sk, pub, "res", "j1__dm1abcdef", []byte(`{"result":"ok"}`), "dm1abcdef", 4242,
 		"10", "160", domainChainID)
@@ -263,7 +261,6 @@ func TestCarrierVerifierAcceptsAnHonestWrite(t *testing.T) {
 }
 
 func TestCarrierVerifierRefusesALyingField(t *testing.T) {
-	// test_relay_carrier_verifier.py::test_lying_about_a_signed_field_invalidates_the_signature.
 	// Each case changes one field that entered the signed document, which is what makes those
 	// fields self-authenticating and why they can travel from the client unchecked.
 	const kind, key, miner = "res", "j1__dm1abcdef", "dm1abcdef"
@@ -299,7 +296,6 @@ func TestCarrierVerifierRefusesALyingField(t *testing.T) {
 }
 
 func TestCarrierVerifierAccountAndSequence(t *testing.T) {
-	// test_relay_carrier_verifier.py::test_account_number_and_sequence_cannot_be_lied_about.
 	// They travel from the client, and that is safe because a wrong value refuses itself.
 	sk, pub := carrierKeyPair()
 	message, sig, err := carrierWrite(sk, pub, "res", "j1__dm1abcdef", []byte(`{"result":"ok"}`), "dm1abcdef", 4242,
@@ -316,7 +312,6 @@ func TestCarrierVerifierAccountAndSequence(t *testing.T) {
 }
 
 func TestCarrierVerifierDedicatedChainID(t *testing.T) {
-	// test_relay_carrier_verifier.py::test_the_dedicated_chain_id_is_what_makes_the_document_unbroadcastable.
 	sk, pub := carrierKeyPair()
 	message, sig, err := carrierWrite(sk, pub, "res", "j1__dm1abcdef", []byte(`{"result":"ok"}`), "dm1abcdef", 4242,
 		"10", "160", domainChainID)
@@ -333,7 +328,6 @@ func TestCarrierVerifierDedicatedChainID(t *testing.T) {
 }
 
 func TestCarrierVerifierSomeonesElseKey(t *testing.T) {
-	// test_relay_carrier_verifier.py::test_someone_elses_key_does_not_pass.
 	sk, pub := carrierKeyPair()
 	_, otherPub := carrierKeyPair()
 	message, sig, err := carrierWrite(sk, pub, "res", "j1__dm1abcdef", []byte(`{"result":"ok"}`), "dm1abcdef", 4242,
@@ -347,7 +341,6 @@ func TestCarrierVerifierSomeonesElseKey(t *testing.T) {
 }
 
 func TestCarrierVerifierAbsurdInputAnswersFalse(t *testing.T) {
-	// test_relay_carrier_verifier.py::test_absurd_input_returns_False_and_NEVER_raises.
 	// The verifier runs on input that has not been authenticated yet: a panic here turns a
 	// malformed signature, which anyone can send, into a fault of the relay itself.
 	verif := carrierVerifier("10", "160", domainChainID)

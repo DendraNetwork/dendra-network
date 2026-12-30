@@ -9,10 +9,7 @@ import (
 	"strings"
 )
 
-// The resolved identity: the `dm1...` identifier the miner aligned on, kept in the keys volume. An older kit
-// wrote it under an earlier name, read and never written (modea/keyring.py::RESOLVED_IDENTITY and
-// RESOLVED_IDENTITY_BEFORE_2026_10_10). The old name is composed from bytes, as in run_verb.go, so that the
-// language guard reads no French word in this file.
+// Read the previous filename for existing volumes. Only the current name receives new dm1 identities.
 const ResolvedIdentityName = "resolved-identity"
 
 var resolvedIdentityBefore = string([]byte{0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x65, 0x2d, 0x72, 0x65, 0x73, 0x6f, 0x6c, 0x75, 0x65})
@@ -23,7 +20,7 @@ func exists(path string) bool {
 }
 
 // ResolvedIdentityFile is the file that holds the resolved identity: the current name, else the earlier one
-// when only it exists, else the current name (modea/keyring.py::resolved_identity_file).
+// when only it exists, else the current name.
 func ResolvedIdentityFile(keydir string) string {
 	cur, old := filepath.Join(keydir, ResolvedIdentityName), filepath.Join(keydir, resolvedIdentityBefore)
 	if !exists(cur) && exists(old) {
@@ -32,9 +29,7 @@ func ResolvedIdentityFile(keydir string) string {
 	return cur
 }
 
-// MigrateResolvedIdentity moves an identity file of the earlier name under the current one, and returns
-// the file in use afterwards. A move that fails leaves the old file and returns it: the identity is never
-// lost to a rename (modea/keyring.py::migrate_resolved_identity).
+// MigrateResolvedIdentity preserves the identity saved under the former filename.
 func MigrateResolvedIdentity(keydir string) string {
 	cur, old := filepath.Join(keydir, ResolvedIdentityName), filepath.Join(keydir, resolvedIdentityBefore)
 	if exists(old) && !exists(cur) {
@@ -45,7 +40,7 @@ func MigrateResolvedIdentity(keydir string) string {
 	return cur
 }
 
-// ResolvedIdentity is the dm1 identity recorded in keydir, or "" (modea/keyring.py::resolved_identity).
+// ResolvedIdentity is the dm1 identity recorded in keydir, or "".
 func ResolvedIdentity(keydir string) string {
 	b, err := os.ReadFile(ResolvedIdentityFile(keydir))
 	if err != nil {
@@ -59,8 +54,7 @@ func ResolvedIdentity(keydir string) string {
 }
 
 // Resume is the identity this start runs as: a `dm1...` given wins; otherwise the one the memory file
-// holds, when it is a `dm1...`; otherwise the name given (miner.py::main, "The resolved identity is
-// persisted"). memory is the file MigrateResolvedIdentity returned.
+// holds if it starts with dm1. Otherwise use the given name.
 func Resume(memory, given string) (string, bool) {
 	if strings.HasPrefix(given, "dm1") {
 		return given, false
@@ -75,12 +69,7 @@ func Resume(memory, given string) (string, bool) {
 	return given, false
 }
 
-// PersistIdentity writes the aligned identity into memory, only when it is a `dm1...` and only when the
-// file does not already hold exactly it. The Python writes the file in place at every start
-// (miner.py::main, `_memory.write_text`): a write cut short leaves an empty or partial file, and the
-// next start, finding no identity, would create a new key (M3 of the kit security audit). Here it is a
-// temporary file, synced, renamed over the name, then the directory synced. The mode stays 0644 as the
-// Python's umask gives it: the identifier is public.
+// PersistIdentity replaces a changed identity atomically so a crash cannot leave a partial name.
 func PersistIdentity(memory, id string) (bool, error) {
 	if !strings.HasPrefix(id, "dm1") {
 		return false, nil

@@ -14,7 +14,7 @@ image_digest(){ [[ $1 =~ ^ghcr[.]io/dendranetwork/dendra-miner-go@sha256:[0-9a-f
 
 verify_tag(){
   local raw signature fence='-----'
-  git_here fetch --no-tags --no-write-fetch-head origin "+refs/tags/$tag:$private_ref" ||
+  git_here fetch --no-tags origin "+refs/tags/$tag:$private_ref" ||
     refuse "Could not fetch $tag for verification."
   [[ "$(git_here rev-parse --verify "$private_ref")" == "$object" ]] ||
     refuse "The remote tag $tag changed during verification."

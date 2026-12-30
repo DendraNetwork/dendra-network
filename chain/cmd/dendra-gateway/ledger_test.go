@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -112,7 +113,8 @@ func TestSimulationRefusal(t *testing.T) {
 	chain := verdictFixture(t, "simrefused")
 	meter := &txMeter{}
 	err := chain.openJobMetered("job1", 1000, "payer", "", meter)
-	if !isBeforeEscrow(err) || !strings.Contains(fmt.Sprint(err), "job already exists") {
+	var refusal *beforeEscrowError
+	if !errors.As(err, &refusal) || !strings.Contains(fmt.Sprint(err), "job already exists") {
 		t.Errorf("open-job refused at the simulation = %v, want before the escrow with the chain's reason", err)
 	}
 	if recs := meter.records(); len(recs) != 1 || recs[0].class != txNotSent || recs[0].sub != "open-job" {

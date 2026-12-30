@@ -1,6 +1,6 @@
 // Command dendra-updater keeps a miner kit on the newest release it may run, within bounds (G69): the
 // kit part of the one update tool for the kit and the models. It replaces, once proved equivalent by its
-// bench, deploy/testnet-miner/kit_update.sh and its daily cron line, whose every refusal it keeps, and
+// bench, deploy/mainnet-miner/kit_update.sh and its daily cron line, whose every refusal it keeps, and
 // adds what that script lacked: a threshold of signatures of distinct keys for a release applied with no
 // hand on the machine (one at the launch, trust.go::minSigners), a delay counted from the first sight and a spread per machine (an urgent release, so
 // marked in its signed statement, applies within the hour), the newest signed tag followed when a higher
@@ -67,7 +67,7 @@ func locateKit(flag string) (*kit, error) {
 		}
 	}
 	if dir == "" {
-		return nil, fmt.Errorf("no kit named: pass --kit <deploy/testnet-miner of the clone>, or set DENDRA_MINER_KIT")
+		return nil, fmt.Errorf("no kit named: pass --kit <the installed kit directory>, or set DENDRA_MINER_KIT")
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -116,146 +116,164 @@ func onePass(k *kit, mode string, stdout io.Writer) (*runner, *outcome) {
 }
 
 func main() {
-	args := os.Args[1:]
+	os.Exit(updaterCommand(os.Args[1:]))
+}
+
+func updaterCommand(args []string) int {
 	kitFlag := ""
 	if len(args) >= 2 && args[0] == "--kit" {
 		kitFlag, args = args[1], args[2:]
 	}
 	if len(args) == 0 {
 		usage()
-		os.Exit(codeRefused)
+		return codeRefused
 	}
 	verb, rest := args[0], args[1:]
 	switch verb {
 	case "image-plans":
-		if len(rest) != 1 {
-			fmt.Fprintln(os.Stderr, "image-plans needs the upgrade handler source file")
-			os.Exit(codeRefused)
-		}
-		b, err := os.ReadFile(rest[0])
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(codeUnmeasured)
-		}
-		plans := readPlans(string(b))
-		if plans.State == "unreadable" {
-			fmt.Fprintln(os.Stderr, plans.Why)
-			os.Exit(codeRefused)
-		}
-		fmt.Println("plans=" + plans.Plans)
-		return
+		return imagePlansVerb(rest)
 	case "mainnet-control", "mainnet-node-control":
 		if len(rest) != 3 {
 			fmt.Fprintln(os.Stderr, "The mainnet control needs the clone, installed chain directory and action.")
-			os.Exit(codeRefused)
+			return codeRefused
 		}
 		err := controlInstalled(rest[0], rest[1], rest[2], verb == "mainnet-node-control", func(repo, root, plan, tag string) (*imagePinResult, error) {
 			return governedImage(repo, root, plan, tag, "", nil)
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return 1
 		}
-		return
+		return codeOK
 	case "plans":
-		if len(rest) != 1 {
-			fmt.Fprintln(os.Stderr, "[updater] plans needs a tree: plans <dir>")
-			os.Exit(codeRefused)
-		}
-		pr := plansOfTree(rest[0])
-		fmt.Printf("plans_state=%s\nplans=%s\nplans_why=%s\n", pr.State, pr.Plans, pr.Why)
-		switch pr.State {
-		case "read":
-			os.Exit(codeOK)
-		case "none":
-			os.Exit(codeRefused)
-		}
-		os.Exit(codeUnmeasured)
+		return plansVerb(rest)
 	case "service":
-		os.Exit(servicePrint(kitFlag, rest))
+		return servicePrint(kitFlag, rest)
 	case "statement":
-		os.Exit(statementVerb(rest, ""))
+		return statementVerb(rest, "")
 	case "cosign":
 		if len(rest) < 2 || rest[0] != "--key" {
 			fmt.Fprintln(os.Stderr, "usage: dendra-updater cosign --key <private key file> <tag> <commit> <kit_version> <consensus_epoch> <normal|urgent>")
-			os.Exit(codeRefused)
+			return codeRefused
 		}
-		os.Exit(statementVerb(rest[2:], rest[1]))
+		return statementVerb(rest[2:], rest[1])
 	case "revocation":
-		os.Exit(revocationVerb(rest, ""))
+		return revocationVerb(rest, "")
 	case "cosign-revocation":
 		if len(rest) < 4 || rest[0] != "--key" {
 			fmt.Fprintln(os.Stderr, "usage: dendra-updater cosign-revocation --key <private key file> revoke-<n> tag:<release tag>|key:<fingerprint>...")
-			os.Exit(codeRefused)
+			return codeRefused
 		}
-		os.Exit(revocationVerb(rest[2:], rest[1]))
-	case "network":
+		return revocationVerb(rest[2:], rest[1])
+	case "network", "image-pin":
+		// These commands take the signer root after the verb.
 		if kitFlag != "" {
-			fmt.Fprintln(os.Stderr, "[updater] network refused: pass --kit after network verify, as the root of the installed kit that holds docker/RELEASE_SIGNERS")
-			os.Exit(codeRefused)
+			where := "image-pin"
+			if verb == "network" {
+				where = "network verify"
+			}
+			fmt.Fprintf(os.Stderr, "[updater] %s refused: pass --kit after %s, as the root of the installed kit that holds docker/RELEASE_SIGNERS\n", verb, where)
+			return codeRefused
 		}
-		os.Exit(networkVerb(rest, os.Stdout, os.Stderr))
-	case "image-pin":
-		// The --kit before a verb names deploy/testnet-miner of a clone; image-pin names the kit's root
-		// after the verb. One name for two directories would read the signers file of neither.
-		if kitFlag != "" {
-			fmt.Fprintln(os.Stderr, "[updater] image-pin refused: pass --kit after image-pin, as the root of the installed kit that holds docker/RELEASE_SIGNERS")
-			os.Exit(codeRefused)
+		if verb == "network" {
+			return networkVerb(rest, os.Stdout, os.Stderr)
 		}
-		os.Exit(imagePinVerb(rest, os.Stdout, os.Stderr, nil))
+		return imagePinVerb(rest, os.Stdout, os.Stderr, nil)
 	}
+	return kitCommand(kitFlag, verb, rest)
+}
+
+func imagePlansVerb(rest []string) int {
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "image-plans needs the upgrade handler source file")
+		return codeRefused
+	}
+	b, err := os.ReadFile(rest[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return codeUnmeasured
+	}
+	plans := readPlans(string(b))
+	if plans.State == "unreadable" {
+		fmt.Fprintln(os.Stderr, plans.Why)
+		return codeRefused
+	}
+	fmt.Println("plans=" + plans.Plans)
+	return codeOK
+}
+
+func plansVerb(rest []string) int {
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "[updater] plans needs a tree: plans <dir>")
+		return codeRefused
+	}
+	pr := plansOfTree(rest[0])
+	fmt.Printf("plans_state=%s\nplans=%s\nplans_why=%s\n", pr.State, pr.Plans, pr.Why)
+	switch pr.State {
+	case "read":
+		return codeOK
+	case "none":
+		return codeRefused
+	}
+	return codeUnmeasured
+}
+
+func kitCommand(kitFlag, verb string, rest []string) int {
 	if verb == "selftest" && kitFlag == "" && os.Getenv("DENDRA_MINER_KIT") == "" {
-		os.Exit(selftest(os.Stdout, nil, checkVector))
+		return selftest(os.Stdout, nil, checkVector)
 	}
 	k, err := locateKit(kitFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[updater] refused: "+err.Error())
-		os.Exit(codeRefused)
+		return codeRefused
 	}
 	switch verb {
 	case "plan", "apply":
-		mode := verb
-		_, o := onePass(k, mode, os.Stdout)
-		os.Exit(o.Code)
+		_, o := onePass(k, verb, os.Stdout)
+		return o.Code
 	case "run":
-		os.Exit(serviceRun(k, os.Stdout))
+		return serviceRun(k, os.Stdout)
 	case "status":
-		st, _, err := loadState(k.own())
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "[updater] not measured: "+err.Error())
-			os.Exit(codeUnmeasured)
-		}
-		d := st.Status
-		if d != nil {
-			d.Switch = "on"
-			if k.val("DENDRA_AUTO_UPDATE") == "0" {
-				d.Switch = "off"
-			}
-		}
-		if len(rest) == 1 && rest[0] == "--json" {
-			if printStatusJSON(os.Stdout, d) != nil {
-				os.Exit(codeUnmeasured)
-			}
-			os.Exit(codeOK)
-		}
-		printStatusLines(os.Stdout, d)
-		os.Exit(codeOK)
+		return showStatus(k, len(rest) == 1 && rest[0] == "--json")
 	case "on", "off":
-		os.Exit(setSwitch(k, verb == "on"))
+		return setSwitch(k, verb == "on")
 	case "rollback":
-		os.Exit(manualRollback(k))
+		return manualRollback(k)
 	case "selftest":
-		os.Exit(selftest(os.Stdout, k, checkVector))
+		return selftest(os.Stdout, k, checkVector)
 	case "stage-check":
 		st, _, _ := loadState(k.own())
 		if st == nil {
 			st = newState()
 		}
 		r := &runner{k: k, mode: "stage-check", stdout: os.Stdout, now: time.Now, st: st, doc: &statusDoc{}}
-		os.Exit(r.stageCheckMode())
+		return r.stageCheckMode()
 	}
 	usage()
-	os.Exit(codeRefused)
+	return codeRefused
+}
+
+func showStatus(k *kit, asJSON bool) int {
+	st, _, err := loadState(k.own())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[updater] not measured: "+err.Error())
+		return codeUnmeasured
+	}
+	d := st.Status
+	if d != nil {
+		d.Switch = "on"
+		if k.val("DENDRA_AUTO_UPDATE") == "0" {
+			d.Switch = "off"
+		}
+	}
+	if asJSON {
+		if printStatusJSON(os.Stdout, d) != nil {
+			return codeUnmeasured
+		}
+		return codeOK
+	}
+	printStatusLines(os.Stdout, d)
+	return codeOK
 }
 
 // setSwitch writes DENDRA_AUTO_UPDATE under the kit's lock.
@@ -305,7 +323,7 @@ func manualRollback(k *kit) int {
 		return codeRefused
 	}
 	if k.project() == "" {
-		r.refuse("network", "the kit must record one DENDRA_NETWORK in its .env (mainnet or testnet).")
+		r.refuse("network", "the kit must record one DENDRA_NETWORK in its .env.")
 		return codeRefused
 	}
 	r.rr = rr

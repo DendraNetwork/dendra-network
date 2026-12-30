@@ -11,15 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/asciijson"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// RecoveryName is the file that keeps the recovery phrase of a key this miner created
-// (miner.py::RECOVERY_FILE, modea/keyring.py::RECOVERY_NAME).
+// RecoveryName holds the recovery phrase for a newly created key.
 const RecoveryName = "recovery-phrase.json"
 
-// The associated data of each sealed key file (modea/crypto.py::AAD_*).
+// The associated data of each sealed key file.
 const (
 	AADEncryption = "dendra-sk"
 	AADVRF        = "dendra-vrf"
@@ -43,23 +44,8 @@ func logf(w io.Writer, format string, a ...any) {
 	}
 }
 
-// ObtainKey is the address of the key `name`, creating the key only when it is absent
-// (miner.py::keys_addr). Three states, never two: present returns its address; unreadable is a
-// refusal and nothing is created; absent creates the key, unless
-//   - the recovery phrase of an earlier key is still kept, never confirmed as written down (the file has
-//     one name, and a creation would replace the only copy of words whose key may hold the stake), or
-//   - AllowSecond is not set (only `keys add-second` sets it) and this is not a first install: the M3 guard
-//     of the kit security audit, which the Python does not have. Either the identity existed before this
-//     start (IdentityEvidence: a dm1 name, resumed from resolved-identity or given, or its key files), so
-//     its keyring was lost; or the keyring holds another key, so resolved-identity was lost. Both make the
-//     Python create a key in silence, a new identity while the stake stays with the first (M3 of the kit
-//     security audit of 2026-11-07; G73 section 5.2; R1 of the step 2 review), or
-//   - the keys directory cannot hold the recovery phrase of the new key (keepable).
-//
-// The phrase of a created key is kept in the keys directory (KeepRecoveryPhrase); a key created whose phrase
-// could not be kept is a refusal of its own, CausePhraseNotKept (miner.py::keep_recovery_phrase lets
-// the OSError stop the daemon). The phrase is never read from the standard output for a message, and the
-// reason of a failed creation is read on stderr only.
+// ObtainKey creates a key only after confirming absence and checking that the recovery phrase can be saved.
+// Only stderr is safe for diagnostics. Standard output may contain the recovery phrase.
 func (k *Keyring) ObtainKey(name string, o ObtainOptions) (string, error) {
 	state, val := k.ReadKey(name)
 	if state == KeyPresent {
@@ -118,56 +104,10 @@ func (k *Keyring) ObtainKey(name string, o ObtainOptions) (string, error) {
 	return "", Unreadable(fmt.Sprintf("the key '%s' could not be created and read back (dendrad exited %d: %s; then: %s)", name, rc, why, val))
 }
 
-// pyJSON is json.dumps of a flat object of strings, with Python's separators and ASCII escapes, so that the
-// files read by either implementation are the same bytes.
-func pyJSON(keys []string, values map[string]string) []byte {
-	var b bytes.Buffer
-	b.WriteByte('{')
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(pyString(k))
-		b.WriteString(": ")
-		b.WriteString(pyString(values[k]))
-	}
-	b.WriteByte('}')
-	return b.Bytes()
-}
+// Recovery files use long escapes for backspace and form feed. Keep escaped backslashes intact.
+var recoveryEscapes = strings.NewReplacer(`\\`, `\\`, `\b`, `\u0008`, `\f`, `\u000c`)
 
-func pyString(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch {
-		case r == '"':
-			b.WriteString(`\"`)
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r < 0x20 || r > 0x7e:
-			if r > 0xffff {
-				r -= 0x10000
-				fmt.Fprintf(&b, `\u%04x\u%04x`, 0xd800+(r>>10), 0xdc00+(r&0x3ff))
-			} else {
-				fmt.Fprintf(&b, `\u%04x`, r)
-			}
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
-// writeNew writes data to a new file at path, mode 0600 from its creation, and never replaces an existing
-// one: a temporary file created exclusively, synced, then linked to its name (a link refuses an existing
-// name), then the directory synced. os.ErrExist when path exists.
+// Create the file exclusively with private permissions from the first write.
 func writeNew(path string, data []byte) error {
 	suffix := make([]byte, 4)
 	if _, err := rand.Read(suffix); err != nil {
@@ -205,7 +145,7 @@ func syncDir(dir string) error {
 }
 
 // storeNew writes a new key file: sealed under sealWith when it is not empty, unencrypted otherwise, 0600
-// either way, and never over an existing file (modea/crypto.py::store_secret, which replaces).
+// either way, and never over an existing file.
 func storeNew(path string, raw []byte, sealWith, aad string) error {
 	body := raw
 	if sealWith != "" {
@@ -218,10 +158,7 @@ func storeNew(path string, raw []byte, sealWith, aad string) error {
 	return writeNew(path, body)
 }
 
-// IdentityEvidence says what shows that the identity `name` existed before this start, or "" when nothing
-// does (a first install): a dm1 name, which only resolved-identity or a dm1 given yields (Resume), or one of
-// its key files, <keydir>/<name>.sk or <name>.vrf, there or not readable. A key absent under such a name
-// is a keyring lost, never a key to create (R1 of the G73 step 2 review).
+// IdentityEvidence guards against replacing a previously provisioned identity.
 func IdentityEvidence(name, keydir string) string {
 	if strings.HasPrefix(name, "dm1") {
 		return fmt.Sprintf("'%s' is a dm1 identifier, resumed from %s or given", name, ResolvedIdentityName)
@@ -257,19 +194,13 @@ func keepable(keydir string) error {
 	return cerr
 }
 
-// KeepRecoveryPhrase keeps the recovery phrase of a key this process just created, for the owner to write
-// down (miner.py::keep_recovery_phrase). `keys add` prints it once, into an output nobody reads. It
-// is written next to the keyring it can rebuild, mode 0600 from its creation, sealed under the keyring's
-// passphrase when there is one. An existing file is never replaced: it is the phrase of an earlier key, not
-// yet confirmed, whose key may hold the stake. The error says why the phrase is not kept: no keys
-// directory, an output that is not the JSON of a created key with 12 or 24 words, or a write that failed.
-// It never holds the words, nor the output they were read from.
+// KeepRecoveryPhrase stores the new phrase until the owner can copy it.
 func KeepRecoveryPhrase(keydir, created, sealWith string, log io.Writer) error {
 	if keydir == "" {
 		return errors.New("no keys directory to keep it in")
 	}
 	d, err := wire.Parse([]byte(created))
-	if err != nil {
+	if err != nil || !utf8.ValidString(created) {
 		return errors.New("the output of keys add is not the JSON of a created key")
 	}
 	mnemonic, _ := d["mnemonic"].(string)
@@ -277,22 +208,17 @@ func KeepRecoveryPhrase(keydir, created, sealWith string, log io.Writer) error {
 	if len(words) != 12 && len(words) != 24 {
 		return fmt.Errorf("the output of keys add holds %d recovery words, not 12 or 24", len(words))
 	}
-	text := func(k string) string {
-		switch v := d[k].(type) {
-		case nil:
-			return ""
-		case string:
-			return v
-		default:
-			return fmt.Sprint(v)
-		}
+	address, name := wire.Text(d["address"]), wire.Text(d["name"])
+	if address == "" || strings.TrimSpace(address) != address || strings.TrimSpace(name) == "" {
+		return errors.New("keys add returned an invalid address or name")
 	}
-	body := pyJSON([]string{"address", "name", "mnemonic"}, map[string]string{"address": text("address"), "name": text("name"), "mnemonic": strings.Join(words, " ")})
+	body := []byte(recoveryEscapes.Replace(`{"address": ` + asciijson.Quote(address) +
+		`, "name": ` + asciijson.Quote(name) + `, "mnemonic": ` + asciijson.Quote(strings.Join(words, " ")) + `}`))
 	defer clear(body)
 	path := filepath.Join(keydir, RecoveryName)
 	if err := storeNew(path, body, sealWith, AADRecovery); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			logf(log, "[daemon] WARNING: %s already holds the recovery phrase of an earlier key; it is kept. The phrase of the new key %s is not kept: that key has no recovery phrase on this machine.", path, text("address"))
+			logf(log, "[daemon] Kept the earlier recovery phrase in %s. The phrase for the new key %s could not be saved.", path, address)
 			return fmt.Errorf("%s already holds the recovery phrase of an earlier key", path)
 		}
 		return fmt.Errorf("%s not written (%v)", path, err)
@@ -305,7 +231,7 @@ func KeepRecoveryPhrase(keydir, created, sealWith string, log io.Writer) error {
 	return nil
 }
 
-// Recovery is the head of a kept recovery phrase, without the words (modea/keyring.py::recovery_head).
+// Recovery is the head of a kept recovery phrase, without the words.
 type Recovery struct {
 	Exists  bool // the file is there
 	Opened  bool // and it was opened
@@ -316,7 +242,7 @@ type Recovery struct {
 	Error   string
 }
 
-// Doc is the head as modea/keyring.py::recovery_head prints it: {"present": false} for no file,
+// Doc reports the recovery header without the words. It returns {"present": false} for no file,
 // {"present": null, "error"} for a file that does not open, else present, address, words and sealed.
 func (r Recovery) Doc() map[string]any {
 	if !r.Exists {
@@ -328,7 +254,7 @@ func (r Recovery) Doc() map[string]any {
 	return map[string]any{"present": r.Present, "address": r.Address, "words": r.Words, "sealed": r.Sealed}
 }
 
-// ReadRecovery opens a kept recovery phrase (modea/keyring.py::read_recovery).
+// ReadRecovery opens a kept recovery phrase.
 func ReadRecovery(path, pass string) (map[string]any, error) {
 	raw, err := LoadSecret(path, pass, AADRecovery, "")
 	if err != nil {
@@ -364,7 +290,7 @@ func RecoveryHead(path, pass string) Recovery {
 	return Recovery{Exists: true, Opened: true, Present: n == 12 || n == 24, Address: address, Words: n, Sealed: sealed}
 }
 
-// KeyFiles is the state of each key file of mid: sealed, clear, absent or unread (modea/keyring.py::key_files).
+// KeyFiles is the state of each key file of mid: sealed, clear, absent or unread.
 func KeyFiles(keydir, mid string) map[string]string {
 	out := map[string]string{}
 	for _, n := range []string{mid + ".sk", mid + ".vrf", mid + ".attestkey", RecoveryName} {

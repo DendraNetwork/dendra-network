@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ const (
 type OperatorProof func(kind string, body []byte) (map[string]string, error)
 
 type Agent struct {
+	NodeStatus     func() Payload
 	DeliveryStatus func(Report, error)
 	Scope          Scope
 	Endpoint       string
@@ -111,7 +113,47 @@ func (a *Agent) Deliver(ctx context.Context) error {
 		if time.Since(time.Unix(r.Measured, 0)) > MaxReportAge {
 			return errExpiredReport
 		}
-		return a.send(ctx, client, r)
+		err := a.send(ctx, client, r)
+		if !errors.Is(err, errReportRefused) {
+			return err
+		}
+		// Older collectors reject unknown fields. Keep the original reading time
+		// and require a signed replacement and its own acknowledgement.
+		p, decode := r.Payload()
+		if decode != nil {
+			return decode
+		}
+		switch r.Kind {
+		case Inventory:
+			if p.Inventory.Rig == "" && p.Inventory.Slot == "" {
+				return err
+			}
+			p.Inventory.Rig, p.Inventory.Slot = "", ""
+		case Health:
+			count := len(p.Metrics)
+			p.Metrics = slices.DeleteFunc(p.Metrics, func(m Metric) bool {
+				switch m.Name {
+				case "model_ready", "rpc_null", "rpc_stale", "rpc_wrong", "selftest_at":
+					return true
+				}
+				return false
+			})
+			if len(p.Metrics) == count {
+				return err
+			}
+			for i, m := range p.Metrics {
+				if m.Name == "engine_ready" {
+					p.Metrics[i] = Unavailable(m.Name)
+				}
+			}
+		default:
+			return err
+		}
+		retry, err := a.Queue.sign(r.Scope, r.Kind, time.Unix(r.Measured, 0), time.Duration(r.Window)*time.Second, p, false)
+		if err != nil {
+			return err
+		}
+		return a.send(ctx, client, retry)
 	})
 }
 
@@ -168,8 +210,13 @@ func (a *Agent) sendKitUpdate(ctx context.Context) time.Duration {
 // sendApart sends a report of a kind that a collector may not know yet. The queue never holds it: it delivers in order,
 // so a collector that refuses this kind would hold back every report behind it.
 func (a *Agent) sendApart(ctx context.Context, kind Kind, refused *bool, what string) time.Duration {
-	p := a.Collect(ctx, kind)
-	if (p.Judging == nil && p.Updates == nil) || !Destination(a.Endpoint) {
+	var p Payload
+	if kind == NodeSync {
+		p = a.NodeStatus()
+	} else {
+		p = a.Collect(ctx, kind)
+	}
+	if (kind != NodeSync && p.Judging == nil && p.Updates == nil) || !Destination(a.Endpoint) {
 		return judgeStagesEvery
 	}
 	r, err := a.Queue.Stamp(a.Scope, kind, time.Now(), p)
@@ -191,6 +238,9 @@ func (a *Agent) sendApart(ctx context.Context, kind Kind, refused *bool, what st
 		return judgeStagesRetry
 	}
 	*refused = false
+	if kind == NodeSync && a.Queue.identity.Role == Node {
+		return 5 * time.Minute
+	}
 	return judgeStagesEvery
 }
 
@@ -228,7 +278,8 @@ func (a *Agent) Run(ctx context.Context) {
 			turn = deliveryTurn
 		}
 		expiredLogged := false
-		var stagesAt, updatesAt time.Time
+		var stagesAt, updatesAt, nodeAt time.Time
+		var nodeRefused bool
 		for ctx.Err() == nil {
 			err := a.Deliver(ctx)
 			switch {
@@ -247,6 +298,9 @@ func (a *Agent) Run(ctx context.Context) {
 				delay = turn
 			}
 			delivered := ctx.Err() == nil && (err == nil || errors.Is(err, errExpiredReport))
+			if a.NodeStatus != nil && delivered && !time.Now().Before(nodeAt) {
+				nodeAt = time.Now().Add(jitter(a.sendApart(ctx, NodeSync, &nodeRefused, "the node readings")))
+			}
 			if a.Queue.identity.Role == Judge && delivered && !time.Now().Before(stagesAt) {
 				stagesAt = time.Now().Add(jitter(a.sendJudgeStages(ctx)))
 			}

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # deploy/mainnet-miner/upnp.sh -- the router forward of the mainnet kit's node, taken off at the uninstallation.
 #
+# Earlier kits can leave port mappings that still need removal.
 #   bash deploy/mainnet-miner/upnp.sh remove [--dir DIR] [--network mainnet|testnet]
 #
 # The node's upnp service asks the router to forward the peer port (TCP 26656) to this machine. It renews a five-minute lease

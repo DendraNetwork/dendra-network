@@ -36,7 +36,7 @@ func Test_the_gateway_key_is_the_one_the_gateway_signs_with(t *testing.T) {
 	}
 }
 
-// An explicitly empty flag selects paid mode, as in the Python gateway.
+// An explicitly empty flag selects paid mode.
 func Test_an_empty_free_tier_value_selects_paid(t *testing.T) {
 	values := map[string]string{"DENDRA_FREE_TIER": ""}
 	cfg, err := loadConfig(envReader(values), func(name string) (string, bool) { v, ok := values[name]; return v, ok })

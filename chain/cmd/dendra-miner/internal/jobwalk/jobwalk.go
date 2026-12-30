@@ -1,12 +1,4 @@
-// Package jobwalk reads a paginated listing of x/jobs (`query jobs list-job`, `list-miner`) for the judge and the
-// reveal worker: every page or nothing, a failed page tried again a bounded number of times, and the cause of a
-// listing left unread named from what dendrad said.
-//
-// The audit of the judges (09/12, kit.md section 0) found the listing grown to 23 pages of 500 jobs, walked twice
-// at once by one kit (judge and reveal), each walk dropped on its first failed call, and the cause thrown away. The
-// listing keeps every job ever opened, so the walk keeps growing until the chain answers a judge's seats directly
-// (the JudgeSeats query, written on another branch; judge_chain.go::judgeWorker.listJobs asks it first and walks
-// when the chain or dendrad does not know it).
+// Package jobwalk reads paginated job and miner lists. Workers can share a walk at the same height.
 package jobwalk
 
 import (
@@ -41,10 +33,7 @@ var pause = func(attempt int) { time.Sleep(time.Duration(attempt) * time.Second)
 // Run is one dendrad call: its stdout, its stderr and its error.
 type Run func(args ...string) (string, string, error)
 
-// Walk reads every page of `query jobs <sub>`; args are the other arguments of each call (a height, the node), and
-// the page key goes last. A page that does not answer with a non-empty JSON object is asked for again, Attempts
-// times in all; the error then names the page, the attempts and the last cause. The answer is the decoded pages,
-// in order, shared read-only with whoever else reads them.
+// Walk follows the chain's page keys until the listing is complete.
 func Walk(run Run, sub string, args ...string) ([]wire.Object, error) {
 	var pages []wire.Object
 	key := ""
@@ -119,9 +108,7 @@ func NextKey(d wire.Object) (string, error) {
 	return s, nil
 }
 
-// Shared lets the tasks of one process share a listing. A walk finished less than Fresh ago is handed out again,
-// and a caller that arrives while a walk runs waits for it instead of starting its own.
-// The key names what is walked (the node). A nil Shared walks every time.
+// Shared lets concurrent tasks reuse the same listing.
 type Shared struct {
 	Fresh time.Duration
 	// Now is the clock; nil is time.Now.

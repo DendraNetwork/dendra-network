@@ -21,12 +21,13 @@ import (
 
 const costChainScript = `#!/bin/sh
 H=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+for key do :; done
 case "$1 $2 $3" in
   "query jobs params") echo '{"params":{"verification_mode":'"$GW_MODE"',"enforce_model_registry":false}}' ;;
   "query jobs assigned-committee") echo '{"members":["dm1","dm2","dm3"]}' ;;
   "query jobs list-miner") echo '{"miner":[{"miner_id":"dm1","operator":"o1","enc_pubkey":"'"$GW_PUB"'"},{"miner_id":"dm2","operator":"o2","enc_pubkey":"'"$GW_PUB"'"},{"miner_id":"dm3","operator":"o3","enc_pubkey":"'"$GW_PUB"'"}],"pagination":{}}' ;;
-  "query jobs get-beacon") echo '{"beacon":{"seed":"1234567890123456"}}' ;;
-  "query jobs get-commit") echo '{"commit":{"result_commit":"abc"}}' ;;
+  "query jobs get-beacon") echo '{"beacon":{"job_id":"'"$key"'","seed":"1234567890123456"}}' ;;
+  "query jobs get-commit") echo '{"commit":{"job_id":"'"$key"'","result_commit":"abc"}}' ;;
   "query tx "*|"query tx") echo '{"txhash":"'$H'","height":"9","code":0,"tx":{"auth_info":{"fee":{"amount":[{"denom":"udndr","amount":"0"}]}}}}' ;;
   "tx jobs "*|"tx jobs") echo '{"txhash":"'$H'","code":0}' ;;
   *) echo "unexpected: $*" >&2; exit 1 ;;

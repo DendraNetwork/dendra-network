@@ -1,6 +1,4 @@
-// Package searchdoor is the one program of a miner's web search that has a network. The searcher and the search tool read
-// what strangers' sites send, so they have none: they name a site to the door, over a socket, and the door connects them
-// when the name is on their list and leads to a public address. A page that takes one of them over cannot reach the home.
+// Package searchdoor connects isolated search processes only to approved destinations.
 package searchdoor
 
 import "strings"

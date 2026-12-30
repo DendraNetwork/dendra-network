@@ -20,7 +20,7 @@
 #   bash deploy/hw_probe.sh --list-gpus     # one line per NVIDIA card, for a shell (see below)
 #   bash deploy/hw_probe.sh --gpu GPU-<uuid> --json <id>   # the report of a single card (one identity per card)
 #   bash deploy/hw_probe.sh --judge-floor-mb               # the judge's RAM floor, after its hard clamp
-#   bash deploy/hw_probe.sh --role [--no-gpu]              # the role of this machine on the testnet (below)
+#   bash deploy/hw_probe.sh --role [--no-gpu]              # the role of this machine (below)
 #   bash deploy/hw_probe.sh --judge-allowed <model>        # one word: true | false -- is <model> on the judge
 #                                                          # allow-list below (the hard list, narrowed by
 #                                                          # DENDRA_JUDGE_ALLOWLIST)? A reading of this file's list,
@@ -41,7 +41,7 @@
 #            answers the requests the chain assigns it with that same judge model, on the kit's CPU instance.
 #            No mining model is pulled (exit 0)
 #   refused  no usable card, and the RAM below MOE_CPU_MIN_RAM_MB (or the judge model off this box's allow-list):
-#            the testnet runs no mining model on the CPU, so this machine has no role (exit 0: a reading)
+#            mining needs a GPU, so this machine has no role (exit 0: a reading)
 #   unknown  no usable card, and the system RAM could not be read: nothing was decided, and an unread gate is
 #            never a pass (exit 3)
 # --no-gpu decides as if this host had no usable card: the caller measured that its engine cannot reach the card
@@ -150,7 +150,7 @@ GPU_NAME=""; GPU_COUNT=0; VRAM_MB=0; VRAM_FREE_MB=""
 # The cards, one row each, read once: index, UUID, PCI bus id, total and free memory, and the name last (a
 # name may hold a comma, and nothing after it has to be split). The PCI bus id is read because the engine
 # uses it: measured on ollama 0.32.1, its "inference compute" line names a card by index and pci_id, never
-# by UUID, so the per-card pinning check (deploy/testnet-miner/slots.sh) needs it.
+# by UUID, so the per-card pinning check needs it.
 # GPU_SMI: absent (no nvidia-smi: a reading, no card this kit can use) | none (nvidia-smi's own "No
 # devices were found") | read | failed (present and failing: unknown, never zero cards).
 GPU_SMI=absent; GPU_ROWS=""
@@ -236,8 +236,7 @@ CPU_MODEL="$(awk -F: '/model name/{gsub(/^ +/,"",$2); print $2; exit}' /proc/cpu
 # bench of that package runs this probe on the same fake cards to pin both.
 # The memory the machine offers, in MB, that the ladder below is read against. GPU: the card's total, with no share
 # taken off it: the headroom a model needs is in the model's own budget (MODEL_BUDGET below, G150), not in a share of
-# every card. No GPU: fall back to RAM with a much lower cap, since CPU inference is slow. (On the testnet no machine
-# mines on the CPU any more, see the role below: these CPU rows only fill `tier` and `budget_mb`.)
+# every card. Without a GPU the CPU rows only fill tier and budget_mb.
 if [ "$VRAM_MB" -gt 0 ]; then
   CAPACITY_MB="$VRAM_MB"; BACKEND="gpu"
 else
@@ -249,13 +248,21 @@ fi
 # tier|min_card_MB|the engine tag of the model served on this tier (empty: no model)
 # One row per model of the genesis registry (chain/app/genesis_mainnet_models.go::decidedModelPrices, R213): the
 # tier of each is the card class of the id (8, 12, 24, 32 and 48 GB), and a card reaches a class at 98% of its memory
-# (ceil(class MB x 0.98): 8029, 12043, 24085, 32113, 48170), so a card of the class, which reports a little less
+# (the original thresholds in catalog.json), so a card of the class, which reports a little less
 # (8188 MB for 8192, 32607 for 32768), reaches it, and a card 3% under it (an 11 GB card under the 12 GB class) does
 # not. A card between two classes takes the lower one: a 16 GB card is tier 3, a 40 GB card is tier 6. The class
 # decides the tier; whether the model of the tier fits the card is MODEL_BUDGET's.
 # Each tag is the Ollama library tag whose model layer is the file GENESIS_MODELS pins for the id (sha256 compared on
 # registry.ollama.ai, 2026-11-24). The numbers 1 and 4 are no longer used, so a tier number keeps its meaning.
 # Tier 0 serves nothing: a card under the smallest class runs no model of the network.
+MODEL_NAMES="
+7|Qwen3.8 27B Q8
+6|Qwen3.8 27B Q6
+5|Qwen3.8 27B Q4
+3|Gemma 4 12B
+2|Gemma 4 E4B
+"
+_model_name_for(){ printf '%s\n' "$MODEL_NAMES" | awk -F'|' -v t="$1" '$1==t{print $2; exit}'; }
 LADDER="
 7|48170|huihui_ai/Qwen3.8-abliterated:27b-q8_0
 6|32113|huihui_ai/Qwen3.8-abliterated:27b-q6_K
@@ -295,7 +302,7 @@ _model_id_for(){ printf '%s\n' "$GENESIS_MODELS" | awk -F'|' -v t="$1" '$1==t{pr
 # The smallest model, and the smallest card that reaches its row, read from the two tables so that the words printed
 # for a small card cannot drift from the row that refuses it.
 _smallest_row="$(printf '%s\n' "$LADDER" | awk -F'|' '$1!="" && $3!=""{r=$1"|"$2} END{print r}')"
-SMALLEST_MODEL_ID="$(_model_id_for "${_smallest_row%%|*}")"
+SMALLEST_MODEL_NAME="$(_model_name_for "${_smallest_row%%|*}")"
 SMALLEST_MODEL_CARD_MB="${_smallest_row#*|}"
 # _budget_for <tier> -> the card memory the model of the tier asks (MODEL_BUDGET), 0 for a tier that serves none.
 _budget_for(){ printf '%s\n' "$MODEL_BUDGET" | awk -F'|' -v t="$1" '$1==t{print $3; f=1; exit} END{if(!f) print 0}'; }
@@ -399,9 +406,9 @@ if [ "$CAN_JUDGE" != "true" ] && [ -n "$RAM_MB" ] && [ "$RAM_MB" -ge "$MOE_CPU_M
   JUDGE_MODEL="$MOE_CPU_MODEL"
 fi
 
-# ---------------------------------------------------------------- the role of this machine on the testnet
+# ---------------------------------------------------------------- the role of this machine
 # No mining model on the CPU. A machine without a usable card does not mine on its RAM (the CPU budget stops at
-# 4096 MB, under every row of the ladder that serves a model): on the testnet such a machine is a judge when it clears the judge gate just
+# 4096 MB, under every row of the ladder that serves a model): such a machine is a judge when it clears the judge gate just
 # above, and is refused when it does not. The chain draws a judge like any present miner, including as the
 # primary of a request (chain/x/jobs/keeper/committee.go::deriveCommitteeOrdered draws on vitality and
 # presence, with no role), so it answers those requests with the same judge model on the same CPU instance
@@ -411,11 +418,11 @@ fi
 ROLE_WHY=""
 if [ "$VRAM_MB" -gt 0 ] && [ -n "$MODEL" ]; then
   ROLE=miner
-  ROLE_WHY="a usable NVIDIA card ($GPU_NAME, $VRAM_MB MB of VRAM): this machine mines on the card, with $MODEL ($(_model_id_for "$TIER"))."
+  ROLE_WHY="a usable NVIDIA card ($GPU_NAME, $VRAM_MB MB of VRAM): this machine mines on the card, with $(_model_name_for "$TIER")."
 else
   # Why no card is usable, in the words the operator can act on.
   case "$NO_GPU:$GPU_SMI:$VRAM_MB" in
-    *:*:[1-9]*) _nocard="the NVIDIA card $GPU_NAME has $VRAM_MB MB of VRAM, and no model of the network fits it: the smallest, $SMALLEST_MODEL_ID, needs a card of at least $SMALLEST_MODEL_CARD_MB MB" ;;
+    *:*:[1-9]*) _nocard="the NVIDIA card $GPU_NAME has $VRAM_MB MB of VRAM, and no model of the network fits it: $SMALLEST_MODEL_NAME needs a card of at least $SMALLEST_MODEL_CARD_MB MiB" ;;
     1:*) _nocard="the NVIDIA card this host lists (${GPU_SEEN:-?}) is not reachable by the container engine (measured by the caller: with the NVIDIA container toolkit installed, the card mines)" ;;
     0:failed:*) _nocard="nvidia-smi is installed but fails, so no card can be read here (when nvidia-smi answers, a card mines)" ;;
     *) _nocard="no NVIDIA card this kit can use" ;;
@@ -433,7 +440,7 @@ else
     else
       _short="${RAM_MB} MB of system RAM is below MOE_CPU_MIN_RAM_MB (${MOE_CPU_MIN_RAM_MB} MB, deploy/hw_probe.sh), the judge's floor on the CPU"
     fi
-    ROLE_WHY="$_nocard, and $_short. The testnet runs no mining model on the CPU, so this machine has no role and nothing is installed. What works: a machine with an NVIDIA card of at least ${SMALLEST_MODEL_CARD_MB} MB of VRAM (it mines on the card), or one with at least ${MOE_CPU_MIN_RAM_MB} MB of system RAM (it joins as a judge)."
+    ROLE_WHY="$_nocard, and $_short. Mining needs a GPU, so this machine has no role and nothing is installed. What works: a machine with an NVIDIA card of at least ${SMALLEST_MODEL_CARD_MB} MB of VRAM (it mines on the card), or one with at least ${MOE_CPU_MIN_RAM_MB} MB of system RAM (it joins as a judge)."
     [ -n "${WSL_DISTRO_NAME:-}" ] && ROLE_WHY="$ROLE_WHY Under WSL 2 this is the RAM of the WSL VM, not the PC's: raise [wsl2] memory= in the .wslconfig of your Windows profile."
   fi
 fi
@@ -459,7 +466,6 @@ SV_PROC="${DENDRA_SURVEY_PROC_ROOT:-/proc}"
 SV_SYS="${DENDRA_SURVEY_SYS_ROOT:-/sys}"
 SV_MINER_KIT="${DENDRA_SURVEY_MINER_KIT:-}"
 SV_NODE_KIT="${DENDRA_SURVEY_NODE_KIT:-}"
-SV_REPO="${DENDRA_SURVEY_REPO:-}"
 SV_JMODEL="${DENDRA_SURVEY_JUDGE_MODEL:-$MOE_CPU_MODEL}"
 SV_RECORDED="${DENDRA_SURVEY_RECORDED_MODE:-}"
 # The parallel slots of the judge engine (what the caller writes as OLLAMA_NUM_PARALLEL on ollama-cpu): each slot holds
@@ -601,7 +607,7 @@ _sv_windows(){
 # _sv_dendra -> what this clone's containers hold (deploy/join.sh::measure_slot_footprint reads them the same way):
 # SV_JUDGE_MB, the judge engine (ollama-cpu, 0 when it does not run: a reading), SV_DENDRA_MB, the others; and the
 # containers the later reads go through. A container is this clone's when its compose working directory is the miner
-# kit, a slot of it, or the node kit (the rule of deploy/testnet-miner/judge.sh::node_cid): another clone on the same
+# kit, a slot of it, or the node kit: another clone on the same
 # machine is not counted. docker stats printing 0B for a running container is a tool that does not measure: `?`.
 SV_JUDGE_MB='?'; SV_DENDRA_MB='?'; SV_DOCKER_WHY=''; SV_JC=''; SV_MC=''; SV_NC=''
 _sv_dendra(){
@@ -712,55 +718,24 @@ _sv_context(){
   _sv_is_uint "$SV_CTX" && [ "$SV_CTX" -gt 0 ] || SV_CTX='?'
 }
 
-# _sv_declared -> SV_DECL, the eight figures DECLARED_JUDGE_MODELS of modea/memwatch.py declares for the judge model (a
-# line `"<model>": (file, block_count, head_count_kv, key_length, value_length, context, loaded with 1 slot, with 2)`,
-# MiB and counts, measured by the engine bench), space-separated; nothing when the model has no line or the file cannot
-# be read. The judge's watch reads the same line, so the two count the same figures.
-SV_DECL=''
+# The surveyed file size, cache dimensions, context and loaded sizes for one and two slots, in MiB.
+# Only this model has measured buffer sizes. An unknown model needs a local measurement.
 _sv_declared(){
-  local f x
   SV_DECL=''
-  f="$(_sv_memwatch_file)"
-  [ -n "$f" ] || return 0
-  SV_DECL="$(awk -v m="$SV_JMODEL" 'BEGIN { q = sprintf("%c", 34) }
-    $1 == q m q ":" { s = $0; sub(/^[^(]*[(]/, "", s); sub(/[)].*$/, "", s); gsub(/[ ,]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s); print s; exit }' "$f")"
-  # shellcheck disable=SC2086
-  set -- $SV_DECL
-  [ "$#" = 8 ] || { SV_DECL=''; return 0; }
-  for x in "$@"; do _sv_is_uint "$x" || { SV_DECL=''; return 0; }; done
-  return 0
+  if [ "$SV_JMODEL" = qwen3:30b-a3b-instruct-2507-q4_K_M ]; then
+    SV_DECL='17697 48 4 128 128 4096 18167 18644'
+  fi
 }
 
-# _sv_memwatch_file -> the judge's reader in the miner container (services/modea/memwatch.py) in the repository
-# the caller names (DENDRA_SURVEY_REPO), or nothing when it cannot be read. The survey reads two of its figures there
-# rather than keep a second copy: the shortest period of the judge's watch, and the figures declared for the judge model.
-_sv_memwatch_file(){
-  local f="$SV_REPO/services/modea/memwatch.py"
-  [ -n "$SV_REPO" ] && [ -r "$f" ] && printf '%s' "$f"
-  return 0
-}
-
-# The judge's run-time settings, read in the miner container by modea/memwatch.py::settings, are checked here by the
+# The run-time settings read by the Go miner in judge_memory.go are checked here by the
 # same rules or narrower ones, so that a value that reader would refuse stops the installation (exit 2) instead of
 # keeping the judge's check before each load closed in the container. A keep-alive is a number of seconds or numbers
 # with a unit (h, m, s, ms); the resident one may be negative (kept loaded without limit), the on-demand one is above 0.
 # The pressure threshold is above 0 and at most 100, the promotion delay above 0. The watch's period is at least the
-# reader's own bound, PERIOD_S_MIN, read in that file (_sv_period_min): a period this file accepted below it would close
-# the judge's check in the container for good. A period set while that bound cannot be read is refused, never passed.
+# minimum period accepted by the Go miner.
+SV_PERIOD_MIN=2.0
 SV_NUM_RE='^[0-9]+([.][0-9]+)?$'
 SV_DUR_RE='^[+-]?([0-9]+([.][0-9]+)?|([0-9]+([.][0-9]+)?(h|m|s|ms))+)$'
-# _sv_period_min -> SV_PERIOD_MIN, PERIOD_S_MIN of modea/memwatch.py (a line `PERIOD_S_MIN = 2.0`), or `?` when that
-# file or that line cannot be read.
-SV_PERIOD_MIN='?'
-_sv_period_min(){
-  local f
-  SV_PERIOD_MIN='?'
-  f="$(_sv_memwatch_file)"
-  [ -n "$f" ] || return 0
-  SV_PERIOD_MIN="$(awk '$1 == "PERIOD_S_MIN" && $2 == "=" { print $3; exit }' "$f")"
-  [[ $SV_PERIOD_MIN =~ $SV_NUM_RE ]] || SV_PERIOD_MIN='?'
-  return 0
-}
 _sv_check_runtime(){
   local v
   v="${DENDRA_JUDGE_KEEPALIVE:-}"
@@ -771,11 +746,8 @@ _sv_check_runtime(){
     || _sv_refuse "DENDRA_JUDGE_ONDEMAND_KEEPALIVE=$v is not a duration above 0 (seconds, or numbers with h, m, s or ms such as 600s or 10m)"
   v="${DENDRA_MEMWATCH_PERIOD_S:-}"
   if [ -n "$v" ]; then
-    _sv_period_min
-    [ "$SV_PERIOD_MIN" != '?' ] \
-      || _sv_refuse "DENDRA_MEMWATCH_PERIOD_S=$v cannot be checked: the shortest period the judge's watch takes (PERIOD_S_MIN in services/modea/memwatch.py) could not be read in the repository the caller names (DENDRA_SURVEY_REPO=${SV_REPO:-unset})"
     { [[ $v =~ $SV_NUM_RE ]] && awk -v x="$v" -v m="$SV_PERIOD_MIN" 'BEGIN { exit !(x + 0 >= m + 0) }'; } \
-      || _sv_refuse "DENDRA_MEMWATCH_PERIOD_S=$v is not a number of seconds of at least $SV_PERIOD_MIN (PERIOD_S_MIN of the judge's watch, services/modea/memwatch.py)"
+      || _sv_refuse "DENDRA_MEMWATCH_PERIOD_S=$v is not a number of seconds of at least $SV_PERIOD_MIN (PERIOD_S_MIN of the judge's watch)"
   fi
   v="${DENDRA_MEMWATCH_PSI_SOME_PCT:-}"
   [ -z "$v" ] || { [[ $v =~ $SV_NUM_RE ]] && awk -v x="$v" 'BEGIN { exit !(x + 0 > 0 && x + 0 <= 100) }'; } \
@@ -828,15 +800,6 @@ _sv_disk(){
   _sv_is_uint "$SV_DISK_MB_S" && [ "$SV_DISK_MB_S" -gt 0 ] || SV_DISK_MB_S='?'
 }
 
-# _sv_src_default <file under the repository> <name> -> the default a reader of the container applies, read in its
-# source (a line `name = 120` or `name = 120.0`), so that no second copy of it lives here; `?` when it cannot be read.
-_sv_src_default(){
-  local v
-  [ -n "$SV_REPO" ] && [ -r "$SV_REPO/$1" ] || { echo '?'; return 0; }
-  v="$(awk -v k="$2" '$1 == k && $2 == "=" { v = $3; sub(/\.0+$/, "", v); print v; exit }' "$SV_REPO/$1")"
-  if _sv_is_uint "$v"; then echo "$v"; else echo '?'; fi
-}
-
 # _sv_audit_window -> SV_WINDOW_S, the time a verdict has. Machine with a card: audit_resolve_timeout blocks (jobs
 # params, read by this machine's node; proto3 omits it at 0, and 0 is no deadline: `none`) at the block interval
 # measured over the last 100 blocks, which varies. Machine without a card: the bound of a presence probe
@@ -846,11 +809,11 @@ _sv_audit_window(){
   local params out t
   if [ "$VRAM_MB" -le 0 ]; then
     t="${DENDRA_PRESENCE_PROBE_S:-}"; t="${t%%.*}"
-    _sv_is_uint "$t" || t="$(_sv_src_default services/miner.py PRESENCE_PROBE_S_DEFAULT)"
+    _sv_is_uint "$t" || t=120  # presence.ProbeBoundDefault
     SV_WINDOW_S="$t"; return 0
   fi
   t="${DENDRA_JUDGE_TIMEOUT_S:-}"; t="${t%%.*}"
-  _sv_is_uint "$t" || t="$(_sv_src_default services/modea/judge.py JUDGE_TIMEOUT_DEFAULT_S)"
+  _sv_is_uint "$t" || t=120  # newJudgeEngine
   _sv_is_uint "$t" && SV_JUDGE_TIME_S=$((t * SV_JUDGE_CALLS_PER_AUDIT))
   [ -n "$SV_NC" ] && [ -n "$SV_MC" ] || return 0
   params="$(docker exec "$SV_NC" dendrad query jobs params --output json 2>/dev/null)" || return 0
@@ -1219,7 +1182,7 @@ case "$MODE" in
     echo "== [hw] node '$NODE_ID' =="
     if [ "$BACKEND" = "gpu" ]; then
       echo "  GPU        : $GPU_NAME  (x$GPU_COUNT, largest card ${VRAM_MB} MB VRAM total)"
-      [ "$ROLE" = miner ] || echo "               -> no model of the network fits this card: the smallest, $SMALLEST_MODEL_ID, needs ${SMALLEST_MODEL_CARD_MB} MB"
+      [ "$ROLE" = miner ] || echo "               -> no model of the network fits this card: $SMALLEST_MODEL_NAME needs ${SMALLEST_MODEL_CARD_MB} MiB"
       # The tier is decided on the total and the gap is reported. A card already holding a desktop
       # session has less than its size available, and the model may then fail to load. The tier stays
       # on the total on purpose, since a box that will run headless must not be downgraded because the
@@ -1230,16 +1193,15 @@ case "$MODE" in
         # The line says "may", never "will not fit": the budget is a bound, and a desktop that holds a few hundred
         # MB on a card with room to spare does not stop the model.
         if [ "$BUDGET_MB" -gt 0 ] 2>/dev/null && [ "$VRAM_FREE_MB" -lt "$BUDGET_MB" ] 2>/dev/null; then
-          echo "               [!] only ${VRAM_FREE_MB} MB of it is free right now, under the ${BUDGET_MB} MB the model of this"
-          echo "                   tier asks: it may not fit. Free the card (display, another model)"
-          echo "                   if the load fails."
+          echo "               [!] only ${VRAM_FREE_MB} MiB of it is free right now, under the ${BUDGET_MB} MiB needed by $(_model_name_for "$TIER")."
+          echo "                   Close games or browsers to free memory and try again."
         elif [ "$BUDGET_MB" -gt 0 ] 2>/dev/null; then
-          echo "               ${VRAM_FREE_MB} MB free right now (clears the ${BUDGET_MB} MB the model of this tier asks)."
+          echo "               ${VRAM_FREE_MB} MB free right now (clears the ${BUDGET_MB} MB the model asks)."
         fi
       fi
     else
       echo "  GPU        : none usable ($_nocard)"
-      echo "               -> no mining model on the CPU on the testnet: the role below decides"
+      echo "               -> no mining model on the CPU: the role below decides"
     fi
     echo "  RAM / CPU  : ${RAM_MB:-?} MB / ${CPU_CORES} cores ($CPU_MODEL)$( [ -n "$RAM_MB" ] || printf '  (RAM unread: the judge gate decides nothing)' )"
     # Disk: the weights have to land somewhere, and this probe picks models from a few GB to ~29 GB.
@@ -1247,16 +1209,15 @@ case "$MODE" in
     if [ -n "${DISK_FREE_MB:-}" ]; then
       echo "  Disk free  : ${DISK_FREE_MB} MB on $DISK_PATH (where the model weights land)"
       if [ "$DISK_FREE_MB" -lt 35000 ] 2>/dev/null; then
-        echo "               [!] a tier-5 to 7 model (Qwen3.8 27B) is 16 to 29 GB on disk, plus room to pull it. Below"
+        echo "               [!] Qwen3.8 27B is 16 to 29 GB on disk, plus room to pull it. Below"
         echo "                   ~35 GB free it is the pull that fails, long after this line said yes."
       fi
     else
       echo "  Disk free  : ? (unreadable on $DISK_PATH -- unknown, which is not the same as enough)"
     fi
     if [ "$ROLE" = miner ]; then
-      echo "  Budget     : ${BUDGET_MB} MB asked by the model of this tier (weights, KV cache, embedder, engine overhead)"
-      echo "  Tier       : $TIER   registry id: $(_model_id_for "$TIER")"
-      echo "  -> model   : $MODEL   (the model of the genesis registry for this card class)"
+      echo "  Budget     : ${BUDGET_MB} MB asked by the model (weights, KV cache, embedder, engine overhead)"
+      echo "  -> model   : $(_model_name_for "$TIER")"
     elif [ "$ROLE" = judge ]; then
       echo "  -> model   : $MODEL   (the judge model, served on the CPU instance: no mining model is pulled)"
     else
@@ -1274,7 +1235,7 @@ case "$MODE" in
       echo "  -> role    : $( [ "$ROLE" = refused ] && printf 'none (refused)' || printf 'unknown (nothing decided)' )"
       printf '               %s\n' "$ROLE_WHY"
     elif [ "$MOE_CPU" = "1" ]; then
-      echo "  -> role    : mine (GPU, $MODEL) + judge (CPU MoE, $JUDGE_MODEL)"
+      echo "  -> role    : mine (GPU, $(_model_name_for "$TIER")) + judge (CPU MoE, $JUDGE_MODEL)"
       echo "               MoE: few active params, so it runs on the CPU while the GPU keeps mining."
       echo "               Run one such judge on this box (MOE_COUNT=1); the ${MOE_CPU_MIN_RAM_MB} MB RAM floor it just"
       echo "               cleared is what holds the weights alongside the OS and the mining process."

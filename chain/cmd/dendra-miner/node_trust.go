@@ -9,10 +9,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// nodeTrustLag is how far below the servers' lowest head the trust point of a state sync sits: the value of
-// deploy/join.sh (STATESYNC_TRUST_LAG_BLOCKS), an order of magnitude owned as such. With snapshots every
-// nodeSnapshotInterval blocks (half the lag), the trust point sits below the newest snapshot a synced peer offers,
-// so that the light client verifies forward from it, far inside the trust period.
+// Keep the trust height below the newest snapshot so the light client verifies forward.
 const nodeTrustLag = 1000
 
 // The bounds of the documents a trust point is read from: a status, and a block, which carries its transactions.
@@ -21,11 +18,7 @@ const (
 	trustBlockBound  = 16 << 20
 )
 
-// The outcomes of a trust point: three answers, never two (deploy/join.sh::statesync_trust_point). agree: every
-// server, on two hosts at least, served the same block over TLS. none: no server is named, they stand on one host, or
-// the chain is not longer than the lag; the node replays from the genesis. unknown: a server that did not answer or a document that does not
-// read; an unanswered question is never an agreement, and node-init stops so that a later start asks again. refused:
-// a server of another network, or two servers that disagree; the anchors contradict each other.
+// Retry an unavailable trust source. Conflicting anchors are a refusal.
 const (
 	trustAgree   = "agree"
 	trustNone    = "none"
@@ -40,17 +33,13 @@ var (
 	trustServer = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*$`)
 )
 
-// trustPoint is the pair a state sync starts from, and the servers that served it.
 type trustPoint struct {
 	Height  uint64   `json:"trust_height"`
 	Hash    string   `json:"trust_hash"`
 	Servers []string `json:"rpc_servers"`
 }
 
-// deriveTrust reads the trust point of a state sync from servers (the network file's statesync_rpc: https URLs of
-// CometBFT RPCs), never from network-info.txt. get reads one https URL with its bound. Every server is asked, even
-// after a bad answer: a refusal anywhere outranks an unknown elsewhere. It answers the outcome, why, and on agree the
-// point.
+// Ask every configured server. A conflicting anchor outweighs a missing reply.
 func deriveTrust(servers []string, chainID string, lag uint64, get func(url string, limit int64) ([]byte, error)) (string, string, *trustPoint) {
 	var list []string
 	seen := map[string]bool{}

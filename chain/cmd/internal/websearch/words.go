@@ -93,6 +93,9 @@ func runs(words []string) iter.Seq[run] {
 // refusedWords says that a query asks for what is manifestly illegal, in plain words or in disguised ones that a search engine
 // would still understand.
 func refusedWords(query string) bool {
+	if contentfloor.Category(query) != "" {
+		return true
+	}
 	for r := range runs(queryWords(query)) {
 		for _, p := range phrasesJoined[r.text] {
 			if (r.first || !p.first) && (r.last || !p.last) {

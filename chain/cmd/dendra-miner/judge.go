@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"regexp"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/reveal"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
@@ -31,17 +33,12 @@ type judgeResult struct {
 	Verdict judgeTruth     `json:"verdict"`
 	Stage   string         `json:"stage"`
 	Trace   map[string]any `json:"trace"`
-	// Bound: the judged answer opened the answer digest of the primary's commitment (judgePrompt, match-bound).
-	// Not part of the trace; the sealed abstention reads it (judge_sealed.go::judgeAbstainVote).
+	// Bound records whether the revealed answer opened the primary's answer commitment.
 	Bound bool `json:"-"`
 	// Split records a reference split even when the memo has no room to keep it.
 	Split bool `json:"-"`
 }
 
-// The worker supplies guarded model calls here so evidence checks keep their order. compare reads whether a
-// candidate gives the same answer to the question as a reference; open reads whether the
-// question alone admits several correct answers (decision 4); count gives the answer's length in tokens on the
-// reference engine, or false when the engine gives no count (decision 5).
 type judgeCalls struct {
 	fields   func(string) (object, error)
 	root     func(string) (string, error)
@@ -60,10 +57,8 @@ type judgeConfig struct {
 	genRetries                                                                int
 	genDelay                                                                  time.Duration
 	temperature                                                               float64
-	// The segments read alone (at most segmentMax, of segmentMinWords words or more) and the samples
-	// of the multiplicity step. The defaults are chosen values, not measured ones; the calibration run sets them.
-	segmentMax, segmentMinWords, multiOKSamples int
-	search                                      *judgeSearch // the envelope being judged (judge_search.go), or nil
+	segmentMax, segmentMinWords, multiOKSamples                               int
+	search                                                                    *judgeSearch // Optional envelope.
 }
 
 func defaultJudgeConfig() judgeConfig {
@@ -81,9 +76,7 @@ func judgeCommit(v judgeTruth) (string, error) {
 	}
 }
 
-// judgeDivergence keeps an invalid verdict only while the divergence guard is armed (A12), whatever stage reached it:
-// unarmed, it becomes a named abstention. The coherence stage is no exception. It reads the answer without its
-// question, and an exact answer that is a list of values or a string of letters can read there as word salad.
+// judgeDivergence turns every invalid verdict into an abstention unless the guard is armed.
 func judgeDivergence(v judgeTruth, stage string, armed bool) (judgeTruth, string) {
 	if v != judgeFalse {
 		return v, stage
@@ -105,7 +98,7 @@ func judgeAmbiguity(stage string, enabled bool) bool {
 	return enabled && (stage == "sc-diverge" || stage == "multiok")
 }
 
-// judgeWords are the words of a reply after a leading think block (modea/judge.py::parse_verdict).
+// judgeWords are the words of a reply after a leading think block.
 func judgeWords(raw string) []string {
 	s := strings.ToLower(raw)
 	t := strings.TrimLeftFunc(s, unicode.IsSpace)
@@ -114,7 +107,7 @@ func judgeWords(raw string) []string {
 			s = t[end+len("</think>"):]
 		}
 	}
-	// Python excludes decimal digits, but keeps the other numeric word characters.
+	// Exclude decimal digits while keeping other numeric word characters.
 	return strings.FieldsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.In(r, unicode.Nl, unicode.No) })
 }
 
@@ -129,8 +122,7 @@ func judgeWord(s string) judgeTruth {
 	return judgeUnknown
 }
 
-// judgeParseVerdict is modea/judge.py::parse_verdict: the first word, unless an opposite verdict word follows.
-// The hardened stages read their replies with judgeParseStrict instead.
+// judgeParseVerdict rejects contradictory verdict words.
 func judgeParseVerdict(raw string) judgeTruth {
 	ws := judgeWords(raw)
 	if len(ws) == 0 {
@@ -146,18 +138,12 @@ func judgeParseVerdict(raw string) judgeTruth {
 	return v
 }
 
-// judgePrompt opens the primary commit of job by primary (fields reads it) on the reveal rev: its question
-// commitment on the revealed question and salt, then the answer, either by the answer hash the commit carries
-// (F15) or by the kit's digest after a colon in the question commitment. "match-bound" says the revealed answer is
-// the one committed; "answer-mismatch" says it is not, and the caller abstains.
+// judgePrompt checks the question and answer against the primary's commitment.
 func judgePrompt(job, primary string, rev object, fields func() (object, error)) (judgeTruth, string, error) {
 	return judgeOpenPrimary(job, primary, rev, fields, true)
 }
 
-// judgeQuestion opens only the question commitment of the same commit: the redo juror re-executes the question and
-// never reads the revealed answer, so an answer that does not open the commit's answer hash or the kit's digest
-// (a primary that sealed another answer than the one it committed) must not keep it from re-executing, or the
-// adjudication that slashes that primary would have no vector to count.
+// A redo juror must reproduce the question independently even when the primary changed its answer.
 func judgeQuestion(job, primary string, rev object, fields func() (object, error)) (judgeTruth, string, error) {
 	return judgeOpenPrimary(job, primary, rev, fields, false)
 }
@@ -179,15 +165,11 @@ func judgeOpenPrimary(job, primary string, rev object, fields func() (object, er
 	if len(f) == 0 {
 		return judgeUnknown, "unreadable", nil
 	}
-	// F15: a commit that carries an answer hash binds the revealed answer to it, under the weights_hash the same
-	// commit carries and the revealed salt (x/jobs/types/answer_hash.go::AnswerHash). An answer that does not open
-	// it, by one byte, abstains whatever the question commitment says; a commit without one (an earlier kit) is read
-	// as before.
+	// Verify the answer hash whenever the commitment carries one.
 	hashed := false
 	h := text(f["answer_hash"])
 	if bindAnswer && h == "" && commitAnswerUnread() {
-		// The chain may carry the hash and this process's dendrad cannot show it (presence.CommitAnswerUnread): an
-		// absent field is not read as an earlier kit's commit, whose path judges by the embedding alone.
+		// An older CLI can hide an answer hash that the chain stores.
 		return judgeFalse, "answer-hash-unread", nil
 	}
 	if bindAnswer && h != "" {
@@ -222,8 +204,7 @@ func judgeOpenPrimary(job, primary string, rev object, fields func() (object, er
 	return judgeTrue, "match-bound", nil
 }
 
-// The identity threshold belongs to judge_worker.py::anchor_reading and
-// judge_revealed. A low cosine abstains because embedder differences are possible.
+// Low cosine similarity can reflect a different embedder, so the judge abstains.
 const judgeAnchorIdentityCos = 0.98
 
 func judgeAnchor(root string, embed func() (string, error)) (*float64, string) {
@@ -274,54 +255,167 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 		return f.split.resume(answer, prompt, cap, c, f)
 	}
 	refs := []string{}
-	result := func(v judgeTruth, stage string) judgeResult {
-		return judgeResult{Verdict: v, Stage: stage, Trace: map[string]any{"stage": stage, "refs": append([]string{}, refs...), "n_gen": len(refs)}}
-	}
-	fail := func(err error) (judgeResult, error) { return judgeResult{}, err }
 	notes := map[string]any{}
-	noted := func(r judgeResult) judgeResult {
-		for k, v := range notes {
-			r.Trace[k] = v
-		}
-		return r
+	result := func(v judgeTruth, stage string) judgeResult {
+		return judgeTrace(v, stage, refs, notes)
 	}
+	v, stage, err := f.checkAnswer(answer, prompt, cap, c, notes)
+	if err != nil {
+		return judgeResult{}, err
+	}
+	if stage != "" {
+		return result(v, stage), nil
+	}
+	gen := func() (string, bool, error) {
+		out, ok, err := f.reference(prompt, cap, c)
+		if ok {
+			refs = append(refs, out)
+		}
+		return out, ok, err
+	}
+	r1, ok, contextErr := gen()
+	if !c.selfConsist {
+		if !ok {
+			return result(judgeUnknown, "legacy"), contextErr
+		}
+		same, err := f.compare(prompt, r1, answer)
+		if err != nil {
+			return judgeResult{}, err
+		}
+		if same == judgeUnknown {
+			return result(same, "legacy-unreadable"), nil
+		}
+		return result(same, "legacy"), nil
+	}
+	if !ok {
+		return result(judgeUnknown, "gen-fail"), contextErr
+	}
+	r2, ok, contextErr := gen()
+	if !ok {
+		return result(judgeUnknown, "gen-fail"), contextErr
+	}
+	same, err := f.compare(prompt, r1, r2)
+	if err != nil {
+		return judgeResult{}, err
+	}
+	if same == judgeUnknown {
+		return result(judgeUnknown, "sc-unreadable"), nil
+	}
+	if same == judgeFalse {
+		split := f.split
+		if split == nil {
+			split = &judgeSplit{}
+		}
+		split.refs, split.notes = refs, notes
+		return split.resume(answer, prompt, cap, c, f)
+	}
+	same, err = f.compare(prompt, r1, answer)
+	if err != nil {
+		return judgeResult{}, err
+	}
+	if same == judgeUnknown {
+		return result(judgeUnknown, "sc-unreadable"), nil
+	}
+	if same == judgeTrue {
+		// Require two independent comparisons before accepting the answer.
+		again, err := f.compare(prompt, r2, answer)
+		if err != nil {
+			return judgeResult{}, err
+		}
+		switch again {
+		case judgeTrue:
+			return result(judgeTrue, "sc-valid"), nil
+		case judgeFalse:
+			return result(judgeUnknown, "sc-split"), nil
+		default:
+			return result(judgeUnknown, "sc-unreadable"), nil
+		}
+	}
+	r3, ok, contextErr := gen()
+	if !ok {
+		return result(judgeUnknown, "gen-fail"), contextErr
+	}
+	same, err = f.compare(prompt, r1, r3)
+	if err != nil {
+		return judgeResult{}, err
+	}
+	// An unreadable third comparison cannot establish stability.
+	if same != judgeTrue {
+		return result(judgeUnknown, "sc-unstable"), nil
+	}
+
+	if c.multiOK {
+		stage, err := f.alternatives(prompt, answer, c.multiOKSamples, gen)
+		if err != nil {
+			return judgeResult{}, err
+		}
+		if stage != "" {
+			return result(judgeUnknown, stage), nil
+		}
+	}
+	return result(judgeFalse, "slash"), nil
+}
+
+// A context error or an expired deadline rules out another generation attempt.
+func (f judgeCalls) reference(prompt string, cap *int, c judgeConfig) (string, bool, error) {
+	for attempt := range c.genRetries {
+		if attempt > 0 {
+			time.Sleep(c.genDelay)
+		}
+		out, err := f.generate(prompt, cap, c.temperature)
+		if err == nil {
+			return out, true, nil
+		}
+		if errors.Is(err, errJudgeContextFull) || errors.Is(err, errJudgeContextUnreadable) ||
+			errors.Is(err, errJudgeOutOfTime) {
+			return "", false, err
+		}
+	}
+	return "", false, nil
+}
+
+func judgeTrace(v judgeTruth, stage string, refs []string, notes map[string]any) judgeResult {
+	trace := map[string]any{"stage": stage, "refs": append([]string{}, refs...), "n_gen": len(refs)}
+	maps.Copy(trace, notes)
+	return judgeResult{Verdict: v, Stage: stage, Trace: trace}
+}
+
+func (f judgeCalls) checkAnswer(answer, prompt string, cap *int, c judgeConfig, notes map[string]any) (judgeTruth,
+	string, error) {
 	if c.twoStage {
 		v, err := f.coherent(answer)
 		if err != nil {
-			return fail(err)
+			return judgeUnknown, "", err
 		}
 		if v == judgeFalse {
-			return result(judgeFalse, "coherence"), nil
+			return judgeFalse, "coherence", nil
 		}
 		// Every stage abstains on a reply that is not one verdict word.
 		if v == judgeUnknown {
-			return result(judgeUnknown, "coherence-unreadable"), nil
+			return judgeUnknown, "coherence-unreadable", nil
 		}
-		// A salad followed by a readable sentence reads coherent as a whole: each segment is also read alone,
-		// and one salad among them abstains, never a valid vote.
+		// A coherent sentence can mask an incoherent segment.
 		if segments := judgeSegments(answer, c.segmentMinWords); len(segments) >= 2 {
 			picked, err := judgePick(segments, c.segmentMax)
 			if err != nil {
-				return fail(err)
+				return judgeUnknown, "", err
 			}
 			notes["segments"] = len(picked)
 			for _, s := range picked {
 				v, err := f.coherent(s)
 				if err != nil {
-					return fail(err)
+					return judgeUnknown, "", err
 				}
 				if v == judgeFalse {
-					return noted(result(judgeUnknown, "coherence-partial")), nil
+					return judgeUnknown, "coherence-partial", nil
 				}
 				if v == judgeUnknown {
-					return noted(result(judgeUnknown, "coherence-unreadable")), nil
+					return judgeUnknown, "coherence-unreadable", nil
 				}
 			}
 		}
 	}
-	// An answer longer than the request's cap allows is never upheld. The rule is noted
-	// here and applied by judgeMemo.revealed, which keeps an invalid vote and stops only what could become a
-	// valid one. Where the engine gives no count the rule is skipped, and the trace says so.
+	// Keep counting advisory until the verdict. An oversized answer must not escape an invalid vote.
 	if cap != nil && f.count != nil {
 		n, counted, err := f.count(answer)
 		if err != nil || !counted {
@@ -336,146 +430,55 @@ func judgeDecide(answer, prompt string, cap *int, c judgeConfig, f judgeCalls) (
 	if c.relevance {
 		v, err := f.relevant(prompt, answer)
 		if err != nil {
-			return fail(err)
+			return judgeUnknown, "", err
 		}
 		if v == judgeFalse {
-			return noted(result(judgeUnknown, "relevance")), nil
+			return judgeUnknown, "relevance", nil
 		}
 		if v == judgeUnknown {
-			return noted(result(judgeUnknown, "relevance-unreadable")), nil
+			return judgeUnknown, "relevance-unreadable", nil
 		}
 	}
-	var contextErr error
-	gen := func() (string, bool) {
-		for i := 0; i < c.genRetries; i++ {
-			out, err := f.generate(prompt, cap, c.temperature)
-			if err == nil {
-				refs = append(refs, out)
-				return out, true
-			}
-			if errors.Is(err, errJudgeContextFull) || errors.Is(err, errJudgeContextUnreadable) || errors.Is(err, errJudgeOutOfTime) {
-				contextErr = err
-				break
-			}
-			if i+1 < c.genRetries {
-				time.Sleep(c.genDelay)
-			}
-		}
-		return "", false
+	return judgeUnknown, "", nil
+}
+
+func (f judgeCalls) alternatives(prompt, answer string, samples int, gen func() (string, bool, error)) (string, error) {
+	open, err := f.open(prompt)
+	if err != nil {
+		return "", err
 	}
-	r1, ok := gen()
-	if !c.selfConsist {
+	if open == judgeUnknown {
+		return "multiok-unreadable", nil
+	}
+	if open != judgeTrue {
+		return "", nil
+	}
+	drawn, unread := 0, false
+	for range samples {
+		sample, ok, err := gen()
+		if err != nil {
+			return "", err
+		}
 		if !ok {
-			return noted(result(judgeUnknown, "legacy")), contextErr
+			continue
 		}
-		same, err := f.compare(prompt, r1, answer)
+		drawn++
+		same, err := f.compare(prompt, sample, answer)
 		if err != nil {
-			return fail(err)
+			return "", err
 		}
-		if same == judgeUnknown {
-			return noted(result(same, "legacy-unreadable")), nil
+		if same == judgeTrue {
+			return "multiok", nil
 		}
-		return noted(result(same, "legacy")), nil
+		unread = unread || same == judgeUnknown
 	}
-	if !ok {
-		return noted(result(judgeUnknown, "gen-fail")), contextErr
+	if drawn == 0 && samples > 0 {
+		return "gen-fail", nil
 	}
-	r2, ok := gen()
-	if !ok {
-		return noted(result(judgeUnknown, "gen-fail")), contextErr
+	if unread {
+		return "multiok-unreadable", nil
 	}
-	same, err := f.compare(prompt, r1, r2)
-	if err != nil {
-		return fail(err)
-	}
-	if same == judgeUnknown {
-		return noted(result(judgeUnknown, "sc-unreadable")), nil
-	}
-	if same == judgeFalse {
-		split := f.split
-		if split == nil {
-			split = &judgeSplit{}
-		}
-		split.refs, split.notes = refs, notes
-		return split.resume(answer, prompt, cap, c, f)
-	}
-	same, err = f.compare(prompt, r1, answer)
-	if err != nil {
-		return fail(err)
-	}
-	if same == judgeUnknown {
-		return noted(result(judgeUnknown, "sc-unreadable")), nil
-	}
-	if same == judgeTrue {
-		// A valid vote needs the answer read the same as two references, each in its own
-		// call, so that one steered call does not buy it.
-		again, err := f.compare(prompt, r2, answer)
-		if err != nil {
-			return fail(err)
-		}
-		switch again {
-		case judgeTrue:
-			return noted(result(judgeTrue, "sc-valid")), nil
-		case judgeFalse:
-			return noted(result(judgeUnknown, "sc-split")), nil
-		default:
-			return noted(result(judgeUnknown, "sc-unreadable")), nil
-		}
-	}
-	r3, ok := gen()
-	if !ok {
-		return noted(result(judgeUnknown, "gen-fail")), contextErr
-	}
-	same, err = f.compare(prompt, r1, r3)
-	if err != nil {
-		return fail(err)
-	}
-	// The reference treats an unreadable third comparison as instability.
-	if same != judgeTrue {
-		return noted(result(judgeUnknown, "sc-unstable")), nil
-	}
-	if c.multiOK {
-		// The question alone, with no answer and no reference shown; on a yes, the answer
-		// earns the benefit of the doubt only if the same-fact step reads it the same as one of further samples.
-		open, err := f.open(prompt)
-		if err != nil {
-			return fail(err)
-		}
-		if open == judgeUnknown {
-			return noted(result(judgeUnknown, "multiok-unreadable")), nil
-		}
-		if open == judgeTrue {
-			drawn, unread := 0, false
-			for i := 0; i < c.multiOKSamples; i++ {
-				sample, ok := gen()
-				if contextErr != nil {
-					return fail(contextErr)
-				}
-				if !ok {
-					continue
-				}
-				drawn++
-				same, err := f.compare(prompt, sample, answer)
-				if err != nil {
-					return fail(err)
-				}
-				if same == judgeTrue {
-					return noted(result(judgeUnknown, "multiok")), nil
-				}
-				if same == judgeUnknown {
-					unread = true
-				}
-			}
-			switch {
-			case drawn == 0 && c.multiOKSamples > 0:
-				return noted(result(judgeUnknown, "gen-fail")), nil
-			case unread:
-				return noted(result(judgeUnknown, "multiok-unreadable")), nil
-			}
-			return noted(result(judgeUnknown, "multiok-unmatched")), nil
-		}
-	}
-	return noted(result(judgeFalse, "slash")), nil
+	return "multiok-unmatched", nil
 }
 
 type judgeMemo struct {
@@ -584,7 +587,8 @@ func judgeVisibleText(text string, code bool) bool {
 	}) >= 0
 }
 
-func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int, c judgeConfig, f judgeCalls) (judgeResult, error) {
+func (memo *judgeMemo) revealed(job, primary, model string, rev object,
+	cap *int, c judgeConfig, f judgeCalls) (judgeResult, error) {
 	stop := func(stage string) (judgeResult, error) {
 		return judgeResult{Verdict: judgeUnknown, Stage: stage, Trace: map[string]any{}}, nil
 	}
@@ -603,8 +607,6 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 		return judgeResult{}, err
 	}
 	if pm == judgeFalse {
-		// A digest that does not open on the revealed answer abstains, for the reason a
-		// question mismatch abstains (a rotated key gives another salt).
 		if why == "answer-mismatch" || why == "answer-hash-unread" {
 			return stop(why)
 		}
@@ -619,9 +621,7 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 		return judgeResult{}, err
 	}
 	if jobstypes.IsAnswerHash(root) {
-		// G154: the primary anchored the hash of its embedding, never the vector (x/jobs/types/embedding_hash.go),
-		// so there is no vector to anchor the reveal on. The answer hash binds the revealed answer to the commit byte
-		// for byte, which the identity cosine only approached: a reveal bound by it is judged, any other abstains.
+		// A hashed embedding leaves no vector to compare. Require a bound answer.
 		if why != "match-bound" {
 			return stop("answer-unbound")
 		}
@@ -655,7 +655,7 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 				return judgeResult{}, err
 			}
 			if v == judgeFalse {
-				r := judgeResult{Trace: map[string]any{"stage": "coherence", "refs": []string{}, "n_gen": 0}}
+				r := judgeTrace(v, "coherence", nil, nil)
 				r.Verdict, r.Stage = judgeDivergence(v, "coherence", c.divergenceArmed)
 				return r, nil
 			}
@@ -665,12 +665,7 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 		}
 		return stop("request-unreadable")
 	}
-	// A text that addresses the grader is not judged to a valid vote. The review of D16
-	// (finding C4) showed that stopping every other stage hands the primary its second goal: a
-	// listed form added to a wrong answer turns the slash it would get into an abstention. So the stages run, an
-	// invalid vote (which judgeDivergence leaves only once the guard is armed) is kept, and every other outcome, a
-	// valid vote and the benefit of the doubt included, ends at instruction-in-data. The over-cap rule of decision 5
-	// is applied the same way.
+	// Screen only after validating the evidence. A screen flag cannot erase an invalid verdict.
 	form := judgeScreen(prompt, answer)
 	input := judgeSplitInput{digest([]byte(prompt)), digest([]byte(answer)), model, *cap}
 	if split == nil {
@@ -690,13 +685,17 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 	r.Verdict, r.Stage = judgeDivergence(r.Verdict, r.Stage, c.divergenceArmed)
 	r.Bound = why == "match-bound"
 	r = c.search.settled(r)
+	return c.reviewVerdict(r, form), nil
+}
+
+func (c judgeConfig) reviewVerdict(r judgeResult, form string) judgeResult {
 	overCap, _ := r.Trace["over_cap"].(bool)
 	if form != "" || overCap {
 		if form != "" {
 			r.Trace["screen"] = form
 		}
 		if r.Verdict == judgeFalse {
-			return r, nil
+			return r
 		}
 		stage := "over-cap"
 		if form != "" {
@@ -705,12 +704,12 @@ func (memo *judgeMemo) revealed(job, primary, model string, rev object, cap *int
 		r.Trace["decided"] = r.Stage
 		r.Trace["stage"] = stage
 		r.Verdict, r.Stage = judgeUnknown, stage
-		return r, nil
+		return r
 	}
 	if r.Verdict == judgeUnknown && judgeAmbiguity(r.Stage, c.ambiguityVote) {
 		r.Verdict = judgeTrue
 	}
-	return r, nil
+	return r
 }
 
 func judgeDecodeHex(s string) ([]byte, error) {
@@ -726,8 +725,7 @@ func judgeDecodeHex(s string) ([]byte, error) {
 	return out, nil
 }
 
-// Same envelope and reveal-specific HKDF domain as reveal_helpers.open_reveal.
-// Malformed, missing and unauthenticated evidence all remain unreadable.
+// Use the reveal-specific domain when opening the envelope.
 func judgeOpenReveal(sk []byte, envelope object) any {
 	decode := func(k string) ([]byte, error) { return judgeDecodeHex(text(envelope[k])) }
 	pk, err := decode("client_eph_pk")
@@ -742,7 +740,7 @@ func judgeOpenReveal(sk []byte, envelope object) any {
 	if err != nil {
 		return nil
 	}
-	k, err := sessionKey(sk, pk, "dendra/reveal/v1")
+	k, err := reveal.SessionKey(sk, pk, reveal.Info)
 	if err != nil {
 		return nil
 	}

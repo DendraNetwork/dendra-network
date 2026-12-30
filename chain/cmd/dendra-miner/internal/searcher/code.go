@@ -47,7 +47,6 @@ func (s *Searcher) repositories(ctx context.Context, q question) ([]websearch.Re
 	return out, nil
 }
 
-// stories searches the titles of Hacker News.
 func (s *Searcher) stories(ctx context.Context, q question) ([]websearch.Result, error) {
 	address := &url.URL{Scheme: "https", Host: searchdoor.HackerNews, Path: "/api/v1/search",
 		RawQuery: url.Values{"query": {q.text}, "tags": {"story"}, "hitsPerPage": {"5"}}.Encode()}

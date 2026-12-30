@@ -275,12 +275,12 @@ func (k Keeper) seatAnswered(ctx context.Context, jobId, mid string, onAudit, on
 // `unwindStrandedRetention`, `ResolveDispute`) counts before the anchors are purged, and a second
 // pass finds no seat: the purge is what makes "once" hold without a marker. A deferral calls neither.
 //
-// The walk is the audit jury in its anchored order. A seat held only on the re-adjudication jury is
-// never billed: the kit has no redo path (services/judge_worker.py reads `query jobs
-// audit-committee` without `--redo` and writes verdict keys only), so each such seat would be a missed
-// draw that no judge running the kit can avoid. A re-commit is still an answer (`noteJudgeAnswer`
-// dates it). A judge seated on both juries is counted once, and its answer is read against both
-// seats, as `noteJudgeAnswer` read it when the commit landed. Three audit seats are skipped. A seat
+// Walk the anchored audit jury in order. A seat held only on the second jury cannot incur
+// a missed draw here. The second anchor determines which answers qualify for an audit seat.
+// When a judge sits on both juries, count the judge once and check both seats for an answer.
+// A re-commit also counts because noteJudgeAnswer records its date. If the commit phase
+// already charged silent seats, the conclusion checks only those that submitted a seal.
+// This keeps a missing seal from counting twice. Three audit seats are skipped. A seat
 // whose miner left the registry: exit and eviction clear the judge state, and a counter on a
 // departed id would be residue that outlives its miner. A seat whose miner is not a
 // declared judge at the conclusion (declared `false` while the audit was open, or never declared):

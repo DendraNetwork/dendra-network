@@ -3,12 +3,12 @@ package selftest
 import (
 	"context"
 	"fmt"
-	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 	"strings"
 	"time"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
 )
 
-// nodeFix is miner_selftest.py::_node_fix: the remedy that names the node this miner reads.
 func nodeFix(node string) string {
 	if strings.Contains(node, "://host.docker.internal:") || strings.HasPrefix(node, "host.docker.internal:") {
 		return "this miner reaches its node through host.docker.internal. Check that the host RPC is reachable, or review the node settings with " + hostcmd.Reinstall("")
@@ -24,7 +24,7 @@ func nodeFix(node string) string {
 	return "check whether the RPC at " + name + " is reachable from the miner"
 }
 
-// aliasOf is miner_selftest.py::_alias_of: the host of tcp://host:port when it is a container alias.
+// aliasOf returns the host of tcp://host:port when it is a container alias.
 func aliasOf(node string) string {
 	if node == "" {
 		return ""
@@ -42,7 +42,6 @@ func aliasOf(node string) string {
 	return ""
 }
 
-// sleepCtx sleeps d or until ctx is done.
 func sleepCtx(ctx context.Context, d time.Duration) {
 	if d <= 0 {
 		return
@@ -55,7 +54,7 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 	}
 }
 
-// c1RPC is miner_selftest.py::c1_rpc: the node answers and its height climbs within --height-wait.
+// c1RPC requires a response and a height increase within --height-wait.
 func c1RPC(ctx context.Context, c *Ctx) Result {
 	id, name := "C1", Names["C1"]
 	if c.node == "" {
@@ -63,47 +62,42 @@ func c1RPC(ctx context.Context, c *Ctx) Result {
 			"review the node settings with "+hostcmd.Reinstall(""))
 	}
 	wait := c.Opts.HeightWait
-	st, err := rpcStatus(ctx, c.rpc)
-	if err != nil {
-		return result(id, name, KO, c.rpc+" did not answer /status", clip(err.Error(), 240), nodeFix(c.node))
-	}
-	h0, _ := statusFields(st)
-	if h0 == nil {
-		return result(id, name, Unmeasured, "/status carries no readable latest_block_height",
-			"CometBFT writes it on every answer: this is not a status this check can read", nodeFix(c.node))
-	}
-	c.setStatus(st, *h0)
-	t0 := time.Now()
-	deadline := t0.Add(wait)
-	for time.Now().Before(deadline) {
-		sleepCtx(ctx, min(time.Second, time.Until(deadline)))
-		if ctx.Err() != nil {
-			return result(id, name, Unmeasured, "stopped", "", "")
-		}
-		st, err = rpcStatus(ctx, c.rpc)
+	var h0 int64
+	var start time.Time
+	for {
+		st, err := rpcStatus(ctx, c.rpc)
 		if err != nil {
-			return result(id, name, KO, fmt.Sprintf("%s stopped answering after height %d", c.rpc, *h0),
-				clip(err.Error(), 240), nodeFix(c.node))
+			return result(id, name, KO, c.rpc+" did not answer /status", clip(err.Error(), 240), nodeFix(c.node))
 		}
-		h1, _ := statusFields(st)
-		if h1 == nil {
+		h, ok := blockHeight(st)
+		if !ok {
 			return result(id, name, Unmeasured, "/status carries no readable latest_block_height",
 				"CometBFT writes it on every answer: this is not a status this check can read", nodeFix(c.node))
 		}
-		c.setStatus(st, *h1)
-		if *h1 > *h0 {
-			return result(id, name, OK, fmt.Sprintf("height %d -> %d in %.0f s (%s)", *h0, *h1, time.Since(t0).Seconds(), c.node), "", "")
+		if h > 0 {
+			c.setStatus(st, h)
+		}
+		if start.IsZero() {
+			h0, start = h, time.Now()
+		} else if h > h0 {
+			return result(id, name, OK, fmt.Sprintf("height %d -> %d in %.0f s (%s)", h0, h, time.Since(start).Seconds(), c.node), "", "")
+		}
+		left := wait - time.Since(start)
+		if left <= 0 {
+			break
+		}
+		sleepCtx(ctx, min(time.Second, left))
+		if ctx.Err() != nil {
+			return result(id, name, Unmeasured, "stopped", "", "")
 		}
 	}
 	w := seconds(wait)
-	return result(id, name, KO, fmt.Sprintf("height %d: no new block in %s s (%s)", *h0, w, c.node),
+	return result(id, name, KO, fmt.Sprintf("height %d: no new block in %s s (%s)", h0, w, c.node),
 		fmt.Sprintf("the node answers but its height does not move. %s s is a bound this check declares "+
 			"(--height-wait); the chain fixes no block time, so a slower chain needs a longer wait", w), nodeFix(c.node))
 }
 
-// lagBound is miner_selftest.py::_bound: how far behind the network the node may be before an availability
-// challenge is read too late. avail_deadline_blocks when set, else the whole window (avail_epoch_blocks);
-// 0 when the chain measures no presence; nil when the params were not read.
+// Limit node lag to the time available for the miner to answer its challenge.
 func (c *Ctx) lagBound() (*int64, string) {
 	p, why := c.Params()
 	if p == nil {
@@ -127,8 +121,7 @@ func (c *Ctx) lagBound() (*int64, string) {
 	return &zero, "avail_epoch_blocks is 0: the chain measures no presence and publishes no deadline"
 }
 
-// c2Sync is miner_selftest.py::c2_sync: catching_up is false, and the lag behind the network's public RPC
-// stays within the bound a challenge allows.
+// c2Sync requires catching_up to be false and lag behind the public RPC to fit the challenge window.
 func c2Sync(ctx context.Context, c *Ctx) Result {
 	id, name := "C2", Names["C2"]
 	if st, _ := c.readStatus(); st == nil && c.rpc != "" {

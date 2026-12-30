@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgerole"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/models"
 )
@@ -23,6 +24,13 @@ type judgeMemorySettings struct {
 
 func judgeMemoryConfig() (judgeMemorySettings, error) {
 	var c judgeMemorySettings
+	limit, err := judgerole.ContainerLimitMB(os.Getenv)
+	if err != nil {
+		return c, judgeHold{"memory-settings", err.Error()}
+	}
+	if limit != nil {
+		c.limit = uint64(*limit)
+	}
 	for _, rule := range []struct {
 		name    string
 		lo, hi  float64
@@ -32,7 +40,6 @@ func judgeMemoryConfig() (judgeMemorySettings, error) {
 		{"DENDRA_MEMWATCH_PSI_SOME_PCT", math.SmallestNonzeroFloat64, 100, false},
 		{"DENDRA_MEMWATCH_PROMOTE_AFTER_S", math.SmallestNonzeroFloat64, math.MaxFloat64, false},
 		{"DENDRA_JUDGE_HEADROOM_MB", 0, math.MaxFloat64, true},
-		{"DENDRA_JUDGE_MEM_LIMIT_MB", 1, math.MaxFloat64, true},
 	} {
 		raw := strings.TrimSpace(os.Getenv(rule.name))
 		if raw == "" {
@@ -47,11 +54,7 @@ func judgeMemoryConfig() (judgeMemorySettings, error) {
 			if err != nil {
 				return c, judgeHold{"memory-settings", "invalid " + rule.name}
 			}
-			if rule.lo == 0 {
-				c.headroom = n
-			} else {
-				c.limit = n
-			}
+			c.headroom = n
 		}
 	}
 	c.period = judgeFloat("DENDRA_MEMWATCH_PERIOD_S", 5)
@@ -63,9 +66,9 @@ func judgeMemoryConfig() (judgeMemorySettings, error) {
 	if c.demand == "" {
 		c.demand = fmt.Sprintf("%gs", judgeReferenceTimeout().Seconds())
 	}
-	r, rok := judgeKeepDuration(c.resident)
-	d, dok := judgeKeepDuration(c.demand)
-	if !rok || !dok || d <= 0 || math.IsInf(d, 0) || math.IsNaN(r) {
+	_, rok := judgeseat.ParseDuration(c.resident)
+	d, dok := judgeseat.ParseDuration(c.demand)
+	if !rok || !dok || d <= 0 || math.IsInf(d, 0) {
 		return c, judgeHold{"memory-settings", "invalid judge keep-alive duration"}
 	}
 	switch strings.TrimSpace(os.Getenv("DENDRA_JUDGE_MODE")) {
@@ -81,56 +84,10 @@ func judgeMemoryConfig() (judgeMemorySettings, error) {
 	return c, nil
 }
 
-func judgeKeepDuration(s string) (float64, bool) {
-	s = strings.ToLower(s)
-	if n, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
-		return n, true
-	}
-	negative := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
-	if s == "" {
-		return 0, false
-	}
-	total := 0.0
-	for s != "" {
-		i := strings.IndexFunc(s, func(r rune) bool { return (r < '0' || r > '9') && r != '.' })
-		if i <= 0 {
-			return 0, false
-		}
-		n, err := strconv.ParseFloat(s[:i], 64)
-		if err != nil {
-			return 0, false
-		}
-		s = s[i:]
-		switch {
-		case strings.HasPrefix(s, "ms"):
-			total += n / 1000
-			s = s[2:]
-		case strings.HasPrefix(s, "h"):
-			total += n * 3600
-			s = s[1:]
-		case strings.HasPrefix(s, "m"):
-			total += n * 60
-			s = s[1:]
-		case strings.HasPrefix(s, "s"):
-			total += n
-			s = s[1:]
-		default:
-			return 0, false
-		}
-	}
-	if negative {
-		total = -total
-	}
-	return total, true
-}
-
-// judgeMemoryChannel is the daemon's memory decision published in this process (judgeseat.Memory, the first
-// named channel of G73 section 1.1), set when the judge runs as a task of `run` beside the memory guard
-// (judgeseat.Watcher). Nil for the `judge` verb, which reads the daemon's state file as before.
+// The daemon publishes its memory decision for the judge worker.
 var judgeMemoryChannel *judgeseat.Memory
 
-// judgeDaemonMemory is memwatch.py::daemon_decision: the daemon's decision when it is fresh enough to be its
+// judgeDaemonMemory returns the daemon's decision when it is fresh enough to be its
 // current one, from this process's channel when it has one, else from the daemon's state file.
 func judgeDaemonMemory(c judgeMemorySettings, now time.Time) object {
 	var m object
@@ -353,7 +310,7 @@ func (e *judgeEngine) checkRoom(model string, c judgeMemorySettings, d object, n
 	case full > 0:
 		return nil, judgeHold{"memory-guard", "tasks are stalled on memory"}
 	case c.limit > 0 && bound > c.limit:
-		return nil, judgeHold{"memory-guard", "model exceeds the configured memory limit"}
+		return nil, judgeHold{"memory-guard", fmt.Sprintf("the judge model needs %d MiB and the container allows %d MiB. Check the memory available to Docker and rerun the installer", bound, c.limit)}
 	case *a < *active || bound > *a-*active || c.headroom > *a-*active-bound:
 		return nil, judgeHold{"memory-guard", "insufficient memory beside the warm cache"}
 	}
@@ -396,9 +353,7 @@ func (e *judgeEngine) contextOf(model string) string {
 	return judgeEnvDefault("OLLAMA_CONTEXT_LENGTH", "4096")
 }
 
-// judgeSlots is the parallel slots of the judge's engine, read where the serve gate reads them
-// (models.GateFromEnv: DENDRA_JUDGE_PARALLEL_SLOTS, or DENDRA_ENGINE_PARALLEL_SLOTS for a judge on the work engine);
-// unset is the engine's one slot.
+// Use the judge engine's slot count when estimating memory.
 func judgeSlots() string {
 	if s := strings.TrimSpace(models.GateFromEnv(os.Getenv).Judge.Slots); s != "" {
 		return s

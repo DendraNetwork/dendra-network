@@ -1,9 +1,4 @@
-// Package supervise runs the miner's internal tasks in one process, with the contract of
-// docker/entrypoint-services.sh::supervise: a task that returns or panics is restarted after a pause that
-// starts at 5 s, doubles up to 300 s, and comes back to 5 s once the task has run 600 s. The core task is
-// not restarted: its exit stops the process, and the container's restart policy starts it again (the
-// entrypoint's `wait "$MPID"`). The core also has a watchdog (F2 of the kit audit): when its own beat is
-// older than its bound, the process stops, which the healthcheck alone never did.
+// Package supervise runs miner tasks and stops the process if the core heartbeat stalls.
 package supervise
 
 import (
@@ -15,7 +10,6 @@ import (
 	"time"
 )
 
-// Policy is the restart pause of a task.
 type Policy struct {
 	First, Max, Reset time.Duration
 }

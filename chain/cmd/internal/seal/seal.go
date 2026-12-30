@@ -249,6 +249,22 @@ func answerAADv2(jobID string, promptNonce []byte) []byte {
 	return append([]byte("dendra/answer/v2\x00"+jobID), promptNonce...)
 }
 
+// RefusalAAD is the domain of the notice that a miner leaves instead of an answer when its content check refuses the
+// question or the answer. The notice is an empty text: it says nothing more, and only the session can make one.
+func RefusalAAD(jobID string, promptNonce []byte) []byte {
+	return append([]byte("dendra/refusal/v1\x00"+jobID), promptNonce...)
+}
+
+// OpenRefusal says whether a result is that notice. No answer opens as one, and no notice opens as an answer.
+func OpenRefusal(jobID string, key, promptNonce []byte, result Sealed) bool {
+	aead, err := AESGCM(key)
+	if err != nil || len(promptNonce) != nonceSize || len(result.Nonce) != aead.NonceSize() {
+		return false
+	}
+	text, err := aead.Open(nil, result.Nonce, result.CT, RefusalAAD(jobID, promptNonce))
+	return err == nil && len(text) == 0
+}
+
 // OpenAnswer authenticates the result of the original request before reading its padding frame.
 // It reads text only: a requester that offered a search uses OpenAnswerForm.
 func OpenAnswer(jobID string, key, promptNonce []byte, answer Sealed) (string, error) {

@@ -1,6 +1,6 @@
 package main
 
-// The lock of the kit, shared with deploy/testnet-miner/node_upgrade_watch.sh and kit_update.sh: one run
+// The lock of the kit, shared with deploy/mainnet-miner/node_upgrade_watch.sh and kit_update.sh: one run
 // at a time moves the clone. The same directory and the same protocol as kit_update.sh::lock_take,
 // kit_update.sh::lock_stale, kit_update.sh::lock_own and kit_update.sh::lock_release, so that a shell run
 // and this process exclude each other: the directory $KIT/.kit-update.lock, a pid file inside it created

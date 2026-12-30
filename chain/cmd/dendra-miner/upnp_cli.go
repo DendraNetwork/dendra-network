@@ -47,9 +47,8 @@ const (
 	// upnpHTTPTimeout bounds one request to the gateway, which sits on this machine's own network.
 	upnpHTTPTimeout = 5 * time.Second
 	// The bounds of the gateway's documents: its description, and one answer of its control point.
-	upnpDescBound = 256 << 10
-	upnpSOAPBound = 64 << 10
-	// upnpDescription names the forward on the gateway's page.
+	upnpDescBound   = 256 << 10
+	upnpSOAPBound   = 64 << 10
 	upnpDescription = "dendra node"
 )
 
@@ -57,21 +56,17 @@ const (
 // multicast group, the same on every network.
 var ssdpGroup = net.JoinHostPort(net.IPv4(239, 255, 255, 250).String(), "1900")
 
-// upnpServices are the services of an Internet gateway device that forward a port, in the order they are tried.
 var upnpServices = []string{
 	"urn:schemas-upnp-org:service:WANIPConnection:2",
 	"urn:schemas-upnp-org:service:WANIPConnection:1",
 	"urn:schemas-upnp-org:service:WANPPPConnection:1",
 }
 
-// upnpSearchTargets are the devices a search asks for: an Internet gateway device of either version.
 var upnpSearchTargets = []string{
 	"urn:schemas-upnp-org:device:InternetGatewayDevice:2",
 	"urn:schemas-upnp-org:device:InternetGatewayDevice:1",
 }
 
-// upnpGateway is the gateway as the verb reaches it; every function that leaves the process is a field, so that a
-// bench replaces the network with httptest servers and a local UDP responder.
 type upnpGateway struct {
 	// group is where the search goes; ssdpGroup outside the benches. wait is how long it waits; zero is ssdpWait.
 	group string
@@ -97,7 +92,6 @@ type upnpTrace struct {
 	Description    string `json:"description"`
 }
 
-// upnpGatewayFor is the gateway the verb reaches; a bench points it at a fake.
 var upnpGatewayFor = newUPnPGateway
 
 func newUPnPGateway() *upnpGateway {
@@ -174,8 +168,7 @@ func (g *upnpGateway) discover(wait time.Duration) ([]ssdpReply, error) {
 	return out, nil
 }
 
-// gatewayURL is raw resolved against base, held to http at the gateway's own address gw: a description that sends
-// the control point elsewhere is not followed.
+// Restrict resolved control addresses to the gateway that answered the discovery request.
 func gatewayURL(base *url.URL, raw string, gw net.IP) (*url.URL, error) {
 	u, err := base.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -212,7 +205,6 @@ type upnpDevice struct {
 	Devices []upnpDevice `xml:"deviceList>device"`
 }
 
-// control finds, in the description at location, the control point of a service that forwards a port.
 func (g *upnpGateway) control(location string, gw net.IP) (*url.URL, string, error) {
 	loc, err := url.Parse(location)
 	if err != nil {
@@ -437,25 +429,7 @@ func upnpDecide(getenv func(string) string, g *upnpGateway, port int) upnpResult
 	return upnpResult{State: upnpMapped, ExternalAddress: addr, Why: fmt.Sprintf("the gateway forwards TCP %d to this machine; candidate %s", port, addr)}
 }
 
-// readUPnPResult reads the file the verb wrote: false when it is absent or does not read.
-func readUPnPResult(path string) (upnpResult, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return upnpResult{}, false
-	}
-	var r upnpResult
-	if json.Unmarshal(b, &r) != nil {
-		return upnpResult{}, false
-	}
-	return r, true
-}
-
-// upnpCLI is the one-shot upnp service of the mainnet kit's node (deploy/mainnet-miner/docker-compose.node.yml): it
-// runs on the host network, where the gateway answers a search, writes its result for node-init (--out), and
-// always ends with 0: a gateway that does not forward the port leaves a node that dials out, never a stopped one.
-//
-// With --trace it also keeps the forward it posed (upnpTrace), for upnp --remove (deploy/mainnet-miner/upnp.sh remove,
-// at the uninstallation). A run that poses nothing leaves an older trace alone: that forward is still on the gateway.
+// upnpCLI leaves an earlier trace intact if no new forward was made. Removal still needs that trace.
 func upnpCLI(args []string) int {
 	flags := flag.NewFlagSet("dendra-miner upnp", flag.ContinueOnError)
 	out := flags.String("out", "", "the result file node-init reads")
@@ -570,11 +544,7 @@ func readUPnPTrace(path string) (*upnpTrace, error) {
 	return &t, nil
 }
 
-// upnpRemove takes off the forward the trace names: exitStopped when nothing of the kit's is left to take off (it is
-// gone, or the gateway holds no such entry, or the entry is no longer the kit's, or no trace was kept, or no gateway
-// answers, or Windows forwards the port), exitFailed on a real error (the trace does not read, the gateway answers
-// and cannot read or delete the entry). The trace is removed once the gateway holds nothing of the kit's; it stays
-// when no gateway answers, so that a later run on the same network takes the forward off.
+// upnpRemove uses the recorded mapping to avoid removing another service's forward.
 func upnpRemove(getenv func(string) string, g *upnpGateway, path string) (int, string) {
 	if f := getenv("DENDRA_WINDOWS_PORT_FORWARD"); f != "" {
 		return exitStopped, fmt.Sprintf("Windows forwards the port to this system (DENDRA_WINDOWS_PORT_FORWARD=%s): no UPnP request is made from Linux", f)

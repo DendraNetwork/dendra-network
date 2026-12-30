@@ -67,7 +67,7 @@ func TestExpiredDepositRetryDoesNotRun(t *testing.T) {
 			if err := m.deliver(key, entry, journal, fails, false); err != nil {
 				t.Fatal(err)
 			}
-			if got, _ := pythonInt(obj(fails[key])["failures"]); got != 1 {
+			if got, _ := uintValue(obj(fails[key])["failures"]); got != 1 {
 				t.Fatalf("an expired deposit retried or attempted to sign: %v", fails[key])
 			}
 			if journal[key] == nil || entry["deposited"] == true {
@@ -99,24 +99,15 @@ func TestLegacyDepositRetryAt31Seconds(t *testing.T) {
 				t.Fatal(err)
 			}
 			saved := obj(m.failures()[deliveryKey])
-			if got, _ := pythonInt(saved["failures"]); got != tc.attempts {
+			if got, _ := uintValue(saved["failures"]); got != uint64(tc.attempts) {
 				t.Fatalf("after %s, got %d attempts, want %d", tc.elapsed, got, tc.attempts)
 			}
 		}
 	})
 }
 
-func TestDepositRetryPostDeadline(t *testing.T) {
-	// Start with a fresh shared transport so the signed POST stays in memory.
-	if os.Getenv("DENDRA_TEST_RETRY_POST") == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestDepositRetryPostDeadline$")
-		cmd.Env = append(os.Environ(), "DENDRA_TEST_RETRY_POST=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		return
-	}
-	const key = "job1700000000000__m1"
+func signedDepositMiner(t *testing.T, key string) *miner {
+	t.Helper()
 	m := miner{id: "m1", dir: t.TempDir(), relay: "http://localhost:80"}
 	m.chain.ID = m.id
 	fixture := secp256k1.GenPrivKey()
@@ -125,7 +116,7 @@ func TestDepositRetryPostDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.address = address
-	memo, err := relay.CanonicalDigest("res", key, m.id, []byte(`{"ct":"bb"}`))
+	memo, err := relay.CanonicalDigestAt("res", key, m.id, []byte(`{"ct":"bb"}`), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +133,61 @@ func TestDepositRetryPostDeadline(t *testing.T) {
     "tx sign") echo '{"auth_info":{"signer_infos":[{"public_key":{"key":"%s"},"mode_info":{"single":{"mode":"SIGN_MODE_LEGACY_AMINO_JSON"}}}]},"signatures":["%s"]}' ;;
     *) exit 2 ;;
     esac`, base64.StdEncoding.EncodeToString(fixture.PubKey().Bytes()), base64.StdEncoding.EncodeToString(sig)))
+	return &m
+}
+
+func TestDepositFailureReason(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"conflict", "sealed response deposit returned HTTP 409. The relay did not confirm a successful request. Check the relay status and ask its operator about this HTTP code if it persists. See https://dendranetwork.com/docs/#relay-refusals"},
+		{"timeout", "sealed response transport failed: http://localhost:80/res/" + deliveryKey + ": context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := signedDepositMiner(t, deliveryKey)
+			workPeer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || r.URL.Path != "/res/"+deliveryKey {
+					t.Errorf("unexpected relay request %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"why":"exists"}`)
+			})
+			if tc.name == "timeout" {
+				http.DefaultTransport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+					return nil, context.DeadlineExceeded
+				}
+			}
+			entry := object{"request_seen_at": time.Now().UnixMilli(), "sealed": object{"ct": "bb"}}
+			if err := m.deliver(deliveryKey, entry, object{deliveryKey: entry}, object{}, false); err != nil {
+				t.Fatal(err)
+			}
+			failure := obj(m.failures()[deliveryKey])
+			for _, record := range []object{failure, obj(failure["first_failure"])} {
+				if record["kind"] != "deposit" || record["why"] != tc.want {
+					t.Errorf("recorded %v: %v, want deposit: %s", record["kind"], record["why"], tc.want)
+				}
+			}
+			journal, err := m.journal()
+			pending := obj(journal[deliveryKey])
+			if err != nil || pending["deposited"] == true || obj(pending["sealed"])["ct"] != "bb" {
+				t.Fatalf("pending response = %v, error = %v, want original sealed response for retry", pending, err)
+			}
+		})
+	}
+}
+
+func TestDepositRetryPostDeadline(t *testing.T) {
+	// Start with a fresh shared transport so the signed POST stays in memory.
+	if os.Getenv("DENDRA_TEST_RETRY_POST") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestDepositRetryPostDeadline$")
+		cmd.Env = append(os.Environ(), "DENDRA_TEST_RETRY_POST=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return
+	}
+	const key = "job1700000000000__m1"
+	m := signedDepositMiner(t, key)
 	synctest.Test(t, func(t *testing.T) {
 		var posted atomic.Bool
 		base := http.DefaultTransport.(*http.Transport).Clone()
@@ -200,7 +246,7 @@ func TestDeliveryExpiresUnlistedCommit(t *testing.T) {
 	if err := m.writeJournal(object{old: object{"commit": deliveryHash, "deposited": true}}); err != nil {
 		t.Fatal(err)
 	}
-	m.chain.ChainID = "dendra-testnet"
+	m.chain.ChainID = "dendra"
 	dir := t.TempDir()
 	tx, q := filepath.Join(dir, "tx"), filepath.Join(dir, "q")
 	fakeCLI(t, `case "$*" in *"tx jobs create-commit"*) echo a >> "`+tx+`"; echo '{"code":18,"raw_log":"index already set","txhash":"`+deliveryHash+`"}';; *"query jobs get-commit"*) echo q >> "`+q+`"; echo '{"commit":{"result_commit":"ffff"}}';; *) exit 1;; esac`)
@@ -268,7 +314,7 @@ func TestDeliveryRequiresDepositBeforeCommit(t *testing.T) {
 			if staleAnchor {
 				m.writeFailures(object{deliveryKey: object{"kind": "anchor", "why": "commit inclusion not confirmed", "last_at": 1, "next_at": 0, "failures": 1, "counted": 0}})
 			}
-			m.chain.ChainID = "dendra-testnet"
+			m.chain.ChainID = "dendra"
 			tx := filepath.Join(t.TempDir(), "tx")
 			fakeCLI(t, `case "$*" in *"tx jobs create-commit"*) echo a >> "`+tx+`"; echo '{"code":0,"txhash":"`+deliveryHash+`"}';; *"query tx "*) echo '{"height":"1","code":0,"txhash":"`+deliveryHash+`"}';; *) exit 1;; esac`)
 			if err := m.pass(); err != nil {
@@ -331,7 +377,7 @@ func TestDeliveryRepeatedRefusalPreservesNewerDiagnostic(t *testing.T) {
 		t.Fatalf("repeated refusal replaced newer diagnostic: %v", last)
 	}
 	f := obj(m.failures()["old"])
-	attempts, _ := pythonInt(f["failures"])
+	attempts, _ := uintValue(f["failures"])
 	if attempts != 2 || obj(f["first_failure"])["why"] != "commit refused (code 18)" {
 		t.Fatalf("retry history lost: %v", f)
 	}

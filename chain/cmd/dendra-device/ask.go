@@ -327,6 +327,94 @@ func (d *device) ask(ctx context.Context, o options) (*outcome, error) {
 	if o.MaxCost == 0 {
 		return nil, errors.New("name what the question may cost with --max-dndr: nothing is spent without a bound")
 	}
+	q, err := d.quoteForOpening(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	fees, err := d.openingBudget(ctx, o, q.Escrow)
+	if err != nil {
+		return nil, err
+	}
+	// An open-job of an earlier run whose fate was never read could be an escrow in the mempool:
+	// nothing new is sent until it is known.
+	pin, err := d.resolveEarlier(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	jid, err := newJobID()
+	if err != nil {
+		return nil, err
+	}
+	out := &outcome{JobID: jid, Model: q.Model, Escrow: q.Escrow}
+	if err := d.record(jid, "opening", fmt.Sprintf("escrow_udndr=%d model=%s chain=%s max_udndr=%d client=%s", q.Escrow, q.Model, q.ChainID, o.MaxCost, d.addr)); err != nil {
+		return nil, fmt.Errorf("the journal cannot be written, so nothing is spent: %w", err)
+	}
+
+	left := o.MaxCost - q.Escrow
+	fee, escrowed, err := d.openEscrow(ctx, jid, q, fees.price, left-min(left, fees.settlement), pin, o)
+	out.OpenFee = fee
+	if err != nil {
+		if escrowed || fee > 0 {
+			return out, err
+		}
+		return nil, err
+	}
+	left -= min(left, fee)
+
+	if err := d.confirmOpening(ctx, jid, q.Model, q.Escrow); err != nil {
+		return out, err
+	}
+
+	members, err := d.waitCommittee(ctx, jid, q.K, o)
+	if err != nil {
+		return out, fmt.Errorf("job %s is open and escrowed: %w", jid, err)
+	}
+	out.Committee = members
+
+	pubs, err := d.committeeKeys(ctx, jid, members)
+	if err != nil {
+		return out, err
+	}
+
+	sessions, delivered, err := d.deliver(ctx, jid, q, members, pubs, o)
+	if err != nil {
+		return out, fmt.Errorf("job %s is open and escrowed: %w", jid, err)
+	}
+	if err := d.record(jid, "delivered", strings.Join(delivered, ",")); err != nil {
+		return out, fmt.Errorf("job %s is open and escrowed: %w. Restore journal access and run settle %s", jid, err, jid)
+	}
+
+	answers := d.collect(ctx, jid, delivered, sessions, o)
+	verified := d.verifyEngagement(ctx, jid, q, members, answers, o)
+	out.Verified, out.OtherWords = verified.verified(), verified.doubted
+	if len(verified.members) == 0 {
+		if err := d.record(jid, "unverified", "no answer opened with an anchored commitment"); err != nil {
+			return out, fmt.Errorf("job %s is open and escrowed: %w. Nothing more is sent", jid, err)
+		}
+		return out, fmt.Errorf("job %s: no answer arrived that opens under the miner's key and is backed by its on-chain commitment (%s). "+
+			"To recover a late answer, run settle %s with the original relay. Read the escrow with `dendrad query jobs get-job %s`", jid, verified.why, jid, jid)
+	}
+	out.Answer = verified.answer
+
+	printErr, err := d.saveAndDisplay(jid, verified)
+	if err != nil {
+		return out, err
+	}
+
+	reward := uint64(1)
+	if share := q.Escrow / uint64(max(1, len(members))); share > 1 {
+		reward = share
+	}
+	settled, sfee, note := d.settle(ctx, jid, reward, fees.price, left, o)
+	out.Settled, out.SettleFee, out.SettleNote = settled, sfee, note
+	if err := d.record(jid, map[bool]string{true: "settled", false: "settle-pending"}[settled], note); err != nil {
+		return out, errors.Join(fmt.Errorf("job %s: %w. Nothing more is sent. Restore journal access and run settle %s to check the settlement", jid, err, jid), printErr)
+	}
+	return out, printErr
+}
+
+func (d *device) quoteForOpening(ctx context.Context, o options) (*quote, error) {
 	params, models, rp, err := d.readChain(ctx, o)
 	if err != nil {
 		return nil, err
@@ -352,167 +440,136 @@ func (d *device) ask(ctx context.Context, o options) (*outcome, error) {
 		return nil, fmt.Errorf("only %d miner(s) anchor an encryption key, %d needed: nothing is escrowed", n, q.K)
 	}
 
+	return q, nil
+}
+
+type openingFees struct {
+	price      string
+	settlement uint64
+}
+
+func (d *device) openingBudget(ctx context.Context, o options, escrow uint64) (openingFees, error) {
 	gp, err := d.gasPrice(ctx, o.GasPrice)
 	if err != nil {
-		return nil, err
+		return openingFees{}, err
 	}
 	// The bound is a budget. Before opening, it must hold the escrow and the planned fees; then each
 	// transaction is signed only if its fee fits what is left (signAndSend), so that whatever the
 	// node simulates and whatever price it states, the total never passes --max-dndr.
 	settleFee, err := gasFee(settleGasReserve, gp)
 	if err != nil {
-		return nil, err
+		return openingFees{}, err
 	}
 	reserve, err := gasFee(maxGas/5+settleGasReserve, gp) // the open-job budget plus the settlement's
 	if err != nil {
-		return nil, err
+		return openingFees{}, err
 	}
-	if q.Escrow > o.MaxCost || o.MaxCost-q.Escrow < reserve {
-		return nil, fmt.Errorf("the question costs about %s (escrow %s, fees up to %s): above --max-dndr %s, nothing is escrowed",
-			formatDNDR(q.Escrow+reserve), formatDNDR(q.Escrow), formatDNDR(reserve), formatDNDR(o.MaxCost))
+	if escrow > o.MaxCost || o.MaxCost-escrow < reserve {
+		return openingFees{}, fmt.Errorf("the question costs about %s (escrow %s, fees up to %s): above --max-dndr %s, nothing is escrowed",
+			formatDNDR(escrow+reserve), formatDNDR(escrow), formatDNDR(reserve), formatDNDR(o.MaxCost))
 	}
-	left := o.MaxCost - q.Escrow // what the fees may still take
+	left := o.MaxCost - escrow // what the fees may still take
 	// The balance must cover the worst the two transactions can cost within the budget: one
 	// transaction at the gas ceiling, and the settlement's share kept back.
 	oneTx, err := gasFee(maxGas, gp)
 	if err != nil {
-		return nil, err
+		return openingFees{}, err
 	}
-	need := q.Escrow + min(left, oneTx+settleFee)
+	need := escrow + min(left, oneTx+settleFee)
+
+	if err := d.requireBalance(ctx, need); err != nil {
+		return openingFees{}, err
+	}
+	return openingFees{price: gp, settlement: settleFee}, nil
+}
+
+func (d *device) requireBalance(ctx context.Context, need uint64) error {
 	bal, err := d.node.balance(ctx, d.addr)
 	if err != nil {
 		if errors.Is(err, errNotFound) {
-			return nil, d.unfunded()
+			return d.unfunded()
 		}
-		return nil, err
+		return err
 	}
 	if bal < need {
-		return nil, fmt.Errorf("the balance of %s is %s and the question needs up to %s: fund the address first",
+		return fmt.Errorf("the balance of %s is %s and the question needs up to %s: fund the address first",
 			d.addr, formatDNDR(bal), formatDNDR(need))
 	}
 	if _, err := d.node.account(ctx, d.addr); err != nil {
 		if errors.Is(err, errNotFound) {
-			return nil, d.unfunded()
+			return d.unfunded()
 		}
-		return nil, err
-	}
-	// An open-job of an earlier run whose fate was never read could be an escrow in the mempool:
-	// nothing new is sent until it is known.
-	pin, err := d.resolveEarlier(ctx)
-	if err != nil {
-		return nil, err
+		return err
 	}
 
-	jid, err := newJobID()
-	if err != nil {
-		return nil, err
-	}
-	out := &outcome{JobID: jid, Model: q.Model, Escrow: q.Escrow}
-	if err := d.record(jid, "opening", fmt.Sprintf("escrow_udndr=%d model=%s chain=%s max_udndr=%d client=%s", q.Escrow, q.Model, q.ChainID, o.MaxCost, d.addr)); err != nil {
-		return nil, fmt.Errorf("the journal cannot be written, so nothing is spent: %w", err)
-	}
+	return nil
+}
 
-	// 2. the escrow; its fee may not eat the settlement's share of the budget
-	fee, escrowed, err := d.openEscrow(ctx, jid, q, gp, left-min(left, settleFee), pin, o)
-	out.OpenFee = fee
-	if err != nil {
-		if escrowed || fee > 0 {
-			return out, err
-		}
-		return nil, err
-	}
-	left -= min(left, fee)
+func (d *device) confirmOpening(ctx context.Context, jid, model string, escrow uint64) error {
 	rec, err := d.node.job(ctx, jid)
 	if err != nil {
-		return out, fmt.Errorf("job %s: the chain's record could not be read after opening: %w", jid, err)
+		return fmt.Errorf("job %s: the chain's record could not be read after opening: %w", jid, err)
 	}
-	if rec.Client != d.addr || rec.Fee != q.Escrow || !rec.open() {
-		return out, fmt.Errorf("job %s: the chain's record (client %s, fee %d, state %q) is not the escrow that was sent", jid, rec.Client, rec.Fee, rec.State)
+	if rec.Client != d.addr || rec.ModelID != model || rec.Fee != escrow || !rec.open() {
+		return fmt.Errorf("job %s: the chain's record (client %s, model %q, fee %d, state %q) is not the escrow that was sent",
+			jid, rec.Client, rec.ModelID, rec.Fee, rec.State)
 	}
 	if err := d.record(jid, "opened", fmt.Sprintf("fee_udndr=%d", rec.Fee)); err != nil {
-		return out, fmt.Errorf("job %s is open and escrowed: %w. Nothing more is sent", jid, err)
+		return fmt.Errorf("job %s is open and escrowed: %w. Nothing more is sent", jid, err)
 	}
-	d.say("job %s opened, escrow %s", jid, formatDNDR(q.Escrow))
+	d.say("job %s opened, escrow %s", jid, formatDNDR(escrow))
 
-	// 3. the committee and its keys
-	members, err := d.waitCommittee(ctx, jid, q.K, o)
-	if err != nil {
-		return out, fmt.Errorf("job %s is open and escrowed: %w", jid, err)
-	}
-	out.Committee = members
+	return nil
+}
+
+func (d *device) committeeKeys(ctx context.Context, jid string, members []string) (map[string][]byte, error) {
 	pubs := make(map[string][]byte, len(members))
 	for _, mid := range members {
 		m, err := d.node.minerRecord(ctx, mid)
 		if err != nil {
-			return out, fmt.Errorf("job %s is open and escrowed, the prompt was not sealed: %w", jid, err)
+			return nil, fmt.Errorf("job %s is open and escrowed, the prompt was not sealed: %w", jid, err)
 		}
 		raw, err := hex.DecodeString(m.EncPub)
 		if err != nil || len(raw) != 32 {
-			return out, fmt.Errorf("job %s is open and escrowed, the prompt was not sealed: miner %s has no usable anchored encryption key", jid, mid)
+			return nil, fmt.Errorf("job %s is open and escrowed, the prompt was not sealed: miner %s has no usable anchored encryption key", jid, mid)
 		}
 		pubs[mid] = raw
 	}
 
-	// 4. seal and deposit
-	sessions, delivered, err := d.deliver(ctx, jid, q, members, pubs, o)
-	if err != nil {
-		return out, fmt.Errorf("job %s is open and escrowed: %w", jid, err)
-	}
-	if err := d.record(jid, "delivered", strings.Join(delivered, ",")); err != nil {
-		return out, fmt.Errorf("job %s is open and escrowed: %w. Restore journal access and run settle %s", jid, err, jid)
-	}
+	return pubs, nil
+}
 
-	// 5, 6. answers, then each miner's commitment
-	answers := d.collect(ctx, jid, delivered, sessions, o)
-	verified := d.verifyEngagement(ctx, jid, q, members, answers, o)
-	out.Verified, out.OtherWords = verified.verified(), verified.doubted
-	if len(verified.members) == 0 {
-		if err := d.record(jid, "unverified", "no answer opened with an anchored commitment"); err != nil {
-			return out, fmt.Errorf("job %s is open and escrowed: %w. Nothing more is sent", jid, err)
-		}
-		return out, fmt.Errorf("job %s: no answer arrived that opens under the miner's key and is backed by its on-chain commitment (%s). "+
-			"To recover a late answer, run settle %s with the original relay. Read the escrow with `dendrad query jobs get-job %s`", jid, verified.why, jid, jid)
-	}
-	out.Answer = verified.answer
+// A print error alone still permits settlement of a saved answer.
+func (d *device) saveAndDisplay(jid string, verified verdict) (printErr, errorToStop error) {
 	saved, keepErr := d.keepAnswer(jid, verified)
-	var printErr error
+
 	if d.answer != nil {
-		printErr = d.answer(out.Answer)
+		printErr = d.answer(verified.answer)
 	}
 	if keepErr != nil {
 		if printErr != nil {
 			if !saved {
-				return out, fmt.Errorf("%w. Writing the verified answer to standard output also failed (%v). Restore answer file write access and retry with a writable output and the original relay", keepErr, printErr)
+				return nil, fmt.Errorf("%w. Writing the verified answer to standard output also failed (%v). Restore answer file write access and retry with a writable output and the original relay", keepErr, printErr)
 			}
-			return out, fmt.Errorf("%w. Writing the verified answer to standard output also failed (%v). Use a writable output when you retry", keepErr, printErr)
+			return nil, fmt.Errorf("%w. Writing the verified answer to standard output also failed (%v). Use a writable output when you retry", keepErr, printErr)
 		}
 		if !saved && d.answer != nil {
 			if !d.answerOnTerminal {
-				return out, fmt.Errorf("%w. Standard output is not a terminal. Restore write access to %q before retrying with the original relay",
+				return nil, fmt.Errorf("%w. Standard output is not a terminal. Restore write access to %q before retrying with the original relay",
 					keepErr, d.journal.jobFile(jid, ".answer"))
 			}
 			if err := d.record(jid, "verified-terminal", strings.Join(verified.members, ",")); err != nil {
-				return out, fmt.Errorf("%w. Recording the displayed answer also failed (%w). Restore journal write access and retry with the original relay", keepErr, err)
+				return nil, fmt.Errorf("%w. Recording the displayed answer also failed (%w). Restore journal write access and retry with the original relay", keepErr, err)
 			}
 		}
-		return out, keepErr
+		return nil, keepErr
 	}
 	if printErr != nil {
 		printErr = fmt.Errorf("job %s: writing the verified answer to standard output failed (%w). Read the saved answer in %q or run settle %s with a writable output",
 			jid, printErr, d.journal.jobFile(jid, ".answer"), jid)
 	}
 
-	// 7. settlement
-	reward := uint64(1)
-	if share := q.Escrow / uint64(max(1, len(members))); share > 1 {
-		reward = share
-	}
-	settled, sfee, note := d.settle(ctx, jid, reward, gp, left, o)
-	out.Settled, out.SettleFee, out.SettleNote = settled, sfee, note
-	if err := d.record(jid, map[bool]string{true: "settled", false: "settle-pending"}[settled], note); err != nil {
-		return out, errors.Join(fmt.Errorf("job %s: %w. Nothing more is sent. Restore journal access and run settle %s to check the settlement", jid, err, jid), printErr)
-	}
-	return out, printErr
+	return printErr, nil
 }
 
 func (d *device) gasPrice(ctx context.Context, price string) (string, error) {
@@ -1193,11 +1250,61 @@ func (d *device) resolveEarlier(ctx context.Context) (pin *uint64, err error) {
 	if err != nil {
 		return nil, err
 	}
-	blocked := func(p pendingOpen, why string) error {
-		return fmt.Errorf("an earlier run sent open-job for job %s (tx %s) and what became of it is not known (%s): "+
-			"nothing is sent until its outcome or the transaction that used its sequence is known", p.jid, p.hash, why)
+
+	occupants := d.openingEvidence(evidence)
+	if len(pend) == 0 {
+		return nil, nil
 	}
-	occupants := map[chainSequence]sequenceEvidence{}
+
+	claims, open, err := d.readOpeningClaims(ctx, pend, occupants)
+	if err != nil {
+		return nil, err
+	}
+	var height uint64
+	for _, p := range pend {
+		if p.limit > 0 {
+			if h, err := d.chainHeightBeyondTwice(ctx); err == nil {
+				height = h
+			}
+			break
+		}
+	}
+	acct, err := d.node.account(ctx, d.addr)
+	if err != nil {
+		return nil, pend[0].blocked("the account could not be read: " + clipText(err.Error(), 100))
+	}
+	for _, c := range claims {
+		if acct.Sequence <= c.p.seq { // the node's word on this entry does not fit the account's sequence
+			open = append(open, c.p)
+			continue
+		}
+		if err := d.finishClaim(ctx, occupants, c); err != nil {
+			return nil, err
+		}
+	}
+
+	var remaining []pendingOpen
+	for _, p := range open {
+		resolved, err := d.resolvePending(ctx, p, acct, occupants)
+		if err != nil {
+			return nil, err
+		}
+		if !resolved {
+			remaining = append(remaining, p)
+		}
+	}
+	return d.pinOpenings(remaining, acct.Sequence, height)
+}
+
+func (p pendingOpen) blocked(why string) error {
+	return fmt.Errorf("an earlier run sent open-job for job %s (tx %s) and what became of it is not known (%s): "+
+		"nothing is sent until its outcome or the transaction that used its sequence is known", p.jid, p.hash, why)
+}
+
+type openingEvidence map[chainSequence]sequenceEvidence
+
+func (d *device) openingEvidence(evidence []sequenceEvidence) openingEvidence {
+	occupants := openingEvidence{}
 	for _, e := range evidence {
 		prior := occupants[e.slot]
 		known := prior.merge(e)
@@ -1206,52 +1313,51 @@ func (d *device) resolveEarlier(ctx context.Context) (pin *uint64, err error) {
 		}
 		occupants[e.slot] = known
 	}
-	slot := func(p pendingOpen) chainSequence { return chainSequence{p.chain, d.addr, p.seq} }
-	knownOccupant := func(p pendingOpen, client string) sequenceEvidence {
-		known := occupants[chainSequence{p.chain, client, p.seq}]
-		if p.chain == "" {
-			// A pending opening without a chain name can use local evidence from this chain.
-			known = known.merge(occupants[chainSequence{d.net.ChainID, client, p.seq}])
-		}
-		return known
+
+	return occupants
+}
+
+func (occupants openingEvidence) lookup(p pendingOpen, client, chain string) sequenceEvidence {
+	known := occupants[chainSequence{p.chain, client, p.seq}]
+	if p.chain == "" {
+		// A pending opening without a chain name can use local evidence from this chain.
+		known = known.merge(occupants[chainSequence{chain, client, p.seq}])
 	}
-	if len(pend) == 0 {
-		return nil, nil
-	}
-	// What the node says of each entry: its job read under this account, or its transaction read in a
-	// block with a code other than zero. Each is a claim, not yet a proof: it is taken only when the
-	// account, read after it, shows a sequence past the entry's (an opening that was included, failed
-	// or not, used its sequence). A node that lies on this one value only is then caught, and the
-	// entry stays pending.
-	type claim struct {
-		p       pendingOpen
-		job     *jobRecord
-		code    uint64
-		indexed bool
-	}
-	var claims []claim
+	return known
+}
+
+// A job or a failed receipt is only a claim until the account sequence advances.
+type openingClaim struct {
+	p       pendingOpen
+	job     *jobRecord
+	code    uint64
+	indexed bool
+}
+
+func (d *device) readOpeningClaims(ctx context.Context, pend []pendingOpen, occupants openingEvidence) ([]openingClaim, []pendingOpen, error) {
+	var claims []openingClaim
 	var open []pendingOpen
 	for _, p := range pend {
 		if p.client != "" && p.client != d.addr {
-			return nil, blocked(p, d.foreignOpening(p.jid, p.client).Error())
+			return nil, nil, p.blocked(d.foreignOpening(p.jid, p.client).Error())
 		}
 		if p.chain != "" && p.chain != d.net.ChainID {
-			return nil, blocked(p, "the opening belongs to another chain")
+			return nil, nil, p.blocked("the opening belongs to another chain")
 		}
-		if legacy := knownOccupant(p, ""); legacy.hash != "" {
+		if legacy := occupants.lookup(p, "", d.net.ChainID); legacy.hash != "" {
 			d.say("Journal entry %s has no recorded client. If you verify that it belongs to another account, back up the journal and move all lines for %s together to that account's separate journal.", legacy.jid, legacy.jid)
 		}
-		if conflict := knownOccupant(p, d.addr).conflict; conflict != "" {
-			return nil, blocked(p, conflict)
+		if conflict := occupants.lookup(p, d.addr, d.net.ChainID).conflict; conflict != "" {
+			return nil, nil, p.blocked(conflict)
 		}
 		rec, err := d.ownOpeningJob(ctx, p)
 		switch {
 		case err == nil:
-			claims = append(claims, claim{p: p, job: &rec})
+			claims = append(claims, openingClaim{p: p, job: &rec})
 			continue
 		case errors.Is(err, errWrongJob), errors.Is(err, errForeignOpening):
-			return nil, blocked(p, err.Error())
-		case err != nil && !errors.Is(err, errNotFound):
+			return nil, nil, p.blocked(err.Error())
+		case !errors.Is(err, errNotFound):
 			p.readErr = fmt.Errorf("the job could not be read: %w", err)
 			p.jobUnreadable = true
 			if p.client != "" {
@@ -1264,163 +1370,150 @@ func (d *device) resolveEarlier(ctx context.Context) (pin *uint64, err error) {
 		res, err := d.openingReceipt(ctx, p.hash, p.seq, false)
 		switch {
 		case err == nil && res.Code != 0:
-			claims = append(claims, claim{p: p, code: res.Code})
+			claims = append(claims, openingClaim{p: p, code: res.Code})
 			continue
 		case err == nil, errors.Is(err, errNoCode):
-			return nil, blocked(p, "the transaction is in a block and the job is not readable")
+			return nil, nil, p.blocked("the transaction is in a block and the job is not readable")
 		case errors.Is(err, errNodeUnavailable):
 			p.hashUnavailable = true
 			if !p.jobUnreadable {
 				p.readErr = fmt.Errorf("the transaction could not be read: %w", err)
 			}
 		case !errors.Is(err, errNotFound):
-			return nil, blocked(p, "the transaction could not be read: "+err.Error())
+			return nil, nil, p.blocked("the transaction could not be read: " + err.Error())
 		}
 		open = append(open, p)
 	}
-	// the height first, then the account (see above): the height only marks entries, it never closes one
-	var height uint64
-	for _, p := range pend {
-		if p.limit > 0 {
-			if h, err := d.chainHeightBeyondTwice(ctx); err == nil {
-				height = h
-			}
-			break
+
+	return claims, open, nil
+}
+
+func (d *device) finishClaim(ctx context.Context, occupants openingEvidence, c openingClaim) error {
+	e := sequenceEvidence{slot: chainSequence{c.p.chain, d.addr, c.p.seq}, jid: c.p.jid, hash: c.p.hash, opened: true}
+	if conflict := occupants.lookup(c.p, d.addr, d.net.ChainID).merge(e).conflict; conflict != "" {
+		return c.p.blocked(conflict)
+	}
+	if c.job == nil {
+		// Read the job after the account has moved so an opening that landed between reads shows up.
+		rec, err := d.ownOpeningJob(ctx, c.p)
+		switch {
+		case err == nil && c.indexed && c.code != 0:
+			return c.p.blocked("the job conflicts with the indexed result code")
+		case err == nil:
+			c.job = &rec
+		case !errors.Is(err, errNotFound):
+			return c.p.blocked("the job could not be read: " + err.Error())
 		}
 	}
-	acct, err := d.node.account(ctx, d.addr)
+	if c.job == nil {
+		if c.code == 0 {
+			return c.p.blocked("the indexed opening succeeded but its job is not readable")
+		}
+		return d.record(c.p.jid, "failed-in-block", fmt.Sprintf("code=%d", c.code))
+	}
+	if err := d.record(c.p.jid, "opened", fmt.Sprintf("found later; fee_udndr=%d", c.job.Fee)); err != nil {
+		return err
+	}
+	occupants[e.slot] = e
+	d.say("job %s from an earlier run is open on chain with an escrow: it is not touched by this run", c.p.jid)
+	return nil
+}
+
+func (d *device) resolvePending(ctx context.Context, p pendingOpen, acct account, occupants openingEvidence) (bool, error) {
+	known := occupants.lookup(p, d.addr, d.net.ChainID)
+	if known.conflict != "" {
+		return false, p.blocked(known.conflict)
+	}
+	opened := known
+	if opened.hash == "" {
+		legacy := occupants.lookup(p, "", d.net.ChainID)
+		if legacy.conflict == "" && legacy.opened {
+			opened = legacy
+		}
+	}
+	if opened.opened && !strings.EqualFold(opened.hash, p.hash) && acct.Sequence > p.seq {
+		rec, err := d.ownOpeningJob(ctx, p)
+		switch {
+		case err == nil:
+			if err := d.finishClaim(ctx, occupants, openingClaim{p: p, job: &rec}); err != nil {
+				return false, err
+			}
+			return true, nil
+		case !errors.Is(err, errNotFound):
+			return false, p.blocked("the job could not be read: " + err.Error())
+		}
+		// A legacy entry can belong to a different account sharing the journal.
+		// Two unnamed entries also occur in journals that predate the client field.
+		sameAccount := opened.slot.client == d.addr
+		if !sameAccount {
+			owner, err := d.node.job(ctx, opened.jid)
+			sameAccount = err == nil && owner.Client == d.addr || errors.Is(err, errNotFound) && p.client == ""
+		}
+		if sameAccount {
+			if err := d.record(p.jid, "open-abandoned", sequenceTakenBy+opened.hash); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	if acct.Sequence > p.seq && p.chain != "" {
+		return true, d.resolveIndexedOpening(ctx, p, acct, occupants, known)
+	}
+	if p.readErr != nil && (p.jobUnreadable || acct.Sequence != p.seq) {
+		return false, p.blocked(p.readErr.Error())
+	}
+
+	return false, nil
+}
+
+func (d *device) resolveIndexedOpening(ctx context.Context, p pendingOpen, acct account, occupants openingEvidence, known sequenceEvidence) error {
+	occupant, err := d.sequenceOccupant(ctx, p.chain, p.seq, acct.Number)
 	if err != nil {
-		return nil, blocked(pend[0], "the account could not be read: "+clipText(err.Error(), 100))
+		return p.blocked("no proof for the account sequence: " + err.Error())
 	}
-	finish := func(c claim) error {
-		e := sequenceEvidence{slot: slot(c.p), jid: c.p.jid, hash: c.p.hash, opened: true}
-		if conflict := knownOccupant(c.p, d.addr).merge(e).conflict; conflict != "" {
-			return blocked(c.p, conflict)
+	if known.hash != "" && !strings.EqualFold(occupant.Hash, known.hash) {
+		why := fmt.Sprintf("the sequence index names %s, but the journal records %s for job %s", occupant.Hash, known.hash, known.jid)
+		if known.line > 0 && !known.opened {
+			why += fmt.Sprintf(". Verify job %s and both transactions on a trusted node. If the abandonment was wrong, back up %s and delete line %d only if its full content matches %q. Keep the final newline, save the journal and retry", known.jid, d.journal.path, known.line, known.lineText)
 		}
-		if c.job == nil {
-			// Read the job after the account has moved so an opening that landed between reads shows up.
-			rec, err := d.ownOpeningJob(ctx, c.p)
-			switch {
-			case err == nil && c.indexed && c.code != 0:
-				return blocked(c.p, "the job conflicts with the indexed result code")
-			case err == nil:
-				c.job = &rec
-			case err != nil && !errors.Is(err, errNotFound):
-				return blocked(c.p, "the job could not be read: "+err.Error())
-			}
-		}
-		if c.job == nil {
-			if c.code == 0 {
-				return blocked(c.p, "the indexed opening succeeded but its job is not readable")
-			}
-			return d.record(c.p.jid, "failed-in-block", fmt.Sprintf("code=%d", c.code))
-		}
-		if err := d.record(c.p.jid, "opened", fmt.Sprintf("found later; fee_udndr=%d", c.job.Fee)); err != nil {
-			return err
-		}
-		occupants[e.slot] = e
-		d.say("job %s from an earlier run is open on chain with an escrow: it is not touched by this run", c.p.jid)
-		return nil
+		return p.blocked(why)
 	}
-	for _, c := range claims {
-		if acct.Sequence <= c.p.seq { // the node's word on this entry does not fit the account's sequence
-			open = append(open, c.p)
-			continue
-		}
-		if err := finish(c); err != nil {
-			return nil, err
-		}
+	current, err := d.node.account(ctx, d.addr)
+	if err != nil {
+		return p.blocked("the account could not be read: " + err.Error())
 	}
-	var cand []pendingOpen
-	for _, p := range open {
-		known := knownOccupant(p, d.addr)
-		if known.conflict != "" {
-			return nil, blocked(p, known.conflict)
-		}
-		opened := known
-		if opened.hash == "" {
-			legacy := knownOccupant(p, "")
-			if legacy.conflict == "" && legacy.opened {
-				opened = legacy
-			}
-		}
-		if opened.opened && !strings.EqualFold(opened.hash, p.hash) && acct.Sequence > p.seq {
-			rec, err := d.ownOpeningJob(ctx, p)
-			switch {
-			case err == nil:
-				if err := finish(claim{p: p, job: &rec}); err != nil {
-					return nil, err
-				}
-				continue
-			case !errors.Is(err, errNotFound):
-				return nil, blocked(p, "the job could not be read: "+err.Error())
-			}
-			// A legacy entry can belong to a different account sharing the journal.
-			// Two unnamed entries also occur in journals that predate the client field.
-			sameAccount := opened.slot.client == d.addr
-			if !sameAccount {
-				owner, err := d.node.job(ctx, opened.jid)
-				sameAccount = err == nil && owner.Client == d.addr || errors.Is(err, errNotFound) && p.client == ""
-			}
-			if sameAccount {
-				if err := d.record(p.jid, "open-abandoned", sequenceTakenBy+opened.hash); err != nil {
-					return nil, err
-				}
-				continue
-			}
-		}
-		if acct.Sequence > p.seq && p.chain != "" {
-			occupant, err := d.sequenceOccupant(ctx, p.chain, p.seq, acct.Number)
-			if err != nil {
-				return nil, blocked(p, "no proof for the account sequence: "+err.Error())
-			}
-			if known.hash != "" && !strings.EqualFold(occupant.Hash, known.hash) {
-				why := fmt.Sprintf("the sequence index names %s, but the journal records %s for job %s", occupant.Hash, known.hash, known.jid)
-				if known.line > 0 && !known.opened {
-					why += fmt.Sprintf(". Verify job %s and both transactions on a trusted node. If the abandonment was wrong, back up %s and delete line %d only if its full content matches %q. Keep the final newline, save the journal and retry", known.jid, d.journal.path, known.line, known.lineText)
-				}
-				return nil, blocked(p, why)
-			}
-			current, err := d.node.account(ctx, d.addr)
-			if err != nil {
-				return nil, blocked(p, "the account could not be read: "+err.Error())
-			}
-			if current.Number != acct.Number || current.Sequence < acct.Sequence {
-				return nil, blocked(p, "the account changed or its sequence went back during the lookup")
-			}
-			if strings.EqualFold(occupant.Hash, p.hash) {
-				if err := finish(claim{p: p, code: occupant.Code, indexed: true}); err != nil {
-					return nil, err
-				}
-			} else {
-				if _, err := d.ownOpeningJob(ctx, p); err == nil {
-					return nil, blocked(p, "the job exists but the index names a different opening")
-				} else if errors.Is(err, errWrongJob) || errors.Is(err, errForeignOpening) ||
-					!errors.Is(err, errNotFound) && (!p.jobUnreadable || p.hashUnavailable) {
-					return nil, blocked(p, "the job could not be read: "+err.Error())
-				}
-				if err := d.record(p.jid, "open-abandoned", sequenceTakenBy+occupant.Hash); err != nil {
-					return nil, err
-				}
-				occupants[slot(p)] = sequenceEvidence{slot: slot(p), jid: p.jid, hash: occupant.Hash}
-			}
-			continue
-		}
-		if p.readErr != nil && (p.jobUnreadable || acct.Sequence != p.seq) {
-			return nil, blocked(p, p.readErr.Error())
-		}
-		cand = append(cand, p)
+	if current.Number != acct.Number || current.Sequence < acct.Sequence {
+		return p.blocked("the account changed or its sequence went back during the lookup")
 	}
+	if strings.EqualFold(occupant.Hash, p.hash) {
+		return d.finishClaim(ctx, occupants, openingClaim{p: p, code: occupant.Code, indexed: true})
+	}
+	if _, err := d.ownOpeningJob(ctx, p); err == nil {
+		return p.blocked("the job exists but the index names a different opening")
+	} else if errors.Is(err, errWrongJob) || errors.Is(err, errForeignOpening) ||
+		!errors.Is(err, errNotFound) && (!p.jobUnreadable || p.hashUnavailable) {
+		return p.blocked("the job could not be read: " + err.Error())
+	}
+	if err := d.record(p.jid, "open-abandoned", sequenceTakenBy+occupant.Hash); err != nil {
+		return err
+	}
+
+	slot := chainSequence{p.chain, d.addr, p.seq}
+	occupants[slot] = sequenceEvidence{slot: slot, jid: p.jid, hash: occupant.Hash}
+	return nil
+}
+
+func (d *device) pinOpenings(cand []pendingOpen, sequence, height uint64) (*uint64, error) {
 	if len(cand) == 0 {
 		return nil, nil
 	}
 	for _, p := range cand[1:] {
 		if p.seq != cand[0].seq {
-			return nil, blocked(p, "several earlier openings are pending at different sequences")
+			return nil, p.blocked("several earlier openings are pending at different sequences")
 		}
 	}
-	if acct.Sequence != cand[0].seq {
-		return nil, blocked(cand[0], fmt.Sprintf("the account's sequence is %d, the opening was signed at %d and nothing proves what became of it", acct.Sequence, cand[0].seq))
+	if sequence != cand[0].seq {
+		return nil, cand[0].blocked(fmt.Sprintf("the account's sequence is %d, the opening was signed at %d and nothing proves what became of it", sequence, cand[0].seq))
 	}
 	for _, p := range cand {
 		step, why := "open-released", "pending: the next open-job is signed at its sequence, and the entry stays until it is proven"

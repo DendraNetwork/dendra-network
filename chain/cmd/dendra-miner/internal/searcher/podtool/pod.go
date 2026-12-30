@@ -32,9 +32,7 @@ type podOptions struct {
 	models   string // those that may search, for the log
 }
 
-// Pod runs the search of a rented machine until ctx ends: the door, the searcher and the search tool. It reads one line first, the
-// models of the pod, because the pod starts it before it has chosen them. Whatever stops the search is one sentence in the log and
-// no error: the pod mines without it. able keeps, of some models, those that this image lets search.
+// Pod runs the rented host's search processes for the lifetime of the context.
 func Pod(ctx context.Context, args []string, in io.Reader, out io.Writer, able func(models []string) []string) error {
 	say := said{out}
 	ctx, stop := withParent(ctx)
@@ -96,9 +94,7 @@ func Pod(ctx context.Context, args []string, in io.Reader, out io.Writer, able f
 	return nil
 }
 
-// withParent ends with ctx, or with the process that started this one: the script of the pod. The kernel has a signal for that, and
-// forgets it when a thread takes another number for files (nameless). A script that is not the first process of its container would
-// leave the search behind.
+// Stop with the parent process even when its context cannot be cancelled.
 func withParent(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, stop := context.WithCancel(ctx)
 	parent := os.Getppid()
@@ -117,7 +113,6 @@ func withParent(ctx context.Context) (context.Context, context.CancelFunc) {
 	return ctx, stop
 }
 
-// said marks each line of the search in the log of the pod.
 type said struct{ to io.Writer }
 
 func (s said) Write(b []byte) (int, error) {

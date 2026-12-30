@@ -28,13 +28,12 @@ const (
 
 var netLatest = netNow.Add(-5 * time.Second)
 
-const netInfoText = `# Dendra testnet - public network info.
-CHAIN_ID=dendra-testnet
+const netInfoText = `# Dendra mainnet - public network info.
+CHAIN_ID=dendra
 # Consensus epoch of the running network.
 CONSENSUS_EPOCH=15
 CONSENSUS_EPOCH_PROVEN=1
 KIT_VERSION=4
-DENDRA_FINAL_SEASON_URL=https://example.invalid/final-season/v1
 KIT_MIN=3
 KIT_DEADLINE=2026-10-24T12:00:00Z
 REQUEST_PRICE_UDNDR=8280
@@ -52,9 +51,8 @@ const netSeedJSON = `{"committee_seed_source":"1","committee_min_vrf_contributor
 	`"latest_contributors":"5","has_recent_seed":true,"current_height":"480000","contributor_power_bps":"10000",` +
 	`"committee_min_vrf_power_bps":"6667"}`
 
-const netSeasonJSON = `{"day":27,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[0,1,6]}`
-
 type netFake struct {
+	chain  string
 	t      *testing.T
 	srv    *httptest.Server
 	mu     sync.Mutex
@@ -64,21 +62,25 @@ type netFake struct {
 
 // newNetFake serves the healthy network. A test replaces a route to break or change one endpoint.
 func newNetFake(t *testing.T) *netFake {
+	return newChainFake(t, "dendra")
+}
+
+func newChainFake(t *testing.T, id string) *netFake {
 	t.Helper()
-	f := &netFake{t: t, routes: map[string]func(*http.Request) (int, string){}}
+	f := &netFake{chain: id, t: t, routes: map[string]func(*http.Request) (int, string){}}
 	body := func(s string) func(*http.Request) (int, string) {
 		return func(*http.Request) (int, string) { return 200, s }
 	}
-	f.routes["/rpc/status"] = body(rpcJSON(strconv.Itoa(netHeight), netLatest.Format(time.RFC3339Nano), false))
+	f.routes["/rpc/status"] = body(statusFor(id, strconv.Itoa(netHeight), netLatest.Format(time.RFC3339Nano), false))
 	f.routes["/rpc/block"] = func(r *http.Request) (int, string) {
 		h, err := strconv.Atoi(r.URL.Query().Get("height"))
 		if err != nil {
 			return 400, "bad height"
 		}
-		return 200, blockJSON(h, netLatest.Add(-netSpan).Format(time.RFC3339Nano))
+		return 200, blockFor(id, strconv.Itoa(h), netLatest.Add(-netSpan).Format(time.RFC3339Nano))
 	}
 	f.routes["/capacity"] = body(netCapacityJSON)
-	f.routes["/network-info.txt"] = body(netInfoText)
+	f.routes["/network-info.txt"] = body(strings.Replace(netInfoText, "CHAIN_ID=dendra", "CHAIN_ID="+id, 1))
 	f.routes["/rest/cosmos/gov/v1/proposals"] = func(r *http.Request) (int, string) {
 		// The request must ask for the proposals in their voting period, and say how many it takes.
 		if r.URL.Query().Get("proposal_status") != govVoting || r.URL.Query().Get("pagination.limit") == "" {
@@ -86,7 +88,6 @@ func newNetFake(t *testing.T) *netFake {
 		}
 		return 200, netProposalsJSON
 	}
-	f.routes["/final-season/v1/status"] = body(netSeasonJSON)
 	f.routes["/rest/dendra/jobs/v1/params"] = body(`{"params":{"min_stake":"1000000","min_kit_version":"4","audit_sample_bps":"2000"}}`)
 	f.routes["/rest/dendra/jobs/v1/committee_seed_health"] = body(netSeedJSON)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +108,11 @@ func newNetFake(t *testing.T) *netFake {
 }
 
 func blockJSON(height int, ts string) string {
-	return fmt.Sprintf(`{"result":{"block":{"header":{"height":%q,"time":%q}}}}`, strconv.Itoa(height), ts)
+	return blockFor("dendra", strconv.Itoa(height), ts)
+}
+
+func blockFor(chain, height, ts string) string {
+	return fmt.Sprintf(`{"result":{"block":{"header":{"chain_id":%q,"height":%q,"time":%q}}}}`, chain, height, ts)
 }
 
 func (f *netFake) body(path, s string) {
@@ -121,7 +126,7 @@ func (f *netFake) fail(path string, code int) {
 func (f *netFake) env(extra map[string]string) func(string) string {
 	m := map[string]string{
 		setNetRPC: f.srv.URL + "/rpc", setNetREST: f.srv.URL + "/rest", setNetCapacity: f.srv.URL + "/capacity",
-		setNetInfo: f.srv.URL + "/network-info.txt", setProgramme: f.srv.URL + "/final-season/v1",
+		setNetInfo: f.srv.URL + "/network-info.txt",
 	}
 	for k, v := range extra {
 		m[k] = v
@@ -157,8 +162,6 @@ kits        kit 4: 57, kit 3: 11 (proven nodes)
 judges      53 active, declared
 proposals   1 in their voting period
             #3 "Set min_kit_version to 4", ends 2026-11-05 16:08 UTC (in 6 h), expedited
-season      day 27, ends 2026-11-08 00:00 UTC (in 2 days)
-ungraded    ranked days 0,1,6
 `
 
 func TestNetworkNormalReply(t *testing.T) {
@@ -189,8 +192,14 @@ func TestNetworkNormalReply(t *testing.T) {
 func TestNetworkWindowSettingAndYoungChain(t *testing.T) {
 	f := newNetFake(t)
 	f.routes["/rpc/block"] = func(r *http.Request) (int, string) {
-		h, _ := strconv.Atoi(r.URL.Query().Get("height"))
+		h, err := strconv.Atoi(r.URL.Query().Get("height"))
+		if err != nil {
+			return 400, "bad height"
+		}
 		return 200, blockJSON(h, netLatest.Add(-100*time.Second).Format(time.RFC3339Nano))
+	}
+	if code, _ := f.routes["/rpc/block"](httptest.NewRequest("GET", "/rpc/block?height=5junk", nil)); code != 400 {
+		t.Errorf("malformed fixture request returned %d", code)
 	}
 	out, code := f.run(map[string]string{setNetWindow: "50"})
 	if code != 0 {
@@ -210,10 +219,9 @@ func TestNetworkWindowSettingAndYoungChain(t *testing.T) {
 func TestNetworkReplyWithZeroFieldsOmitted(t *testing.T) {
 	f := newNetFake(t)
 	f.body("/capacity", `{"onchain":{"measured":true,"present":0},"verified":{"judge_roles":{}}}`)
-	f.body("/final-season/v1/status", `{"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`)
 	f.body("/rest/cosmos/gov/v1/proposals", `{}`)
 	f.body("/rest/dendra/jobs/v1/params", `{"params":{"min_stake":"1000000"}}`)
-	f.body("/network-info.txt", "CONSENSUS_EPOCH=15\nCHAIN_ID=dendra-testnet\n")
+	f.body("/network-info.txt", "CONSENSUS_EPOCH=15\nCHAIN_ID=dendra\n")
 	out, code := f.run(nil)
 	if code != 0 {
 		t.Errorf("zero fields omitted must exit 0, got %d:\n%s", code, out)
@@ -229,8 +237,6 @@ func TestNetworkReplyWithZeroFieldsOmitted(t *testing.T) {
 		"kits        none (proven nodes)\n",
 		"judges      0 active, declared\n",
 		"proposals   none in their voting period\n",
-		"season      day 0, ends 2026-11-08 00:00 UTC (in 2 days)\n",
-		"ungraded    no ranked day without a grade\n",
 	} {
 		contains(t, "zero fields", out, want)
 	}
@@ -251,12 +257,6 @@ func TestNetworkNullAndMalformedFiguresAreUnknown(t *testing.T) {
 		{"kit key not a number", "/capacity",
 			`{"live_nodes":3,"onchain":{"measured":true,"present":0},"verified":{"live_nodes":3,"judge_roles":{},"kit_versions":{"x":3}}}`,
 			"kits        ?\n", "not a kit number"},
-		{"null ended", "/final-season/v1/status",
-			`{"day":3,"ended":null,"rules":{"end_time":"2026-11-08T00:00:00Z"},"ungraded_ranked_days":[]}`,
-			"season      ?\n", "could not measure ended"},
-		{"list of ungraded days absent", "/final-season/v1/status",
-			`{"day":3,"ended":false,"rules":{"end_time":"2026-11-08T00:00:00Z"}}`,
-			"ungraded    ?\n", "lacks ungraded_ranked_days"},
 		{"proposal of another status", "/rest/cosmos/gov/v1/proposals",
 			`{"proposals":[{"id":"9","title":"t","status":"PROPOSAL_STATUS_PASSED","voting_end_time":"2026-11-05T16:00:00Z"}]}`,
 			"proposals   ?\n", "PROPOSAL_STATUS_PASSED"},
@@ -314,9 +314,8 @@ func TestNetworkFailedEndpoint(t *testing.T) {
 	}{
 		{"/rpc/status", "chain", []string{"height      ?\n", "interval    ? (asked over"}, "judges      53 active"},
 		{"/capacity", "capacity", []string{"active miners ?\n", "nodes       ? live, ? proven\n", "kits        ?\n", "judges      ? active, declared\n"}, "height      480,000"},
-		{"/rest/cosmos/gov/v1/proposals", "proposals", []string{"proposals   ?\n"}, "season      day 27"},
-		{"/final-season/v1/status", "season", []string{"season      ?\n", "ungraded    ?\n"}, "proposals   1 in their voting period"},
-		{"/rest/dendra/jobs/v1/params", "jobs-params", []string{"min kit     ?\n"}, "season      day 27"},
+		{"/rest/cosmos/gov/v1/proposals", "proposals", []string{"proposals   ?\n"}, "active miners 68"},
+		{"/rest/dendra/jobs/v1/params", "jobs-params", []string{"min kit     ?\n"}, "active miners 68"},
 		{"/network-info.txt", "network-info", []string{"epoch       ?\n", "kit         version ?, floor ?"}, "active miners 68"},
 	}
 	for _, c := range cases {
@@ -404,9 +403,6 @@ func TestReadNetworkStructure(t *testing.T) {
 	if len(n.Proposals.Voting) != 1 || n.Proposals.Voting[0].ID != "3" || !n.Proposals.Voting[0].EndsAt.Equal(time.Date(2026, 11, 5, 16, 8, 58, 609757314, time.UTC)) {
 		t.Errorf("proposals: %+v", n.Proposals)
 	}
-	if n.Season.Day.n != 27 || n.Season.Ended.v || len(n.Season.Ungraded) != 3 {
-		t.Errorf("season: %+v", n.Season)
-	}
 	// Every unknown figure has a reason: the output has a "?" exactly when it has an unreadable line.
 	f.fail("/capacity", 500)
 	n = a.readNetwork(t.Context(), nc)
@@ -440,9 +436,9 @@ func TestNetworkDefaultsArePublic(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := netConfig{
-		rpc: "https://testnet-api.dendranetwork.com/rpc", rest: "https://testnet-api.dendranetwork.com/rest",
-		capacity: "https://testnet-api.dendranetwork.com/capacity", info: "https://testnet-api.dendranetwork.com/network-info.txt",
-		network: "testnet", programme: "https://testnet-api.dendranetwork.com/final-season/v1", window: 1000, readS: 20, stallS: 120,
+		rpc: "https://api.dendranetwork.com/rpc", rest: "https://api.dendranetwork.com/rest",
+		capacity: "https://api.dendranetwork.com/hw-report/totals", info: "https://api.dendranetwork.com/network-info.txt",
+		network: "mainnet", window: 1000, readS: 20, stallS: 60,
 	}
 	if nc != want {
 		t.Errorf("defaults\n got %+v\nwant %+v", nc, want)
@@ -457,7 +453,7 @@ func TestNetworkDefaultsArePublic(t *testing.T) {
 func TestNetworkConfigRefusals(t *testing.T) {
 	for _, b := range []struct{ name, val string }{
 		{setNetRPC, "rpc-without-scheme"}, {setNetREST, "ftp://x"}, {setNetCapacity, "x"}, {setNetInfo, "file:///etc/passwd"},
-		{setProgramme, "x"}, {setNetWindow, "0"}, {setNetWindow, "many"}, {setReadS, "0"},
+		{setNetWindow, "0"}, {setNetWindow, "many"}, {setReadS, "0"},
 	} {
 		env := map[string]string{b.name: b.val}
 		if _, err := loadNetConfig(func(k string) string { return env[k] }); err == nil {

@@ -11,15 +11,9 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The chain's required stake (x/jobs/keeper/stake.go::requiredStake), and the card attestor (R227). Since R273 every
-// registration carries the stake the chain requires at its time (register.go::Attempt, arrival.go::ReadRoleStake); a
-// card no longer lowers it, it keeps a registration under min_stake out of the registration cap
-// (x/jobs/keeper/registration_cap.go::admitRegistration, validCard). The kit's copy of the rule below is the fallback
-// of a chain whose binary has no required-stake query, held to the chain's vectors.
+// Mirror the chain's stake calculation only when it lacks the required-stake query.
 
-// Attester asks the card attestor for this identity's statement (internal/cardattest.Client). Attest is true only for
-// a statement read on the chain: recorded, naming this identity's address and still in force; anything else, the
-// attestor's "not attested" included, is false.
+// Attester requests a card statement for the registering identity.
 type Attester interface {
 	Configured() bool
 	Attest() bool
@@ -32,20 +26,15 @@ type OpenPhase struct {
 	RampStart, RampEnd, EndAt int64
 }
 
-// StakeParams are the params requiredStake reads.
 type StakeParams struct {
 	MinStake uint64
 	Open     OpenPhase
 }
 
-// LowStakeMargin is how far past the latest block a registration reads the required stake, in seconds. The required stake
-// only rises with time (Validate keeps the entry stake at or below min_stake), so a registration landing within it
-// carries at least what the chain requires then.
+// Allow time for inclusion when calculating stake on the rising part of the ramp.
 const LowStakeMargin = 300
 
-// RequiredStake is x/jobs/keeper/stake.go::requiredStake, line for line: min_stake, or during the open phase the
-// entry stake rising in a straight line to min_stake between ramp_start_time and ramp_end_time, in 128 bits
-// (testdata/required_stake_vectors.json, read by the keeper's required_stake_vectors_test.go too).
+// RequiredStake mirrors the chain's linear ramp with wide intermediate arithmetic.
 func RequiredStake(minStake uint64, o OpenPhase, now int64) uint64 {
 	if !(o.Enabled && now < o.EndAt) || now >= o.RampEnd {
 		return minStake
@@ -70,9 +59,7 @@ func gap(hi, lo int64) uint64 {
 	return new(big.Int).Sub(big.NewInt(hi), big.NewInt(lo)).Uint64()
 }
 
-// ParseStakeParams reads `dendrad query jobs params --output json`: min_stake, and the open phase when the params
-// carry one. A field the answer omits is the proto3 zero, as autocli writes the params (zeros omitted) and as
-// MinStake reads min_stake; a field present and not a value of its type is not read, and nothing is.
+// ParseStakeParams reads the parameters needed to compute the stake locally.
 func ParseStakeParams(out []byte) (StakeParams, bool) {
 	d, err := wire.Parse(out)
 	if err != nil {
@@ -158,9 +145,7 @@ func BlockTime(c *chaincli.Chain) (int64, bool) {
 	return at.Unix(), true
 }
 
-// RenewCard asks the attestor again for an identity registered under min_stake: its welcome keeps its privileges only
-// while its card is valid (x/jobs/keeper/stake.go::welcomeAdmitted). It says whether it asked; nothing is asked at or
-// above min_stake, with the registry or min_stake not read, or without an attestor.
+// RenewCard requests renewal only for a registered miner relying on the stake exemption.
 func (r *Registrar) RenewCard() bool {
 	if r.Attest == nil || !r.Attest.Configured() {
 		return false

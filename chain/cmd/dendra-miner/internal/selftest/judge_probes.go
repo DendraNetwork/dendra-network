@@ -14,13 +14,9 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The two probes publish-capacity.sh and miner_health.sh ask of the container (miner_selftest.py --judge-role,
-// --judge-memory), G106. The Python reads the scripts running under /proc and finds judge_worker.py there; the Go
-// judge is a task of `dendra-miner run`, so the workers are the tasks the state document says are running, and
-// the judge state (judge_ledger.go) is bound to the dendra-miner process that wrote it. Every reason the Python
-// gives about judge_worker.py is given here about "the judge task", in the same words otherwise.
+// The host probes read the judge task from the daemon state. Bind the judge state to the process that wrote it.
 
-// The lines of the two probes (miner_selftest.py::JUDGE_ROLE_LINE and the others).
+// The lines of the two probes.
 const (
 	JudgeRoleLine      = "DENDRA_JUDGE_ROLE "
 	JudgeRoleWhyLine   = "DENDRA_JUDGE_ROLE_WHY "
@@ -30,33 +26,28 @@ const (
 	JudgeMemoryWhyLine = "DENDRA_JUDGE_MEMORY_WHY "
 )
 
-// JudgeStateDefault is where the judge task writes its state (modea/heartbeat.py::JUDGE_STATE_FILE_DEFAULT,
-// judge_ledger.go::newJudgeLedger).
+// JudgeStateDefault is where the judge task writes its state.
 const JudgeStateDefault = "/tmp/dendra-judge-state.json"
 
-// DefaultJudgeModel is the compiled judge model (modea/judge.py::DEFAULT_JUDGE_MODEL); judge_engine.go's
-// defaultJudgeModel is the same text, compared by a test of the verb.
+// DefaultJudgeModel must match the judge worker's compiled choice.
 const DefaultJudgeModel = "qwen3:30b-a3b-instruct-2507-q4_K_M"
 
-// judgeRoleDeadline is miner_selftest.py::JUDGE_ROLE_DEADLINE_S: a reading stopped by it is unknown, never off.
+// A probe that reaches judgeRoleDeadline leaves the role unknown. It cannot establish that judging is off.
 const judgeRoleDeadline = 60 * time.Second
 
-// memoryGuardStage is the stage the juror names when its memory check refuses a load
-// (miner_selftest.py::MEMORY_GUARD_STAGE).
+// memoryGuardStage is the stage the juror names when its memory check refuses a load.
 const memoryGuardStage = "memory-guard"
 
-// judgeTask is the name of the judge's task in the state document (run_verb.go starts it so).
 const judgeTask = "judge"
 
-// judgeBinary is the basename of the process the judge state of the Go judge names.
 const judgeBinary = "dendra-miner"
 
 var judgeModelSources = map[string]bool{"cli": true, "chain": true, "env": true, "default": true}
 
-// JudgeStatePath is modea/heartbeat.py::judge_state_path: DENDRA_JUDGE_STATE_FILE, else the default.
+// JudgeStatePath returns DENDRA_JUDGE_STATE_FILE, else the default.
 func JudgeStatePath(env Env) string { return env.Or("DENDRA_JUDGE_STATE_FILE", JudgeStateDefault) }
 
-// ReadJudgeState is modea/heartbeat.py::read on the judge state: the document, or nil and why it was not read
+// ReadJudgeState returns the document or a reason it could not be read
 // (an absent file, one that is not JSON, one that is not an object).
 func ReadJudgeState(path string) (wire.Object, string) {
 	b, err := os.ReadFile(path)
@@ -64,14 +55,14 @@ func ReadJudgeState(path string) (wire.Object, string) {
 		return nil, "no judge state at " + path
 	}
 	if err != nil {
-		return nil, "judge state unreadable at " + path + " (OSError)"
+		return nil, "judge state unreadable at " + path
 	}
 	if !utf8.Valid(b) {
-		return nil, "judge state unreadable at " + path + " (UnicodeDecodeError)"
+		return nil, "judge state unreadable at " + path + " (invalid UTF-8)"
 	}
 	v, err := decode(b)
 	if err != nil {
-		return nil, "judge state unreadable at " + path + " (JSONDecodeError)"
+		return nil, "judge state unreadable at " + path + " (invalid JSON)"
 	}
 	d, ok := v.(map[string]any)
 	if !ok {
@@ -80,9 +71,7 @@ func ReadJudgeState(path string) (wire.Object, string) {
 	return d, ""
 }
 
-// MemoryAbstentions is the abstention count of the memory guard in a judge state, nil when it was not read: a
-// ledger that is an object and names no such stage counted none (the ledger writes only the stages that
-// happened), so there zero is a reading (miner_selftest.py::judge_memory_facts).
+// MemoryAbstentions counts abstentions attributed to the memory guard.
 func MemoryAbstentions(state wire.Object) *int64 {
 	counters := wire.Obj(state["counters"])
 	ledger, ok := counters["abstentions"].(map[string]any)
@@ -100,7 +89,7 @@ func MemoryAbstentions(state wire.Object) *int64 {
 	return nil
 }
 
-// judgeMemoryFacts is miner_selftest.py::judge_memory_facts: the mode, whether the model is loaded, the
+// judgeMemoryFacts returns the mode, whether the model is loaded, the
 // memory-guard abstentions (nil: not read) and why.
 func judgeMemoryFacts(c *Ctx, state wire.Object) (string, string, *int64, string) {
 	if !c.Env.judgeOn() {
@@ -125,7 +114,7 @@ func judgeMemoryFacts(c *Ctx, state wire.Object) (string, string, *int64, string
 	return mode, loaded, MemoryAbstentions(state), why
 }
 
-// guarded runs read and turns a crash (what the Python raises) into "the reading itself failed", word "".
+// guarded turns a panic during a read into a failed reading with an empty word.
 func guarded(read func() (string, string)) (word, why string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -139,8 +128,8 @@ func guarded(read func() (string, string)) (word, why string) {
 	return read()
 }
 
-// JudgeMemoryProbe is miner_selftest.py::judge_memory_probe, `selftest --judge-memory`: four lines, always, and
-// exit 0 whenever they are printed. A reading that fails is unknown and `?`, never none and never zero.
+// JudgeMemoryProbe always emits four lines. Use unknown and ? for failed readings.
+// Exit code zero means the report was printed.
 func JudgeMemoryProbe(w io.Writer, opts Options, env Env) int {
 	c := newCtx(opts, env, time.Now)
 	mode, loaded, why := "unknown", "unknown", "not read"
@@ -172,32 +161,6 @@ func JudgeMemoryProbe(w io.Writer, opts Options, env Env) int {
 	return ExitOK
 }
 
-// strOf is Python's str() of a value decoded from JSON.
-func strOf(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return "None"
-	case bool:
-		if x {
-			return "True"
-		}
-		return "False"
-	case string:
-		return x
-	}
-	return fmt.Sprint(v)
-}
-
-// quoteRepr is Python's repr of a str: single quotes unless the text holds one and no double quote, the
-// backslash, the quote and the line breaks escaped.
-func quoteRepr(s string) string {
-	q := "'"
-	if strings.Contains(s, "'") && !strings.Contains(s, `"`) {
-		q = `"`
-	}
-	return q + strings.NewReplacer(`\`, `\\`, q, `\`+q, "\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(s) + q
-}
-
 func orText(s, alt string) string {
 	if s == "" {
 		return alt
@@ -205,7 +168,6 @@ func orText(s, alt string) string {
 	return s
 }
 
-// judgeDetail is what the engine reading saw (miner_selftest.py::judge_engine's detail).
 type judgeDetail struct {
 	endpoint                    string
 	answered                    *bool // nil: the engine was not asked
@@ -218,7 +180,7 @@ type judgeDetail struct {
 	engineState, engineMeasured string
 }
 
-// procStartTime is modea/heartbeat.py::proc_starttime: field 22 of a /proc/<pid>/stat line, counted after the
+// procStartTime returns field 22 of a /proc/<pid>/stat line, counted after the
 // last closing parenthesis (field 2, the command name, may hold spaces and parentheses).
 func procStartTime(stat string) (int64, bool) {
 	i := strings.LastIndexByte(stat, ')')
@@ -233,10 +195,7 @@ func procStartTime(stat string) (int64, bool) {
 	return n, err == nil
 }
 
-// judgeWorkerModel is miner_selftest.py::judge_worker_model: the model and source the running judge task
-// resolved at its start, from its judge state, or why not. The state is believed only when the process it names
-// runs dendra-miner and started when the state says: a file outlives the process that wrote it, and a pid is
-// reused.
+// Check both the executable and start time because the judge state file can outlive its process.
 func judgeWorkerModel(env Env, procRoot string) (string, string, string) {
 	p := JudgeStatePath(env)
 	doc, why := ReadJudgeState(p)
@@ -284,11 +243,11 @@ func currentModelsArgs(env Env) []string {
 	return args
 }
 
-// chainPin is miner_selftest.py::_chain_pin: the judge model in force ("" when none is), or why it was not read.
+// chainPin returns the judge model in force ("" when none is), or why it was not read.
 func chainPin(env Env) (string, string) {
 	rc, out, stderr := dendrad(currentModelsArgs(env)...)
 	if rc == nil || *rc != 0 {
-		code := "None"
+		code := "unknown"
 		if rc != nil {
 			code = strconv.Itoa(*rc)
 		}
@@ -316,51 +275,21 @@ func chainPin(env Env) (string, string) {
 	}
 	s, ok := id.(string)
 	if !ok {
-		return "", fmt.Sprintf("the chain's pin was not read (the judge model id is not a string: %s)", quoteRepr(clip(strOf(id), 40)))
+		return "", "the judge model id is not a string"
 	}
 	return strings.TrimSpace(s), ""
 }
 
-// resolveJudgeModel is judge_worker.py::resolve_judge_model as a worker started now would run it: the explicit
-// choice, the chain's pin, DENDRA_JUDGE_MODEL_ID, the default. failed names the Python exception of a reading
-// that raises ("" when it did not).
+// resolveJudgeModel tries the explicit choice, chain pin, DENDRA_JUDGE_MODEL_ID and default in order.
 func resolveJudgeModel(env Env) (model, source, failed string) {
 	if explicit := strings.TrimSpace(env.Get("DENDRA_JUDGE_MODEL_OVERRIDE", "")); explicit != "" {
 		return explicit, "cli", ""
 	}
-	rc, out, _ := dendrad(currentModelsArgs(env)...)
-	if rc == nil {
-		return "", "", "FileNotFoundError"
+	id, why := chainPin(env)
+	if why != "" {
+		return "", "", why
 	}
-	if *rc != 0 {
-		return "", "", "CalledProcessError"
-	}
-	v, err := decode([]byte(out))
-	if err != nil {
-		return "", "", "JSONDecodeError"
-	}
-	d, ok := v.(map[string]any)
-	if !ok {
-		return "", "", "ValueError"
-	}
-	id := ""
-	if judge := d["judge"]; judge != nil {
-		j, ok := judge.(map[string]any)
-		if !ok {
-			return "", "", "ValueError"
-		}
-		m, ok := j["model"].(map[string]any)
-		if !ok {
-			return "", "", "ValueError"
-		}
-		raw, present := m["id"]
-		if present {
-			if id, ok = raw.(string); !ok {
-				return "", "", "ValueError"
-			}
-		}
-	}
-	if id = strings.TrimSpace(id); id != "" {
+	if id != "" {
 		return id, "chain", ""
 	}
 	if e := strings.TrimSpace(env.Get("DENDRA_JUDGE_MODEL_ID", "")); e != "" {
@@ -369,8 +298,7 @@ func resolveJudgeModel(env Env) (model, source, failed string) {
 	return DefaultJudgeModel, "default", ""
 }
 
-// pinReading is miner_selftest.py::_pin_reading: is model, the one the running judge task judges with, the
-// model the chain pins (an explicit choice counts as pinned)?
+// pinReading checks the running model against the chain pin. An explicit override counts as pinned.
 func pinReading(env Env, model, source string) (bool, string) {
 	if source == "cli" {
 		return true, model + " is an explicit choice (DENDRA_JUDGE_MODEL_OVERRIDE), which the worker puts before the chain's pin"
@@ -391,7 +319,7 @@ func pinReading(env Env, model, source string) (bool, string) {
 	return false, fmt.Sprintf("the chain pins %s; the judge task judges with %s, which it resolved at its start (%s)", pin, model, source)
 }
 
-// judgeEngine is miner_selftest.py::judge_engine, the reading C10 makes: its state and what it measured, and
+// judgeEngine reports the state and measurements used by C10, and
 // the detail C11 judges the role from.
 func judgeEngine(ctx context.Context, env Env, procRoot string) judgeDetail {
 	d := judgeDetail{}
@@ -446,7 +374,7 @@ func judgeEngine(ctx context.Context, env Env, procRoot string) judgeDetail {
 	for _, m := range ms {
 		if row, ok := m.(map[string]any); ok {
 			for _, k := range []string{"name", "model"} {
-				if s := pyStr(row[k]); truthy(row[k]) && s != "" {
+				if s := wire.Text(row[k]); s != "" {
 					names[s] = true
 				}
 			}
@@ -469,9 +397,7 @@ func judgeEngine(ctx context.Context, env Env, procRoot string) judgeDetail {
 	return done(KO, fmt.Sprintf("%s does not hold %s (%s)%s: %d model(s) there", ep, model, source, whose, len(names)))
 }
 
-// judgeRole is miner_selftest.py::judge_role: the judge role this identity declares (active, mute, off or
-// unknown) and why. workers is the set of the tasks running, nil when none could be read; both readings are
-// made only when the role is requested. Mute wins over unknown, and active needs every part read.
+// Report the role this identity declared on chain.
 func judgeRole(env Env, workers func() map[string]bool, engine func() judgeDetail) (string, string) {
 	if env["DENDRA_MINER_JUDGE"] == "?" {
 		return "unknown", "the judge role is unread"
@@ -553,15 +479,13 @@ func runningTasks(c *Ctx) map[string]bool {
 	return seen
 }
 
-// JudgeRoleProbe is miner_selftest.py::judge_role_probe, `selftest --judge-role`: two lines, always, and nothing
-// else on stdout; bounded where it runs (judgeRoleDeadline). A reading stopped by the bound, or one that fails,
-// is unknown, never off. Exit 0 whenever the two lines are printed.
+// JudgeRoleProbe prints the two lines parsed by the capacity sender.
 func JudgeRoleProbe(w io.Writer, opts Options, env Env, procRoot string) int {
 	role, why := judgeRoleWithin(opts, env, procRoot, judgeRoleDeadline)
 	switch role {
 	case "active", "mute", "off", "unknown":
 	default:
-		role, why = "unknown", fmt.Sprintf("the reading returned a word that is not a role (%s)", quoteRepr(clip(role, 40)))
+		role, why = "unknown", fmt.Sprintf("the reading returned a word that is not a role (%q)", clip(role, 40))
 	}
 	fmt.Fprintln(w, JudgeRoleLine+role)
 	fmt.Fprintln(w, JudgeRoleWhyLine+clip(oneLine(why), 300))

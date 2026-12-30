@@ -13,13 +13,7 @@ func init() {
 	verbsWithoutNetwork["volumes"] = true
 }
 
-// volumesCLI is the one-shot engine-volumes service of the mainnet kit (deploy/mainnet-miner/docker-compose.yml,
-// G76). The engines run as user 65532, not root, and write their models into named volumes. A fresh volume takes the
-// owner of the image directory it is first mounted on: this service mounts each model volume on a directory of the
-// miner's image owned by 65532 (docker/Dockerfile.miner-go), before any engine starts, and checks that it can write
-// there. A volume an engine run as root created earlier keeps its owner: it is refused here, by name of its mount
-// point, so that the engines do not start and fail one pull later. It opens no key, reads no settings and makes no
-// network call.
+// volumesCLI rejects volumes the engine cannot write before the first model download.
 func volumesCLI(args []string) int {
 	if len(args) < 3 || args[0] != "--model-tools" {
 		return checkVolumes(args, os.Stderr)

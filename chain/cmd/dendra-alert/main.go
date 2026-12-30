@@ -1,8 +1,7 @@
 // Command dendra-alert sends the owner's alerts to a private chat channel through a webhook. It runs on
 // the chain host from cron, one pass every few minutes, reads the node and the services on that host and
 // posts a message when something needs the owner: the block height stops, the node process grows past a
-// memory limit, nodes are still below the kit floor shortly before its deadline, a ranked day was left
-// without a grade, or the season payout cron raised its alert or went silent. The proof feed serves a snapshot
+// memory limit, miners are below the kit floor near its deadline, or a presence payout is missing. The proof feed serves a snapshot
 // that is too old or whose slash counters burst, or the Discord bot, once reinstalled, is missing or cannot be
 // watched. The mainnet host profile also reports deviations from the configured block interval tolerance.
 //
@@ -18,10 +17,9 @@
 //
 //	dendra-alert run      one pass: read, compare with the last pass, post what changed, update the board
 //	dendra-alert status   read everything and print it, the board included; posts nothing and writes no state
-//	dendra-alert network  print the state of the public testnet from public endpoints; needs no webhook and no state, posts nothing
+//	dendra-alert network  print the state of the mainnet from public endpoints; needs no webhook and no state, posts nothing
 //	dendra-alert dashboard [--listen 127.0.0.1:8787]
 //	                      serve the same state as a page for the owner's browser, on a loopback address only; needs no webhook and no state
-//	dendra-alert baseline print the ranked days with no grade that the public status lists now
 //	dendra-alert test     post one test message to each webhook that is set
 //	dendra-alert help
 package main
@@ -42,6 +40,8 @@ import (
 
 // app holds everything a pass touches from outside, so that the tests can replace each piece.
 type app struct {
+	/*
+	*/
 	cfg           config
 	now           func() time.Time
 	client        *http.Client
@@ -57,6 +57,8 @@ type app struct {
 
 func newApp(cfg config, out io.Writer) *app {
 	return &app{
+		/*
+		*/
 		cfg: cfg,
 		now: time.Now,
 		client: &http.Client{
@@ -77,21 +79,19 @@ func newApp(cfg config, out io.Writer) *app {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `usage: dendra-alert run | check-recipient | status | network | dashboard [--listen ADDR] | baseline | test | help
+	fmt.Fprint(w, `usage: dendra-alert run | check-recipient | status | network | dashboard [--listen ADDR] | test | help
 
   run      one pass: read the node and the services, post the alerts that started, changed or ended,
            then rewrite the board message and post the summary when it is due
   check-recipient   validate the private alert destination without sending a message
   status   read everything and print it, the board as it would be sent now included; posts nothing
            and writes no state
-  network  print the state of the public testnet read from public endpoints only: height, block
-           interval, epoch, kit floor, capacity, proposals in their voting period, final season;
+  network  print the state of the mainnet read from public endpoints only: height, block
+           interval, epoch, kit floor, capacity, proposals in their voting period;
            needs no webhook, no state directory and no host service; exits 1 when a figure is "?"
   dashboard serve the state that network prints as a page and as JSON (/api/network) to your own browser,
            on a loopback address only (default 127.0.0.1:8787, option --listen); started by hand, stops
            on Ctrl-C, reads the public endpoints at most every 30 s, writes nothing
-  baseline print the ranked days with no grade that the public status lists now, as
-           ungraded_ranked_days=0,1,6 (nothing is written; install stores the list as the accepted days)
   test     post one test message to the webhook, and one to the board webhook when it is set
 
 The webhook is read from the file "webhook" of the state directory (mode 600) and from nowhere else.
@@ -103,8 +103,8 @@ Settings come from the environment first, then from the file "settings" of the s
 `)
 	fmt.Fprint(w, settingsHelp())
 	fmt.Fprint(w, `
-The network command reads its settings from the environment, then from these defaults (and from
-DENDRA_ALERT_PROGRAMME_URL and DENDRA_ALERT_READ_TIMEOUT_S above); it does not read the settings file.
+The network command reads the environment and uses the defaults below. It shares
+DENDRA_ALERT_READ_TIMEOUT_S with the host checks and ignores the settings file.
 
 `)
 	fmt.Fprint(w, netHelp())
@@ -154,8 +154,6 @@ func main() {
 		code = a.cmdRun()
 	case "status":
 		code = a.cmdStatus()
-	case "baseline":
-		code = a.cmdBaseline()
 	case "test":
 		code = a.cmdTest()
 	default:
@@ -204,7 +202,7 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 		st.memoryOOM = nil
 	}
 	for _, name := range checkNames {
-		if a.cfg.skip[name] || (a.cfg.mainnet && name == "grading") {
+		if a.cfg.skip[name] {
 			continue
 		}
 		var r checkResult
@@ -221,26 +219,24 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 			r = a.checkMemory(ctx)
 		case "kit":
 			r = a.checkKit(ctx)
-		case "grading":
-			r = a.checkGrading(ctx)
+			/*
+			*/
 		case "payout":
-			if a.cfg.mainnet {
-				if a.cfg.skip["blocks"] {
-					blocks = a.checkBlocks(ctx, st)
-					view = a.haltView(st)
-				}
-				if planned, why := a.stopPlanned(view); planned {
-					r = checkResult{paused: true, Note: why}
-					break
-				}
-				r = a.checkEpochPayout(ctx, blocks)
-			} else {
-				r = a.checkPayout()
+			if a.cfg.skip["blocks"] {
+				blocks = a.checkBlocks(ctx, st)
+				view = a.haltView(st)
 			}
+			if planned, why := a.stopPlanned(view); planned {
+				r = checkResult{paused: true, Note: why}
+				break
+			}
+			r = a.checkEpochPayout(ctx, blocks)
 		case "bot":
 			r = a.checkBot(ctx)
 		case "proof":
 			r = a.checkProof(ctx, st, view)
+			/*
+			*/
 		case "interval":
 			r = a.checkInterval(ctx, view)
 		case "balance":
@@ -250,7 +246,7 @@ func (a *app) evaluate(ctx context.Context, st *alertState) []namedResult {
 		case "front":
 			r = a.checkFront(ctx)
 		}
-		if planned, why := a.stopPlanned(view); a.cfg.mainnet && planned && expectedDuringStop(name, r) {
+		if planned, why := a.stopPlanned(view); planned && expectedDuringStop(name, r) {
 			r = checkResult{Note: why, paused: true, fig: r.fig}
 		}
 		out = append(out, namedResult{name, r})
@@ -300,33 +296,6 @@ func (a *app) cmdTest() int {
 	return code
 }
 
-// cmdBaseline prints the ranked days with no grade that the public status lists now. install stores them as the
-// accepted days, so that only a day that appears later raises the grading alert. It writes nothing.
-func (a *app) cmdBaseline() int {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(a.cfg.readS)*time.Second)
-	defer cancel()
-	days, err := a.readUngradedDays(ctx)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "dendra-alert: baseline not read:", err)
-		return 1
-	}
-	fmt.Fprintln(a.out, "ungraded_ranked_days="+joinDays(days))
-	return 0
-}
-
-// acceptedLine shows the accepted days in effect, for the status command.
-func (a *app) acceptedLine() string {
-	days := make([]int, 0, len(a.cfg.accepted))
-	for d := range a.cfg.accepted {
-		days = append(days, d)
-	}
-	sort.Ints(days)
-	if len(days) == 0 {
-		return "none (every ranked day with no grade raises the grading alert)"
-	}
-	return joinDays(days)
-}
-
 func (a *app) cmdStatus() int {
 	bad := false
 	for _, n := range a.cfg.notes {
@@ -362,7 +331,6 @@ func (a *app) cmdStatus() int {
 	for _, line := range boardStatusLines(st.Board) {
 		fmt.Fprintln(a.out, line)
 	}
-	fmt.Fprintf(a.out, "baseline  accepted ranked days with no grade: %s\n", a.acceptedLine())
 	ctx := context.Background()
 	results := a.evaluate(ctx, &st)
 	for _, nr := range results {
@@ -461,6 +429,8 @@ func (a *app) cmdRun() int {
 	}
 	ctx := context.Background()
 	results := a.evaluate(ctx, &st)
+	/*
+	*/
 	failed := a.reconcile(ctx, hook, &st, results)
 	if err := saveState(a.cfg.dir, st); err != nil {
 		a.logf("cannot save the state: %v", err)

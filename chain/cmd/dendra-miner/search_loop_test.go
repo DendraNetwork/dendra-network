@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +71,8 @@ type loopBench struct {
 // allowed is the list a bench gives. The list of the kit has its own test.
 var allowed = []allowedModel{{Model: loopModel, Measure: "a bench"}}
 
+var loopBenches atomic.Int64
+
 func newLoopBench(t *testing.T) *loopBench {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -94,7 +97,10 @@ esac`)
 	b.says("wait-job", "0")
 	b.says("committee", `{"members":["m1","m2"]}`)
 	b.says("job", `{"job":{"job_id":"any","client":"`+loopPayer+`","state":"open"}}`)
-	engineServer := httptest.NewServer(http.HandlerFunc(b.engine))
+	// The miner keeps what it measured by the address of its engine, and a port that is free again can be given to the next
+	// bench of the same program: each has an address of its own.
+	place := fmt.Sprintf("/bench%d", loopBenches.Add(1))
+	engineServer := httptest.NewServer(http.StripPrefix(place, http.HandlerFunc(b.engine)))
 	t.Cleanup(engineServer.Close)
 	var err error
 	if b.served, err = ecdh.X25519().GenerateKey(rand.Reader); err != nil {
@@ -108,7 +114,7 @@ esac`)
 	b.socket = filepath.Join(folder, "ask.sock")
 	b.listen()
 	b.m = &miner{id: "m1", relay: b.relay.URL, dir: t.TempDir(), sk: b.served.Bytes(), epochAt: time.Now(), done: map[string]bool{},
-		engine: engine{Name: "ollama", Endpoint: engineServer.URL, Model: loopModel, EmbedMode: "hash", NumCtx: 8192}}
+		engine: engine{Name: "ollama", Endpoint: engineServer.URL + place, Model: loopModel, EmbedMode: "hash", NumCtx: 8192}}
 	b.m.search = newWebSearch(allowed, b.socket, &b.kit)
 	b.m.search.check(context.Background())
 	return b
@@ -126,7 +132,11 @@ func (b *loopBench) speed(path string, words int) {
 	hwsend.ResetSpeeds()
 	b.t.Cleanup(hwsend.ResetSpeeds)
 	raw, _ := json.Marshal(object{"response": strings.Repeat("word ", words), "eval_duration": time.Second.Nanoseconds()})
-	hwsend.NoteSpeed(path, loopModel, raw, time.Now())
+	// The speed is a median, and the file is named by the environment of the whole program: a test before this one that is
+	// still ending can note its own speed here. As many samples as are kept leave one more without effect.
+	for range hwsend.SpeedSamples {
+		hwsend.NoteSpeed(path, loopModel, raw, time.Now())
+	}
 }
 
 func (b *loopBench) listen() {

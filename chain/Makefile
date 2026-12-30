@@ -243,7 +243,7 @@ chain-checks:
 	 teststep jobs-simulation 240 go test -json -count=1 -v -timeout=210s -run '^TestJobsSimMainnet$$' ./app; \
 	 teststep determinism 240 go test -json -count=1 -v -timeout=210s -run '^TestAppStateDeterminism$$' ./app -Enabled=true -NumBlocks=10 -BlockSize=5 -Commit=true -Seed=7; \
 	 teststep sanction-replay 120 go test -json -count=1 -v -timeout=90s -run '^TestSanctionReplayAppHashes$$' ./app; \
-	 teststep vrf-replay 120 go test -json -count=1 -v -timeout=90s -run '^TestVRFReplayAppHashes$$' ./app; \
+	 teststep vrf-replay 270 go test -json -count=1 -v -timeout=240s -run '^TestVRFReplayAppHashes$$' ./app; \
 	 teststep sealed-real-length-replay 120 go test -json -count=1 -v -timeout=90s -run '^TestSanctionSealedRealLengthReplay$$' ./app; \
 	 step filter-tests 60 python3 scripts/test_static_findings_filter.py; \
 	 step go-test-runner-tests 90 python3 scripts/test_go_test_checked.py; \

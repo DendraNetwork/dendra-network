@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -199,7 +200,6 @@ func (l *lastLine) quoted() string {
 	return fmt.Sprintf(", after %q", line[:min(len(line), lineMax)])
 }
 
-// stopAll stops every process of a user, those that left their parent included.
 func stopAll(user int) error {
 	for range 50 {
 		all, err := processesOf("/proc", user)
@@ -264,28 +264,45 @@ func (p program) confine() error {
 	if p.UnixOnly {
 		steps = append(steps, step{"to give up every socket but the Unix ones", giveUpSockets})
 	}
-	// Last: this process is larger than the memory that the program may reserve, and could no longer grow.
-	steps = append(steps, step{"to limit its files, its threads and its memory", p.limits})
+	steps = append(steps, step{"to limit its files and its threads", p.limits})
 	for _, s := range steps {
 		if err := s.do(); err != nil {
 			return fmt.Errorf("this pod does not allow the %s %s: %w", p.Name, s.what, err)
 		}
 	}
-	err := syscall.Exec(p.Command[0], p.Command, os.Environ())
+	words, err := p.words()
+	if err == nil {
+		err = syscall.Exec(words[0], words, os.Environ())
+	}
 	if p.Root != "" {
 		return fmt.Errorf("%s in %s: %w", p.Command[0], p.Root, err)
 	}
 	return fmt.Errorf("%s: %w", p.Command[0], err)
 }
 
+// Apply the memory limit in the smaller, single-threaded launcher.
+func (p program) words() ([]string, error) {
+	if p.Addresses == 0 {
+		return p.Command, nil
+	}
+	if err := unix.Access(p.Command[0], unix.X_OK); err != nil { // the shell would keep it to itself
+		return nil, err
+	}
+	var pod unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_AS, &pod); err != nil {
+		return nil, err
+	}
+	most := strconv.FormatUint(min(p.Addresses, pod.Max)/1024, 10)
+	added := []string{"PWD", "OLDPWD", "SHLVL"} // by the shell, to what the program is told
+	start := `ulimit -v "$1" && shift && unset ` + strings.Join(added, " ") + ` && exec "$@"`
+	return append([]string{"/bin/sh", "-c", start, "sh", most}, p.Command...), nil
+}
+
 func (p program) limits() error {
 	all := []struct {
 		what int
 		most uint64
-	}{{unix.RLIMIT_NPROC, threadsHost}, {unix.RLIMIT_NOFILE, openMax}, {unix.RLIMIT_FSIZE, fileMax}, {unix.RLIMIT_CORE, 0}, {unix.RLIMIT_AS, p.Addresses}}
-	if p.Addresses == 0 {
-		all = all[:len(all)-1]
-	}
+	}{{unix.RLIMIT_NPROC, threadsHost}, {unix.RLIMIT_NOFILE, openMax}, {unix.RLIMIT_FSIZE, fileMax}, {unix.RLIMIT_CORE, 0}}
 	for _, l := range all {
 		var pod unix.Rlimit
 		if err := unix.Getrlimit(l.what, &pod); err != nil {
@@ -301,7 +318,6 @@ func (p program) limits() error {
 
 var refuseCall = unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EACCES)}
 
-// machines are the kinds that the filter knows, by the names of Go.
 var machines = map[string]uint32{"amd64": unix.AUDIT_ARCH_X86_64, "arm64": unix.AUDIT_ARCH_AARCH64}
 
 // socketFilter reads the call's number at 0, the kind of machine at 4 and the first argument at 16 (struct seccomp_data).

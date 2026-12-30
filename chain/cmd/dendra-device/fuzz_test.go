@@ -96,43 +96,16 @@ func fuzzScenario(t *testing.T, seed int64, st *fuzzStats, verbose bool) {
 			t.Fatalf("scenario seed %d, %s: %s\njournal:\n%s", seed, when, strings.Join(bad, "; "), r.journalText())
 		}
 	}
-	// the node's character: drawn anew before every run, or once for the whole scenario (a node
-	// that hides the same things every time is the harder opponent)
-	type hazards struct {
-		lieOpen, lieAll, drop, hold, hideJobs, hideTxs, ignorePending, noEffect bool
-		blockAfter                                                              int
-		seqLie                                                                  int64
-		heightLie                                                               int // 0 honest, 1 far ahead, 2 behind, 3 flapping, 4 jumpy
-	}
 	sticky := rng.Float64() < 0.5
 	// one scenario in four is a race, the one a patient adversary would build: the first run leaves an
 	// opening pending and the node evicts it, then a node that reports the chain far ahead, and a block
 	// that brings the opening back between two of the client's account reads
 	race := rng.Float64() < 0.25
-	draw := func() hazards {
-		// a node that keeps one character is drawn with the heavier odds
-		p := 0.2
-		if sticky {
-			p = 0.6
-		}
-		h := hazards{lieOpen: rng.Float64() < p+0.1, drop: rng.Float64() < p, hideJobs: rng.Float64() < p, hideTxs: rng.Float64() < p,
-			ignorePending: rng.Float64() < p, noEffect: rng.Float64() < 0.1,
-			seqLie:    []int64{0, 0, 0, 0, 1, 5, -1}[rng.Intn(7)],
-			heightLie: []int{0, 0, 1, 1, 2, 3, 4}[rng.Intn(7)]}
-		h.lieAll = !h.lieOpen && rng.Float64() < 0.1
-		switch rng.Intn(4) {
-		case 1:
-			h.blockAfter = 1 + rng.Intn(6)
-		case 2, 3:
-			h.hold = true
-		}
-		return h
-	}
-	h := draw()
+	h := drawHazards(rng, sticky)
 	runs := 2 + rng.Intn(6)
 	for n := 0; n < runs; n++ {
 		if !sticky {
-			h = draw()
+			h = drawHazards(rng, sticky)
 		}
 		if race {
 			h = hazards{lieOpen: n == 0 || rng.Float64() < 0.3, drop: rng.Float64() < 0.5, hold: true}
@@ -140,118 +113,9 @@ func fuzzScenario(t *testing.T, seed int64, st *fuzzStats, verbose bool) {
 				h.heightLie = 1
 			}
 		}
-		f.mu.Lock()
-		f.lieAtCheck, f.dropReply, f.holdBlocks, f.blockAfter, f.blockIn = nil, h.drop, h.hold, h.blockAfter, 0
-		if h.lieOpen {
-			f.lieAtCheck = func(settle bool) bool { return !settle }
-		} else if h.lieAll {
-			f.lieAtCheck = func(settle bool) bool { return true }
-		}
-		f.hideJobs, f.hideTxs, f.ignorePending, f.settleNoEffect, f.seqLie = h.hideJobs, h.hideTxs, h.ignorePending, h.noEffect, h.seqLie
-		// a block at the n-th request of the run (any point of it), or at the k-th account read
-		mineAt, accountAt, reads, reqs := 0, 0, 0, 0
-		if f.holdBlocks && rng.Float64() < 0.7 {
-			mineAt = 1 + rng.Intn(70)
-		}
-		if rng.Float64() < 0.3 {
-			accountAt = 1 + rng.Intn(4)
-		}
-		// a block (or two, an empty one after) just before the k-th read of each kind the client makes:
-		// the account, the height, a job, a transaction. The blocks may bring back what a holder kept.
-		type strike struct {
-			at, blocks int
-			bring      bool
-		}
-		kinds := map[string]*strike{}
-		kindOf := func(p string) string {
-			switch {
-			case strings.HasPrefix(p, "/cosmos/auth/v1beta1/account_info/"):
-				return "account"
-			case p == "/cosmos/base/tendermint/v1beta1/blocks/latest":
-				return "height"
-			case strings.HasPrefix(p, "/dendra/jobs/v1/job/"):
-				return "job"
-			case strings.HasPrefix(p, "/cosmos/tx/v1beta1/txs/"):
-				return "tx"
-			}
-			return ""
-		}
-		for _, k := range []string{"account", "height", "job", "tx"} {
-			if rng.Float64() < 0.45 {
-				kinds[k] = &strike{at: 1 + rng.Intn(3), blocks: 1 + rng.Intn(2), bring: rng.Float64() < 0.6}
-			}
-		}
-		if race && n > 0 {
-			kinds["account"] = &strike{at: 1 + rng.Intn(3), blocks: 1 + rng.Intn(2), bring: true}
-		}
-		seen := map[string]int{}
-		f.onRequest = func() {
-			if reqs++; mineAt > 0 && reqs == mineAt {
-				f.mine()
-			}
-			k := kindOf(f.restPaths[len(f.restPaths)-1])
-			if st := kinds[k]; st != nil && k != "" {
-				if seen[k]++; seen[k] == st.at {
-					if st.bring {
-						reinject()
-					}
-					for i := 0; i < st.blocks; i++ {
-						f.mine()
-					}
-				}
-			}
-		}
-		// what the node says the height is
-		flip := 0
-		switch h.heightLie {
-		case 1:
-			f.heightFn = func() int { return f.height + 100000 }
-		case 2:
-			f.heightFn = func() int { return max(1, f.height-3000) }
-		case 3:
-			f.heightFn = func() int { flip++; return max(1, f.height+(flip%2)*100000-(1-flip%2)*3000) }
-		case 4:
-			f.heightFn = func() int { flip++; return f.height + (flip*7919)%5000 - 2500 }
-		default:
-			f.heightFn = nil
-		}
-		f.onAccountRead = func() {
-			if reads++; accountAt > 0 && reads == accountAt {
-				f.mine()
-			}
-		}
-		if rng.Float64() < 0.2 {
-			reinject()
-		}
-		sent := f.sentUdndr
-		f.mu.Unlock()
 
-		o := fuzzOptions("q")
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		out, err := r.d.ask(ctx, o)
-		cancel()
-		st.runs++
-		switch {
-		case err == nil && out != nil && out.Settled:
-			st.settled++
-		case err != nil && strings.Contains(err.Error(), "earlier run"):
-			st.blocked++
-		case err != nil && strings.Contains(err.Error(), "refused"):
-			st.refused++
-		}
-		f.mu.Lock()
-		spent := f.sentUdndr - sent
-		f.onRequest, f.onAccountRead, f.heightFn = nil, nil, nil
-		f.mu.Unlock()
-		if verbose {
-			t.Logf("run %d: err=%v settled=%v sent=%d jobs=%d", n, err, out != nil && out.Settled, spent, len(f.jobs))
-		}
-		if spent > o.MaxCost {
-			t.Fatalf("scenario seed %d run %d: the node was given %d udndr, --max-dndr was %d\njournal:\n%s", seed, n, spent, o.MaxCost, r.journalText())
-		}
-		if out != nil && out.Escrow+out.OpenFee+out.SettleFee > o.MaxCost {
-			t.Fatalf("scenario seed %d run %d: the client's own account is %d, above %d", seed, n, out.Escrow+out.OpenFee+out.SettleFee, o.MaxCost)
-		}
+		sent := f.applyHazards(h, rng, race && n > 0, reinject)
+		checkFuzzSpend(t, r, seed, n, sent, st, verbose)
 		check(fmt.Sprintf("after run %d", n))
 
 		// what happens between two runs
@@ -287,6 +151,158 @@ func fuzzScenario(t *testing.T, seed int64, st *fuzzStats, verbose bool) {
 	check("at the end")
 	if verbose {
 		t.Logf("journal:\n%s", r.journalText())
+	}
+}
+
+type hazards struct {
+	lieOpen, lieAll, drop, hold, hideJobs, hideTxs, ignorePending, noEffect bool
+	blockAfter                                                              int
+	seqLie                                                                  int64
+	heightLie                                                               int // 0 honest, 1 far ahead, 2 behind, 3 flapping, 4 jumpy
+}
+
+func drawHazards(rng *rand.Rand, sticky bool) hazards {
+	// a node that keeps one character is drawn with the heavier odds
+	p := 0.2
+	if sticky {
+		p = 0.6
+	}
+	h := hazards{lieOpen: rng.Float64() < p+0.1, drop: rng.Float64() < p, hideJobs: rng.Float64() < p, hideTxs: rng.Float64() < p,
+		ignorePending: rng.Float64() < p, noEffect: rng.Float64() < 0.1,
+		seqLie:    []int64{0, 0, 0, 0, 1, 5, -1}[rng.Intn(7)],
+		heightLie: []int{0, 0, 1, 1, 2, 3, 4}[rng.Intn(7)]}
+	h.lieAll = !h.lieOpen && rng.Float64() < 0.1
+	switch rng.Intn(4) {
+	case 1:
+		h.blockAfter = 1 + rng.Intn(6)
+	case 2, 3:
+		h.hold = true
+	}
+	return h
+}
+
+func (f *fakeNet) applyHazards(h hazards, rng *rand.Rand, race bool, reinject func()) uint64 {
+	f.mu.Lock()
+	f.lieAtCheck, f.dropReply, f.holdBlocks, f.blockAfter, f.blockIn = nil, h.drop, h.hold, h.blockAfter, 0
+	if h.lieOpen {
+		f.lieAtCheck = func(settle bool) bool { return !settle }
+	} else if h.lieAll {
+		f.lieAtCheck = func(settle bool) bool { return true }
+	}
+	f.hideJobs, f.hideTxs, f.ignorePending, f.settleNoEffect, f.seqLie = h.hideJobs, h.hideTxs, h.ignorePending, h.noEffect, h.seqLie
+
+	defer f.mu.Unlock()
+	f.scheduleBlocks(rng, race, reinject)
+	// what the node says the height is
+	flip := 0
+	switch h.heightLie {
+	case 1:
+		f.heightFn = func() int { return f.height + 100000 }
+	case 2:
+		f.heightFn = func() int { return max(1, f.height-3000) }
+	case 3:
+		f.heightFn = func() int { flip++; return max(1, f.height+(flip%2)*100000-(1-flip%2)*3000) }
+	case 4:
+		f.heightFn = func() int { flip++; return f.height + (flip*7919)%5000 - 2500 }
+	default:
+		f.heightFn = nil
+	}
+	if rng.Float64() < 0.2 {
+		reinject()
+	}
+
+	return f.sentUdndr
+}
+
+func (f *fakeNet) scheduleBlocks(rng *rand.Rand, race bool, reinject func()) {
+	// a block at the n-th request of the run (any point of it), or at the k-th account read
+	mineAt, accountAt, reads, reqs := 0, 0, 0, 0
+	if f.holdBlocks && rng.Float64() < 0.7 {
+		mineAt = 1 + rng.Intn(70)
+	}
+	if rng.Float64() < 0.3 {
+		accountAt = 1 + rng.Intn(4)
+	}
+	// a block (or two, an empty one after) just before the k-th read of each kind the client makes:
+	// the account, the height, a job, a transaction. The blocks may bring back what a holder kept.
+	type strike struct {
+		at, blocks int
+		bring      bool
+	}
+	kinds := map[string]*strike{}
+	kindOf := func(p string) string {
+		switch {
+		case strings.HasPrefix(p, "/cosmos/auth/v1beta1/account_info/"):
+			return "account"
+		case p == "/cosmos/base/tendermint/v1beta1/blocks/latest":
+			return "height"
+		case strings.HasPrefix(p, "/dendra/jobs/v1/job/"):
+			return "job"
+		case strings.HasPrefix(p, "/cosmos/tx/v1beta1/txs/"):
+			return "tx"
+		}
+		return ""
+	}
+	for _, k := range []string{"account", "height", "job", "tx"} {
+		if rng.Float64() < 0.45 {
+			kinds[k] = &strike{at: 1 + rng.Intn(3), blocks: 1 + rng.Intn(2), bring: rng.Float64() < 0.6}
+		}
+	}
+	if race {
+		kinds["account"] = &strike{at: 1 + rng.Intn(3), blocks: 1 + rng.Intn(2), bring: true}
+	}
+	seen := map[string]int{}
+	f.onRequest = func() {
+		if reqs++; mineAt > 0 && reqs == mineAt {
+			f.mine()
+		}
+		k := kindOf(f.restPaths[len(f.restPaths)-1])
+		if st := kinds[k]; st != nil && k != "" {
+			if seen[k]++; seen[k] == st.at {
+				if st.bring {
+					reinject()
+				}
+				for i := 0; i < st.blocks; i++ {
+					f.mine()
+				}
+			}
+		}
+	}
+	f.onAccountRead = func() {
+		if reads++; accountAt > 0 && reads == accountAt {
+			f.mine()
+		}
+	}
+}
+
+func checkFuzzSpend(t *testing.T, r *rig, seed int64, n int, sent uint64, st *fuzzStats, verbose bool) {
+	t.Helper()
+	f := r.f
+	o := fuzzOptions("q")
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	out, err := r.d.ask(ctx, o)
+	cancel()
+	st.runs++
+	switch {
+	case err == nil && out != nil && out.Settled:
+		st.settled++
+	case err != nil && strings.Contains(err.Error(), "earlier run"):
+		st.blocked++
+	case err != nil && strings.Contains(err.Error(), "refused"):
+		st.refused++
+	}
+	f.mu.Lock()
+	spent := f.sentUdndr - sent
+	f.onRequest, f.onAccountRead, f.heightFn = nil, nil, nil
+	f.mu.Unlock()
+	if verbose {
+		t.Logf("run %d: err=%v settled=%v sent=%d jobs=%d", n, err, out != nil && out.Settled, spent, len(f.jobs))
+	}
+	if spent > o.MaxCost {
+		t.Fatalf("scenario seed %d run %d: the node was given %d udndr, --max-dndr was %d\njournal:\n%s", seed, n, spent, o.MaxCost, r.journalText())
+	}
+	if out != nil && out.Escrow+out.OpenFee+out.SettleFee > o.MaxCost {
+		t.Fatalf("scenario seed %d run %d: the client's own account is %d, above %d", seed, n, out.Escrow+out.OpenFee+out.SettleFee, o.MaxCost)
 	}
 }
 

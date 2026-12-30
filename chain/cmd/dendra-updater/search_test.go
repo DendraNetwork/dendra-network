@@ -91,7 +91,7 @@ func TestPruneByDependency(t *testing.T) {
 	pub := map[string]bool{"o1": true, "o2": true, "o3": true}
 	r.head = "h2"
 	r.st.prune(pub, r.stillHolds)
-	if _, ok := r.keptRefusal(r.st.Refused, "o1", rev); !ok {
+	if _, ok := r.keptRefusal(r.st.Refused, remoteTag{Name: "v9.0.0", Obj: "o1"}, rev); !ok {
 		t.Fatal("the refusal of the object was forgotten by an update")
 	}
 	if len(r.st.Refused) != 1 {

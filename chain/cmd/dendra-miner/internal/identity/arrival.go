@@ -13,11 +13,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The arrival of a newcomer on the mainnet (R273, R275, audit of the genesis B1 and B3): a fresh key with no coin and no
-// account. The chain refuses every transaction of a signer it has no account for, so the kit asks the account service
-// to open the machine key's account first (internal/account); then it registers at the stake the chain requires of its
-// role at the time the transaction lands, 0 during the first 30 days of the welcome, read from the chain's own rule
-// (x/jobs/keeper/query_required_stake.go::RequiredStake), never computed a second way when the chain answers.
+// New miners need an on-chain account before registration, even during the zero-stake welcome period.
 
 // The roles a required stake is asked for (dendrad query jobs required-stake [miner|judge|both]).
 const (
@@ -26,19 +22,14 @@ const (
 	RoleBoth  = "both"
 )
 
-// RoleStake is the chain's answer for one role at one block time: the stake the role must hold then, the role's
-// minimum (where the ramp of the welcome ends), the time read, and where the answer came from ("query", or "params"
-// when the chain's binary has no required-stake query and the kit applied the miner's rule to the params).
+// RoleStake records a role's requirements at one block time.
 type RoleStake struct {
 	Required, RoleMin uint64
 	At                int64
 	Source            string
 }
 
-// ReadRoleStake reads the stake role must hold margin seconds after the node's latest block: the time a transaction
-// sent now lands by, at the latest. The required stake only rises with time, so a stake read for that time is at
-// least what the chain asks when the transaction arrives. ok false when the block time, the query and the params are
-// not read; a judge alone has no fallback, its minimum is not in the params a chain without the query has.
+// ReadRoleStake allows for a rising minimum while the registration is in flight.
 func ReadRoleStake(c *chaincli.Chain, role string, margin int64) (RoleStake, bool) {
 	now, ok := BlockTime(c)
 	if !ok {
@@ -72,11 +63,7 @@ func ReadRoleStakeAt(c *chaincli.Chain, role string, at int64) (RoleStake, bool)
 	return RoleStake{Required: RequiredStake(sp.MinStake, sp.Open, at), RoleMin: sp.MinStake, At: at, Source: "params"}, true
 }
 
-// RampAhead is the start of the welcome's ramp read in the params, when it is still ahead of now: until then the
-// chain requires the entry stake, and from the second after it a stake that rises each second. A ramp that starts
-// at the end of the phase is the mainnet's cliff (ramp_start_time = ramp_end_time = end_time): the role's minimum from
-// that second, prepared the same way. ok false when the params are not read, the open phase is off, the ramp has
-// started, or its start is past the end of the phase.
+// RampAhead includes a minimum that starts all at once when the welcome period ends.
 func RampAhead(c *chaincli.Chain, now int64) (int64, bool) {
 	out, _, err := chaincli.Command("", append(append([]string{"query", "jobs", "params", "--output", "json"}, c.NodeFlags()...), "--")...)
 	if err != nil {
@@ -89,9 +76,7 @@ func RampAhead(c *chaincli.Chain, now int64) (int64, bool) {
 	return sp.Open.RampStart, true
 }
 
-// ParseRoleStake reads `dendrad query jobs required-stake ... --output json`. The chain writes the proto3 JSON, which
-// omits a zero: an absent stake is 0, the stake of the welcome's first days. The answer is read only when it names the
-// time asked: an empty document, or another command's answer, is not a required stake of 0.
+// ParseRoleStake checks the required stake reply before registration.
 func ParseRoleStake(out []byte, at int64) (RoleStake, bool) {
 	d, err := wire.Parse(out)
 	if err != nil {
@@ -114,9 +99,7 @@ func ParseRoleStake(out []byte, at int64) (RoleStake, bool) {
 	return RoleStake{Required: req, RoleMin: min, At: at, Source: "query"}, true
 }
 
-// ArrivalStake is the stake a registration carries: the stake the chain requires, 0 included, when it is within the
-// cap. The rule 0 < amt <= `CAP` is for an amount sent out of a balance; a required stake of 0 sends nothing and is what
-// the welcome asks (R273 e). "" is the reason when the stake can be sent.
+// ArrivalStake allows for the stake requirement to rise before inclusion.
 func ArrivalStake(required, cap uint64) (int64, string) {
 	if required > cap || required > math.MaxInt64 {
 		return 0, "stake_above_cap"
@@ -166,7 +149,7 @@ func AccountOf(c *chaincli.Chain, addr string) string {
 	return AccountUnread
 }
 
-// dndr is an amount in the daemon's log: DNDR, and the udndr in parentheses (R277: a technical line).
+// Include the exact chain units in the daemon log.
 func dndr[T int64 | uint64](n T) string {
 	if n < 0 {
 		return "-" + units.Technical(uint64(-int64(n)))

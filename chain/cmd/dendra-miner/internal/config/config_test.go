@@ -23,17 +23,17 @@ func refusal(t *testing.T, text, key string) {
 }
 
 func TestSettingsRefuseUnknownKey(t *testing.T) {
-	refusal(t, "network=testnet\nOLLAMA_MODEL=x\n", "OLLAMA_MODEL")
-	refusal(t, "netwrok=testnet\n", "netwrok")
+	refusal(t, "network=mainnet\nOLLAMA_MODEL=x\n", "OLLAMA_MODEL")
+	refusal(t, "netwrok=mainnet\n", "netwrok")
 }
 
 func TestSettingsRefuseRepeatedKey(t *testing.T) {
-	refusal(t, "network=testnet\n# again\nnetwork=mainnet\n", "network")
+	refusal(t, "network=mainnet\n# again\nnetwork=other\n", "network")
 }
 
 func TestSettingsRefuseMalformed(t *testing.T) {
 	for _, c := range []struct{ text, key string }{
-		{"network testnet\n", ""},
+		{"network mainnet\n", ""},
 		{"=x\n", ""},
 		{"network=Test Net\n", "network"},
 		{"engine=ollama:11434\n", "engine"},
@@ -58,11 +58,11 @@ func TestSettingsRefuseMalformed(t *testing.T) {
 }
 
 func TestSettingsDefaultsAndSources(t *testing.T) {
-	s, err := Parse("dendra-miner.conf", []byte("# comment\n\nnetwork = testnet\r\nmodels=m1, m2\njudge=off\nstake_max=5000000\nslot=3\n"))
+	s, err := Parse("dendra-miner.conf", []byte("# comment\n\nnetwork = mainnet\r\nmodels=m1, m2\njudge=off\nstake_max=5000000\nslot=3\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Network != "testnet" || s.Engine != Defaults["engine"] || s.JudgeEngine != Defaults["judge_engine"] ||
+	if s.Network != "mainnet" || s.Engine != Defaults["engine"] || s.JudgeEngine != Defaults["judge_engine"] ||
 		strings.Join(s.Models, "|") != "m1|m2" || s.Judge != "off" || s.StakeMax != 5000000 || s.Slot != 3 ||
 		s.AppListen != "127.0.0.1:8095" || s.Owner != "" {
 		t.Fatalf("%+v", s)
@@ -89,29 +89,29 @@ func TestSettingsFileAbsentRefused(t *testing.T) {
 func TestNetworkFile(t *testing.T) {
 	dir := t.TempDir()
 	write := func(text string) {
-		if err := os.WriteFile(filepath.Join(dir, "testnet.conf"), []byte(text), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "mainnet.conf"), []byte(text), 0644); err != nil {
 			t.Fatal(err)
 		}
-		netsigtest.Sign(t, dir, "testnet")
+		netsigtest.Sign(t, dir, "mainnet")
 	}
-	write("chain_id=dendra-testnet\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example/\n")
-	n, err := LoadNetwork(dir, "testnet")
-	if err != nil || n.ChainID != "dendra-testnet" || n.Relay != "https://relay.example" || n.Node != "tcp://127.0.0.1:26657" {
+	write("chain_id=dendra\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example/\n")
+	n, err := LoadNetwork(dir, "mainnet")
+	if err != nil || n.ChainID != "dendra" || n.Relay != "https://relay.example" || n.Node != "tcp://127.0.0.1:26657" {
 		t.Fatal(n, err)
 	}
 	for _, bad := range []string{
 		"node=tcp://127.0.0.1:26657\nrelay=https://relay.example\n",
 		"chain_id=dendra/relay-write/v1\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example\n",
-		"chain_id=dendra-testnet\nnode=tcp://127.0.0.1:26657\n",
-		"chain_id=dendra-testnet\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example\nchain_id=other\n",
-		"chain_id=dendra-testnet\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example\nfaucet=http://x\n",
+		"chain_id=dendra\nnode=tcp://127.0.0.1:26657\n",
+		"chain_id=dendra\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example\nchain_id=other\n",
+		"chain_id=dendra\nnode=tcp://127.0.0.1:26657\nrelay=https://relay.example\nfaucet=http://x\n",
 	} {
 		write(bad)
-		if _, err := LoadNetwork(dir, "testnet"); err == nil {
+		if _, err := LoadNetwork(dir, "mainnet"); err == nil {
 			t.Fatalf("accepted network file %q", bad)
 		}
 	}
-	if _, err := LoadNetwork(dir, "../testnet"); err == nil {
+	if _, err := LoadNetwork(dir, "../mainnet"); err == nil {
 		t.Fatal("accepted a path as network name")
 	}
 }
@@ -123,5 +123,5 @@ func TestCPUJudgeIgnoresWorkModel(t *testing.T) {
 	if err != nil || !s.CPUJudgeOnly() {
 		t.Fatalf("installed CPU judge: %v %v", s, err)
 	}
-	refusal(t, "network=testnet\n"+settings, "judge_engine")
+	refusal(t, "network=other\n"+settings, "judge_engine")
 }

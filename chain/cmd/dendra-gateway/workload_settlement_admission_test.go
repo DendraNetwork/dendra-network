@@ -13,6 +13,7 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSettlementRespectsDeclarationWindow(t *testing.T) {
@@ -27,9 +28,7 @@ func TestSettlementRespectsDeclarationWindow(t *testing.T) {
 			var check func() error
 			if phase == "sign" {
 				reservation, err := c.reserveSettlement(b.root, r, until, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				m := &txMeter{workloadID: r.JobID, primary: r.Miner, debitUntil: until, retryUntil: until,
 					reservation: &reservation, delivery: &privateDelivery{Opening: r, Answer: "42"}}
 				check = func() error {
@@ -42,9 +41,7 @@ func TestSettlementRespectsDeclarationWindow(t *testing.T) {
 				}
 			}
 			attempt := (workloadbudget.DeclarationAttempt{}).Start(head - workloadbudget.DeclarationWindow)
-			if err := storeJournalJSON(filepath.Join(b.root, r.JobID), "declaration", attempt); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, storeJournalJSON(filepath.Join(b.root, r.JobID), "declaration", attempt))
 			if err := check(); !errors.Is(err, errDeclarationDeferred) {
 				t.Fatalf("settlement at the declaration deadline returned %v", err)
 			}
@@ -93,9 +90,7 @@ func TestLateSettlementWindowBounds(t *testing.T) {
 		b.idx.height = head
 		r := savedSettlementReceipt(t, filepath.Dir(b.root))
 		reservation, err := b.g.payer.reserveSettlement(b.root, r, head+1, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		m := &txMeter{workloadID: deliveryID, openUntil: r.OpenUntil, debitUntil: head + 2, primary: r.Miner,
 			retryUntil: head + 1, reservation: &reservation, delivery: &privateDelivery{Model: r.Model, Answer: "42", Opening: r}}
 		err = b.g.payer.consumeWorkload(m, signerAddress, "settle-semantic", "100", head+2)
@@ -155,9 +150,7 @@ func TestDeclarationDoesNotConsumeSettlementAttempt(t *testing.T) {
 	r.Message = workloadbudget.FailedSettlement + "out of gas"
 	body, _ := json.Marshal(map[string]any{"workload": r, "model": r.Model, "dendra": map[string]string{"job_id": r.JobID}, "choices": []completionChoice{{Message: choiceMessage{Role: "assistant", Content: "42"}}}})
 	dir := filepath.Join(b.root, deliveryID)
-	if err := storeReply(dir, workloadReply{200, body}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeReply(dir, workloadReply{200, body}))
 	deliveryRequest(t, b.g, "/internal/workload/reconcile", 0)
 	got := savedSettlementReceipt(t, filepath.Dir(b.root))
 	if _, ok := workloadbudget.SettlementAttempts(got.Message, got.Retries); !ok || len(got.Reopenings) != 2 {
@@ -175,6 +168,11 @@ type lateBench struct {
 
 func newLateBench(t *testing.T) lateBench {
 	t.Helper()
+	return lateOpening(t, 0)
+}
+
+func lateOpening(t *testing.T, retries int) lateBench {
+	t.Helper()
 	dir := t.TempDir()
 	g := deliveryGateway(t, dir)
 	deliveryNetwork(t, g, dir, true)
@@ -182,24 +180,15 @@ func newLateBench(t *testing.T) lateBench {
 	if _, err := journalGeneration(b.root); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(filepath.Join(b.root, deliveryID), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(b.ledger, []byte("open-job\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	retries := 0
+	require.NoError(t, os.Mkdir(filepath.Join(b.root, deliveryID), 0700))
+	require.NoError(t, os.WriteFile(b.ledger, []byte("open-job\n"), 0600))
 	receipt := workloadReceipt{JobID: deliveryID, OpenUntil: 40, DebitUntil: 40, Miner: "dm1", Model: "bench-text", Hashes: []string{strings.Repeat("A", 64)}, Retries: &retries, Message: "the dry run of settle-semantic gave no gas estimate, nothing was sent: primary commit missing -> optimistic settlement impossible"}
 	body, err := json.Marshal(map[string]any{"workload": receipt, "model": "bench-text", "dendra": map[string]string{"job_id": deliveryID}, "choices": []completionChoice{{Message: choiceMessage{Role: "assistant", Content: "42"}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = storeReply(filepath.Join(b.root, deliveryID), workloadReply{200, body}); err != nil {
-		t.Fatal(err)
-	}
-	if err = storeJournalJSON(b.root, "budget", reservationBook{Version: 5, Jobs: map[string]signerReservation{}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	err = storeReply(filepath.Join(b.root, deliveryID), workloadReply{200, body})
+	require.NoError(t, err)
+	err = storeJournalJSON(b.root, "budget", reservationBook{Version: 5, Jobs: map[string]signerReservation{}})
+	require.NoError(t, err)
 	g.cfg.dayBudget = 111
 	return b
 }
@@ -209,9 +198,7 @@ func TestInterruptedOpeningBeforeDeliveryJournal(t *testing.T) {
 	b.idx.height = 45
 	m := txMeter{workloadID: deliveryID, openUntil: 42, debitUntil: 42}
 	home := filepath.Dir(b.root)
-	if err := m.persistDeadline(home); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, m.persistDeadline(home))
 	restarted := deliveryGateway(t, home)
 	restarted.payer.chainIDv = "workload-test"
 	restarted.payer.http.Transport = b.g.payer.http.Transport
@@ -240,9 +227,7 @@ func (b lateBench) cliAt(t *testing.T, registry string, rewrite func(string) str
 	if rewrite != nil {
 		script = rewrite(script)
 	}
-	if err := os.WriteFile(b.cli, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(b.cli, []byte(script), 0700))
 }
 
 func (b lateBench) settle(t *testing.T, head int64) string {
@@ -322,9 +307,7 @@ func TestInterruptedSettlementRecovery(t *testing.T) {
 			b := newLateBench(t)
 			receipt := savedSettlementReceipt(t, filepath.Dir(b.root))
 			reservation, err := b.g.payer.reserveSettlement(b.root, receipt, 43, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			m := &txMeter{workloadID: deliveryID, openUntil: 40, debitUntil: 40, primary: receipt.Miner,
 				retryUntil: 43, reservation: &reservation,
 				delivery: &privateDelivery{Model: receipt.Model, Answer: "42", Opening: receipt}}
@@ -332,12 +315,10 @@ func TestInterruptedSettlementRecovery(t *testing.T) {
 			if err != nil || deadline != 43 {
 				t.Fatal("missing signing deadline", deadline, err)
 			}
-			if err = m.persistSigningDeadline("settle-semantic", b.g.cfg.homeDir, deadline); err != nil {
-				t.Fatal(err)
-			}
-			if err = b.g.payer.consumeWorkload(m, signerAddress, "settle-semantic", "100", deadline); err != nil {
-				t.Fatal(err)
-			}
+			err = m.persistSigningDeadline("settle-semantic", b.g.cfg.homeDir, deadline)
+			require.NoError(t, err)
+			err = b.g.payer.consumeWorkload(m, signerAddress, "settle-semantic", "100", deadline)
+			require.NoError(t, err)
 			// Both crash points have the consumed gas slot and the same journal.
 			b.idx.settlement = indexed
 			b.idx.height = 43
@@ -410,9 +391,7 @@ func TestFreshIncludedSettlementIsFinal(t *testing.T) {
 	script := strings.Replace(deliveryCLI, `"query tx") h=42;`, `"query tx") if [ "$3" = "$B" ]; then echo '{"txhash":"'"$B"'","height":"43","code":7,"raw_log":"settlement failed"}'; exit 0; fi; h=42;`, 1)
 	script = strings.Replace(script, `"query jobs params")`, `"query jobs get-job") echo '{"job":{"job_id":"w0123456789abcdef0123456789abcdef","state":"open"}}';;
  "query jobs params")`, 1)
-	if err := os.WriteFile(filepath.Join(dir, "dendrad"), []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "dendrad"), []byte(script), 0700))
 	deliveryPost(t, g, workloadPath)
 	raw, err := os.ReadFile(filepath.Join(dir, "ledger"))
 	if err != nil || string(raw) != "open-job\nsettle-semantic\n" {
@@ -427,12 +406,9 @@ func TestSettlementJournalPrimary(t *testing.T) {
 	m := &txMeter{workloadID: deliveryID, openUntil: r.OpenUntil, debitUntil: r.DebitUntil, primary: "dm2",
 		delivery: &privateDelivery{Model: r.Model, Answer: "42", Opening: r}}
 	reply, err := m.delivery.reply(m, r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = storeReply(dir, reply); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	err = storeReply(dir, reply)
+	require.NoError(t, err)
 	resp := deliveryRequest(t, b.g, "/internal/workload/settle", 43)
 	raw, err := os.ReadFile(b.ledger)
 	if resp.Code != 422 || !strings.Contains(resp.Body.String(), "journal miner differs from the first committee seat") || err != nil || string(raw) != "open-job\n" {
@@ -445,26 +421,8 @@ func TestAcknowledgedOpeningPaysFromIndexedCommit(t *testing.T) {
 	b.idx.height = 45
 	b.cliAt(t, "45", nil)
 	dir := filepath.Join(b.root, deliveryID)
-	if err := storeReply(dir, workloadReply{410, json.RawMessage(`{"status":"acknowledged"}`)}); err != nil {
-		t.Fatal(err)
-	}
-	generation, err := journalGeneration(b.root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	call := func(cutoff, hash, previous string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "/internal/workload/settle", nil)
-		for name, value := range map[string]string{
-			"Authorization": "Bearer " + b.g.cfg.apiKey, "X-Dendra-Journal": generation, "X-Dendra-Job": deliveryID,
-			"X-Dendra-Gas": "10", "X-Dendra-Fee": "100", "X-Dendra-Settlement-Until": fmt.Sprint(b.idx.height + 2),
-			"X-Dendra-Legacy-Cutoff": cutoff, "X-Dendra-Opening-Hash": hash, "X-Dendra-Prior-Until": previous,
-		} {
-			r.Header.Set(name, value)
-		}
-		out := httptest.NewRecorder()
-		b.g.ServeHTTP(out, r)
-		return out
-	}
+	require.NoError(t, storeReply(dir, workloadReply{410, json.RawMessage(`{"status":"acknowledged"}`)}))
+	call := b.acknowledgedRequest(t)
 	hash := strings.Repeat("A", 64)
 	expireBeforeSigning := func() {
 		t.Helper()
@@ -492,16 +450,12 @@ func TestAcknowledgedOpeningPaysFromIndexedCommit(t *testing.T) {
 			t.Fatalf("signed an expired acknowledged settlement: %q", raw)
 		}
 	}
-	if err := acknowledgeWorkload(dir); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, acknowledgeWorkload(dir))
 	call("44", hash, "42")
 	if raw, _ := os.ReadFile(b.ledger); string(raw) != "open-job\n" {
 		t.Fatalf("reopened a journal acknowledged by this version: %q", raw)
 	}
-	if err := storeReply(dir, workloadReply{410, json.RawMessage(`{"status":"acknowledged"}`)}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeReply(dir, workloadReply{410, json.RawMessage(`{"status":"acknowledged"}`)}))
 	call("39", hash, "42")
 	call("44", strings.Repeat("F", 64), "42")
 	if raw, _ := os.ReadFile(b.ledger); string(raw) != "open-job\n" {
@@ -515,9 +469,7 @@ func TestAcknowledgedOpeningPaysFromIndexedCommit(t *testing.T) {
 	intent := acknowledgedSettlement{Hash: hash, Fee: 100, Cutoff: 44, Attempts: workloadbudget.PricedSettlements, Until: 45}
 	b.idx.height = 46
 	b.cliAt(t, "46", nil)
-	if err := storeJournalJSON(dir, "acknowledged-settlement", intent); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, storeJournalJSON(dir, "acknowledged-settlement", intent))
 	call("44", hash, "42")
 	if raw, _ := os.ReadFile(b.ledger); string(raw) != "open-job\n" {
 		t.Fatalf("signed beyond the acknowledged settlement attempt cap: %q", raw)
@@ -529,9 +481,7 @@ func TestAcknowledgedOpeningPaysFromIndexedCommit(t *testing.T) {
 		prior string
 	}{{45, "46"}, {47, "42"}} {
 		intent.Until = window.saved
-		if err := storeJournalJSON(dir, "acknowledged-settlement", intent); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, storeJournalJSON(dir, "acknowledged-settlement", intent))
 		reply := call("44", hash, window.prior)
 		if reply.Code != http.StatusAccepted {
 			t.Fatalf("outstanding acknowledged window returned %d: %s", reply.Code, reply.Body)
@@ -562,4 +512,24 @@ func TestAcknowledgedOpeningPaysFromIndexedCommit(t *testing.T) {
 	if raw, _ := os.ReadFile(b.ledger); string(raw) != "open-job\nsettle-semantic\n" {
 		t.Fatalf("replayed an indexed payment: %q", raw)
 	}
+}
+
+func (b lateBench) acknowledgedRequest(t *testing.T) func(string, string, string) *httptest.ResponseRecorder {
+	t.Helper()
+	generation, err := journalGeneration(b.root)
+	require.NoError(t, err)
+	return func(cutoff, hash, previous string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/internal/workload/settle", nil)
+		for name, value := range map[string]string{
+			"Authorization": "Bearer " + b.g.cfg.apiKey, "X-Dendra-Journal": generation, "X-Dendra-Job": deliveryID,
+			"X-Dendra-Gas": "10", "X-Dendra-Fee": "100", "X-Dendra-Settlement-Until": fmt.Sprint(b.idx.height + 2),
+			"X-Dendra-Legacy-Cutoff": cutoff, "X-Dendra-Opening-Hash": hash, "X-Dendra-Prior-Until": previous,
+		} {
+			r.Header.Set(name, value)
+		}
+		out := httptest.NewRecorder()
+		b.g.ServeHTTP(out, r)
+		return out
+	}
+
 }

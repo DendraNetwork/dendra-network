@@ -5,9 +5,7 @@ package minerapp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +14,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
 const unknown = "Not read"
@@ -103,7 +105,7 @@ func configuredModels(raw string) string {
 		if name == "" {
 			return ""
 		}
-		list = append(list, name)
+		list = append(list, workmodel.Display(name))
 	}
 	return strings.Join(list, ", ")
 }
@@ -174,19 +176,11 @@ func epochDate(raw string, limit time.Duration) string {
 	return dated(time.Unix(ts, 0), limit)
 }
 func (i *installation) updateResult() string {
-	path := filepath.Join(i.root, "kit-update.result")
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return "none"
-	}
-	switch cause := i.updateReading(time.Now(), uptime()).Cause; cause {
-	case "overdue", "stuck":
-		return cause
-	}
-	return word(settings(path)["result"])
+	now := time.Now()
+	result, _ := i.updateVerdict(now, uptime(), i.updateFacts(now))
+	return result
 }
 
-// visits reads the kit's own record of its updates (deploy/mainnet-miner/update-schedule.sh::publish_visits). The date of the
-// last visit is read from its file: a visit that was cut has published nothing.
 func (i *installation) visits(now time.Time) (telemetry.UpdateVisits, bool) {
 	raw, err := readSmall(filepath.Join(i.root, "app-public", "kit-update.json"))
 	if err != nil {
@@ -216,6 +210,7 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 	if err != nil {
 		p.Problem = sentence(err)
 	}
+	t.Pause = i.pause(t, time.Now())
 	p.Name, p.CID, p.State = t.Name, t.CID, t.State
 	if view == "status" && slot == 0 {
 		p.JudgeResult = i.judgeResult()
@@ -233,9 +228,16 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 		p.Groups, p.Stake = i.stakeView(ctx, t)
 	case "updates":
 		p.Groups = []group{i.updates(t)}
+		if t.State == "running" {
+			d := i.doc(ctx, t.CID, minerBin, "status", "--json")
+			block, _ := item(d, "blocks", "kit").(map[string]any)
+			line, _, _ := kit.VoteNotice(block, time.Now())
+			p.Groups[0].add("Voted minimum", line)
+		}
 		if more, stake, yes := i.offer(); more > 0 {
 			g := group{Title: "Cards without a miner"}
-			g.add("Supported cards", strconv.Itoa(more)+", each with a miner of its own, which has its own key to back up. The memory and disk that are free then decide how many start")
+			g.add("Supported cards", strconv.Itoa(more)+", each with a miner of its own, which has its own key to back "+
+				"up. The memory and disk that are free then decide how many start")
 			g.add("What each one locks", stake)
 			g.add("To say yes", yes)
 			p.Groups = append(p.Groups, g)
@@ -255,6 +257,10 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			d = nil
 		}
 		blocks, _ := d["blocks"].(map[string]any)
+		p.Tile.Memory = value(monitor, "card_memory")
+		if p.Tile.Memory == "" {
+			p.Tile.Memory = value(blocks, "card_memory", "message")
+		}
 
 		if view == "earnings" {
 			p.Height, p.Job = count(height), word(jobID)
@@ -263,169 +269,220 @@ func (i *installation) view(ctx context.Context, slot int, view, service, height
 			p.Waiting, p.Due = i.waiting(ctx, t, blocks)
 			break
 		}
-		config := group{Title: "Installed settings"}
-		config.add("Identity name", word(t.Name))
-		config.add("Model", configuredModels(t.Conf["models"]))
-		config.add("Graphics card", word(t.Env["DENDRA_GPU_UUID"]))
-		config.add("Judge requested", word(t.Conf["judge"]))
-		config.add("Local node", displayNode(t.Conf["local_node"]))
-		if message := value(blocks, "local_node_budget", "message"); message != "" {
-			config.add("Local node disk", message)
-		}
-		remote := t.Conf["node"]
-		if remote == "" {
-			remote = value(blocks, "identity", "network_node")
-		}
-		config.add("Network node", displayNode(remote))
-		mode := ""
-		if t.Conf != nil {
-			mode = "Machine"
-			if t.Conf["owner"] != "" {
-				mode = "Owner wallet"
-			}
-		}
-		config.add("Configured registration mode", mode)
-		observed := group{Title: "Miner readings"}
-		observed.add("Container", t.State)
-		stamp, _ := time.Parse(time.RFC3339Nano, value(d, "written_at"))
-		observed.add("Status written", dated(stamp, 90*time.Second))
-		observed.add("Miner ID", word(value(blocks, "identity", "id")))
-		observed.add("Registration", word(value(blocks, "registration", "state")))
-		if item(blocks, "registration", "owner_wait") == true {
-			observed.add("Registration step", "Waiting for owner registration with this operator")
-		}
-		observed.add("Presence", proof(blocks))
-		observed.add("Presence checked", epochDate(value(blocks, "presence", "at"), time.Hour))
-		observed.add("Node in use", displayNode(value(blocks, "identity", "active_node")))
-		observed.add("Judge role", word(value(blocks, "judge", "role")))
-		observed.add("Seat declared", boolean(item(blocks, "judge", "judge_declaration", "read", "declared")))
-		observed.add("Judge model loaded", boolean(item(blocks, "judge", "judge_memory", "resident")))
-		observed.add("Kit version", count(value(blocks, "kit", "status", "kit_version")))
-		observed.add("Judge memory", word(value(blocks, "judge", "judge_memory", "mode")))
-		models := modelList(item(blocks, "models", "declared"))
-		if why := value(blocks, "work_model", "message"); why != "" {
-			observed.add("Card policy", why)
-		}
-		observed.add("Registered models", strings.Join(models, ", "))
-		observed.add("Hardware report", word(value(blocks, "hardware", "outcome")))
-		observed.add("Hardware checked", epochDate(value(blocks, "hardware", "at"), 2*time.Hour))
-		var gpu gpuReading
-		if t.CID != "" {
-			gpu = batch.gpus[t.Env["DENDRA_GPU_UUID"]]
-		}
-		hardware := group{Title: "Hardware"}
-		gpu.fields(&hardware)
-		hardware.Fields = append(hardware.Fields, batch.host.Fields...)
-		for _, x := range diskChecks(blocks) {
-			hardware.add(x.Label, x.Value)
-		}
-		config.add("Installed kit", release(settings(filepath.Join(i.root, ".env"))["DENDRA_APP_RELEASE"]))
-		observed.add("Model declaration", word(value(blocks, "models", "state")))
-		observed.add("Last job failure", epochDate(value(blocks, "jobs", "last_failure", "at"), time.Hour))
-		observed.add("Last failure ended in refusal", boolean(item(blocks, "jobs", "last_failure", "refused")))
-		observed.add("Requests in last relay poll", count(value(blocks, "jobs", "relay_poll", "requests")))
-		memory, _ := os.ReadFile("/proc/meminfo")
-		for _, name := range []string{"MemTotal", "MemAvailable"} {
-			var mb string
-			for line := range strings.SplitSeq(string(memory), "\n") {
-				var kib uint64
-				if count, _ := fmt.Sscanf(line, name+": %d kB", &kib); count == 1 {
-					mb = strconv.FormatUint(kib/1024, 10)
-					break
-				}
-			}
-			label := "Host RAM (GB)"
-			if name == "MemAvailable" {
-				label = "Available host RAM (GB)"
-			}
-			hardware.add(label, gb(mb))
-		}
-		h, _ := monitor["hourly"].(map[string]any)
-		loaded := modelList(monitor["loaded"])
-		if t.State == "running" && monitor == nil {
-			h = i.doc(ctx, t.CID, minerBin, "status", "--hourly")
-		}
-		hardware.add("Models in engine memory", strings.Join(loaded, ", "))
-		if value(h, "miner_id") == "" || value(h, "miner_id") != value(blocks, "identity", "id") {
-			h = nil
-		}
-		health := group{Title: "Hourly diagnostic"}
-		health.add("Last check", epochDate(value(h, "generated_epoch"), 2*time.Hour))
-		health.add("Result", map[string]string{"0": "Healthy", "1": "Failed", "2": "Incomplete"}[value(h, "rc")])
-		health.add("Alert active", boolean(item(h, "ALERT")))
-		health.add("Failed checks", count(value(h, "summary", "ko")))
-		health.add("Unmeasured checks", count(value(h, "summary", "unmeasured")))
-		if checks, ok := h["checks"].([]any); ok {
-			for _, entry := range checks {
-				m, _ := entry.(map[string]any)
-				state := value(m, "state")
-				switch value(m, "id") {
-				case "C2":
-					health.add("Node at last check", nodeLag.FindString(value(m, "measured")))
-				case "C7":
-					if timing := sampleTiming.FindStringSubmatch(value(m, "measured")); state == "ok" && timing != nil {
-						health.add("Last engine test", timing[1]+" tokens in "+timing[2]+" seconds")
-					}
-				}
-				if state == "ko" || state == "unmeasured" {
-					name := phrase(value(m, "name"))
-					if name != "" {
-						health.add(name, state)
-					}
-				}
-			}
-		}
-		presenceAt, _ := strconv.ParseInt(value(blocks, "presence", "at"), 10, 64)
-		hourlyAt, _ := strconv.ParseInt(value(h, "generated_epoch"), 10, 64)
-		offered, _, _ := i.offer()
-		p.Cards = dashboardCards(dashInput{Now: time.Now(), Container: t.State, WrittenAt: stamp,
-			Registration: word(value(blocks, "registration", "state")), OwnerWait: item(blocks, "registration", "owner_wait") == true,
-			Presence: phrase(value(blocks, "presence", "result")), PresenceAt: presenceAt,
-			HourlyRC: value(h, "rc"), HourlyAt: hourlyAt, HourlyKO: count(value(h, "summary", "ko")),
-			Judge: word(t.Conf["judge"]), JudgeSeat: boolean(item(blocks, "judge", "judge_declaration", "read", "declared")),
-			Update: i.updateResult(), Offered: offered})
-		if reading := relayQueueReading(d, time.Now()); reading.State == "failed" {
-			p.Cards = append(p.Cards, newCard("Relay queue", levelBad, reading.message()))
-		}
-		earning := i.earningPanel(t, d, h, batch.gpus, time.Now())
-		p.Tile.ID = word(value(blocks, "identity", "id"))
-		i.readMoney(ctx, t, blocks, role, monitor, &p.Tile)
-		p.Tile.Income = i.history.report(slot, p.Tile.ID, time.Now())
-		p.Tile.Income.Days = nil
-		p.describe(t, blocks, models, gpu, earning)
-		observed.add("Network block sampled", p.Tile.Height)
-		p.Repairs = i.repairs(t, p, blocks, h)
-		p.firstRepair()
-		stake := group{Title: "Stake"}
-		stake.add("Held", amount(p.Tile.Stake))
-		stake.add("Required", amount(p.Tile.Required))
-		p.Groups = []group{earning, health, hardware, stake, observed, config}
-		if len(cards) > 0 {
-			backups := group{Title: "Key backups"}
-			backups.add("Save off this machine", "For each key the kit creates, back up the Docker volume together with its passphrase file. File paths start in the installation's chain directory.")
-			for n := range cards {
-				volume, dir := "dendra-mainnet", ""
-				if n > 0 {
-					volume += "-g" + strconv.Itoa(n)
-					dir = filepath.Join("gpu", strconv.Itoa(n))
-				}
-				backups.add(fmt.Sprintf("g%d", n), volume+"-miner-keys with "+filepath.Join(dir, "secrets", "keyring-passphrase"))
-			}
-			p.Groups = append(p.Groups, backups)
-		}
-		for k, g := range p.Groups {
-			kept := g.Fields[:0]
-			for _, f := range g.Fields {
-				if f.Value == unknown {
-					p.Missing = append(p.Missing, f)
-				} else {
-					kept = append(kept, f)
-				}
-			}
-			p.Groups[k].Fields = kept
-		}
+		i.statusPage(ctx, &p, t, batch, cards, monitor, d, blocks, role)
 	}
 	return p
+}
+
+func installedSettings(t target, monitor, blocks map[string]any) group {
+	config := group{Title: "Installed settings"}
+	config.add("Identity name", word(t.Name))
+	config.add("Model", configuredModels(t.Conf["models"]))
+	config.add("Graphics card", word(t.Env["DENDRA_GPU_UUID"]))
+	config.add("Judge requested", word(t.Conf["judge"]))
+	config.add("Local node", displayNode(t.Conf["local_node"]))
+	if why := value(blocks, "local_node_sync", "node_why"); why != "" {
+		config.add("Local node off", why)
+	} else if lag := value(blocks, "local_node_sync", "lag_blocks"); lag != "" {
+		config.add("Local node delay", lag+" blocks behind, last block "+
+			readableSeconds(value(blocks, "local_node_sync", "age_seconds"))+" old, estimated time left "+
+			readableSeconds(value(blocks, "local_node_sync", "eta_seconds")))
+	}
+	if message := value(monitor, "local_node_budget", "message"); message != "" {
+		config.add("Local node disk", message)
+	} else if message := value(blocks, "local_node_budget", "message"); message != "" {
+		config.add("Local node disk", message)
+	}
+	remote := t.Conf["node"]
+	if remote == "" {
+		remote = value(blocks, "identity", "network_node")
+	}
+	config.add("Network node", displayNode(remote))
+	mode := ""
+	if t.Conf != nil {
+		mode = "Machine"
+		if t.Conf["owner"] != "" {
+			mode = "Owner wallet"
+		}
+	}
+	config.add("Configured registration mode", mode)
+	return config
+}
+
+func minerReadings(t target, stamp time.Time, blocks map[string]any, models []string) (group, string, bool) {
+	observed := group{Title: "Miner readings"}
+	if t.Pause != "" {
+		observed.add("Container", t.Pause)
+	} else {
+		observed.add("Container", t.State)
+	}
+	observed.add("Status written", dated(stamp, 90*time.Second))
+	observed.add("Miner ID", word(value(blocks, "identity", "id")))
+	observed.add("Registration", word(value(blocks, "registration", "state")))
+	if item(blocks, "registration", "owner_wait") == true {
+		observed.add("Registration step", "Waiting for owner registration with this operator")
+	}
+	observed.add("Presence", proof(blocks))
+	observed.add("Presence checked", epochDate(value(blocks, "presence", "at"), time.Hour))
+	observed.add("Node in use", displayNode(value(blocks, "identity", "active_node")))
+	observed.add("Judge role", word(value(blocks, "judge", "role")))
+	observed.add("Seat declared", boolean(item(blocks, "judge", "judge_declaration", "read", "declared")))
+	observed.add("Judge model loaded", boolean(item(blocks, "judge", "judge_memory", "resident")))
+	observed.add("Kit version", count(value(blocks, "kit", "status", "kit_version")))
+	kitBlock, _ := blocks["kit"].(map[string]any)
+	vote, needsUpdate, _ := kit.VoteNotice(kitBlock, time.Now())
+	observed.add("Voted minimum", vote)
+	observed.add("Judge memory", word(value(blocks, "judge", "judge_memory", "mode")))
+	if why := value(blocks, "work_model", "message"); why != "" {
+		observed.add("Card policy", why)
+	}
+	observed.add("Registered models", strings.Join(models, ", "))
+	observed.add("Hardware report", word(value(blocks, "hardware", "outcome")))
+	observed.add("Hardware checked", epochDate(value(blocks, "hardware", "at"), 2*time.Hour))
+	observed.add("Model declaration", word(value(blocks, "models", "state")))
+	observed.add("Last job failure", epochDate(value(blocks, "jobs", "last_failure", "at"), time.Hour))
+	observed.add("Last failure ended in refusal", boolean(item(blocks, "jobs", "last_failure", "refused")))
+	observed.add("Requests in last relay poll", count(value(blocks, "jobs", "relay_poll", "requests")))
+	return observed, vote, needsUpdate
+}
+
+func hardwareReadings(gpu gpuReading, batch *readings, blocks map[string]any) group {
+	hardware := group{Title: "Hardware"}
+	gpu.fields(&hardware)
+	hardware.Fields = append(hardware.Fields, batch.host.Fields...)
+	for _, x := range diskChecks(blocks) {
+		hardware.add(x.Label, x.Value)
+	}
+	memory, _ := os.ReadFile("/proc/meminfo")
+	for _, name := range []string{"MemTotal", "MemAvailable"} {
+		var mb string
+		for line := range strings.SplitSeq(string(memory), "\n") {
+			var kib uint64
+			if count, _ := fmt.Sscanf(line, name+": %d kB", &kib); count == 1 {
+				mb = strconv.FormatUint(kib/1024, 10)
+				break
+			}
+		}
+		label := "Host RAM (GB)"
+		if name == "MemAvailable" {
+			label = "Available host RAM (GB)"
+		}
+		hardware.add(label, gb(mb))
+	}
+	return hardware
+}
+
+func hourlyReadings(h map[string]any) group {
+	health := group{Title: "Hourly diagnostic"}
+	health.add("Last check", epochDate(value(h, "generated_epoch"), 2*time.Hour))
+	health.add("Result", map[string]string{"0": "Healthy", "1": "Failed", "2": "Incomplete"}[value(h, "rc")])
+	health.add("Alert active", boolean(item(h, "ALERT")))
+	health.add("Failed checks", count(value(h, "summary", "ko")))
+	health.add("Unmeasured checks", count(value(h, "summary", "unmeasured")))
+	if checks, ok := h["checks"].([]any); ok {
+		for _, entry := range checks {
+			m, _ := entry.(map[string]any)
+			state := value(m, "state")
+			switch value(m, "id") {
+			case "C2":
+				health.add("Node at last check", nodeLag.FindString(value(m, "measured")))
+			case "C7":
+				if timing := sampleTiming.FindStringSubmatch(value(m, "measured")); state == "ok" && timing != nil {
+					health.add("Last engine test", timing[1]+" tokens in "+timing[2]+" seconds")
+				}
+			}
+			if state == "ko" || state == "unmeasured" {
+				name := phrase(value(m, "name"))
+				if name != "" {
+					health.add(name, state)
+				}
+			}
+		}
+	}
+	return health
+}
+
+func (i *installation) statusPage(ctx context.Context, p *page, t target, batch *readings, cards []string,
+	monitor, d, blocks map[string]any, role string) {
+	config := installedSettings(t, monitor, blocks)
+	stamp, _ := time.Parse(time.RFC3339Nano, value(d, "written_at"))
+	models := modelList(item(blocks, "models", "declared"))
+	observed, vote, needsUpdate := minerReadings(t, stamp, blocks, models)
+	var gpu gpuReading
+	if t.CID != "" {
+		gpu = batch.gpus[t.Env["DENDRA_GPU_UUID"]]
+	}
+	hardware := hardwareReadings(gpu, batch, blocks)
+	config.add("Installed kit", release(settings(filepath.Join(i.root, ".env"))["DENDRA_APP_RELEASE"]))
+	h, _ := monitor["hourly"].(map[string]any)
+	loaded := modelList(monitor["loaded"])
+	if t.State == "running" && monitor == nil {
+		h = i.doc(ctx, t.CID, minerBin, "status", "--hourly")
+	}
+	hardware.add("Models in engine memory", strings.Join(loaded, ", "))
+	if value(h, "miner_id") == "" || value(h, "miner_id") != value(blocks, "identity", "id") {
+		h = nil
+	}
+	health := hourlyReadings(h)
+	presenceAt, _ := strconv.ParseInt(value(blocks, "presence", "at"), 10, 64)
+	hourlyAt, _ := strconv.ParseInt(value(h, "generated_epoch"), 10, 64)
+	offered, _, _ := i.offer()
+	p.Cards = dashboardCards(dashInput{Now: time.Now(), Container: t.State, WrittenAt: stamp,
+		Registration: word(value(blocks, "registration", "state")),
+		OwnerWait:    item(blocks, "registration", "owner_wait") == true,
+		Presence:     phrase(value(blocks, "presence", "result")), PresenceAt: presenceAt,
+		HourlyRC: value(h, "rc"), HourlyAt: hourlyAt, HourlyKO: count(value(h, "summary", "ko")),
+		Judge: word(t.Conf["judge"]), JudgeSeat: boolean(item(blocks, "judge", "judge_declaration", "read", "declared")),
+		Update: i.updateResult(), Offered: offered})
+	if t.Pause != "" {
+		p.Cards[0] = newCard("Miner container", levelUnread, t.Pause+".")
+	}
+	if needsUpdate {
+		p.Cards = append(p.Cards, newCard("Voted minimum", levelWarn, vote))
+	}
+	if reading := relayQueueReading(d, time.Now()); reading.State == "failed" {
+		p.Cards = append(p.Cards, newCard("Relay queue", levelBad, reading.message()))
+	}
+	earning := i.earningPanel(t, d, h, batch.gpus, time.Now())
+	p.Tile.ID = word(value(blocks, "identity", "id"))
+	i.readMoney(ctx, t, blocks, role, monitor, &p.Tile)
+	p.Tile.Income = i.history.report(p.Slot, p.Tile.ID, time.Now())
+	p.Tile.Income.Days = nil
+	p.describe(t, blocks, models, gpu, earning)
+	observed.add("Network block sampled", p.Tile.Height)
+	if t.Pause == "" {
+		p.Repairs = i.repairs(t, *p, blocks, h)
+	}
+	p.firstRepair()
+	stake := group{Title: "Stake"}
+	stake.add("Held", amount(p.Tile.Stake))
+	stake.add("Required", amount(p.Tile.Required))
+	p.Groups = []group{earning, health, hardware, stake, observed, config}
+	if len(cards) > 0 {
+		backups := group{Title: "Key backups"}
+		backups.add("Save off this machine", "For each key the kit creates, back up the Docker volume together with "+
+			"its passphrase file. File paths start in the installation's chain directory.")
+		for n := range cards {
+			volume, dir := "dendra-mainnet", ""
+			if n > 0 {
+				volume += "-g" + strconv.Itoa(n)
+				dir = filepath.Join("gpu", strconv.Itoa(n))
+			}
+			backups.add(fmt.Sprintf("g%d", n), volume+"-miner-keys with "+filepath.Join(dir, "secrets", "keyring-passphrase"))
+		}
+		p.Groups = append(p.Groups, backups)
+	}
+	for k, g := range p.Groups {
+		kept := g.Fields[:0]
+		for _, f := range g.Fields {
+			if f.Value == unknown {
+				p.Missing = append(p.Missing, f)
+			} else {
+				kept = append(kept, f)
+			}
+		}
+		p.Groups[k].Fields = kept
+	}
 }
 
 var simplePhrase = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 ._(),/-]{0,88}$`)
@@ -446,8 +503,6 @@ func release(s string) string {
 	return ""
 }
 
-// offer reads the cards that wait for the owner's yes to a miner of their own, what each one locks and how to say yes, as
-// deploy/mainnet-miner/card-slots.sh::offer_cards leaves them. 0: there is nothing to offer, or the record is not whole.
 func (i *installation) offer() (more int, stake, yes string) {
 	record := settings(filepath.Join(i.root, ".cards-offered"))
 	more, err := strconv.Atoi(record["more"])
@@ -463,18 +518,19 @@ func (i *installation) updates(t target) group {
 	g := group{Title: "Kit updates"}
 	env := settings(filepath.Join(i.root, ".env"))
 	g.add("Installed release", release(env["DENDRA_APP_RELEASE"]))
-	record := settings(filepath.Join(i.root, "kit-update.result"))
+	now := time.Now()
+	facts := i.updateFacts(now)
+	v, recorded, record := facts.visits, facts.recorded, facts.result
+	result, reading := i.updateVerdict(now, uptime(), facts)
 	g.add("Verified eligible release", release(record["candidate"]))
-	g.add("Last result", map[string]string{"current": "Up to date", "updated": "Updated", "skipped": "Skipped", "failed": "Installation failed", "refused": "Verification or precondition refused", "unmeasured": "Check incomplete", "checked": "Checked",
-		"waiting": "This release did not install here and is tried again later", "available": "A newer release is out. Select it in the flight sheet of this rig"}[record["result"]])
+	g.add("Last result", map[string]string{"current": "Release check recorded", "updated": "Updated (recorded result)", "skipped": "Skipped", "failed": "Installation failed", "refused": "Verification or precondition refused", "unmeasured": "Check incomplete", "checked": "Checked",
+		"waiting": "Waiting for a retry", "available": "Release found"}[record["result"]])
 	if why := updateReason[record["reason"]]; why != "" {
 		g.add("Why it stopped", why)
 	}
 	tm, _ := time.Parse(time.RFC3339, record["at"])
 	g.add("Result recorded", dated(tm, 48*time.Hour))
-	now := time.Now()
 	test := i.commands(t).Update("--verify-schedule")
-	v, recorded := i.visits(now)
 	if recorded {
 		g.add("Automatic checks", map[string]string{"cron": "Every day, by cron", "systemd": "Every day, by a systemd timer",
 			"loop": "Every day, by a background process that ends when this computer restarts", "package": "Every day, by the Dendra package of this rig",
@@ -489,28 +545,32 @@ func (i *installation) updates(t target) group {
 			g.add("To test the schedule", test)
 		}
 	} else {
-		g.add("Automatic checks", map[string]string{"1": "Enabled", "0": "Off"}[env["DENDRA_AUTO_UPDATE"]])
+		g.add("Automatic checks", "Unknown. Check the schedule on this machine.")
 	}
 	passage := ""
 	if f, err := os.Lstat(filepath.Join(i.root, "kit-update.last")); err == nil && f.Mode().IsRegular() {
 		passage = dated(f.ModTime(), 48*time.Hour)
-	} else if os.IsNotExist(err) && env["DENDRA_AUTO_UPDATE"] == "1" {
+	} else if os.IsNotExist(err) {
 		passage = "No scheduled visit recorded"
 	}
 	g.add("Last scheduled visit", passage)
-	if reading := i.updateReading(now, uptime()); reading.State == "failed" {
-		g.add("Warning", updateWarning(reading.Cause))
+	if result != "" {
+		verdict := updateCard(result)
+		if verdict.Level != levelOK {
+			g.add("Warning", verdict.Text)
+		} else {
+			g.add("Update check", verdict.Text)
+		}
 		if reading.Cause == "overdue" {
 			g.add("What to do", "Check that this computer is on for a few minutes each day and that cron runs. To see what stops the visits: "+test)
 		}
 	}
-	if env["DENDRA_RENTED_HOST"] == "1" {
+	if recorded && v.Schedule == "package" {
 		g.add("Update channel", "Rig management package")
 	}
 	return g
 }
 
-// updateReason says the step that stopped a visit (deploy/mainnet-miner/kit_update.sh writes the word), and the gesture.
 var updateReason = map[string]string{
 	"settings":      "The settings of the kit could not be read",
 	"tools":         "A program it needs is missing: git, ssh-keygen, sha256sum, flock, timeout or python3",
@@ -528,7 +588,7 @@ var updateReason = map[string]string{
 	"judge":         "The judge did not answer",
 	"judge_seat":    "The judge sits on a jury. The update comes back by itself in a few minutes",
 	"start":         "The new release did not start. The end of kit-update.log says why",
-	"rollback":      "The previous release did not come back. The end of kit-update.log says why",
+	"rollback":      "The return to the previous release was not confirmed. Check kit-update.log",
 }
 
 var nodeLag = regexp.MustCompile(`^(?:caught up \(its own flag\)|catching up), [0-9]+ block\(s\) behind the network`)
@@ -564,7 +624,24 @@ func modelList(raw any) []string {
 		if model(s) == "" {
 			return nil
 		}
-		names[k] = s
+		names[k] = workmodel.Display(s)
 	}
 	return names
+}
+
+// readableSeconds writes a whole number of seconds as a person reads it, and keeps ? for a reading that is missing.
+func readableSeconds(s string) string {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return "?"
+	}
+	switch {
+	case n < 120:
+		return fmt.Sprintf("%d s", n)
+	case n < 2*3600:
+		return fmt.Sprintf("%d min", n/60)
+	case n < 48*3600:
+		return fmt.Sprintf("%d h %d min", n/3600, n%3600/60)
+	}
+	return fmt.Sprintf("%d days %d h", n/86400, n%86400/3600)
 }

@@ -103,12 +103,12 @@ func TestPinChainID(t *testing.T) {
 		configured, node, want string
 		ok                     bool
 	}{
-		{"dendra-testnet", "dendra-testnet", "dendra-testnet", true},
-		{"dendra-testnet", "", "dendra-testnet", true},
-		{" dendra-testnet ", "dendra-testnet\n", "dendra-testnet", true},
-		{"", "dendra-testnet", "", false},
+		{"dendra", "dendra", "dendra", true},
+		{"dendra", "", "dendra", true},
+		{" dendra ", "dendra\n", "dendra", true},
+		{"", "dendra", "", false},
 		{"", "", "", false},
-		{"dendra-testnet", "dendra-other", "", false},
+		{"dendra", "dendra-other", "", false},
 		{"dendra/relay-write/v1", "", "", false},
 	} {
 		got, err := PinChainID(c.configured, c.node)
@@ -120,7 +120,7 @@ func TestPinChainID(t *testing.T) {
 
 func TestTxRefusesOutsideTheClosedList(t *testing.T) {
 	dir := fake(t, "echo called >> \"$0.log\"; printf '{}'")
-	c := &Chain{ID: "m", ChainID: "dendra-testnet", Backend: "test"}
+	c := &Chain{ID: "m", ChainID: "dendra", Backend: "test"}
 	if _, err := c.Tx("send", nil, nil); !errors.Is(err, ErrMessageRefused) {
 		t.Fatal("generic message signed", err)
 	}
@@ -135,7 +135,7 @@ func TestTxRefusesOutsideTheClosedList(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "dendrad.log")); !os.IsNotExist(err) {
 		t.Fatal("the CLI ran for a refused transaction")
 	}
-	c.ChainID = "dendra-testnet"
+	c.ChainID = "dendra"
 	if _, err := c.Tx("create-commit", []string{"k"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -147,8 +147,9 @@ func TestTxRefusesOutsideTheClosedList(t *testing.T) {
 // The served models are a miner message (G8, x/jobs/keeper/served_models.go::SetServedModels): the closed
 // list lets it through, with the miner id and the model ids after the "--" terminator.
 func TestTxSignsTheServedModels(t *testing.T) {
+	t.Setenv(GasPriceEnv, "0.0025udndr")
 	dir := fake(t, `printf '%s\n' "$@" > "$0.args"`)
-	c := &Chain{ID: "m", ChainID: "dendra-testnet", Backend: "test"}
+	c := &Chain{ID: "m", ChainID: "dendra", Backend: "test"}
 	if _, err := c.Tx("set-served-models", []string{"dm1m", "text-a", "embed-1"}, nil); err != nil {
 		t.Fatal(err)
 	}

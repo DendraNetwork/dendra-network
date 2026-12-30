@@ -340,45 +340,27 @@ print(max(price, int(minimum)))' "$NETWORK" "$LIVE" "$MODEL"
 )
 ```
 
-The reference client explains opening refusals from the model fee floor, the server pool and the audit pool.
-The optimistic coverage check can give the same refusal for an empty work pool, insufficient coverage of
-open jobs, or an unreadable check. A deposit refused on the relay's price reports both amounts in the
-`why` field of its `401` (`UNDERPAID`).
+A deposit refused on the relay's price reports both amounts in the `why` field of its `401` (`UNDERPAID`). The chain can
+also refuse to open a job for an empty work pool or for insufficient coverage of the open jobs.
 
-**With the reference client** (`services/cli.py`, after `pip install -r requirements.txt` in
-that directory), which opens the job, seals the prompt to the on-chain key of each assigned miner
-(`client.py::_submit_committee_k`), deposits it, waits for the answer and settles. It signs with
-`dendrad`'s `test` keyring, which keeps the key unencrypted on disk: use a key that holds only what you are
-ready to expose that way. It reads the chain through `DENDRA_RPC_URL` and `DENDRA_REST_URL`, exported above: the
-mainnet serves both behind one https front, at paths the client cannot derive from `DENDRA_NODE` alone.
+**With the reference client**, `dendra-device` (`chain/cmd/dendra-device`), which finds the network and its price by
+itself, seals the prompt to the on-chain key of the miner, pays from a key held on this machine under a passphrase, waits
+for the answer, checks it and settles. Build it from the release you cloned, then make its key and fund the address it prints:
 
 ```bash
-export DENDRA_SIGN_KEY=mykey          # replace mykey with the name of your funded key
-(cd services && python3 cli.py submit --help)
+(cd chain && go build -o ../dendra-device ./cmd/dendra-device)
+./dendra-device init       # makes the key and shows its 24 words once
+./dendra-device address    # the address to fund
 ```
 
-For the CLI, pass your prompt, the active work model in `MODEL`, your signing key as the client,
-and the result of `signed_request_fee` as the fee. The same request through the reference client library is:
+Read the price first, which spends nothing, then ask. `--max-dndr` is the most the question may cost, fees included: above
+it, the client refuses before it pays.
 
 ```bash
-FEE=$(signed_request_fee) && (cd services &&
-  python3 - "$MODEL" "$FEE" <<'PYTHON'
-import os
-import sys
-from client import quick
-
-result = quick("Capital of Australia? Answer in one word.", fee=int(sys.argv[2]), reward=1500,
-               relay_url=os.environ["DENDRA_RELAY"], client=os.environ["DENDRA_SIGN_KEY"],
-               model=sys.argv[1], timeout=240)
-if "error" in result:
-    sys.exit(result["error"])
-print(result["answer"])
-PYTHON
-)
+QUESTION="Capital of Australia? Answer in one word."
+./dendra-device price --model "$MODEL" "$QUESTION"
+printf '%s' "$QUESTION" | ./dendra-device ask --model "$MODEL" --max-dndr 0.02
 ```
-
-`DENDRA_SIGN_KEY` and `--client` name the same key on purpose: the relay attributes the request to the
-address that signed it, and accepts it only when that address is the client the chain records for the job.
 
 **By hand**, the order is the same:
 
@@ -388,7 +370,7 @@ address that signed it, and accepts it only when that address is the client the 
    are the miner ids; the next two steps run once per member, with that id in `MID`.
 3. Seal the prompt to the member's anchored encryption key (`/rest/dendra/jobs/v1/miner`, field `enc_pubkey`)
    and send it with `POST $DENDRA_RELAY/req/${JOB}__$MID`, with the signature headers that
-   `services/modea/relay_signature.py::headers` builds. `X-Dendra-Miner` must be the member's id.
+   `chain/cmd/dendra-device/relay.go` builds. `X-Dendra-Miner` must be the member's id.
 4. Read the sealed answers: `GET $DENDRA_RELAY/res/${JOB}__$MID`, open to anyone, since only you
    hold the key that decrypts them.
 5. Settle the job from the same key.

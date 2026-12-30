@@ -16,8 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/contentfloor"
 )
 
 // The illegal-content filter at the gateway, on the cleartext, before any escrow and before
@@ -66,40 +66,11 @@ type filterCfg struct {
 }
 
 type compiledPattern struct {
-	cat           string
-	re            *regexp.Regexp
-	unicodeBounds bool
+	cat string
+	re  interface{ MatchString(string) bool }
 }
 
-func pythonWord(r rune) bool { return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r) }
-
-func (p compiledPattern) matches(text string) bool {
-	if !p.unicodeBounds {
-		return p.re.MatchString(text)
-	}
-	// Python's case-insensitive ASCII letters include these two dotted forms.
-	text = strings.Map(func(r rune) rune {
-		if r == '\u0130' || r == '\u0131' {
-			return 'i'
-		}
-		return r
-	}, text)
-	for _, index := range p.re.FindAllStringIndex(text, -1) {
-		before, after := false, false
-		if index[0] > 0 {
-			r, _ := utf8.DecodeLastRuneInString(text[:index[0]])
-			before = pythonWord(r)
-		}
-		if index[1] < len(text) {
-			r, _ := utf8.DecodeRuneInString(text[index[1]:])
-			after = pythonWord(r)
-		}
-		if !before && !after {
-			return true
-		}
-	}
-	return false
-}
+func (p compiledPattern) matches(text string) bool { return p.re.MatchString(text) }
 
 // loadBlocklistFile reads the out-of-repo list: one "category<TAB>regex" line per pattern,
 // "#" lines are comments. An unreadable file is reported and skipped, never fatal: the
@@ -215,40 +186,24 @@ func (f *contentFilter) screenGuard(text string) (blocked, decided bool, cat str
 		return false, false, ""
 	}
 	var doc struct {
-		Response string `json:"response"`
+		Model, Response string
 	}
-	if json.Unmarshal(raw, &doc) != nil {
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &doc) != nil || doc.Model != f.cfg.guardModel || strings.TrimSpace(doc.Response) == "" {
 		f.logf("guard unavailable (unreadable answer)")
 		return false, false, ""
 	}
 	out := strings.ToLower(strings.TrimSpace(doc.Response))
-	if out == "" || strings.HasPrefix(out, "safe") {
+	if strings.HasPrefix(out, "safe") {
 		return false, true, ""
 	}
-	seen := map[string]bool{}
+	// Report the first category in lexical order.
+	var category string
 	for _, code := range reGuardCode.FindAllString(out, -1) {
-		if cat, ok := guardMap[code]; ok {
-			seen[cat] = true
+		if cat, ok := guardMap[code]; ok && (category == "" || cat < category) {
+			category = cat
 		}
 	}
-	var cats []string
-	for c := range seen {
-		cats = append(cats, c)
-	}
-	sortStrings(cats)
-	if len(cats) > 0 {
-		return true, true, cats[0]
-	}
-	// Refused in no illegal category: it passes, by the filter's scope.
-	return false, true, ""
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		for j := i; j > 0 && s[j] < s[j-1]; j-- {
-			s[j], s[j-1] = s[j-1], s[j]
-		}
-	}
+	return category != "", true, category
 }
 
 // screen is the final decision: the regex floor first (fail-closed on a match), then the
@@ -283,19 +238,7 @@ func (f *contentFilter) screenOutput(text string) verdict {
 	return v
 }
 
-// wholeWords is the length of the beginning of a text that no later word can change: up to the last sign that ends one.
-// Checked further, a word cut in two could be refused for its first half. A script written without spaces is cut after
-// any of its characters.
-func wholeWords(text string) int {
-	for end := len(text); end > 0; {
-		r, size := utf8.DecodeLastRuneInString(text[:end])
-		if !pythonWord(r) || unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar) {
-			return end
-		}
-		end -= size
-	}
-	return 0
-}
+func wholeWords(text string) int { return contentfloor.WholeWords(text) }
 
 // logRefusal logs a refusal without the content: a hash, long enough to recognise a repeat
 // offender, never the text itself.
@@ -351,8 +294,8 @@ func readKitVersion(env func(string) string) *int64 {
 		if err != nil {
 			continue
 		}
-		line := strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0])
-		if !isDigits(line) {
+		line := strings.TrimSpace(string(raw))
+		if !reDigits.MatchString(line) {
 			continue
 		}
 		v, err := strconv.ParseInt(line, 10, 64)
@@ -364,16 +307,6 @@ func readKitVersion(env func(string) string) *int64 {
 	return nil
 }
 
-func isDigits(s string) bool {
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return len(s) > 0
-}
-
-// randHex returns n random bytes as hex, for the completion ids.
 func randHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {

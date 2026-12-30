@@ -19,7 +19,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/reveal"
 )
 
-// openReveal opens the reveal worker of one identity, as reveal_worker.py::main does before its loop: the
+// openReveal prepares one identity's reveal worker. The
 // X25519 key is opened with the keyring's passphrase and never sealed again from here.
 func openReveal(id, relayURL, dir string, epochBlocks uint64, noMarker bool, poll float64) (*reveal.Worker, error) {
 	if _, err := os.Stat(filepath.Join(dir, id+".sk")); err != nil {
@@ -44,9 +44,7 @@ func openReveal(id, relayURL, dir string, epochBlocks uint64, noMarker bool, pol
 	w := &reveal.Worker{ID: id, SK: sk, Chain: &ch, Relay: &relay.Client{URL: strings.TrimRight(relayURL, "/"), ID: id},
 		Signer: &relay.Signer{Chain: &ch, Address: address, Dir: dir}, EpochBlocks: epochBlocks, NoMarker: noMarker,
 		Poll: poll, Log: os.Stdout, Kit: kit.Version(env("DENDRA_KIT_VERSION_FILE", kit.VersionFile))}
-	// The marker names the judge in force with its registered weights and configuration (models.MarkerJudge):
-	// the chain refuses a marker that names another model once the registry is enforced. Model and Endpoint keep
-	// the served model's weights reading of reveal_worker.py::main, which the marker no longer names.
+	// Markers name the active judge regardless of the local judge role.
 	w.Anchor = &reveal.ModelAnchor{Model: os.Getenv("DENDRA_MODEL_ID"), Endpoint: os.Getenv("OLLAMA_ENDPOINT"),
 		Judge: func() (string, string, string, error) { return models.MarkerJudge(&ch) }}
 	if !noMarker {
@@ -68,11 +66,7 @@ func revealCLI(args []string) int {
 	passes := flags.Int("passes", 0, "number of rounds, or zero to keep running")
 	epoch := flags.Int("epoch-blocks", reveal.EpochBlocksDefault, "blocks per reveal-marker epoch")
 	noMarker := flags.Bool("no-marker", false, "anchor no marker")
-	// The back-off of an unsealed job follows --poll; --pause only sets the sleep between rounds, so a
-	// bench can run several rounds at once without shortening any back-off.
-	pause := flags.Float64("pause", -1, "seconds between rounds (default: --poll)")
-	// G127: the deliveries and the jobs owed to a marker, kept across a restart; `run` always keeps one, in the
-	// data volume. Without it the worker keeps them in memory, as reveal_worker.py does.
+	// Without a state file, pending deliveries and marker jobs last only for this process.
 	state := flags.String("state", "", "reveal state file, kept across restarts (default: none)")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -87,9 +81,6 @@ func revealCLI(args []string) int {
 	}
 	if *once {
 		*passes = 1
-	}
-	if *pause < 0 || math.IsNaN(*pause) || math.IsInf(*pause, 0) {
-		*pause = *poll
 	}
 	w, err := openReveal(*id, *relayURL, *dir, uint64(*epoch), *noMarker, *poll)
 	if err != nil {
@@ -109,7 +100,7 @@ func revealCLI(args []string) int {
 		select {
 		case <-stop:
 			return exitStopped
-		case <-time.After(time.Duration(*pause * float64(time.Second))):
+		case <-time.After(time.Duration(*poll * float64(time.Second))):
 		}
 	}
 }

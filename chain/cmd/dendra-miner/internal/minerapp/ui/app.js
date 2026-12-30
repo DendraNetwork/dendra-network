@@ -17,6 +17,7 @@ const originals = async () => {
   else document.querySelector('#readings').replaceChildren(...fresh.childNodes);
 };
 originals().catch(() => {});
+let replaceMiner;
 const form = document.querySelector('#unlock');
 if (form) {
   const message = document.querySelector('#message');
@@ -29,7 +30,7 @@ if (form) {
   const autoTarget = document.querySelector('#auto-stake-target');
   const saveAutoStake = document.querySelector('#save-auto-stake');
   const autoMessage = document.querySelector('#auto-stake-message');
-  const buttons = [...document.querySelectorAll('[data-verb]')];
+  let buttons = [...document.querySelectorAll('[data-verb]')];
   const stakeButtons = [...document.querySelectorAll('[data-stake]')];
   const isStop = button => ['stop', 'gpu-off'].includes(button.dataset.verb);
   let busy = 0;
@@ -78,7 +79,8 @@ if (form) {
       await originals();}
     catch (error) {message.textContent = error.message;}
   });
-  for (const button of buttons) button.addEventListener('click', async () => {
+  const bindControls = () => buttons.forEach(button => button.addEventListener('click', async () => {
+    if (button.disabled) return;
     const label = button.dataset.verb;
     const action = button.textContent;
     if (!window.confirm(action + ' for card g' + main.dataset.slot + '?')) return;
@@ -97,7 +99,21 @@ if (form) {
       busy--;
       refresh();
     }
-  });
+  }));
+  bindControls();
+  replaceMiner = (doc, cid) => {
+    if (busy) return false;
+    const groups = ['#controls', '#checks'].map(key => [document.querySelector(key), doc.querySelector(key)]);
+    if (groups.some(([current, next]) => !current || !next)) throw Error();
+    for (const button of buttons) button.disabled = true;
+    for (const [current, next] of groups) current.replaceChildren(...next.childNodes);
+    main.dataset.cid = cid;
+    buttons = [...document.querySelectorAll('[data-verb]')];
+    bindControls();
+    message.textContent = '';
+    refresh();
+    return true;
+  };
   // Stake and withdraw move funds. The amount is checked here against the cap the page was served with, the miner
   // checks it again and answers with its plan, and nothing is sent until the amount is typed back.
   for (const button of stakeButtons) button.addEventListener('click', async () => {
@@ -225,8 +241,9 @@ function show(doc){
  if(!area){failures=0;$('rig-notice').textContent='';return;}
  const m=fields(doc),get=k=>m.get(k),num=k=>get(k)&&Number.isFinite(+get(k))?+get(k):null;
  const now=Date.now(),state=get('Container');
- const status=state==='running'?'online':['stopped','exited','dead','paused'].includes(state)?'offline':'unknown';
- if(last?.status==='online'&&status==='offline')notify('The container stopped. Check the miner status.');
+ const paused=['Stopped by request','Memory check in progress','paused'].includes(state);
+ const status=paused?'paused':state==='running'?'online':['stopped','exited','dead'].includes(state)?'offline':'unknown';
+ if(['online','paused'].includes(last?.status)&&status==='offline')notify('The container is '+state+'. Mining requires a running container. Check the miner logs before restarting.');
  const mib=k=>num(k)==null?null:Math.round(num(k)*1024);
  const total=mib('Host RAM (GB)'),free=mib('Available host RAM (GB)');
  const sensors={cpuC:num('CPU temperature (C)'),gpuC:num('GPU temperature (C)'),gpuW:num('GPU power (W)'),gpuUse:num('GPU utilization (%)'),
@@ -245,7 +262,7 @@ function show(doc){
  $('rig-export').disabled=!id||!/^[\w.-]{1,64}$/.test(id);
  $('rig-stamp').textContent+=' · '+status;
  $('rig-advice').textContent=[get('Reading'),get('Next step'),get('Kit')].filter(Boolean).join(' ');
- if(failures||status==='online')$('rig-notice').textContent='';
+ if(failures||status==='online'||paused)$('rig-notice').textContent='';
  failures=0;
 }
 async function refresh(manual=false){
@@ -258,9 +275,15 @@ async function refresh(manual=false){
    if(!r.ok)throw Error();
    const doc=new DOMParser().parseFromString(await r.text(),'text/html');
    const fresh=doc.querySelector('#readings'), identity=doc.querySelector('main')?.dataset;
-   if(!fresh||!identity||['slot','view','name','cid'].some(k=>identity[k]!==main.dataset[k]))throw Error();
+   if(!fresh||!identity||['slot','view','name'].some(k=>identity[k]!==main.dataset[k]))throw Error();
    const current=$('readings');
    if(current.contains(document.activeElement))return;
+   if(identity.cid!==main.dataset.cid){
+     if(!identity.name||!/^[a-f0-9]{64}$/.test(identity.cid)||!replaceMiner)throw Error();
+     if(!replaceMiner(doc,identity.cid))return;
+     last=null;
+     samples.length=0;
+   }
    const expanded=[...document.querySelectorAll('#readings details')].map(d=>d.open);
    show(doc);
    current.replaceChildren(...fresh.childNodes);

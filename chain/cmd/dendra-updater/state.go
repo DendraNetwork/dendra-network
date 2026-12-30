@@ -107,6 +107,18 @@ func loadState(dir string) (st *kitState, note string, err error) {
 	if st.RevRefused == nil {
 		st.RevRefused = map[string]cachedRefusal{}
 	}
+	for _, cache := range []map[string]cachedRefusal{st.Refused, st.RevRefused} {
+		for key, c := range cache {
+			if !namedRefusal(c.Key) || key != "object "+c.Obj {
+				continue
+			}
+			delete(cache, key)
+			tag := tagKey(remoteTag{Name: c.Tag, Obj: c.Obj})
+			if _, exists := cache[tag]; !exists && c.Key == "header" && c.Tag != "" {
+				cache[tag] = c
+			}
+		}
+	}
 	return st, "", nil
 }
 

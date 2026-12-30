@@ -1,10 +1,6 @@
 package main
 
-// Translated from tests/test_relay_signature.py, the parts that bind the relay side. The writer
-// module of the reference produces the headers by calling the signing binary; the binary and the
-// key live on the miner, outside this command, so the producer cases are not translated and the
-// honest-write verification they measure is held by carrier_test.go against the same wire shape.
-// What the relay owns is the field set: six headers, named once, each load-bearing.
+// The relay must recognize all six signed headers and reject incomplete sets.
 
 import (
 	"strings"
@@ -12,9 +8,7 @@ import (
 )
 
 func TestSignedHeaderSetIsComplete(t *testing.T) {
-	// tests/test_relay_signature.py::test_every_header_the_relay_needs_is_produced and
-	// test_an_unsigned_deposit_is_impossible_to_confuse_with_a_signed_one: producer and consumer
-	// agree on the exact field set, six names, no duplicate that would silently drop a field.
+	// A duplicate name could silently drop a signed field.
 	if len(signedHeaders) != 6 {
 		t.Fatalf("the relay needs six headers, has %d", len(signedHeaders))
 	}
@@ -33,7 +27,7 @@ func TestSignedHeaderSetIsComplete(t *testing.T) {
 }
 
 func TestTheAddressIsNotTransported(t *testing.T) {
-	// tests/test_relay_signature.py::test_the_address_is_not_transported: the address is
+	// The address is
 	// recomputed from the key. The headers of an honest write carry no address field and no
 	// address value anywhere: a value that can be recomputed is not a value to carry.
 	k := newTestKey(t)

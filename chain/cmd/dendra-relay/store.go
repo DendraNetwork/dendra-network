@@ -45,10 +45,8 @@ func storeRecordName(kind, key string) string {
 	return hex.EncodeToString(sum[:]) + recSuffix
 }
 
-// storeRecord is one record as it sits in its file: the key, the rank, the deposit time and the
-// body, base64. The rank is the ordering across restarts; the reference writes
-// time_ns*1000+counter, a number past what an int64 holds, so the rank is kept here as the decimal
-// digits the JSON carried and ordered by length, then lexicographically. Same digits, same order.
+// storeRecord holds the key, rank, timestamp and base64 body. Older ranks can exceed int64.
+// Keep all decimal digits so rankLess can reconstruct the order after restart.
 type storeRecord struct {
 	key  string
 	rank string
@@ -116,9 +114,7 @@ func syncDir(path string) {
 	_ = d.Close()
 }
 
-// nextRank is the monotonic rank of the next record. The reference derives it from the clock with
-// a counter for ties; here the clock feeds the same decimal space and the store keeps its own
-// writes strictly increasing, so the FIFO order survives every restart.
+// nextRank keeps writes by this process in FIFO order even when the clock stops or moves back.
 func (s *DiskStore) nextRank(now time.Time) string {
 	n := now.UnixNano()
 	if s.lastRank != "" && len(s.lastRank) <= 19 {
@@ -269,8 +265,8 @@ func (s *DiskStore) load(retention float64, now float64) map[string][]storeRecor
 	return out
 }
 
-// rankToSeconds derives an instant from a reference rank (time_ns*1000+counter): nanoseconds with
-// three zero digits appended.
+// rankToSeconds recovers the time of records without a timestamp. Their rank encodes
+// Unix nanoseconds multiplied by 1000 plus a tie counter.
 func rankToSeconds(rank string) float64 {
 	v, ok := newNumberFromString(rank)
 	if !ok {

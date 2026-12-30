@@ -1,16 +1,4 @@
-// Package cardattest asks the card attestor (a service of the network, which is not in this module's published
-// sources) for a statement of this identity's card, and reads that statement's fate on the chain (R165, R227).
-//
-// The request is the private hardware report (hwsend.BuildBody over the reader's file), signed by the Creator's key
-// under card-attest/<network> at the height the node gives (relay.Signer.SignAt), and posted to <url>/card-attest once
-// the attestor answers its health marker. The attestor answers three ways, and so does Ask: attested, which is a
-// statement read on the chain and never the attestor's word alone (a transaction of code 0 whose one MsgAttestCards
-// names this address, every attestation of it recorded, and an expiry past ExpiryMargin); not attested; and unread for
-// everything else (409 after maxConflicts new blocks, 429, 503, no answer, a statement the chain does not show).
-//
-// Nothing here writes a log line: no fingerprint, no attestor address and no body leaves this package but in the
-// request itself, and the reasons Ask gives name none of them. It does not import internal/hw (G67, as hwsend): the
-// cards are what the reader wrote in its file (cardattest_test.go::TestCardAttestHardwareGuard).
+// Package cardattest requests a card statement using the reader's file. The signer never probes hardware.
 package cardattest
 
 import (
@@ -32,11 +20,8 @@ const (
 	URLEnv = "DENDRA_CARD_ATTEST_URL"
 	// KindPrefix is the signed kind of a request, the network appended: the attestor accepts no other.
 	KindPrefix = "card-attest/"
-	// Route is the attestor's route for a request.
-	Route = "/card-attest"
-	// Period is the pause between two renewals of an identity registered under min_stake (run_verb.go, the task
-	// cardattest): a statement lasts at most 72 hours (the attestor's limit) and the attestor signs a
-	// new one only past half of it, so a renewal every 6 hours finds it due well before it ends.
+	Route      = "/card-attest"
+	// Period keeps the attestation current while the miner relies on the lower stake requirement.
 	Period = 6 * time.Hour
 	// ExpiryMargin is how long past the latest block a statement must still hold to count, in seconds: the
 	// registration it allows lands a few blocks later.
@@ -70,14 +55,12 @@ type Result struct {
 	ExpiresAt    int64
 }
 
-// Head is the node's latest block as the request reads it.
 type Head struct {
 	Height     uint64
 	Time       int64
 	CatchingUp bool
 }
 
-// Deps is what a request reaches outside this process.
 type Deps struct {
 	// Get reads the health marker: the code (0 when nothing answered) and the answer, bounded.
 	Get func(url string, timeout time.Duration) (code int, text string)
@@ -88,16 +71,13 @@ type Deps struct {
 	Head func() (Head, bool)
 	// Sign returns the signature headers of body at height, by the Creator's key.
 	Sign func(body []byte, height uint64) (map[string]string, error)
-	// Body is the report the request carries.
 	Body func() []byte
 	// Tx reads a transaction by its hash; found false when the node does not show it (yet) or did not answer.
 	Tx    func(hash string) (doc wire.Object, found bool)
 	Sleep func(time.Duration)
 }
 
-// Client asks one identity's statements. Its requests are signed at strictly increasing heights: the attestor takes
-// an identity's requests in their signed order (height, then account sequence, which does not move between two
-// requests), so a second request at the same height with another body would be refused as older.
+// Client signs requests for one registered identity.
 type Client struct {
 	URL, Address string
 	Deps         Deps
@@ -117,11 +97,9 @@ func URLOf(env map[string]string) string {
 	return v
 }
 
-// Configured says whether there is an attestor to ask.
 func (c *Client) Configured() bool { return c != nil && c.URL != "" }
 
-// Attest asks once and says whether a statement of this identity's card was read on the chain
-// (identity.Attester).
+// Attest checks whether the card statement has reached the chain.
 func (c *Client) Attest() bool { return c.Ask().Outcome == Attested }
 
 func unread(format string, a ...any) Result {
@@ -221,9 +199,7 @@ func (c *Client) fate(hash string) Result {
 	return unread("the statement the card attestor named is not on the chain")
 }
 
-// statementOf reads a transaction as the chain recorded it: code 0, one MsgAttestCards, this address in it exactly
-// once, every attestation of it recorded (the events cards_attested, x/jobs/keeper/card_proof.go::AttestCards), and an
-// expiry past now + ExpiryMargin. The chain ran the message, so its signer was card_proof.attestor.
+// statementOf accepts only a successful transaction recorded on chain.
 func statementOf(tx wire.Object, hash, address string, now int64) (int64, string) {
 	if !strings.EqualFold(wire.Text(tx["txhash"]), hash) {
 		return 0, "the chain answered another transaction"
@@ -347,8 +323,7 @@ func Post(rawURL string, body []byte, headers map[string]string, timeout time.Du
 	return do(req, timeout)
 }
 
-// do sends req through wire.NetworkClient: the registry is a network address, held to the transport rule
-// before it is dialled (G76), and a redirect is its answer, never followed.
+// Validate the destination before dialing and return redirects without following them.
 func do(req *http.Request, timeout time.Duration) (int, string, bool) {
 	client := wire.NetworkClient(timeout, nil)
 	r, err := client.Do(req)

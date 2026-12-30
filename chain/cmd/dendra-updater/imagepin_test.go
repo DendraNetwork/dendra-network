@@ -250,16 +250,27 @@ func runPinCase(t *testing.T, c pinCase) (string, *pinRelease) {
 // TestImagePin: one verified pin per image file and per way of naming the signers, then one case per
 // refusal, each held to the reason it gives, so that a case refused by another guard fails.
 func TestImagePin(t *testing.T) {
-	setFile := func(name, text string) func(*pinRelease) {
-		return func(r *pinRelease) { r.files[name] = text }
+	cases := append(pinRoleCases(), pinSignatureCases()...)
+	cases = append(cases, pinFileCases()...)
+	cases = append(cases, pinRequestCases()...)
+	seen := map[string]bool{}
+	for _, c := range cases {
+		if seen[c.name] {
+			t.Fatalf("case %s is named twice", c.name)
+		}
+		seen[c.name] = true
+		t.Run(c.name, func(t *testing.T) { runPinCase(t, c) })
 	}
-	minerFile := func(lines ...string) func(*pinRelease) {
-		return setFile("miner-image.txt", strings.Join(lines, "\n")+"\n")
-	}
+}
+
+func setPinFile(name, text string) func(*pinRelease) {
+	return func(r *pinRelease) { r.files[name] = text }
+}
+
+func pinRoleCases() []pinCase {
 	value := "DENDRA_MINER_IMAGE=" + pinMinerRef
 	bf := strings.TrimSuffix(pinBuiltFor(pinTag), "\n")
-	big := pinBuiltFor(pinTag) + value + "\n# " + strings.Repeat("x", imagePinMaxBytes) + "\n"
-	cases := []pinCase{
+	return []pinCase{
 		{name: "ok/miner", args: pinArgs("--file", "miner-image.txt"), out: pinMinerRef + "\n"},
 		{name: "ok/node", args: pinArgs("--file", "node-image.txt"), out: pinNodeRef + "\n"},
 		{name: "ok/cloud", args: pinArgs("--file", "cloud-image.txt"), out: pinCloudRef + "\n"},
@@ -285,7 +296,7 @@ func TestImagePin(t *testing.T) {
 		}, args: pinArgs("--file", "accounts-image.txt"), code: codeRefused, why: "names DENDRA_GATE_IMAGE, the variable of gate-image.txt"},
 		{name: "ok/signers_of_the_kit", args: []string{"--tag", pinTag, "--file", "miner-image.txt", "--kit", "@kit", "--base", pinBase, "--min-epoch", "16"}, out: pinMinerRef + "\n"},
 		{name: "ok/min_epoch_equal", args: pinArgs("--file", "miner-image.txt", "--min-epoch", "16"), out: pinMinerRef + "\n"},
-		{name: "ok/carriage_return_at_line_end", prep: setFile("miner-image.txt", bf+"\r\n"+value+"\r\n"),
+		{name: "ok/carriage_return_at_line_end", prep: setPinFile("miner-image.txt", bf+"\r\n"+value+"\r\n"),
 			args: pinArgs("--file", "miner-image.txt"), out: pinMinerRef + "\n"},
 		{name: "ok/key_allowed_every_namespace", prep: func(r *pinRelease) { r.signers = signersLine("p@x", "", r.key) + "\n" },
 			args: pinArgs("--file", "miner-image.txt"), out: pinMinerRef + "\n"},
@@ -305,7 +316,11 @@ func TestImagePin(t *testing.T) {
 		}, args: pinArgs("--file", "miner-image.txt"), out: pinMinerRef + "\n"},
 		{name: "ok/default_base", prep: func(r *pinRelease) { r.base = imagePinDefaultBase },
 			args: []string{"--tag", pinTag, "--file", "miner-image.txt", "--signers", "@signers", "--kit", "@kit", "--min-epoch", "16"}, out: pinMinerRef + "\n"},
+	}
+}
 
+func pinSignatureCases() []pinCase {
+	return []pinCase{
 		// The signature.
 		{name: "refused/key_not_in_signers", prep: func(r *pinRelease) {
 			other := newTestKey(r.t, r.dir, "other")
@@ -350,8 +365,16 @@ func TestImagePin(t *testing.T) {
 		{name: "refused/sums_uppercase_hex", prep: func(r *pinRelease) {
 			r.sumsEdit = strings.ToUpper
 		}, args: pinArgs("--file", "miner-image.txt"), code: codeRefused, why: "line 1 of SHA256SUMS is not"},
+	}
+}
 
-		// The image file.
+func pinFileCases() []pinCase {
+	minerFile := func(lines ...string) func(*pinRelease) {
+		return setPinFile("miner-image.txt", strings.Join(lines, "\n")+"\n")
+	}
+	value := "DENDRA_MINER_IMAGE=" + pinMinerRef
+	bf := strings.TrimSuffix(pinBuiltFor(pinTag), "\n")
+	return []pinCase{
 		{name: "refused/release_of_another_tag", prep: minerFile(strings.Replace(bf, pinTag, "v1.2.4", 1), value),
 			args: pinArgs("--file", "miner-image.txt"), code: codeRefused, why: "was built for release v1.2.4, not for v1.2.3"},
 		{name: "refused/epoch_under_min_epoch", args: pinArgs("--file", "miner-image.txt", "--min-epoch", "17"),
@@ -380,7 +403,13 @@ func TestImagePin(t *testing.T) {
 			args: pinArgs("--file", "miner-image.txt"), code: codeRefused, why: "line 1 of miner-image.txt is not '# built-for:"},
 		{name: "refused/carriage_return_inside_line", prep: minerFile(bf, "DENDRA_MINER_IMAGE=\r"+pinMinerRef),
 			args: pinArgs("--file", "miner-image.txt"), code: codeRefused, why: "carries a carriage return inside it"},
+	}
+}
 
+func pinRequestCases() []pinCase {
+	value := "DENDRA_MINER_IMAGE=" + pinMinerRef
+	big := pinBuiltFor(pinTag) + value + "\n# " + strings.Repeat("x", imagePinMaxBytes) + "\n"
+	return []pinCase{
 		// Transport and size.
 		{name: "refused/http_base", args: []string{"--tag", pinTag, "--file", "miner-image.txt", "--signers", "@signers", "--base", "http://releases.example/download"},
 			code: codeRefused, why: "is not an https URL", noFetch: true},
@@ -396,7 +425,7 @@ func TestImagePin(t *testing.T) {
 			// Were the redirect followed, the same signed list would be found there.
 			r.post = func(s map[string][]byte) { s[plain] = s[r.url(imagePinSums)] }
 		}, args: pinArgs("--file", "miner-image.txt"), code: codeRefused, why: "redirected to a URL that is not https"},
-		{name: "refused/file_too_big_declared", prep: setFile("miner-image.txt", big),
+		{name: "refused/file_too_big_declared", prep: setPinFile("miner-image.txt", big),
 			args: pinArgs("--file", "miner-image.txt"), code: codeRefused, why: "more than the 65536 this tool reads"},
 		{name: "refused/file_too_big_streamed", prep: func(r *pinRelease) {
 			r.files["miner-image.txt"] = big
@@ -453,14 +482,6 @@ func TestImagePin(t *testing.T) {
 				return pinResponse(req, http.StatusBadGateway, []byte("bad gateway"), 11), nil
 			}
 		}, args: pinArgs("--file", "miner-image.txt"), code: codeUnmeasured, why: "answered HTTP 502"},
-	}
-	seen := map[string]bool{}
-	for _, c := range cases {
-		if seen[c.name] {
-			t.Fatalf("case %s is named twice", c.name)
-		}
-		seen[c.name] = true
-		t.Run(c.name, func(t *testing.T) { runPinCase(t, c) })
 	}
 }
 

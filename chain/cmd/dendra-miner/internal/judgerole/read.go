@@ -11,9 +11,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// meminfo is the figures of root/proc/meminfo in KiB, the field names as deploy/hw_probe.sh::_sv_meminfo takes them:
-// the first word without its colon, a second word made of digits only (a line without one is skipped, and a later
-// line of the same name replaces an earlier one).
+// Read kernel memory counters in KiB.
 func meminfo(root string) map[string]int64 {
 	out := map[string]int64{}
 	b, err := os.ReadFile(filepath.Join(root, "proc", "meminfo"))
@@ -51,14 +49,10 @@ func MemTotalMB(root string) *int64 {
 	return nil
 }
 
-// EngineShareUnseen is why the survey of a container is unknown when its meminfo is read: join.sh runs the survey on
-// the host, where Docker gives the judge engine's share (hw_probe.sh::_sv_dendra, 0 with the engine stopped), and
-// the room it computes can come out impossible, which keeps a first seat out (judge_survey_apply).
+// A container cannot measure the judge engine's share of host memory.
 const EngineShareUnseen = "this container cannot measure the judge engine's share of memory. A first seat waits for the host's reading. An existing seat is kept"
 
-// ReadSurvey uses the kernel counters to bound room for the judge. Leaving out the
-// engine's nonnegative share only reduces the bound. On WSL the host still has to
-// measure the Windows side.
+// ReadSurvey estimates available room from kernel counters.
 func ReadSurvey(root string, floorMB int64) (Survey, string) {
 	m := meminfo(root)
 	need := []string{"MemTotal", "MemAvailable", "Active(file)", "SwapTotal", "SwapFree"}
@@ -90,9 +84,7 @@ func ReadSurvey(root string, floorMB int64) (Survey, string) {
 	return SurveyUnknown, EngineShareUnseen
 }
 
-// DiskGB is the free disk of the volume that holds the judge model, in GiB rounded up as `df -BG` does, the figure
-// join.sh::check_prereqs reads. Under WSL join.sh reads the Windows drive, which a container does not see: unread.
-// A path that cannot be read is unread too.
+// DiskGB rounds free space up to GiB to match the installer.
 func DiskGB(root, path string) (*int64, string) {
 	if hw.IsWSL(root) {
 		return nil, "this container cannot measure free space on the Windows drive under WSL"
@@ -117,9 +109,7 @@ func ceilGiB(bytes uint64) int64 {
 // engineTimeout bounds the judge engine guard (a chosen bound: the engine answers /api/version at once when it runs).
 var engineTimeout = 5 * time.Second
 
-// EngineAnswers is the guard of the judge engine: it answers GET /api/version, within engineTimeout, with a JSON
-// object. join.sh starts that engine itself; the miner's kit has it only when its judge profile runs, and a seat
-// taken without it would declare a judge that cannot answer.
+// EngineAnswers requires a timely JSON object from the engine's version endpoint.
 func EngineAnswers(endpoint string) (bool, string) {
 	ep := strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	if ep == "" {

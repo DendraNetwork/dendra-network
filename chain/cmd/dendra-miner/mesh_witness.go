@@ -72,22 +72,35 @@ func init() {
 func meshWitnessCLI(args []string) int {
 	f := flag.NewFlagSet("p2p-witness", flag.ContinueOnError)
 	address := f.String("listen", ":8443", "direct HTTPS listener")
-	cert := f.String("cert", "", "TLS certificate")
-	tlsKey := f.String("tls-key", "", "TLS key")
-	identity := f.String("identity", "", "dedicated CometBFT witness key")
+	identity := f.String("identity", "", "dedicated CometBFT witness key, which is also its TLS identity")
+	create := f.Bool("new-identity", false, "create the identity when the file is absent, print its public key and stop")
 	dbPath := f.String("database", "", "private measurements database")
 	access := f.String("access-ids", "", "comma-separated public access node IDs")
 	chain := f.String("chain", "dendra", "expected network")
-	if f.Parse(args) != nil || f.NArg() != 0 || *cert == "" || *tlsKey == "" || *identity == "" || *dbPath == "" {
+	if f.Parse(args) != nil || f.NArg() != 0 || *identity == "" || *dbPath == "" && !*create {
+		fmt.Fprintln(os.Stderr, "p2p-witness needs --identity and --database, or --identity and --new-identity")
 		return exitRefused
 	}
-	key, err := p2p.LoadNodeKey(*identity)
+	load := p2p.LoadNodeKey
+	if *create {
+		load = p2p.LoadOrGenNodeKey
+	}
+	key, err := load(*identity)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return exitRefused
 	}
 	priv, ok := key.PrivKey.(ed25519.PrivKey)
 	if !ok || len(priv) != 64 {
+		return exitRefused
+	}
+	if *create {
+		fmt.Fprintf(os.Stdout, "%x\n", priv.PubKey().Bytes())
+		return exitStopped
+	}
+	cert, err := mesh.Certificate(priv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return exitRefused
 	}
 	db, err := bolt.Open(*dbPath, 0600, &bolt.Options{Timeout: time.Second})
@@ -108,14 +121,14 @@ func meshWitnessCLI(args []string) int {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/mesh", mesh.NewWitness(*chain, priv, db, ids...))
-	server := witnessServer(*address, mux)
+	server := witnessServer(*address, mux, cert)
 	fmt.Fprintf(os.Stdout, "Witness public key %x\n", priv.PubKey().Bytes())
-	fmt.Fprintln(os.Stderr, server.ListenAndServeTLS(*cert, *tlsKey))
+	fmt.Fprintln(os.Stderr, server.ListenAndServeTLS("", ""))
 	return exitFailed
 }
 
-func witnessServer(address string, handler http.Handler) *http.Server {
-	return &http.Server{Addr: address, Handler: handler, MaxHeaderBytes: 8192, ReadTimeout: 2 * time.Second, WriteTimeout: 12 * time.Second, IdleTimeout: 30 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13}}
+func witnessServer(address string, handler http.Handler, cert tls.Certificate) *http.Server {
+	return &http.Server{Addr: address, Handler: handler, MaxHeaderBytes: 8192, ReadTimeout: 2 * time.Second, WriteTimeout: 12 * time.Second, IdleTimeout: 30 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}}
 }
 
 func printNodeNetwork(seeds, persistent, witnesses string) int {

@@ -9,9 +9,7 @@ import (
 	"time"
 )
 
-// G109: the Go miner writes the engine's speed as the Python writer it was ported from writes it, so that its
-// hardware report carries words_per_s instead of null. testdata/speed_vectors.json records, case by case, the bytes
-// that writer leaves after the same notes from the same starting file; the Go writer is held to them byte for byte.
+// The vectors pin the speed file bytes after each sample so the report can read words_per_s.
 
 // speedVector is one recorded case: the speed file before the notes ("" absent), the notes as [model, the engine's
 // answer as JSON (its response and eval_duration)], and the bytes the file holds after them ("" absent).

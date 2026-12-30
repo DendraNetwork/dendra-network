@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestNumberFollowsPython(t *testing.T) {
+func TestCardNumbersRoundTiesToEvenAndRejectInvalidInput(t *testing.T) {
 	s := func(v string) *string { return &v }
 	for raw, want := range map[string]int64{"450.5": 450, "451.5": 452, "1e3": 1000, " 12 ": 12, "0": 0, "24564": 24564} {
 		got := number(s(raw))
@@ -230,7 +230,7 @@ func TestReadCardsStates(t *testing.T) {
 	}
 }
 
-func TestDetailBytesArePythons(t *testing.T) {
+func TestDetailUsesCompactASCIIJSON(t *testing.T) {
 	root := t.TempDir()
 	for rel, text := range map[string]string{
 		"proc/cpuinfo": "processor\t: 0\nmodel name\t: Maker® Xeon \U0001f30d\nflags\t: fpu hypervisor\n",
@@ -278,5 +278,21 @@ func TestMemoryRetryByUUID(t *testing.T) {
 	_, _, cards := ReadCards(nil, run, t.TempDir())
 	if len(cards) != 1 || cards[0].Numbers["memory_total_mb"] == nil || *cards[0].Numbers["memory_total_mb"] != 16000 {
 		t.Fatal(cards)
+	}
+}
+
+func TestCardNameWithCommasAndWideCharacters(t *testing.T) {
+	const row = "GPU-12345678-9abc-4def-8123-456789abcdef, 0x233010DE, 0x16C210DE, 96.00.89.00.01, 550.54.15, [N/A], 81559, 901, 350.00, 350.00, 350.00, 350.00, 1980, 1593, 5, 5, 16, 16, 00000000:41:00.0, NVIDIA H100 PCIe, 80 GB (東京) – A&B\r\n"
+	run := func([]string, time.Duration) (int, string, string, error) { return 0, row, "", nil }
+	state, why, cards := ReadCards(nil, run, t.TempDir())
+	if state != "read" || len(cards) != 1 {
+		t.Fatalf("%s, %s, %d cards", state, why, len(cards))
+	}
+	c := cards[0]
+	if name := c.Text["name"]; name == nil || *name != "NVIDIA H100 PCIe, 80 GB (東京) – A&B" {
+		t.Fatal("lost part of the card name")
+	}
+	if mb := c.Numbers["memory_total_mb"]; mb == nil || *mb != 81559 || c.Text["driver_model"] != nil {
+		t.Fatal("incorrect memory or driver model")
 	}
 }

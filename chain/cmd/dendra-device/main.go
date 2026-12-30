@@ -8,7 +8,7 @@
 //	dendra-device ask --max-dndr N [flags]   ask one question, never above the bound; the question
 //	                                         is read from standard input (or --prompt-file FILE)
 //
-// The network is named (--network mainnet|testnet) or given by the address of its network-info
+// The network is named (--network mainnet) or given by the address of its network-info
 // file (--info-url); nothing else is configured. The prompt is read from standard input or a file,
 // where no other user of the machine can see it; given as an argument it would show in the process
 // list, which is allowed only with a warning.
@@ -123,7 +123,7 @@ func (c *common) bind(fs *flag.FlagSet, withNetwork bool) {
 	fs.StringVar(&c.home, "home", "", "directory of the device's key and journal (default: DENDRA_DEVICE_HOME, else the user config directory)")
 	fs.StringVar(&c.passFile, "passphrase-file", "", "read the key passphrase from this file instead of the terminal")
 	if withNetwork {
-		fs.StringVar(&c.network, "network", "mainnet", "network to use: mainnet or testnet")
+		fs.StringVar(&c.network, "network", "mainnet", "public network (mainnet)")
 		fs.StringVar(&c.infoURL, "info-url", "", "address of a network-info file (https), instead of --network")
 	}
 }

@@ -34,6 +34,7 @@ type lateWait struct {
 	chosen  bool                    // the operator set DENDRA_TIMEOUT
 	height  func(time.Duration) int // of the chain, 0 when the node gives none; nil: a block every lateBlock
 	members int
+	notice  string // of this job, that the content check of the miner kept the answer: left in place of the answer
 	set     func(*submission)
 }
 
@@ -64,13 +65,17 @@ func (c lateWait) run(t *testing.T) (waited time.Duration, answered bool) {
 		nonce := make([]byte, aead.NonceSize())
 		rand.Read(nonce)
 		answer, _ := json.Marshal(map[string]string{"nonce": hex.EncodeToString(nonce), "ct": hex.EncodeToString(aead.Seal(nil, nonce, []byte("late"), []byte("job1")))})
+		promptNonce := make([]byte, aead.NonceSize())
+		if c.notice != "" {
+			answer, _ = json.Marshal(refusalNotice(c.notice, key, promptNonce))
+		}
 		n.relay.http.Transport = roundTrip(func(r *http.Request) *http.Response {
 			if c.after > 0 && time.Since(asked) >= c.after && strings.HasSuffix(r.URL.Path, "__dm1") {
 				return reply(200, string(answer))
 			}
 			return reply(404, "")
 		})
-		sub := &submission{jid: "job1", committee: []string{"dm1", "dm2"}[:max(c.members, 1)], keys: map[string][]byte{"dm1": key, "dm2": key}, promptNonce: map[string][]byte{"dm1": make([]byte, 12)}}
+		sub := &submission{jid: "job1", committee: []string{"dm1", "dm2"}[:max(c.members, 1)], keys: map[string][]byte{"dm1": key, "dm2": key}, promptNonce: map[string][]byte{"dm1": promptNonce}, refused: map[string]bool{}}
 		sub.height = lateOpen
 		if c.set != nil {
 			c.set(sub)

@@ -9,15 +9,12 @@ import (
 
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/searcher"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/contentfloor"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// A question whose request offers to read an envelope (seal.Offer) may be answered with a web search. The model asks for it,
-// the searcher of this machine makes it, and the model writes from what came back. Everything that comes from the web is data:
-// it goes to the model and into the envelope, both cleaned, and nowhere else, neither in a log nor in the name of a file.
-//
-// The search never fails a job. Whatever happens, the usual path can answer, and the envelope says what became of the search.
+// Search failure still permits a direct answer. Keep search texts out of logs and filenames.
 
 const chainAnswers = 5 * time.Second // for one reading of the chain
 
@@ -88,7 +85,7 @@ func (m *miner) answerOffered(jid, prompt string, limit int, offer seal.Offer, w
 	if err != nil { // each round was tried before: only the answer is left to blame
 		return "", nil, 0, 0, err
 	}
-	if len(e.Rounds) > 0 {
+	if len(e.Rounds) > 0 && contentfloor.Category(e.Answer) == "" {
 		q.s.keep(jid, keptAnswer{prompt: asked, rounds: e.Rounds, answer: e.Answer, out: out, inTok: inTok, outTok: outTok})
 	}
 	return e.Answer, out, inTok, outTok, nil
@@ -177,7 +174,6 @@ func (q *searching) first() bool {
 	return len(members) > 0 && text(members[0]) == q.m.id
 }
 
-// readSoon reads the chain, and gives up early: a question waits behind.
 func (m *miner) readSoon(what, job string) object {
 	read := make(chan object, 1)
 	go func() {

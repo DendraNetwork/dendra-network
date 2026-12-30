@@ -3,6 +3,10 @@
 set -euo pipefail
 umask 077
 refuse() { echo "[pod] $*" >&2; echo DENDRA_CLOUD_STATE=refused; exit 2; }
+case "${DENDRA_NETWORK-}" in
+    ""|mainnet) ;;
+    *) refuse "Use DENDRA_NETWORK=mainnet." ;;
+esac
 workspace=${DENDRA_WORKSPACE:-/workspace}
 payout=${DENDRA_PAYOUT_ADDRESS:-}
 [[ $payout =~ ^dendra1[023456789acdefghjklmnpqrstuvwxyz]{38}$ ]] ||
@@ -15,7 +19,7 @@ case $fs in
     tmpfs|ramfs|overlayfs|aufs) refuse "The workspace is on ephemeral storage." ;;
     *) refuse "The workspace must use a supported local filesystem (ext2/3/4, XFS or Btrfs)." ;;
 esac
-# Keep the former testnet identity in its own directory. Work keys are chain-specific.
+# Keep work keys separate from any earlier installation on this volume.
 store=$workspace/dendra-mainnet
 # The web search is three programs, each with a user of its own, so root starts it (chain/cmd/dendra-miner/internal/searcher/podtool).
 # Of this environment it gets its two settings and no more. It watches this script and ends with it, and nothing here waits for it.

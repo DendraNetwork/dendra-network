@@ -28,7 +28,7 @@ func TestUpgradePresencePauseAndResume(t *testing.T) {
 				skip[name] = name != "payout" && name != "blocks"
 			}
 			skip["blocks"] = skipBlocks
-			a := newApp(config{dir: dir, mainnet: true, planHeight: 100, planGraceH: 1, planName: "upgrade", upgradeInfo: marker, skip: skip,
+			a := newApp(config{dir: dir, planHeight: 100, planGraceH: 1, planName: "upgrade", upgradeInfo: marker, skip: skip,
 				rpcURL: "http://rpc.invalid", restURL: "http://rest.invalid", readS: 5}, io.Discard)
 			now := time.Now()
 			a.now = func() time.Time { return now }
@@ -37,7 +37,7 @@ func TestUpgradePresencePauseAndResume(t *testing.T) {
 				var body string
 				switch req.URL.Path {
 				case "/status":
-					body = rpcJSON(fmt.Sprint(height), now.Format(time.RFC3339), false)
+					body = statusFor("dendra", fmt.Sprint(height), now.Format(time.RFC3339), false)
 				case "/dendra/emission/v1/params":
 					reads++
 					body = `{"params":{"model":"EMISSION_MODEL_PRESENCE","epoch_blocks":"100"}}`
@@ -96,7 +96,7 @@ func TestUpgradePresencePauseAndResume(t *testing.T) {
 func TestHaltRequiresOneCompleteMarker(t *testing.T) {
 	now := time.Now()
 	path := filepath.Join(t.TempDir(), "upgrade-info.json")
-	a := app{cfg: config{mainnet: true, planHeight: 100, planName: "upgrade", planGraceH: 1, upgradeInfo: path}, now: func() time.Time { return now }}
+	a := app{cfg: config{planHeight: 100, planName: "upgrade", planGraceH: 1, upgradeInfo: path}, now: func() time.Time { return now }}
 	for _, suffix := range []string{"{}", "truncated"} {
 		if err := os.WriteFile(path, []byte(`{"name":"upgrade","height":100}`+suffix), 0600); err != nil {
 			t.Fatal(err)
@@ -115,7 +115,7 @@ func TestHaltRequiresOneCompleteMarker(t *testing.T) {
 func TestAlertMessagesKeepPrivateInputsLocal(t *testing.T) {
 	const canary = "private-input-marker"
 	dir := t.TempDir()
-	a := newApp(config{dir: dir, home: dir, unknownN: 1, silentH: 7, readS: 5, envFile: filepath.Join(dir, "settings"), payoutDir: dir,
+	a := newApp(config{dir: dir, home: dir, unknownN: 1, readS: 5, envFile: filepath.Join(dir, "settings"),
 		restURL: "http://rest.invalid/" + canary}, io.Discard)
 	var sent []string
 	a.client.Transport = boardWorkloadTransport(func(r *http.Request) (*http.Response, error) {
@@ -143,17 +143,8 @@ func TestAlertMessagesKeepPrivateInputsLocal(t *testing.T) {
 		}
 	}
 	check("blocks", checkResult{Err: errors.New(canary)})
-	for _, line := range []string{"time season payout: exit 2: " + canary, canary} {
-		if err := os.WriteFile(filepath.Join(dir, "season-payout.alert"), []byte(line), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "season-payout.log"), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		check("payout", a.checkPayout())
-	}
-	for _, values := range []string{canary + "\nDENDRA_KIT_DEADLINE=invalid", "1\nDENDRA_KIT_DEADLINE=" + canary} {
-		if err := os.WriteFile(a.cfg.envFile, []byte("DENDRA_KIT_MIN="+values), 0600); err != nil {
+	for _, values := range []string{canary + "\nKIT_DEADLINE=invalid", "1\nKIT_DEADLINE=" + canary} {
+		if err := os.WriteFile(a.cfg.envFile, []byte("KIT_MIN="+values), 0600); err != nil {
 			t.Fatal(err)
 		}
 		check("kit", a.checkKit(t.Context()))

@@ -142,7 +142,7 @@ case "$GW_TX" in
   check)`)
 			replacePrivateCLI(t, `if [ "$1 $2" = "query tx" ]; then`, `if [ "$1 $2" = "query tx" ]; then
   if [ -e "$GW_LOG.pending" ] && [ ! -e "$DENDRA_TEST_TX_LOG.advanced" ]; then
-    while [ ! -e "$DENDRA_TEST_TX_LOG.advanced" ]; do sleep 0.02; done
+    while [ -d "${DENDRA_TEST_TX_LOG%/*}" ] && [ ! -e "$DENDRA_TEST_TX_LOG.advanced" ]; do sleep 0.02; done
   fi`)
 			other := reserveFixture(t, c, "w1123456789abcdef0123456789abcdef")
 			lockPrivateBenchJob(t, root, other.workloadID)

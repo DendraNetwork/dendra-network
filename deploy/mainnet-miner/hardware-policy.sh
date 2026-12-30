@@ -66,6 +66,45 @@ kit_card_memory(){
   done
 }
 
+# Generated from internal/workmodel/catalog.json, also shipped with HiveOS.
+kit_model_info(){
+  case "$1" in
+    text-8gb) printf '%s\n' 'Gemma 4 E4B|8|true' ;;
+    text-12gb) printf '%s\n' 'Gemma 4 12B|12|true' ;;
+    text-24gb) printf '%s\n' 'Qwen3.8 27B Q4|24|false' ;;
+    text-32gb) printf '%s\n' 'Qwen3.8 27B Q6|32|false' ;;
+    text-48gb) printf '%s\n' 'Qwen3.8 27B Q8|48|false' ;;
+    *) return 1 ;;
+  esac
+}
+
+kit_model_name(){
+  local info
+  info="$(kit_model_info "$1")" || { printf '%s\n' "$1"; return; }
+  printf '%s\n' "${info%%|*}"
+}
+
+kit_model_disk(){
+  local info
+  info="$(kit_model_info "$1")" || return 1
+  info="${info#*|}"
+  printf '%s\n' "${info%|*}"
+}
+
+kit_card_names(){
+  local row name result="" rows
+  IFS=, read -ra rows <<< "$1"
+  for row in "${rows[@]}"; do
+    name="${row#GPU-*:}"
+    case "$name" in
+      unread|unsupported) ;;
+      *) kit_model_info "$name" >/dev/null || return 1 ;;
+    esac
+    result+="${result:+, }$(kit_model_name "$name")"
+  done
+  printf '%s\n' "$result"
+}
+
 kit_model_for_mb(){
   local mb model
   while read -r mb model; do
@@ -82,6 +121,7 @@ MODELS
 
 # The memory in MiB that the smallest work model needs free on its card. The signed miner decides with the same number
 # (internal/workmodel/policy.go::classes).
+kit_smallest_card_mb(){ printf '8029\n'; }
 kit_smallest_need_mb(){ printf '6977\n'; }
 
 kit_card_vram(){
@@ -275,8 +315,55 @@ kit_work_model(){
     printf '%s %s %s\n' "$uuid" "$total" "${readings[$uuid,$total]:-?}"
   done <<< "$inventory")"
   [ "$first" != 1 ] || flags+=(--first-install)
-  if [[ ${7:-} =~ ^text-(8|12)gb$ ]]; then flags+=(--installed-small "$7"); fi
-  timeout 120 docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-    -v "dendra-mainnet${project#dendra-miner-mainnet}-hw-detail:/data/hw" --entrypoint /usr/local/bin/dendra-miner \
-    "$image" probe --daily-budget "${flags[@]}" --out /data/hw <<< "$rows"
+  if [[ $(kit_model_info "${7:-}") == *"|true" ]]; then flags+=(--installed-small "$7"); fi
+  local dir="${9:-}" node="${11:-}" schedule="" ready="" result choice fetch extra installed=""
+  if [ "$first" != 1 ] && kit_model_info "${7:-}" >/dev/null; then installed="$7"; fi
+  if [ -z "$node" ] && [ -f "$dir/dendra-miner.conf" ]; then
+    node="$(sed -n 's/^node=//p' "$dir/dendra-miner.conf" | head -1)"
+  fi
+  if [ -z "$node" ] && [ -f "$kit/../networks/mainnet.conf" ]; then
+    node="$(sed -n 's/^node=//p' "$kit/../networks/mainnet.conf" | head -1)"
+  fi
+  # Ask for the latest committed registry in one request. The offline probe
+  # validates the response and its height before it uses either.
+  if [ -n "$dir" ] && [[ $node =~ ^(https|http|tcp)://[^[:space:]?#@]+$ ]]; then
+    case "$node" in tcp://*) node="http://${node#tcp://}" ;; esac
+    schedule="$(curl -q -fsS --globoff --proto '=https,http' --max-time 30 --max-filesize 65536 -- \
+      "${node%/}/abci_query?path=%22/dendra.modelregistry.v1.Query/Models%22&data=0x&height=0" 2>/dev/null)" || schedule=""
+    [ "${#schedule}" -le 65536 ] || schedule=""
+  fi
+  while :; do
+    result="$(timeout 120 docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+      -e "DENDRA_WORK_PREVIEW=${12:-}" -e "DENDRA_WORK_SCHEDULE=$schedule" -e "DENDRA_INSTALLED_MODEL=$installed" -e "DENDRA_READY_MODEL=$ready" \
+      -e "DENDRA_KIT_DIR=$kit" -e "DENDRA_WSL_DISTRO=${10:-${WSL_DISTRO_NAME:-}}" \
+      -e "DENDRA_HOST_SETTINGS=${9:+$9/dendra-miner.conf}" -e "DENDRA_MINER_CONTAINER=$project-miner-1" \
+      -v "dendra-mainnet${project#dendra-miner-mainnet}-hw-detail:/data/hw" --entrypoint /usr/local/bin/dendra-miner \
+      "$image" probe --daily-budget "${flags[@]}" --out /data/hw <<< "$rows")" || return 1
+    if [[ $result != "prepare "* ]]; then printf '%s\n' "$result"; return 0; fi
+    [[ $result != *$'\n'* ]] || return 1
+    read -r choice fetch extra <<< "${result#prepare }"
+    [ -z "$extra" ] || return 1
+    [ -z "$ready" ] && [ -n "$installed" ] && [ "$choice" = "$installed" ] && kit_model_info "$fetch" >/dev/null || return 1
+    if ! kit_prepare_model "$kit" "$project" "$dir" "$fetch" >&2; then
+      printf 'Could not verify %s. Keeping %s. Check disk space and the connection, then run the kit update again.\n' \
+        "$(kit_model_name "$fetch")" "$(kit_model_name "$installed")" >&2
+      break
+    fi
+    ready="$fetch"
+  done
+  printf '%s\n' "$choice"
+}
+
+# Run the existing initializer against the installed engine. Leave the live
+# receipt, settings and containers alone until the new weights are verified.
+kit_prepare_model(){
+  local kit="$1" project="$2" dir="$3" id="$4" v
+  local -a drop=() files=(-f "$kit/docker-compose.yml")
+  [ -f "$dir/.env" ] || return 1
+  [ ! -f "$dir/.model-disk.yml" ] || files+=(-f "$dir/.model-disk.yml")
+  for v in $(compgen -e); do
+    case "$v" in DENDRA_*|COMPOSE_*) drop+=(-u "$v") ;; esac
+  done
+  env "${drop[@]}" timeout 21600 docker compose -p "$project" --project-directory "$kit" "${files[@]}" --env-file "$dir/.env" \
+    run --rm -T --no-deps -e "DENDRA_PREPARE_MODEL=$id" model-init </dev/null
 }

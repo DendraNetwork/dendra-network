@@ -48,7 +48,7 @@ func TestSettlementBroadcastRecovery(t *testing.T) {
 		{"checktx19_then_indexed_success", "checktx19", true, 1},
 		{"reported_failure_absent_from_complete_sequence", "failed", false, 2},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		clockedSettlement(t, tc.name, func(t *testing.T) {
 			b := newLateBench(t)
 			b.g.cfg.dayBudget = 118 // opening 101 + indexed failure 7 + one gas reserve 10
 			b.broadcastAt(t, 41, "B", tc.verdict)
@@ -111,7 +111,7 @@ func TestFeeFreeSettlementRecovery(t *testing.T) {
 		{"hashless_broadcast_then_clean", "hashless", 1},
 		{"three_lost_then_clean", "lost", 3},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		clockedSettlement(t, tc.name, func(t *testing.T) {
 			b := newLateBench(t)
 			head := int64(41)
 			for i := 0; i < tc.losses; i++ {

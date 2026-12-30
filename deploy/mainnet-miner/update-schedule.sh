@@ -13,6 +13,40 @@
 
 schedule_value(){ sed -n "s/^$1=//p" "$CHAINDIR/kit-update.schedule" 2>/dev/null | head -1; }
 
+# Lock only while writing a chunk. A long model download must not hold up the
+# node watch. Reuse the same inode so that two writers cannot lose each other.
+host_log(){
+  python3 -IB -c '
+import fcntl, os, stat, sys
+limit = 1 << 20
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+if not stat.S_ISREG(os.fstat(fd).st_mode) or os.fstat(fd).st_nlink != 1:
+    sys.exit("The log is not a private regular file. Check its path and permissions.")
+with os.fdopen(fd, "r+b", buffering=0) as log:
+    while True:
+        chunk = os.read(0, 65536)
+        if len(sys.argv) > 2:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if log.seek(0, 2) + len(chunk) > limit:
+            log.seek(-limit // 2, 2)
+            tail = log.read(limit // 2)
+            log.seek(0)
+            log.write(tail)
+            log.truncate()
+        log.write(chunk)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        if not chunk:
+            break
+' "$@" || {
+    # A full disk must not send a broken pipe to the installer or node watch.
+    if [ "${2:-}" = echo ]; then cat; else cat >/dev/null; fi
+    return 1
+  }
+}
+if [[ ${BASH_SOURCE[0]} == "$0" && ${1:-} == --log ]]; then host_log "$2"; exit $?; fi
+
 # schedule_write <key=value>... -> those lines replace their namesakes, the others stay.
 schedule_write(){
   local file="$CHAINDIR/kit-update.schedule" tmp pair
@@ -189,11 +223,34 @@ crontab_usable(){
 
 # schedule_removal <scheduler> -> the command that takes the updates off this machine until its next installation.
 schedule_removal(){
-  case "$1" in
-    systemd) printf 'sudo systemctl disable --now %s.timer' "$(timer_unit)" ;;
-    loop) printf 'rm %s/schedule-tick.sh' "$CHAINDIR" ;;
-    *) printf "crontab -l | grep -vF '%s/kit_update.sh' | crontab -" "$KITDIR" ;;
+  printf 'bash %q --stop-updates --network %q --dir %q' "$KITDIR/kit_update.sh" "$NETWORK" "$DIR"
+}
+
+# Only the owner's own stop ends the visits. A kit that found no scheduler, or a line the owner wrote, still answers when it is called.
+updates_stopped(){ [ "$(schedule_value scheduler):$(schedule_value stopped)" = none:1 ]; }
+stop_updates(){
+  local kind
+  exec 9< "$CHAINDIR/.kit-update.lock" && flock -n 9 ||
+    refuse "the installation lock is missing or busy. Wait for the installer and try again."
+  [ ! -e "$PENDING" ] || refuse "an update is pending. Finish it with $(this_script --network "$NETWORK" --dir "$DIR") before stopping visits."
+  [ "$(kitval DENDRA_NETWORK)" = "$NETWORK" ] && [ "$(kitval DENDRA_KIT_DIR)" = "$KITDIR" ] ||
+    refuse "the installed network or clone differs from $NETWORK at $KITDIR. Run the command from the installed clone."
+  kind=cron
+  if [ -e "$CHAINDIR/kit-update.schedule" ] || [ -L "$CHAINDIR/kit-update.schedule" ]; then
+    kind="$(sed -n 's/^scheduler=//p' "$CHAINDIR/kit-update.schedule")" ||
+      refuse "the schedule could not be read. Check access to $CHAINDIR/kit-update.schedule and retry."
+  fi
+  case "$kind" in
+    cron)
+      source "$KITDIR/update-cron.sh" && install_kit_update_cron stop ||
+        refuse "the crontab could not be verified. Check crontab -l as the installing user and retry." ;;
+    systemd|loop) ;;
+    none) return 0 ;;
+    *) refuse "the scheduler is ${kind:-missing}. This command handles cron, systemd and the loop. Check $CHAINDIR/kit-update.schedule." ;;
   esac
+  schedule_write scheduler=none proof=missing stopped=1 || failed "could not record the stop. Check write access to $CHAINDIR and retry."
+  publish_visits || :
+  say "Automatic updates are off until the next installation. Maintenance continues."
 }
 
 # schedule_kit -> SCHEDULER, with every other scheduler of this kit removed. The caller has read whether cron runs
@@ -204,10 +261,14 @@ schedule_kit(){
   [ -s "$CHAINDIR/.kit-update.next" ] || next_visit 87300 || return 1
   if [ "${UPDATE_CHANNEL:-}" = package ]; then
     SCHEDULER=package
-    rm -f -- "$CHAINDIR/schedule-tick.sh"
-    { schedule_timer off && install_kit_update_cron 0; } ||
+    schedule_write scheduler=package proof=package "since=$(date -u +%s)" || return 1
+    if command -v crontab >/dev/null 2>&1 && cron_running && schedule_timer off && install_kit_update_cron 0; then
+      rm -f -- "$CHAINDIR/schedule-tick.sh"
+      return
+    fi
+    AUTO_UPDATE=0 install_kit_update_cron ||
       say "[!] An earlier schedule of this kit could not be removed. Check crontab -l and systemctl list-timers 'dendra-kit-*', because the Dendra package makes the visits on this rig."
-    schedule_write scheduler=package proof=package "since=$(date -u +%s)"
+    write_tick && schedule_loop on || { say "[!] Maintenance could not start. Start cron and restart the Dendra package."; return 1; }
     return
   fi
   if command -v crontab >/dev/null 2>&1 && cron_running && timer_gives_way; then
@@ -217,7 +278,7 @@ schedule_kit(){
     # The line of an earlier run is still there and could not be renewed. A second schedule beside it would be one too many.
     if [ "$rc" = 1 ] && cron_line_present; then rc=0; fi
     # 2: a line this kit did not write also runs its updater. A second schedule would not help its owner.
-    [ "$rc" != 2 ] || { schedule_write scheduler=none proof=duplicate; return 2; }
+    [ "$rc" != 2 ] || { schedule_write scheduler=none proof=duplicate stopped=; return 2; }
     if [ "$rc" = 0 ]; then
       SCHEDULER=cron
       rm -f -- "$CHAINDIR/schedule-tick.sh"
@@ -234,7 +295,7 @@ schedule_kit(){
   if [ "$SCHEDULER" != none ] && command -v crontab >/dev/null 2>&1; then
     AUTO_UPDATE=0 install_kit_update_cron || say "[!] The kit's lines in the crontab could not be removed. Check crontab -l as the installing user, because $SCHEDULER makes the visits now."
   fi
-  if [ "$SCHEDULER" = none ]; then rm -f -- "$CHAINDIR/schedule-tick.sh"; schedule_write scheduler=none proof=missing; return 1; fi
+  if [ "$SCHEDULER" = none ]; then rm -f -- "$CHAINDIR/schedule-tick.sh"; schedule_write scheduler=none proof=missing stopped=; return 1; fi
   schedule_write "scheduler=$SCHEDULER" "proof=${1:-waiting}" "since=$(date -u +%s)"
 }
 
@@ -279,7 +340,7 @@ answer_proof(){
       *:step=[a-z]*) found="${said##*step=}" ;;
       *) found=settings ;;
     esac
-    [ "$found" = ok ] || while IFS= read -r path; do printf '%s test visit: %s\n' "$(date -u +%FT%TZ)" "$path"; done <<< "$said" >> "$log"
+    [ "$found" = ok ] || while IFS= read -r path; do printf '%s test visit: %s\n' "$(date -u +%FT%TZ)" "$path"; done <<< "$said" | host_log "$log"
   fi
   schedule_write "proof=$found" "answered=$nonce" "proved_at=$(date -u +%FT%TZ)" || return 1
   publish_visits

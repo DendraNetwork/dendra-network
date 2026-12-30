@@ -3,7 +3,6 @@ package judgeseat
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,7 +12,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// mib is memwatch.py::_mib: a JSON integer of bytes above zero, in MiB, or nil.
+// mib returns a JSON integer of bytes above zero, in MiB, or nil.
 func mib(v any) *int64 {
 	n, ok := wholeOf(v)
 	if !ok {
@@ -22,9 +21,19 @@ func mib(v any) *int64 {
 	return i64(n / (1 << 20))
 }
 
-// ModelLoaded is memwatch.py::model_loaded: (loaded, engine size MiB, why). loaded is nil when the engine's
+// ModelLoaded returns (loaded, engine size MiB, why). loaded is nil when the engine's
 // /api/ps was not read, or no model is named.
 func ModelLoaded(endpoint, model string) (*bool, *int64, string) {
+	return modelLoaded(endpoint, model, false)
+}
+
+// WorkLoaded also checks the placement when the miner serves work on a card.
+func WorkLoaded(endpoint, model string, card bool) (*bool, string) {
+	loaded, _, why := modelLoaded(endpoint, model, card)
+	return loaded, why
+}
+
+func modelLoaded(endpoint, model string, card bool) (*bool, *int64, string) {
 	if model == "" {
 		return nil, nil, "no judge model named"
 	}
@@ -40,11 +49,18 @@ func ModelLoaded(endpoint, model string) (*bool, *int64, string) {
 		no := false
 		return &no, nil, ""
 	}
+	if card {
+		for _, field := range []string{"size", "size_vram"} {
+			if _, ok := wholeOf(m[field]); !ok {
+				return nil, nil, fmt.Sprintf("the work model %s reports %s=%v in /api/ps. It needs a positive byte count. Check GPU access with nvidia-smi and reload the model.", model, field, m[field])
+			}
+		}
+	}
 	yes := true
 	return &yes, mib(m["size"]), ""
 }
 
-// ModelFileMB is memwatch.py::model_file_mb: the size of the model's file as the engine lists it (/api/tags).
+// ModelFileMB returns the size of the model's file as the engine lists it (/api/tags).
 func ModelFileMB(endpoint, model string) *int64 {
 	if model == "" {
 		return nil
@@ -68,23 +84,10 @@ func enginePost(endpoint, path string, payload map[string]any, timeout time.Dura
 	if err != nil {
 		return nil, err
 	}
-	b, status, err := wire.HTTPJSON("POST", Norm(endpoint)+path, body, nil, timeout)
-	if err != nil {
-		return nil, err
-	}
-	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("HTTP %d", status)
-	}
-	var doc any
-	dec := json.NewDecoder(strings.NewReader(string(b)))
-	dec.UseNumber()
-	if err := dec.Decode(&doc); err != nil || dec.More() {
-		return nil, errors.New("invalid answer")
-	}
-	return doc, nil
+	return engineReply(wire.HTTPJSON("POST", Norm(endpoint)+path, body, nil, timeout))
 }
 
-// ModelInfo is memwatch.py::model_info: the engine's metadata of the model (`model_info` of /api/show).
+// ModelInfo returns the engine's metadata of the model (`model_info` of /api/show).
 func ModelInfo(endpoint, model string) map[string]any {
 	if model == "" {
 		return nil
@@ -98,8 +101,7 @@ func ModelInfo(endpoint, model string) map[string]any {
 	return info
 }
 
-// UnloadModel is memwatch.py::unload_model: the engine drops the model once the call in progress, if any,
-// is over. "" when the engine took it, else why.
+// UnloadModel requests eviction after the current call finishes and returns a reason on failure.
 func UnloadModel(endpoint, model string) string {
 	_, err := enginePost(endpoint, "/api/generate", map[string]any{"model": model, "prompt": "", "stream": false,
 		"keep_alive": 0, "options": map[string]any{}}, 30*time.Second)
@@ -109,7 +111,7 @@ func UnloadModel(endpoint, model string) string {
 	return ""
 }
 
-// ReadJudgeState is the judge's state document (modea/heartbeat.py::read on judge_state_path), or nil.
+// ReadJudgeState returns the judge's state document or nil.
 func ReadJudgeState(getenv func(string) string) map[string]any {
 	path := getenv("DENDRA_JUDGE_STATE_FILE")
 	if path == "" {
@@ -126,7 +128,7 @@ func ReadJudgeState(getenv func(string) string) map[string]any {
 	return d
 }
 
-// ModelNamed is memwatch.py::judge_model_named: the model the judge resolved, else the kit's names. In one
+// ModelNamed returns the model the judge resolved, else the kit's names. In one
 // process the judge task says it (Judge) before its state file does.
 func ModelNamed(getenv func(string) string, state func() map[string]any, judge *Judge) func() string {
 	return func() string {
@@ -145,11 +147,10 @@ func ModelNamed(getenv func(string) string, state func() map[string]any, judge *
 	}
 }
 
-// Watcher is memwatch.py::Watcher, the daemon's memory guard of the judge model, and memwatch_for: it reads
-// every period, runs what its MemWatch asks for, and publishes its document (into Memory, for the judge).
+// Watcher monitors memory pressure and controls judge model loading.
 type Watcher struct {
 	Getenv func(string) string
-	// Clock is time.time of the reference, in Unix seconds.
+	// Clock returns Unix time in seconds.
 	Clock func() float64
 	// Root is the tree /proc is read under; "" reads DENDRA_MEMWATCH_PROC_ROOT, then "/".
 	Root string
@@ -164,16 +165,13 @@ type Watcher struct {
 	mw      *MemWatch
 	conf    Settings
 	stopped bool
-	// kvMu guards the context cache read once per model; the engine is read outside mu, as the reference
-	// reads it outside its lock.
+	// kvMu guards the per-model context cache. Read the engine without holding mu.
 	kvMu    sync.Mutex
 	kvModel string
 	kv      *int64
 }
 
-// For is miner.py::memwatch_for: the judge's memory guard of this daemon, not started yet, or nil when
-// this process has no judge role. The settings are read once; written wrong, they are reported once, the gate
-// stays closed and the judge abstains at memory-settings.
+// For creates a memory guard only for processes with a judge role.
 func For(roleOn bool, w *Watcher) *Watcher {
 	if !roleOn {
 		return nil
@@ -228,11 +226,8 @@ func (w *Watcher) model() string {
 	return w.Model()
 }
 
-// Conf is the configuration the guard runs on.
-func (w *Watcher) Conf() Settings { return w.conf }
-
-// estimate is Watcher._estimate: the file, the context cache (read once per model) and the declared
-// footprint (only while the engine gives no cache).
+// estimate reads the file size and caches the context cost per model. Use the declared footprint
+// only while the engine supplies no cache size.
 func (w *Watcher) estimate(ep, model string) (*int64, *int64, *int64) {
 	file := ModelFileMB(ep, model)
 	ctx, par := contextTokens(w.Getenv), numParallel(w.Getenv)
@@ -248,7 +243,7 @@ func (w *Watcher) estimate(ep, model string) (*int64, *int64, *int64) {
 	return file, w.kv, decl
 }
 
-// Step is Watcher.step: one period, read, decide, act, publish. It returns the actions run.
+// Step samples memory, acts on the decision and publishes the result once per period.
 func (w *Watcher) Step() []string {
 	now := w.Clock()
 	ep := w.endpoint()
@@ -297,31 +292,13 @@ func (w *Watcher) publish() {
 	}
 }
 
-// Doc is Watcher.doc.
 func (w *Watcher) Doc() map[string]any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.mw.Doc()
 }
 
-// Mode is Watcher.mode.
-func (w *Watcher) Mode() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.mw.mode
-}
-
-// NoteOOM is Watcher.note_oom: a load this process made ran out of memory.
-func (w *Watcher) NoteOOM(who string) {
-	w.mu.Lock()
-	w.mw.oomOwn++
-	w.mw.NoteOOM(w.Clock(), who)
-	w.mu.Unlock()
-	w.publish()
-}
-
-// LoadGate is Watcher.load_gate: the check right before the model may be loaded, on fresh readings, never
-// the last period's.
+// LoadGate takes fresh readings immediately before a load. The last periodic sample may be stale.
 func (w *Watcher) LoadGate() (bool, string) {
 	now := w.Clock()
 	ep := w.endpoint()
@@ -361,10 +338,9 @@ func (w *Watcher) LoadGate() (bool, string) {
 	return g == "open", gwhy
 }
 
-// Period is how often Run reads.
 func (w *Watcher) Period() time.Duration { return time.Duration(w.conf.PeriodS * float64(time.Second)) }
 
-// Run is Watcher.run: one Step per period until ctx ends; nothing is published after.
+// Run publishes one decision per period until cancellation.
 func (w *Watcher) Run(ctx context.Context, beat func()) error {
 	for {
 		if beat != nil {

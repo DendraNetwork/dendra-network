@@ -13,10 +13,10 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// Norm is memwatch.py::_norm: an endpoint without surrounding blanks or a trailing slash.
+// Norm returns an endpoint without surrounding blanks or a trailing slash.
 func Norm(url string) string { return strings.TrimRight(strings.TrimSpace(url), "/") }
 
-// JudgeEndpoint is modea/judge.py::judge_endpoint, normalized: DENDRA_JUDGE_ENDPOINT, then OLLAMA_ENDPOINT,
+// JudgeEndpoint normalizes the first available endpoint from DENDRA_JUDGE_ENDPOINT, OLLAMA_ENDPOINT,
 // then the engine's default address.
 func JudgeEndpoint(getenv func(string) string) string {
 	ep := getenv("DENDRA_JUDGE_ENDPOINT")
@@ -29,7 +29,7 @@ func JudgeEndpoint(getenv func(string) string) string {
 	return Norm(ep)
 }
 
-// ModelRef is memwatch.py::model_ref: a model reference with its tag (`name` without a tag is
+// ModelRef is a model reference with its tag (`name` without a tag is
 // `name:latest`); the tag follows the last ':' after the last '/'.
 func ModelRef(name string) string {
 	n := strings.TrimSpace(name)
@@ -42,7 +42,7 @@ func ModelRef(name string) string {
 	return n + ":latest"
 }
 
-// listed is memwatch.py::_listed: the row of the engine's model list that names model, or nil.
+// listed returns the row of the engine's model list that names model, or nil.
 func listed(doc any, model string) map[string]any {
 	want := ModelRef(model)
 	d, _ := doc.(map[string]any)
@@ -61,7 +61,6 @@ func listed(doc any, model string) map[string]any {
 	return nil
 }
 
-// errorWord names a failed engine call in words where the reference names the exception class.
 func errorWord(err error) string {
 	var ne net.Error
 	switch {
@@ -77,7 +76,10 @@ func errorWord(err error) string {
 
 // engineGet reads one JSON value of the engine, any shape: an answer that is not JSON is an error.
 func engineGet(endpoint, path string, timeout time.Duration) (any, error) {
-	b, status, err := wire.HTTPJSON("GET", Norm(endpoint)+path, nil, nil, timeout)
+	return engineReply(wire.HTTPJSON("GET", Norm(endpoint)+path, nil, nil, timeout))
+}
+
+func engineReply(b []byte, status int, err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -93,8 +95,7 @@ func engineGet(endpoint, path string, timeout time.Duration) (any, error) {
 	return doc, nil
 }
 
-// EngineLists is memwatch.py::engine_lists: does the engine hold model (/api/tags)? An error when the engine
-// did not answer; no model named is the engine's answer alone.
+// EngineLists returns an error on a failed /api/tags query. Only a valid listing can establish absence.
 func EngineLists(endpoint, model string) (bool, error) {
 	doc, err := engineGet(endpoint, "/api/tags", 5*time.Second)
 	if err != nil {
@@ -106,30 +107,21 @@ func EngineLists(endpoint, model string) (bool, error) {
 	return listed(doc, model) != nil, nil
 }
 
-// EngineReady is miner.py::judge_engine_ready with no wait, as judge_answer_ready asks it: one reading
-// of the judge engine's model list, which loads nothing.
+// EngineReady checks the model list once without waiting or loading a model.
 func EngineReady(endpoint, model string) (bool, string) {
 	ok, err := EngineLists(endpoint, model)
 	if err == nil && ok {
 		return true, ""
 	}
-	why := fmt.Sprintf("the engine does not hold %s", pyStr(model))
+	why := fmt.Sprintf("the engine does not hold %q", model)
 	if err != nil {
 		why = fmt.Sprintf("the engine did not answer (%s)", errorWord(err))
 	}
 	return false, why + ", within 0 s"
 }
 
-// IsJudgeEngine is memwatch.py::is_judge_engine: does endpoint reach the engine named as the judge's
-// (DENDRA_JUDGE_ENDPOINT)? On such a machine the miner serves the judge model on the CPU.
-func IsJudgeEngine(endpoint string, getenv func(string) string) bool {
-	j := Norm(getenv("DENDRA_JUDGE_ENDPOINT"))
-	return j != "" && Norm(endpoint) == j
-}
-
-// Gated is miner.py::gated_probe: probe, run only when gate (Watcher.LoadGate) lets the judge model be
-// loaded; held back, it is unmeasured and its reason starts with presence.HeldPrefix. A nil gate runs the
-// probe as it is. main composes it inside the recorder: recorded_probe(gated_probe(serving_probe(...))).
+// Gated runs the probe unless the memory guard blocks loading. Record a blocked probe as
+// unmeasured with presence.HeldPrefix so it cannot be mistaken for a silent engine.
 func Gated(probe func() presence.Reading, gate func() (bool, string)) func() presence.Reading {
 	if gate == nil {
 		return probe
@@ -142,10 +134,7 @@ func Gated(probe func() presence.Reading, gate func() (bool, string)) func() pre
 	}
 }
 
-// AnswerReady is miner.py::judge_answer_ready: can this machine's judge answer an audit now? Three
-// readings, in the reference's order: a judge runs and resolved its model (worker), the judge engine answers
-// and lists that model (EngineReady), and the memory guard lets that model be used (gate, Watcher.LoadGate).
-// named is the model the memory guard reads (Watcher.Model); endpoint the judge engine.
+// AnswerReady checks the running task's resolved model, the engine listing and the memory gate in order.
 func AnswerReady(gate func() (bool, string), worker func() (string, string), named func() string, endpoint string) (Ready, string) {
 	if gate == nil {
 		return ReadyUnknown, "no memory guard runs in this process, so whether the judge model may be used is not known"
@@ -155,11 +144,7 @@ func AnswerReady(gate func() (bool, string), worker func() (string, string), nam
 		return ReadyUnknown, fmt.Sprintf("no running judge worker was read with its model (%s)", wwhy)
 	}
 	if n := named(); n != model {
-		shown := "None"
-		if n != "" {
-			shown = pyStr(n)
-		}
-		return ReadyUnknown, fmt.Sprintf("the memory guard reads the judge model %s and the running judge worker judges with %s: the guard's answer is not about the worker's model", shown, pyStr(model))
+		return ReadyUnknown, fmt.Sprintf("the memory guard reads judge model %q and the worker uses %q", n, model)
 	}
 	ep := Norm(endpoint)
 	if ok, why := EngineReady(ep, model); !ok {

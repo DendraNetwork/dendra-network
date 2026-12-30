@@ -6,12 +6,11 @@ import (
 	"time"
 
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// The time of a search. The gateway waits 240 seconds for an answer (gatewayDefaultWait), from when the question was asked. A
-// search must leave this answer ready well before, and every question behind it in time too. An answer may be written twice:
-// once from the texts, and again by the usual path when the first one is lost. Both are counted.
+// Leave time for the answer within the gateway's wait.
 const (
 	searchedBy = 200 * time.Second // after the question, at the latest
 	deliveryIn = 5 * time.Second   // the deposit of one answer and its commitment on the chain, before the next one begins
@@ -26,7 +25,6 @@ const (
 	searcherWait = 12 * time.Second // for one search; the searcher ends by itself just before
 )
 
-// turn is what the pass knows of the question at hand.
 type turn struct {
 	seen   time.Time // when the miner first saw it, zero when that is not known
 	behind []waiting // the questions that wait behind it
@@ -49,7 +47,6 @@ func askedAt(jid string, seen time.Time) time.Time {
 	return seen
 }
 
-// pace is how fast this machine writes and reads, in tokens a second.
 type pace struct{ writes, reads float64 }
 
 func paceOf(e *enginepkg.Engine, now time.Time) pace {
@@ -74,7 +71,6 @@ func (p pace) usual(size, limit int) time.Duration {
 	return min(reasonedIn, lasts(reasonTokens, p.writes)) + callOverhead + lasts(size/tokenBytes, p.reads) + p.plain(size, limit)
 }
 
-// call is the time given to the model to ask for a search.
 func (p pace) call(size int) time.Duration {
 	return p.plain(size, websearch.MaxCallTokens) + callMargin
 }
@@ -158,7 +154,7 @@ func (m *miner) loads(behind []waiting) []load {
 			if err != nil {
 				return
 			}
-			limit, err := pythonInt(req["max_out"])
+			limit, err := wire.OutputCap(req)
 			mu.Lock()
 			defer mu.Unlock()
 			out[i].size = len(text(req["ct"])) / 2 // written in hexadecimal

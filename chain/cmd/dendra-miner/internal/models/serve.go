@@ -24,26 +24,8 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/workmodel"
 )
 
-// The serve gate (G8). Once the registry is enforced, a commit names model_id, weights_hash and config_hash, and
-// x/jobs/keeper/job_models.go::commitModelAllowed refuses it unless weights_hash is the sha256 of a weights or
-// adapter artifact of the model and config_hash is exactly the digest of its compute configuration
-// (x/modelregistry/types/model.go::ComputeConfig.Digest). The gate decides, before a model is declared
-// (Declarer), its jobs taken or a commit sent on it, whether this machine runs that model:
-//
-//   - the weights: the blob the engine serves (internal/engine::ReadWeights) is a weights or adapter artifact of
-//     the record, and one pass over the file gives its sha256, its size and its merkle root
-//     (x/modelregistry/types/merkle.go::WeightsMerkleRoot, the one construction of the tree), each equal to the
-//     record's;
-//   - the configuration: the engine and its version (GET /api/version), the context the kit imposes on every
-//     inference (num_ctx), and the two server settings Ollama does not report, read from the variables the
-//     compose file gives both the engine and the miner. Ollama has no speculative decoding.
-//
-// A file that differs from the record, or a configuration that differs from it, is never served, whether the
-// registry is enforced or not. What cannot be read (a store not mounted, a setting absent from the miner's
-// environment, an engine that does not answer, a record of a chain before G8, without compute configuration nor
-// merkle root) refuses the model while
-// the registry is enforced, and is served with a warning while it is not. An unreadable enforcement parameter is
-// taken as enforced.
+// An enforced registry binds the model, weights and compute configuration in the commit.
+// Treat unknown enforcement as active so an unreadable model cannot be served by mistake.
 
 // The variables of the machine: the engine's store mounted read-only in the miner, and the two server settings
 // of each engine (deploy/mainnet-miner/docker-compose.yml gives the same values to the engine and the miner).
@@ -56,7 +38,6 @@ const (
 	JudgeKVCacheEnv   = "DENDRA_JUDGE_KV_CACHE_TYPE"
 )
 
-// Role is the engine a model runs on: the work engine, or the judge's.
 type Role string
 
 const (
@@ -64,14 +45,11 @@ const (
 	RoleJudge Role = "judge"
 )
 
-// RecheckEvery is how long a verdict read from the chain is kept: a revocation, a new record or a model pulled
-// again is seen within it. A verdict that holds something unknown (an engine that did not answer, a file not
-// read, a registry not read) is read again after RetryEvery, so that a passing failure costs a minute.
+// RecheckEvery limits the lifetime of a cached registry decision.
 const RecheckEvery = 5 * time.Minute
 
 // Machine is one engine as the miner sees it.
 type Machine struct {
-	// Endpoint is the engine's API.
 	Endpoint string
 	// ModelsDir is the engine's store, mounted read-only ("" when it is not mounted).
 	ModelsDir string
@@ -137,9 +115,7 @@ type Gate struct {
 	Now     func() time.Time
 	measure func(path string) (blobFacts, error)
 
-	// mu guards the maps below and nothing else: a registry read or a file measured never holds it, so that a
-	// cached verdict answers while another check reads. measuring holds the file being measured, whose
-	// result the other checks of it wait for.
+	// Hold the lock only for map access. Registry reads and file hashing can block.
 	mu        sync.Mutex
 	last      map[string]Verdict
 	facts     map[string]blobFacts
@@ -277,10 +253,7 @@ func (g *Gate) CardVerdict(role Role, id, engineModel string) Verdict {
 	return v
 }
 
-// Verdict is the verdict on model id for role, engineModel being the name the engine serves it under; it reads
-// the registry and enforce_model_registry, and is kept for RecheckEvery. A registry that cannot be read keeps the
-// last verdict, or when there is none refuses the model if enforce_model_registry is (or may be) set and serves it
-// with a warning otherwise, and is read again after RetryEvery.
+// Verdict caches decisions and keeps the last one through transient registry failures.
 func (g *Gate) Verdict(c Chain, role Role, id, engineModel string) Verdict {
 	card := g.CardVerdict(role, id, engineModel)
 	if !card.Serve {
@@ -378,7 +351,6 @@ func (g *Gate) check(reg Registry, armed bool, role Role, id, engineModel string
 	return v
 }
 
-// kvCacheType is the form of a cache type the chain accepts (model.go::kvCacheTypeRe).
 var kvCacheType = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,15}$`)
 
 // configuration is the digest of the configuration machine m runs for record f, "" unless every field is read and
@@ -442,9 +414,7 @@ func (g *Gate) configuration(f Fiche, m Machine) (digest string, differs, unknow
 	return run.Digest(), nil, nil
 }
 
-// weightsOf is the digest of the blob machine m serves for engineModel when it is a weights or adapter artifact of
-// f whose file reads equal to the record, with what differs and what could not be read. A digest that could not
-// be checked against the file is still returned: the registry is then not enforced, and the commit names it.
+// Verify the file against the registered artifact before reporting a weights digest.
 func (g *Gate) weightsOf(f Fiche, m Machine, engineModel string) (digest string, differs, unknown []string) {
 	read := g.Weights
 	if read == nil {
@@ -512,12 +482,7 @@ func (g *Gate) weightsOf(f Fiche, m Machine, engineModel string) (digest string,
 	return d, nil, unknown
 }
 
-// blobFacts is what one pass over a weights file measured. They are kept by path for as long as the file keeps
-// its size, its modification time, its inode and its change time (fileStamp): a modification time alone is set back
-// by any copy that keeps it (tar -x, cp -p, rsync -a, touch -r), and the measure of the old content would then pass
-// for the new one. The change time no program sets back. A measure kept before Inode and CtimeNS were recorded has
-// them at zero, and is measured again once. The record they are compared with is read again at every check, so a
-// record that changes never reuses an old verdict.
+// Cache measurements only while the file identity and metadata still match.
 type blobFacts struct {
 	Size       uint64 `json:"size"`
 	MtimeNS    int64  `json:"mtime_ns"`
@@ -527,7 +492,6 @@ type blobFacts struct {
 	MerkleRoot string `json:"merkle_root"`
 }
 
-// weightsCacheName is the file of the measures in the state directory.
 const weightsCacheName = "weights-checks.json"
 
 // measureBlob reads the file once, in a stream (the miner's memory is bounded, the file is gigabytes), for its
@@ -579,9 +543,7 @@ func (c *countWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// factsOf is the measure of the file at path, whose stat is st: kept in memory or in the state directory while
-// the file keeps its size, modification time, inode and change time, measured again otherwise. A cache that cannot
-// be read is measured again; one that cannot be written only costs a measure at the next start.
+// Reuse a measurement only while the file still matches its recorded metadata.
 func (g *Gate) factsOf(path string, st os.FileInfo) (blobFacts, error) {
 	size, ok := fileSize(st)
 	if !ok {

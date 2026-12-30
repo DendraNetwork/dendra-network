@@ -45,6 +45,10 @@ func (i *installation) earningPanel(t target, d, h map[string]any, gpus map[stri
 	_, present := gpus[t.Env["DENDRA_GPU_UUID"]]
 	diskFull := t.CID != "" && syscall.Statfs(t.Dir, &disk) == nil && disk.Bavail == 0
 	switch {
+	case t.Pause == memoryStop:
+		blocker = advice{memoryStop + ".", "Wait for the memory check to restart this slot."}
+	case t.Pause == ownerStop:
+		blocker = advice{ownerStop + ".", "Start this slot from Miner controls when you are ready."}
 	case diskFull || (recent(diskAt, now, 2*time.Minute) && strings.Contains(diskFailure, "no space left on device")):
 		blocker = advice{"The miner ran out of disk space.", "Free space on the filesystem used by the kit and Docker."}
 	case t.State == "exited" || t.State == "created" || t.State == "paused" || t.State == "dead":
@@ -122,7 +126,6 @@ func (p *page) firstRepair() {
 	}
 }
 
-// commands writes the commands of a page the way they run on this machine, for the slot on show.
 func (i *installation) commands(t target) hostcmd.Where {
 	return hostcmd.From(func(key string) string {
 		switch key {

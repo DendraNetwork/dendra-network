@@ -30,7 +30,7 @@ func TestPresenceReadsAndSendsThroughTheChosenNode(t *testing.T) {
 	fake := fmt.Sprintf(`#!/bin/sh
 echo "$*" >> '%s'
 case "$1,$2,$3" in
-query,jobs,get-miner) echo '{"miner":{"operator":"dendra1bench","enc_pubkey":"%x","vrf_pubkey":"%x"}}' ;;
+query,jobs,get-miner) echo '{"miner":{"miner_id":"dm1bench","creator":"dendra1bench","operator":"dendra1bench","enc_pubkey":"%x","vrf_pubkey":"%x"}}' ;;
 query,jobs,get-avail-challenge)
  if [ -f '%s' ]; then echo "RPC deadline exceeded" >&2; exit 1; fi
  echo '{"challenge":"bench-challenge","epoch":"7","avail_epoch_blocks":"10"}' ;;
@@ -117,6 +117,7 @@ func TestPresenceRequiresCurrentRegistryKeys(t *testing.T) {
 	chaincli.Use(&chaincli.Runner{Bin: bin})
 	t.Cleanup(func() { chaincli.Use(nil) })
 	m := miner{id: "dm1bench", address: "dendra1bench", sk: make([]byte, 32), vsk: ed25519.NewKeyFromSeed(make([]byte, 32))}
+	m.chain.ID = m.id
 	x, _ := ecdh.X25519().NewPrivateKey(m.sk)
 	enc := hex.EncodeToString(x.PublicKey().Bytes())
 	vrf := hex.EncodeToString(m.vsk[32:])
@@ -124,10 +125,10 @@ func TestPresenceRequiresCurrentRegistryKeys(t *testing.T) {
 		body string
 		ok   bool
 	}{
-		{fmt.Sprintf(`{"miner":{"operator":"dendra1bench","enc_pubkey":"%s","vrf_pubkey":"%s"}}`, enc, vrf), true},
+		{fmt.Sprintf(`{"miner":{"miner_id":"dm1bench","creator":"dendra1bench","operator":"dendra1bench","enc_pubkey":"%s","vrf_pubkey":"%s"}}`, enc, vrf), true},
 		{"unavailable", false},
-		{fmt.Sprintf(`{"miner":{"operator":"other","enc_pubkey":"%s","vrf_pubkey":"%s"}}`, enc, vrf), false},
-		{fmt.Sprintf(`{"miner":{"operator":"dendra1bench","enc_pubkey":"%s","vrf_pubkey":"old"}}`, enc), false},
+		{fmt.Sprintf(`{"miner":{"miner_id":"dm1bench","creator":"dendra1bench","operator":"other","enc_pubkey":"%s","vrf_pubkey":"%s"}}`, enc, vrf), false},
+		{fmt.Sprintf(`{"miner":{"miner_id":"dm1bench","creator":"dendra1bench","operator":"dendra1bench","enc_pubkey":"%s","vrf_pubkey":"old"}}`, enc), false},
 	} {
 		if err := os.WriteFile(source, []byte(tc.body), 0600); err != nil {
 			t.Fatal(err)

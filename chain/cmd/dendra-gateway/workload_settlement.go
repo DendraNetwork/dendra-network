@@ -17,11 +17,7 @@ import (
 
 var errJournalMiner = errors.New("journal miner differs from the first committee seat")
 
-func (c *chainClient) primaryCommitted(ctx context.Context, job, primary string, height int64) bool {
-	return c.primaryCommitAt(ctx, job, primary, height) == nil
-}
-
-func (c *chainClient) primaryCommitAt(ctx context.Context, job, primary string, height int64) error {
+func (c *chainClient) primaryCommitAt(ctx context.Context, job, primary, model string, height int64) error {
 	get := func(path string, out any) error {
 		return workloadbudget.GetAt(ctx, c.http, c.restBase(), path, height, out)
 	}
@@ -36,24 +32,25 @@ func (c *chainClient) primaryCommitAt(ctx context.Context, job, primary string, 
 	var row struct {
 		Commit struct {
 			ID     string `json:"job_id"`
+			Model  string `json:"model_id"`
 			Result string `json:"result_commit"`
 		}
 	}
-	if get(jobsPath+"commit/"+url.PathEscape(key), &row) != nil || row.Commit.ID != key || len(row.Commit.Result) != 64 || strings.Trim(row.Commit.Result, "0123456789abcdef") != "" {
+	if get(jobsPath+"commit/"+url.PathEscape(key), &row) != nil || row.Commit.ID != key || model != "" && row.Commit.Model != model || len(row.Commit.Result) != 64 || strings.Trim(row.Commit.Result, "0123456789abcdef") != "" {
 		return errors.New("unconfirmed primary commit")
 	}
 	return nil
 }
 
 // Give a nearby commit time to land without holding the delivery request for a late miner.
-func (c *chainClient) waitPrivateCommit(job, primary string) bool {
+func (c *chainClient) waitPrivateCommit(job, primary, model string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		height, err := c.latestHeight(ctx)
-		if err == nil && c.primaryCommitted(ctx, job, primary, height) {
+		if err == nil && c.primaryCommitAt(ctx, job, primary, model, height) == nil {
 			return true
 		}
 		select {
@@ -66,31 +63,40 @@ func (c *chainClient) waitPrivateCommit(job, primary string) bool {
 
 func (c *chainClient) latestHeight(ctx context.Context) (int64, error) {
 	var head struct {
-		Block struct{ Header struct{ Height json.Number } }
+		Block struct {
+			Header struct {
+				Height json.Number
+				Chain  string `json:"chain_id"`
+			}
+		}
 	}
 	err := workloadbudget.GetAt(ctx, c.http, c.restBase(), "/cosmos/base/tendermint/v1beta1/blocks/latest", 0, &head)
 	if err != nil {
 		return 0, err
 	}
+	if !c.onNetwork(head.Block.Header.Chain) {
+		return 0, errors.New("unexpected block network")
+	}
 	return head.Block.Header.Height.Int64()
 }
 
-func (c *chainClient) unpaidPrimaryAt(id, primary, address string, fee, height int64) error {
+func (c *chainClient) unpaidPrimaryAt(id, primary, address, model string, fee, height int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var row struct {
 		Job struct {
 			ID            string `json:"job_id"`
+			Model         string `json:"model_id"`
 			State, Client string
 			Fee           json.Number
 		}
 	}
 	err := workloadbudget.GetAt(ctx, c.http, c.restBase(), jobsPath+"job/"+id, height, &row)
 	amount, parseErr := row.Job.Fee.Int64()
-	if err != nil || row.Job.ID != id || row.Job.Client != address || row.Job.State != "open" || parseErr != nil || amount != fee {
+	if err != nil || row.Job.ID != id || model != "" && row.Job.Model != model || row.Job.Client != address || row.Job.State != "open" || parseErr != nil || amount != fee {
 		return errors.New("unconfirmed unpaid opening")
 	}
-	return c.primaryCommitAt(ctx, id, primary, height)
+	return c.primaryCommitAt(ctx, id, primary, row.Job.Model, height)
 }
 
 // A finished journal may have outlived its budget entry. Recover only the confirmed
@@ -126,7 +132,7 @@ func (c *chainClient) reserveSettlement(root string, receipt workloadReceipt, un
 	if err := declarationWindow(filepath.Join(root, receipt.JobID), h.Head); err != nil {
 		return r, err
 	}
-	if err := c.unpaidPrimaryAt(receipt.JobID, receipt.Miner, address, fee, h.Head); err != nil {
+	if err := c.unpaidPrimaryAt(receipt.JobID, receipt.Miner, address, receipt.Model, fee, h.Head); err != nil {
 		return r, err
 	}
 	r, exists := book.Jobs[receipt.JobID]
@@ -203,6 +209,43 @@ type settlementDocument struct {
 	Workload workloadReceipt
 }
 
+func (d *settlementDocument) validFor(id string) bool {
+	r := &d.Workload
+	return r.JobID == id && d.Dendra.ID == id && r.OpenUntil > 1 && r.DebitUntil >= r.OpenUntil &&
+		!r.OpeningUnknown && !r.Refused && !r.NoDebit && !r.Unsent &&
+		d.Model != "" && d.Model == r.Model && len(d.Choices) == 1 && d.Choices[0].Message.Content != ""
+}
+
+// An interrupted broadcast can have a signed window without a known hash.
+func (r *workloadReceipt) recoveryHash(broadcast, legacyLimit bool) (string, bool) {
+	if !broadcast && !legacyLimit && !r.Interrupted && !workloadbudget.SettlementRefusedAtCheckTx(r.Message) {
+		return "", false
+	}
+	if legacyLimit && (len(r.Reopenings) != workloadbudget.PricedSettlements-1 || r.Interrupted || r.UnknownBroadcast || len(r.Hashes) == 1 && r.Retries != nil) {
+		return "", false
+	}
+	if broadcast || legacyLimit && r.Retries != nil {
+		if r.Retries == nil || *r.Retries < 0 || *r.Retries >= workloadbudget.PricedSettlements {
+			return "", false
+		}
+	}
+	hash := ""
+	switch {
+	case r.UnknownBroadcast:
+		if !strings.HasPrefix(r.Message, workloadbudget.UnconfirmedSettlement) || len(r.Hashes) != 1 {
+			return "", false
+		}
+	case broadcast || legacyLimit && len(r.Hashes) == 2:
+		if len(r.Hashes) != 2 || !reTxHash.MatchString(r.Hashes[1]) {
+			return "", false
+		}
+		hash = r.Hashes[1]
+	case len(r.Hashes) != 1:
+		return "", false
+	}
+	return hash, true
+}
+
 // Reconcile a durable intent while the job lock excludes every signing request.
 // A complete signer sequence beyond the signed timeout resolves both crash points.
 func (g *gateway) recoverSettlement(dir, id string, prior workloadReply) (workloadReply, error) {
@@ -216,36 +259,8 @@ func (g *gateway) recoverSettlement(dir, id string, prior workloadReply) (worklo
 	r := &doc.Workload
 	broadcast := workloadbudget.SettlementBroadcast(r.Message)
 	legacyLimit := r.Message == workloadbudget.LegacySettlementLimit
-	if !broadcast && !legacyLimit && !r.Interrupted && !workloadbudget.SettlementRefusedAtCheckTx(r.Message) {
-		return prior, nil
-	}
-	if r.JobID != id || doc.Dendra.ID != id || r.OpenUntil <= 1 || r.DebitUntil < r.OpenUntil ||
-		r.OpeningUnknown || r.Refused || r.NoDebit || r.Unsent ||
-		doc.Model == "" || doc.Model != r.Model || len(doc.Choices) != 1 || doc.Choices[0].Message.Content == "" {
-		return prior, nil
-	}
-	// The old limit kept the last broadcast hash, or only the opening for an
-	// interrupted intent. Its two recorded windows still need independent proof.
-	if legacyLimit && (len(r.Reopenings) != workloadbudget.PricedSettlements-1 || r.Interrupted || r.UnknownBroadcast || len(r.Hashes) == 1 && r.Retries != nil) {
-		return prior, nil
-	}
-	if broadcast || legacyLimit && r.Retries != nil {
-		if r.Retries == nil || *r.Retries < 0 || *r.Retries >= workloadbudget.PricedSettlements {
-			return prior, nil
-		}
-	}
-	hash := ""
-	switch {
-	case r.UnknownBroadcast:
-		if !strings.HasPrefix(r.Message, workloadbudget.UnconfirmedSettlement) || len(r.Hashes) != 1 {
-			return prior, nil
-		}
-	case broadcast || legacyLimit && len(r.Hashes) == 2:
-		if len(r.Hashes) != 2 || !reTxHash.MatchString(r.Hashes[1]) {
-			return prior, nil
-		}
-		hash = r.Hashes[1]
-	case len(r.Hashes) != 1:
+	hash, ok := r.recoveryHash(broadcast, legacyLimit)
+	if !ok || !doc.validFor(id) {
 		return prior, nil
 	}
 	addr, err := g.payer.fromAddress(g.cfg.paidClient)
@@ -283,14 +298,32 @@ func (g *gateway) recoverSettlement(dir, id string, prior workloadReply) (worklo
 		// The hash exists elsewhere in the sequence and cannot prove this job.
 		return prior, nil
 	}
-	recordReopening := broadcast || included || r.Interrupted || legacyLimit
+	r.recordSettlement(event, broadcast || included || r.Interrupted || legacyLimit)
+	// Preserve the original answer envelope and any fields from older gateways.
+	var body map[string]json.RawMessage
+	if err = json.Unmarshal(prior.Body, &body); err != nil {
+		return prior, err
+	}
+	body["workload"], err = json.Marshal(r)
+	if err != nil {
+		return prior, err
+	}
+	prior.Body, err = json.Marshal(body)
+	if err != nil {
+		return prior, err
+	}
+	return prior, storeReply(dir, prior)
+}
+
+func (r *workloadReceipt) recordSettlement(event workloadobs.SettlementReopening, recordReopening bool) {
+	included := event.Code != nil
 	r.UnknownBroadcast = false
 	r.Interrupted = false
+	attempts := 0
 	if included {
-		r.Hashes = r.Hashes[:1]
-		r.Hashes = append(r.Hashes, event.Hash)
+		r.Hashes = append(r.Hashes[:1], event.Hash)
+		attempts++
 	}
-	attempts := len(tail)
 	for _, earlier := range r.Reopenings {
 		if earlier.Code != nil {
 			attempts++
@@ -316,20 +349,6 @@ func (g *gateway) recoverSettlement(dir, id string, prior workloadReply) (worklo
 		r.Retries = new(0)
 		r.Message = workloadbudget.DeferredSettlement + "signed window expired without a successful settlement"
 	}
-	// Preserve the original answer envelope and any fields from older gateways.
-	var body map[string]json.RawMessage
-	if err = json.Unmarshal(prior.Body, &body); err != nil {
-		return prior, err
-	}
-	body["workload"], err = json.Marshal(r)
-	if err != nil {
-		return prior, err
-	}
-	prior.Body, err = json.Marshal(body)
-	if err != nil {
-		return prior, err
-	}
-	return prior, storeReply(dir, prior)
 }
 
 func (g *gateway) retrySettlement(dir, id string, prior workloadReply, until int64) (workloadReply, error) {
@@ -342,7 +361,7 @@ func (g *gateway) retrySettlement(dir, id string, prior workloadReply, until int
 	}
 	r := doc.Workload
 	_, canRetry := workloadbudget.SettlementAttempts(r.Message, r.Retries)
-	if !canRetry || r.JobID != id || doc.Dendra.ID != id || doc.Model == "" || doc.Model != r.Model || len(doc.Choices) != 1 || doc.Choices[0].Message.Content == "" || r.Unsent || r.NoDebit || r.Refused || r.Interrupted || r.OpeningUnknown || r.UnknownBroadcast || len(r.Hashes) != 1 || r.OpenUntil <= 1 || r.DebitUntil < r.OpenUntil {
+	if !canRetry || !doc.validFor(id) || r.Interrupted || r.UnknownBroadcast || len(r.Hashes) != 1 {
 		return prior, nil
 	}
 	reservation, err := g.payer.reserveSettlement(filepath.Dir(dir), r, until, nil)

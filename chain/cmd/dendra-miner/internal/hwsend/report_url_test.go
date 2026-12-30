@@ -11,8 +11,7 @@ import (
 // G107, R194: the address of the hardware registry is read from the kit's signed network file (hw_report_url,
 // carried to this package as ReportURLEnv), never compiled into the binary.
 
-// testReport is the testnet's registry, as the Python reference hw_sender.py names it: the tests of this package
-// give it through the environment, as the network file would.
+// Supply a registry URL through the environment just as the network file does.
 const testReport = "https://hw.example.invalid/hw-report"
 
 func TestNoRegistryNamedSendsNothing(t *testing.T) {

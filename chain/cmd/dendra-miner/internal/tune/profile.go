@@ -23,9 +23,7 @@ const ProfileVersion = 1
 // kernel or an engine build moves speed without moving anything the key names).
 const MaxAge = 30 * 24 * time.Hour
 
-// DriftPercent is how far below the measured speed the observed speed may fall before the profile is called stale:
-// the usage of the machine changed (another program holds the card, the CPU is shared), and the tuned setting was
-// measured on a different machine than the one that now serves.
+// DriftPercent sets the permitted drop from measured throughput.
 const DriftPercent = 25
 
 // Machine is what a measurement is valid for: the hardware, the engine and the model with its pinned context. A
@@ -37,6 +35,7 @@ type Machine struct {
 	Engine        string   // the engine's version, as it reports it
 	Model         string   // the work model the profile is for
 	ContextTokens int      // the context the registry pins for it (num_ctx)
+	Build         string   // the kit's engine image, driver and registry digests
 }
 
 // Key is the identity of the machine as a hash of its canonical form: the same machine gives the same key whatever
@@ -46,6 +45,9 @@ func (m Machine) Key() string {
 	sort.Strings(cards)
 	canon := fmt.Sprintf("v%d|cores=%d|ram=%d|cards=%s|engine=%s|model=%s|ctx=%d", ProfileVersion, m.Cores, m.RAMMB,
 		strings.Join(cards, ","), m.Engine, m.Model, m.ContextTokens)
+	if m.Build != "" {
+		canon += "|build=" + m.Build
+	}
 	sum := sha256.Sum256([]byte(canon))
 	return hex.EncodeToString(sum[:])
 }
@@ -76,9 +78,7 @@ func NewProfile(m Machine, o Outcome, now time.Time) Profile {
 		PeakMB: o.PeakMB, MeasuredAt: now.Unix()}
 }
 
-// Check is what a miner applies of a profile on the machine it runs on, at the time given: the profile's settings, or
-// the zero Settings with the reason the profile is not applied. The reason is empty when the settings are the
-// profile's own.
+// Check applies a profile only when it still matches this machine and model.
 func Check(p Profile, now Machine, at time.Time) (Settings, string) {
 	switch {
 	case p.Version != ProfileVersion:
@@ -97,9 +97,7 @@ func Check(p Profile, now Machine, at time.Time) (Settings, string) {
 	return p.Settings, ""
 }
 
-// Drifted reports whether the speed the miner observes while serving (words per second, the hardware report's speed
-// file) fell more than DriftPercent below the profile's: the usage of the machine changed since the measurement. An
-// observation of zero, or a profile with no speed to compare with, is no drift (nothing was observed).
+// Drifted compares observed throughput with the stored measurement.
 func Drifted(p Profile, observedWordsPerS float64) bool {
 	if observedWordsPerS <= 0 || p.WordsPerS <= 0 {
 		return false

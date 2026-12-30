@@ -45,7 +45,7 @@ func rootOf(t *testing.T, data []byte) string {
 }
 
 // The fixed vectors: each expected root is composed by hand for the shape of its input, and pinned in
-// hex as computed by a separate implementation of the same rules (Python, hashlib), so the kit and the
+// hex by an independent implementation of the same rules, so the kit and the
 // trace audit (H7) have numbers to match.
 func TestWeightsMerkleRootFixedVectors(t *testing.T) {
 	const mib = types.WeightsChunkBytes

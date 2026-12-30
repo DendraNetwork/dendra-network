@@ -26,7 +26,7 @@ Thank you to darkmatter for privately reporting three issues fixed in v1.0.0.
 
 ## Scope
 
-In scope: the chain (`chain/`), including the Go services under `chain/cmd/` that the mainnet runs (gateway, relay, miner and judge, account service among them), the Python reference stack (`services/`), which the testnet kit runs and which holds the command-line client, and the deployment kits, desktop application and installer (`deploy/`, `docker/`).
+In scope: the chain (`chain/`), including the Go services under `chain/cmd/` that the mainnet runs (gateway, relay, miner and judge, account service among them), and the deployment kits, desktop application and installer (`deploy/`, `docker/`).
 
 Particularly valuable reports:
 - Ways to **mint** supply, or to **destroy** it outside the protocol's own burns (the invariant is zero mint: the supply starts at 10,000,000 DNDR and never rises).

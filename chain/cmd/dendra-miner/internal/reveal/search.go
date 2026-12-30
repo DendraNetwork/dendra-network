@@ -7,15 +7,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 )
 
-// SessionField is the field of a reveal that holds the session key of the job, in hexadecimal. Only the reveal of an envelope
-// has it: with the key the juror opens the request and sees that it offered to read an envelope. The key is made for one
-// job. It opens nothing of any other, and the question and the answer that it opens, the juror is given anyway.
-//
-// It is the key of the whole job, though, and it seals as well as it opens. A juror who holds it can write an answer that the
-// client would take for the miner's, and derive the token and the pieces of a live answer (package live). To use that, he
-// would need the relay to hand his bytes to a client that has not read its answer yet: the relay keeps the first answer
-// deposited, under the miner's signature. So nothing may take a text for the miner's because this key opens it, once the job
-// is disputed.
+// SessionField discloses the job key to the jury. Once disclosed, successful decryption alone cannot prove authorship.
 const SessionField = "session_key"
 
 // envelopeKey is the value of SessionField, or "" for an answer that was sealed as text, whatever its bytes look like.

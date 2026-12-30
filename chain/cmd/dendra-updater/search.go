@@ -201,10 +201,26 @@ func (r *runner) refusalKey(obj, dep string, rev revocationSet) string {
 	return "tree " + obj + " " + r.head + " " + r.sigSHA + " " + revHash(rev)
 }
 
-// keptRefusal is the refusal of obj kept in m that still holds, whatever it depends on.
-func (r *runner) keptRefusal(m map[string]cachedRefusal, obj string, rev revocationSet) (cachedRefusal, bool) {
+// Older kits keyed these refusals by object alone. Recheck gates once under the
+// current reader and keep header mismatches specific to the published name.
+func namedRefusal(key string) bool {
+	return key == "header" || key == "gates" || key == "version"
+}
+
+func tagKey(t remoteTag) string {
+	return "object " + t.Obj + " " + t.Name
+}
+
+func (r *runner) keptRefusal(m map[string]cachedRefusal, t remoteTag, rev revocationSet) (cachedRefusal, bool) {
+	if c, ok := m[tagKey(t)]; ok && c.Obj == t.Obj && c.Tag == t.Name {
+		return c, true
+	}
 	for _, dep := range []string{depObject, depTrust, depTree} {
-		if c, ok := m[r.refusalKey(obj, dep, rev)]; ok {
+		c, ok := m[r.refusalKey(t.Obj, dep, rev)]
+		if !ok || c.Obj != t.Obj {
+			continue
+		}
+		if c.Tag == t.Name || c.Key == "not-annotated" {
 			return c, true
 		}
 	}
@@ -214,11 +230,18 @@ func (r *runner) keptRefusal(m map[string]cachedRefusal, obj string, rev revocat
 // keep records a refusal of obj under what it depends on; signed: a refusal of a project release.
 func (r *runner) keep(m map[string]cachedRefusal, t remoteTag, ref *refusal, rev revocationSet, signed bool) {
 	dep := depOf(ref.Key)
-	m[r.refusalKey(t.Obj, dep, rev)] = cachedRefusal{Obj: t.Obj, Tag: t.Name, Key: ref.Key, Why: ref.Why, Dep: dep, Signed: signed, When: r.now().UTC()}
+	key := r.refusalKey(t.Obj, dep, rev)
+	if namedRefusal(ref.Key) {
+		key = tagKey(t)
+	}
+	m[key] = cachedRefusal{Obj: t.Obj, Tag: t.Name, Key: ref.Key, Why: ref.Why, Dep: dep, Signed: signed, When: r.now().UTC()}
 }
 
 // stillHolds tells prune whether a kept refusal is keyed by what it depends on now.
 func (r *runner) stillHolds(key string, c cachedRefusal) bool {
+	if namedRefusal(c.Key) {
+		return key == tagKey(remoteTag{Name: c.Tag, Obj: c.Obj})
+	}
 	return c.Dep != "" && key == r.refusalKey(c.Obj, c.Dep, r.st.revocations())
 }
 
@@ -232,8 +255,13 @@ func (r *runner) search() *outcome {
 	published := map[string]bool{}
 	for _, t := range append(append([]remoteTag{}, releases...), revokes...) {
 		published[t.Obj] = true
+		published[tagKey(t)] = true
 	}
-	defer func() { r.st.prune(published, r.stillHolds) }()
+	defer func() {
+		r.st.prune(published, func(key string, c cachedRefusal) bool {
+			return (!namedRefusal(c.Key) || published[key]) && r.stillHolds(key, c)
+		})
+	}()
 	defer r.dropPrivateRefs()
 	if closed := r.readRevocations(revokes); closed != "" {
 		return r.unmeasured("revocations", closed+": nothing is applied or staged until every revocation is read.")
@@ -241,66 +269,13 @@ func (r *runner) search() *outcome {
 	if len(releases) == 0 {
 		return r.done("no-release", "origin publishes no release tag of the form vMAJOR.MINOR.PATCH: nothing to update to.")
 	}
-	rev := r.st.revocations()
-	var chosen, staged *candidate
-	var stopSay string
-	fetched := 0
-	// read stays true while every tag of origin below the first one read is judged in this pass; the fetch budget
-	// turns it false.
-	read := true
-	uncached := func(t remoteTag) bool { _, ok := r.keptRefusal(r.st.Refused, t.Obj, rev); return !ok }
-	for idx, t := range releases {
-		if c, ok := r.keptRefusal(r.st.Refused, t.Obj, rev); ok {
-			r.refused = append(r.refused, refusedTag{Tag: t.Name, Key: c.Key, Why: c.Why, Cached: true, Signed: c.Signed})
-			continue
-		}
-		if fetched >= maxFetchPerPass {
-			r.say(fmt.Sprintf("[updater] %d tags were fetched by this pass, the bound: the tags from %s down wait for the next pass.", fetched, t.Name))
-			r.refused = append(r.refused, refusedTag{Tag: t.Name, Key: "unmeasured:budget", Why: "the fetch budget of this pass was spent on higher tags; read at the next pass"})
-			read = false
-			break
-		}
-		if _, tried := r.prefetched[candRef(t.Name)]; !tried {
-			r.prefetch(r.batchFrom(releases[idx:], candRef, uncached, maxFetchPerPass-fetched), candRef)
-		}
-		fetched++
-		ev := r.evaluate(t, rev)
-		switch ev.Kind {
-		case evNothing:
-			stopSay = ev.Say
-		case evRefused:
-			r.refused = append(r.refused, refusedTag{Tag: t.Name, Key: ev.Ref.Key, Why: ev.Ref.Why, Signed: ev.Signed})
-			r.say(fmt.Sprintf("[updater] %s refused: %s", t.Name, ev.Ref.Why))
-			if ev.Ref.Permanent {
-				r.keep(r.st.Refused, t, ev.Ref, rev, ev.Signed)
-			}
-			if ev.Code == codeUnmeasured {
-				r.refused[len(r.refused)-1].Key = "unmeasured:" + ev.Ref.Key
-			}
-			continue
-		case evStage:
-			// The release of the lowest higher epoch, and of that epoch the newest tag, the first one read since
-			// the tags come down from the highest (G34 c). The halt that comes first is the plan of that epoch:
-			// node_upgrade_watch.sh switches only to a staged tree that registers the halting plan, and the
-			// binary of an epoch further on applies no state of this one (chain/app/epoch_guard.go). A kit
-			// two epochs behind therefore moves one epoch at a time, and stages the next once it runs this one.
-			if c := ev.Cand; staged == nil || c.Epoch < staged.Epoch {
-				staged = &c
-			}
-			continue
-		case evUpdate:
-			c := ev.Cand
-			chosen = &c
-		}
-		break
-	}
+	selection := r.selectReleases(releases, r.st.revocations())
+	chosen, staged := selection.update, selection.stage
 	if len(r.refused) > 0 && (chosen != nil || staged != nil) {
 		r.say(fmt.Sprintf("[updater] note: %d higher tag(s) refused (the newest: %s, %s); the newest tag that passes every bound is followed.", len(r.refused), r.refused[0].Tag, r.refused[0].Why))
 	}
-	// A pass the budget stopped has not read the tags under the last one it fetched, where a release of an epoch
-	// between this clone's and the staged one may sit. Only the epoch right above this clone's is then known to be
-	// the lowest; another is not staged until a pass reads down to this clone's epoch.
-	if staged != nil && !read && staged.Epoch > r.epochNow+1 {
+	// Unread tags might include an earlier halt. Only the next epoch is safe.
+	if staged != nil && selection.budgetSpent && staged.Epoch > r.epochNow+1 {
 		why := fmt.Sprintf("%s is a release of epoch %d, and this pass stopped before reading the tags under it, where a release of an epoch between %d and %d, whose plan halts the chain first, may sit: nothing is staged until a pass reads them.", staged.Tag, staged.Epoch, r.epochNow, staged.Epoch)
 		r.say("[updater] " + why)
 		return r.unmeasured("stage-unread", why)
@@ -315,107 +290,164 @@ func (r *runner) search() *outcome {
 	if stageOut != nil {
 		return stageOut
 	}
-	if len(r.refused) > 0 {
-		var unmeasured, signedRef *refusedTag
-		for i := range r.refused {
-			if unmeasured == nil && strings.HasPrefix(r.refused[i].Key, "unmeasured:") {
-				unmeasured = &r.refused[i]
-			}
-			if signedRef == nil && r.refused[i].Signed {
-				signedRef = &r.refused[i]
-			}
-		}
-		// A clone on a verified release is up to date when every tag refused above it is one that anyone
-		// who pushes tags can make (no signature of an unrevoked key of the file), or a release the
-		// project revoked: the refusals are noted, the answer is 0. A release of the project refused above
-		// it (signed by an unrevoked key of the file) stays a refusal, 2; a tag above it that could not be
-		// read leaves "newer?" unknown, 3.
-		if stopSay != "" && unmeasured == nil && signedRef == nil {
-			r.say(fmt.Sprintf("[updater] note: %d higher tag(s) refused, none reached the threshold of the keys (the newest: %s, %s).", len(r.refused), r.refused[0].Tag, r.refused[0].Why))
-			return r.done("nothing-newer", stopSay)
-		}
-		top := r.refused[0]
-		code := codeRefused
-		if unmeasured != nil {
-			top, code = *unmeasured, codeUnmeasured
-		} else if signedRef != nil {
-			top = *signedRef
-		}
-		r.say("[updater] the newest release tag is refused, and no lower tag passes: nothing moved.")
-		return &outcome{code, strings.TrimPrefix(top.Key, "unmeasured:"), top.Why}
-	}
-	if stopSay == "" {
-		stopSay = "no release tag passes: nothing to do."
-	}
-	return r.done("nothing-newer", stopSay)
+	return r.noCandidate(selection.stop)
 }
 
-// evaluate judges one published tag. The order matters: the object is fetched and read, its signature
-// and its threshold are verified, and only then is its tree read, and may decide anything (the same tree,
-// an older kit, another epoch). A read that fails is not measured and kept nowhere; a refusal of the
-// object is kept (search).
+type releaseSelection struct {
+	update, stage *candidate
+	stop          string
+	budgetSpent   bool
+}
+
+func (r *runner) selectReleases(releases []remoteTag, rev revocationSet) releaseSelection {
+	var found releaseSelection
+	fetched := 0
+	uncached := func(t remoteTag) bool {
+		_, ok := r.keptRefusal(r.st.Refused, t, rev)
+		return !ok
+	}
+	for idx, t := range releases {
+		if c, ok := r.keptRefusal(r.st.Refused, t, rev); ok {
+			r.refused = append(r.refused, refusedTag{Tag: t.Name, Key: c.Key, Why: c.Why, Cached: true, Signed: c.Signed})
+			continue
+		}
+		if fetched >= maxFetchPerPass {
+			r.say(fmt.Sprintf("[updater] %d tags were fetched by this pass, the bound: the tags from %s down wait for the next pass.", fetched, t.Name))
+			r.refused = append(r.refused, refusedTag{Tag: t.Name, Key: "unmeasured:budget", Why: "the fetch budget of this pass was spent on higher tags; read at the next pass"})
+			found.budgetSpent = true
+			return found
+		}
+		if _, tried := r.prefetched[candRef(t.Name)]; !tried {
+			r.prefetch(r.batchFrom(releases[idx:], candRef, uncached, maxFetchPerPass-fetched), candRef)
+		}
+		fetched++
+		ev := r.evaluate(t, rev)
+		switch ev.Kind {
+		case evNothing:
+			found.stop = ev.Say
+			return found
+		case evRefused:
+			r.refused = append(r.refused, refusedTag{Tag: t.Name, Key: ev.Ref.Key, Why: ev.Ref.Why, Signed: ev.Signed})
+			r.say(fmt.Sprintf("[updater] %s refused: %s", t.Name, ev.Ref.Why))
+			if ev.Ref.Permanent {
+				r.keep(r.st.Refused, t, ev.Ref, rev, ev.Signed)
+			}
+			if ev.Code == codeUnmeasured {
+				r.refused[len(r.refused)-1].Key = "unmeasured:" + ev.Ref.Key
+			}
+		case evStage:
+			// Keep the first (newest) release of the lowest higher epoch.
+			if found.stage == nil || ev.Cand.Epoch < found.stage.Epoch {
+				found.stage = &ev.Cand
+			}
+		case evUpdate:
+			found.update = &ev.Cand
+			return found
+		}
+	}
+	return found
+}
+
+func (r *runner) noCandidate(stopSay string) *outcome {
+	if len(r.refused) == 0 {
+		if stopSay == "" {
+			stopSay = "no release tag passes: nothing to do."
+		}
+		return r.done("nothing-newer", stopSay)
+	}
+	var unmeasured, signedRef *refusedTag
+	for i := range r.refused {
+		if unmeasured == nil && strings.HasPrefix(r.refused[i].Key, "unmeasured:") {
+			unmeasured = &r.refused[i]
+		}
+		if signedRef == nil && r.refused[i].Signed {
+			signedRef = &r.refused[i]
+		}
+	}
+	// Unsigned junk above a verified current tag does not block a pass.
+	if stopSay != "" && unmeasured == nil && signedRef == nil {
+		r.say(fmt.Sprintf("[updater] note: %d higher tag(s) refused, none reached the threshold of the keys (the newest: %s, %s).", len(r.refused), r.refused[0].Tag, r.refused[0].Why))
+		return r.done("nothing-newer", stopSay)
+	}
+	top := r.refused[0]
+	code := codeRefused
+	if unmeasured != nil {
+		top, code = *unmeasured, codeUnmeasured
+	} else if signedRef != nil {
+		top = *signedRef
+	}
+	r.say("[updater] the newest release tag is refused, and no lower tag passes: nothing moved.")
+	return &outcome{code, strings.TrimPrefix(top.Key, "unmeasured:"), top.Why}
+}
+
+func tagRefusal(signed bool, ref *refusal) evaluation {
+	return evaluation{Kind: evRefused, Ref: ref, Code: codeRefused, Signed: signed}
+}
+
+func unreadTag(name, why string) evaluation {
+	return evaluation{Kind: evRefused, Ref: transient("read", "%s: %s; it is read again at the next pass", name, why), Code: codeUnmeasured}
+}
+
+// Verify the advertised object and signature threshold before opening the tree.
 func (r *runner) evaluate(t remoteTag, rev revocationSet) evaluation {
 	name, ref := t.Name, candRef(t.Name)
-	signed := false // set once an unrevoked key of the file signed it: a refusal from then on is of a project release
-	refused := func(ref *refusal) evaluation {
-		return evaluation{Kind: evRefused, Ref: ref, Code: codeRefused, Signed: signed}
-	}
-	unread := func(why string) evaluation {
-		return evaluation{Kind: evRefused, Ref: transient("read", "%s: %s; it is read again at the next pass", name, why), Code: codeUnmeasured}
-	}
 	if fr := r.fetchObject(name, ref, t.Obj); fr != nil {
 		return evaluation{Kind: evRefused, Ref: fr, Code: codeUnmeasured}
 	}
 	defer r.git("update-ref", "-d", ref)
 	kind := r.git("cat-file", "-t", ref)
 	if !kind.ok() {
-		return unread("its object type could not be read")
+		return unreadTag(name, "its object type could not be read")
 	}
 	if kind.text() != "tag" {
-		return refused(refusePermanent("not-annotated", "%s is not an annotated tag: it carries no signature to verify.", name))
+		return tagRefusal(false, refusePermanent("not-annotated", "%s is not an annotated tag: it carries no signature to verify.", name))
 	}
 	rawRes := r.git("cat-file", "tag", ref)
 	if !rawRes.ok() {
-		return unread("its tag object could not be read")
+		return unreadTag(name, "its tag object could not be read")
 	}
 	obj, err := parseTagObject(rawRes.Out)
 	if err != nil || !obj.namesItself(name) {
-		return refused(refusePermanent("header", "the tag object published as %s does not name itself as a release tag of a commit: the signed object of another release under a newer name is not followed.", name))
+		return tagRefusal(false, refusePermanent("header", "the tag object published as %s does not name itself as a release tag of a commit: the signed object of another release under a newer name is not followed.", name))
 	}
 	cr := r.git("rev-parse", "-q", "--verify", ref+"^{commit}")
 	commit := cr.text()
 	if !cr.ok() || commit == "" {
-		return unread("its commit could not be read")
+		return unreadTag(name, "its commit could not be read")
 	}
-	// The signature and the threshold, on the tag object and its statement alone: no file of the tree is
-	// read before they hold.
 	signer, sref := tagSignature(obj, name, r.signers)
 	if sref != nil {
-		return refused(sref)
+		return tagRefusal(false, sref)
 	}
-	// A tag that an unrevoked key of the file signed is the project's, and no one else can make it: a refusal
-	// from here on (a cosignature under the wrong namespace, one key short of the threshold, a gate) answers
-	// code 2, never "up to date" (third review, R2). A release the project revoked stays its own gesture.
-	signed = !rev.Keys[signer.Fingerprint] && !rev.Tags[name]
+	// A signed refusal must remain distinguishable from an unsigned tag.
+	signed := !rev.Keys[signer.Fingerprint] && !rev.Tags[name]
 	tr, tref := statementTrust(obj, name, commit, r.signers, signer, rev)
 	if tref != nil {
-		return refused(tref)
+		return tagRefusal(signed, tref)
 	}
-	// From here on the threshold holds: its tree may be read, and may decide.
+	c := candidate{Tag: name, Commit: commit, Obj: t.Obj, VKey: signer.Fingerprint, Trust: tr}
+	return r.evaluateTree(ref, c, signed)
+}
+
+func (r *runner) evaluateTree(ref string, c candidate, signed bool) evaluation {
+	name, commit := c.Tag, c.Commit
 	kvb, kvOK, err1 := r.treeFile(ref, "docker/KIT_VERSION")
 	ceb, ceOK, err2 := r.treeFile(ref, "docker/CONSENSUS_EPOCH")
-	natural := errors.Is(err1, errNotRegular) || errors.Is(err2, errNotRegular)
-	if !natural && (err1 != nil || err2 != nil) {
-		return unread("its gates could not be read")
+	notRegular := errors.Is(err1, errNotRegular) || errors.Is(err2, errNotRegular)
+	if !notRegular && (err1 != nil || err2 != nil) {
+		return unreadTag(name, "its gates could not be read")
 	}
 	kvs, ces := gate(string(kvb)), gate(string(ceb))
 	kit, e1 := strconv.ParseInt(kvs, 10, 64)
 	epoch, e2 := strconv.ParseInt(ces, 10, 64)
-	if natural || !kvOK || !ceOK || kvs == "" || ces == "" || e1 != nil || e2 != nil {
-		return refused(refusePermanent("gates", "the gates of %s (docker/KIT_VERSION, docker/CONSENSUS_EPOCH) cannot be read from its tree.", name))
+	if notRegular || !kvOK || !ceOK || e1 != nil || e2 != nil {
+		return tagRefusal(signed, refusePermanent("gates", "the gates of %s (docker/KIT_VERSION, docker/CONSENSUS_EPOCH) cannot be read from its tree.", name))
 	}
-	if gref := statementGates(tr.Statement, name, commit, kit, epoch); gref != nil {
-		return refused(gref)
+	if gref := statementGates(c.Trust.Statement, name, commit, kit, epoch); gref != nil {
+		return tagRefusal(signed, gref)
+	}
+	if releaseTagRE.MatchString(r.tagNow) && compareRelease(name, r.tagNow) < 0 {
+		return evaluation{Kind: evNothing, Say: fmt.Sprintf("%s is no newer than the installed release %s.", name, r.tagNow)}
 	}
 	if commit == r.head {
 		r.tagNow = name
@@ -423,7 +455,7 @@ func (r *runner) evaluate(t remoteTag, rev revocationSet) evaluation {
 	}
 	class := gateClass(r.kitNow, r.epochNow, r.epochNowText, kit, epoch, ces)
 	if class == "lower-epoch" {
-		return refused(refusePermanent("epoch", "%s changes the network rules this clone runs: that is a new node binary and a governed upgrade, never an automatic act. Read the announcement of %s and the runbook before moving.", name, name))
+		return tagRefusal(signed, refusePermanent("epoch", "%s changes the network rules this clone runs: that is a new node binary and a governed upgrade, never an automatic act. Read the announcement of %s and the runbook before moving.", name, name))
 	}
 	if class == "not-newer" {
 		return evaluation{Kind: evNothing, Say: fmt.Sprintf("the newest verified release %s carries no newer kit than this clone: nothing newer to move to.", name)}
@@ -431,46 +463,34 @@ func (r *runner) evaluate(t remoteTag, rev revocationSet) evaluation {
 	stage := class == "stage"
 	verb, vOK, verr := r.treeFile(ref, "VERSION")
 	if verr != nil && !errors.Is(verr, errNotRegular) {
-		return unread("its VERSION could not be read")
+		return unreadTag(name, "its VERSION could not be read")
 	}
-	ver := strings.ReplaceAll(string(verb), "\r", "")
+	ver := string(verb)
 	if verr != nil || !vOK || ver == "" {
-		return refused(refusePermanent("version", "%s carries no VERSION file: not a tree the generator published.", name))
+		return tagRefusal(signed, refusePermanent("version", "%s carries no VERSION file: not a tree the generator published.", name))
 	}
-	vfield := func(k string, digits bool) string {
-		for _, l := range strings.Split(ver, "\n") {
-			if strings.HasPrefix(l, k+"=") {
-				v := l[len(k)+1:]
-				if digits {
-					return gate(v)
-				}
-				return v
-			}
-		}
-		return ""
+	vSrc, vref := releaseSource(name, ver, kvs, ces)
+	if vref != nil {
+		return tagRefusal(signed, vref)
 	}
-	vKit, vEpoch, vSrc := vfield("kit_version", true), vfield("consensus_epoch", true), vfield("source_commit", false)
-	if vKit != kvs || vEpoch != ces {
-		return refused(refusePermanent("version", "the VERSION of %s (kit_version=%s consensus_epoch=%s) disagrees with its gates (kit_version=%s consensus_epoch=%s): not a tree the generator certified.", name, orQ(vKit), orQ(vEpoch), kvs, ces))
-	}
-	if !hex40RE.MatchString(vSrc) {
-		return refused(refusePermanent("version-source", "the VERSION of %s names no committed source (source_commit=%s; the generator writes the 40 hexadecimal digits of the last commit that touched the published content): refused even under a good signature.", name, orAbsent(vSrc)))
+	if name == r.tagNow {
+		return tagRefusal(signed, refusePermanent("moved", "%s already names the installed release at another commit.", name))
 	}
 	candSigners, sOK, serr := r.treeFile(ref, "docker/RELEASE_SIGNERS")
 	if errors.Is(serr, errNotRegular) {
-		return refused(refusePermanent("signers-rotation", "the docker/RELEASE_SIGNERS of %s is not a regular file: the join from its tree could verify no release.", name))
+		return tagRefusal(signed, refusePermanent("signers-rotation", "the docker/RELEASE_SIGNERS of %s is not a regular file: the join from its tree could verify no release.", name))
 	}
 	if serr != nil {
-		return unread("its docker/RELEASE_SIGNERS could not be read")
+		return unreadTag(name, "its docker/RELEASE_SIGNERS could not be read")
 	}
 	if !sOK {
-		return refused(refusePermanent("signers-rotation", "%s carries no docker/RELEASE_SIGNERS: the join from its tree could verify no release and would refuse it (deploy/join.sh::verify_release_signers).", name))
+		return tagRefusal(signed, refusePermanent("signers-rotation", "%s carries no docker/RELEASE_SIGNERS: the join from its tree could verify no release and would refuse it (deploy/join.sh::verify_release_signers).", name))
 	}
-	rot, rref := rotationOf(name, r.signersRaw, candSigners, signer.Fingerprint, tr.Keys)
+	rot, rref := rotationOf(name, r.signersRaw, candSigners, c.VKey, c.Trust.Keys)
 	if rref != nil {
-		return refused(rref)
+		return tagRefusal(signed, rref)
 	}
-	c := candidate{Tag: name, Commit: commit, Obj: t.Obj, Kit: kit, Epoch: epoch, VSrc: vSrc, VKey: signer.Fingerprint, Trust: tr, Rot: rot}
+	c.Kit, c.Epoch, c.VSrc, c.Rot = kit, epoch, vSrc, rot
 	if stage && !r.rr.OwnNode {
 		after, height, xref, code := r.remoteUpgrade(name, ref)
 		if xref != nil {
@@ -478,11 +498,9 @@ func (r *runner) evaluate(t remoteTag, rev revocationSet) evaluation {
 		}
 		c.AfterUp, c.AfterHt = after, height
 	}
-	// The verified object is kept as the clone's tag of that name, the one a checkout, the stage and
-	// node_upgrade_watch.sh read: a tag of that name the clone held before (a squat, an older object) is
-	// replaced by the object verified here.
-	if u := r.git("update-ref", "refs/tags/"+name, t.Obj); !u.ok() {
-		return unread("the verified object could not be kept as refs/tags/" + name)
+	// Only the verified object may replace the local tag.
+	if u := r.git("update-ref", "refs/tags/"+name, c.Obj); !u.ok() {
+		return unreadTag(name, "the verified object could not be kept as refs/tags/"+name)
 	}
 	if stage && r.rr.OwnNode {
 		return evaluation{Kind: evStage, Cand: c}
@@ -490,16 +508,23 @@ func (r *runner) evaluate(t remoteTag, rev revocationSet) evaluation {
 	return evaluation{Kind: evUpdate, Cand: c}
 }
 
+func releaseSource(name, ver, kvs, ces string) (string, *refusal) {
+	values := recordValues(ver)
+	vKit, vEpoch, vSrc := gate(values["kit_version"]), gate(values["consensus_epoch"]), values["source_commit"]
+	if vKit != kvs || vEpoch != ces {
+		return "", refusePermanent("version", "the VERSION of %s (kit_version=%s consensus_epoch=%s) disagrees with its gates (kit_version=%s consensus_epoch=%s): not a tree the generator certified.", name, orQ(vKit), orQ(vEpoch), kvs, ces)
+	}
+	if !hex40RE.MatchString(vSrc) {
+		return "", refusePermanent("version-source", "the VERSION of %s names no committed source (source_commit=%s; the generator writes the 40 hexadecimal digits of the last commit that touched the published content): refused even under a good signature.", name, orAbsent(vSrc))
+	}
+	return vSrc, nil
+}
+
 // readRevocations reads every revocation tag origin publishes, in the order of its number, each under
 // the threshold of a release (revocationTrust). It answers why the pass closes, or "".
 func (r *runner) readRevocations(tags []remoteTag) string {
 	sort.Slice(tags, func(i, j int) bool {
-		a, _ := strconv.ParseUint(strings.TrimPrefix(tags[i].Name, "revoke-"), 10, 64)
-		b, _ := strconv.ParseUint(strings.TrimPrefix(tags[j].Name, "revoke-"), 10, 64)
-		if a != b {
-			return a < b
-		}
-		return tags[i].Name < tags[j].Name
+		return earlierRevocation(tags[i].Name, tags[j].Name)
 	})
 	fetched := 0
 	for i, t := range tags {
@@ -507,7 +532,7 @@ func (r *runner) readRevocations(tags []remoteTag) string {
 			continue
 		}
 		rev := r.st.revocations()
-		if _, ok := r.keptRefusal(r.st.RevRefused, t.Obj, rev); ok {
+		if _, ok := r.keptRefusal(r.st.RevRefused, t, rev); ok {
 			continue
 		}
 		if fetched >= maxRevocationFetchPerPass {
@@ -515,7 +540,7 @@ func (r *runner) readRevocations(tags []remoteTag) string {
 		}
 		if _, tried := r.prefetched[revRef(t.Name)]; !tried {
 			unread := func(u remoteTag) bool {
-				_, ok := r.keptRefusal(r.st.RevRefused, u.Obj, rev)
+				_, ok := r.keptRefusal(r.st.RevRefused, u, rev)
 				return !ok && !r.st.hasRevocation(u.Obj)
 			}
 			r.prefetch(r.batchFrom(tags[i:], revRef, unread, maxRevocationFetchPerPass-fetched), revRef)
@@ -542,7 +567,7 @@ func (r *runner) readRevocations(tags []remoteTag) string {
 			rref = refusePermanent("not-annotated", "the tag %s is not an annotated tag (its object is a %s): it carries no signature, and revokes nothing", t.Name, kind.text())
 		} else if !raw.ok() {
 			return "the revocation " + t.Name + " could not be read (its tag object)"
-		} else if obj, err := parseTagObject(raw.Out); err != nil || !hasHeader(obj, "tag", t.Name) {
+		} else if obj, err := parseTagObject(raw.Out); err != nil || obj.one("tag") != t.Name {
 			rref = refusePermanent("header", "the tag %s is not a revocation this tool reads (its header does not name it)", t.Name)
 		} else {
 			rv, _, rref = revocationTrust(obj, t.Name, r.signers, rev)

@@ -18,7 +18,7 @@ func TestJudgeSwitchChecks(t *testing.T) {
 		{"unread RAM", "mainnet", -1, false, true, "", false},
 		{"below floor", "mainnet", 23000, false, true, "", false},
 		{"node shares memory on mainnet", "mainnet", 27000, true, true, "", true},
-		{"node shares memory on testnet", "testnet", 27000, true, true, "", false},
+		{"node shares memory on another network", "other", 27000, true, true, "", false},
 		{"without node", "mainnet", 27000, false, true, "", true},
 		{"wrong model", "mainnet", 32000, false, true, "unknown", false},
 		{"missing weights", "mainnet", 32000, false, false, "", false},

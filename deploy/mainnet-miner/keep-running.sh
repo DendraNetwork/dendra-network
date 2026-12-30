@@ -36,6 +36,7 @@ judge_miner_runs(){
 # removed is started when no newer one can be.
 start_left_containers(){
   local kit="$1" before=" ${2:-} " rows running id project service state wanted slot want left=0
+  # An old project can still own the device this kit would start on.
   local projects='^dendra-miner-(mainnet|testnet)(-g([1-9]|[1-5][0-9]|6[0-3]))?$'
   rows="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project.working_dir=$kit" \
     --filter label=com.docker.compose.oneoff=False \

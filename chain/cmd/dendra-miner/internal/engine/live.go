@@ -12,7 +12,6 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// Stage is what the model is doing with a question.
 type Stage int
 
 const (
@@ -56,7 +55,6 @@ func (t *teller) reasoning() {
 	}
 }
 
-// write reads the next text of the engine.
 func (t *teller) write(text string) {
 	if t == nil || t.state == refused {
 		return

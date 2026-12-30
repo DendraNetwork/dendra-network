@@ -14,10 +14,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 )
 
-// The Stake page. The figures come from `dendra-miner stake read` run in the miner's container, and the two buttons
-// run `dendra-miner stake add|withdraw` there (cmd/dendra-miner/stake_cli.go): the container holds the key and signs, this
-// package never does. The verb holds every amount to 0 < amount <= cap and prints a plan first; the page shows
-// the plan and sends only what the operator confirms. A miner created by an owner wallet is read and never signed.
+// The stake page displays the plan for confirmation. Only the miner command can sign it.
 
 var amountRE = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 
@@ -40,7 +37,6 @@ var autoStakeVerbs = map[string]string{
 	"stake-auto-off":     identity.AutoStakeOff,
 }
 
-// stakeVerbs are the actions of the page: the plan of a message, then the message.
 var stakeVerbs = map[string][2]string{
 	"stake-add-plan":      {"add", ""},
 	"stake-add":           {"add", "--yes"},
@@ -56,9 +52,7 @@ func isStakeVerb(verb string) bool {
 // isStakeSend is a stake verb that signs, as opposed to its plan.
 func isStakeSend(verb string) bool { return stakeVerbs[verb][1] != "" }
 
-// stakeDockerLimit is how long the app waits for the container to answer a stake send, and stakeActionLimit the
-// deadline of the whole action. Both outlast the verb's own budget (chaincli.StakeSendBudget), which answers first;
-// they are variables so a bench can shorten them.
+// Leave time for the miner to return a result before the app times out the operation.
 var (
 	stakeDockerLimit = chaincli.StakeSendBudget + 15*time.Second
 	stakeActionLimit = stakeDockerLimit + 10*time.Second
@@ -170,7 +164,6 @@ func (i *installation) saveAutoStake(ctx context.Context, t target, mode, raw st
 	return "", errors.New("the miner did not confirm the automatic staking settings")
 }
 
-// stakeView is the Stake page: the groups of figures, and the controls.
 func (i *installation) stakeView(ctx context.Context, t target) ([]group, *stakeControls) {
 	ctl := &stakeControls{ClearPause: i.commands(t).Miner("stake clear-pause")}
 	g := group{Title: "Stake"}
@@ -211,7 +204,7 @@ func (i *installation) stakeView(ctx context.Context, t target) ([]group, *stake
 	g.add("Minimum of the role", amount(value(d, "role_min_udndr")))
 	g.add("Balance of this machine's key", amount(value(d, "balance_udndr")))
 	if secs, err := strconv.ParseUint(value(d, "unbonding_seconds"), 10, 64); err == nil && secs > 0 {
-		g.add("Withdrawal delay", delay(secs))
+		g.add("Withdrawal delay", delay(secs)+" from the chain. An open job can extend it.")
 	} else {
 		g.add("Withdrawal delay", "")
 	}
@@ -263,10 +256,7 @@ func (i *installation) stakeView(ctx context.Context, t target) ([]group, *stake
 			}
 			state := "release time not read from the chain"
 			if due > 0 {
-				state = "paid after " + time.Unix(due, 0).UTC().Format("2006-01-02 15:04 UTC")
-				if time.Now().Unix() > due {
-					state += " (due: the chain pays it unless an open obligation holds it)"
-				}
+				state = "first due date, normally paid after " + time.Unix(due, 0).UTC().Format("2006-01-02 15:04 UTC") + ". An open job can delay payment. Check the balance before spending."
 			}
 			w.add("Requested "+when, amount(value(m, "amount_udndr"))+" · "+state)
 		}

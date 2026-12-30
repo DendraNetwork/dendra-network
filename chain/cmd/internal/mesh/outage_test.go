@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -173,7 +174,7 @@ func TestFreshCallbacksRenewAnnouncement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "status")
 	w := ed25519.GenPrivKey()
 	var reading int
-	server := httptest.NewTLSServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		reading++
 		switch reading {
 		case 1, 16:
@@ -190,11 +191,15 @@ func TestFreshCallbacksRenewAnnouncement(t *testing.T) {
 			http.Error(out, "unavailable", http.StatusServiceUnavailable)
 		}
 	}))
+	cert, err := Certificate(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}
+	server.StartTLS()
 	defer server.Close()
-	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableKeepAlives = true
-	wallTime := time.Now()
-	transport.TLSClientConfig.Time = func() time.Time { return wallTime }
 	base := http.DefaultTransport
 	http.DefaultTransport = transport
 	defer func() { http.DefaultTransport = base }()

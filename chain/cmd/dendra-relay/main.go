@@ -46,8 +46,7 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Getenv, os.Stdout, os.Stderr, os.LookupEnv))
 }
 
-// exeDir is the directory of the running binary, the default root of the store: a compiled binary
-// has no script directory, so this is the closest reading of the reference default.
+// exeDir locates the default store relative to the running binary.
 func exeDir() string {
 	exe, err := os.Executable()
 	if err != nil {
@@ -107,10 +106,6 @@ func run(args []string, env getenv, stdout, stderr io.Writer, lookup ...func(str
 	if cfg.registryURL != "" {
 		r.registry, r.jobs, r.jobDocReader, r.committeeReader = wireRegistries(cfg.registryURL)
 	}
-	auth := "OFF(local)"
-	if cfg.token != "" {
-		auth = "ON"
-	}
 	for _, v := range []verdict{
 		verdictExposure(cfg.token, cfg.tokenPrev, host, cfg.public),
 		verdictAttestation(cfg.public, cfg.attestRequire, cfg.attestAllow),
@@ -129,6 +124,30 @@ func run(args []string, env getenv, stdout, stderr io.Writer, lookup ...func(str
 		}
 	}
 
+	r.reportStore(stdout, stderr, bootStats)
+	r.reportAccess(stdout, host, port)
+
+	// The read timeout keeps a silent socket from holding its handler: a client that sends nothing
+	// would otherwise pin a connection, unseen by the rate limiter, which counts requests.
+	timeout := time.Duration(cfg.timeout * float64(time.Second))
+	srv := &http.Server{
+		Addr:              netAddr(host, port),
+		Handler:           r,
+		ReadTimeout:       timeout,
+		WriteTimeout:      timeout,
+		IdleTimeout:       timeout,
+		ReadHeaderTimeout: timeout,
+		// The server's own diagnostics name the peer; they are reduced to a fixed class.
+		ErrorLog: pseudonym.ServerErrorLog(stderr, "relay"),
+	}
+	// ListenAndServe always returns an error, including on shutdown.
+	err := srv.ListenAndServe()
+	fmt.Fprintf(stderr, "[relay] cannot serve on %s:%s: %v\n", host, port, err)
+	return 1
+}
+
+func (r *relay) reportStore(stdout, stderr io.Writer, bootStats map[string]int) {
+	cfg := r.cfg
 	total := 0
 	var parts []string
 	for _, kind := range storeKinds {
@@ -163,6 +182,14 @@ func run(args []string, env getenv, stdout, stderr io.Writer, lookup ...func(str
 	for _, l := range r.startupAlarmLines() {
 		fmt.Fprintln(stdout, l)
 	}
+}
+
+func (r *relay) reportAccess(stdout io.Writer, host, port string) {
+	cfg := r.cfg
+	auth := "OFF(local)"
+	if cfg.token != "" {
+		auth = "ON"
+	}
 	fmt.Fprintf(stdout, "[relay] binary admission mode=%s, %d approved executable digest(s)\n", cfg.binary.mode, len(cfg.binary.allow))
 	digestCount := len(cfg.attestAllow)
 	required := "not required"
@@ -180,25 +207,6 @@ func run(args []string, env getenv, stdout, stderr io.Writer, lookup ...func(str
 		cfg.signMode, registryWord, strings.Join([]string{"req", "res", "reveal"}, "/"))
 	fmt.Fprintf(stdout, "[relay] listening on http://%s:%s  auth=%s  rate=%d/%gs/IP  (encrypted transport)\n",
 		host, port, auth, cfg.rateMax, cfg.rateWindow)
-
-	// The read timeout keeps a silent socket from holding its handler: a client that sends nothing
-	// would otherwise pin a connection, unseen by the rate limiter, which counts requests.
-	timeout := time.Duration(cfg.timeout * float64(time.Second))
-	srv := &http.Server{
-		Addr:              netAddr(host, port),
-		Handler:           r,
-		ReadTimeout:       timeout,
-		WriteTimeout:      timeout,
-		IdleTimeout:       timeout,
-		ReadHeaderTimeout: timeout,
-		// The server's own diagnostics name the peer; they are reduced to a fixed class.
-		ErrorLog: pseudonym.ServerErrorLog(stderr, "relay"),
-	}
-	if err := srv.ListenAndServe(); err != nil {
-		fmt.Fprintf(stderr, "[relay] cannot serve on %s:%s: %v\n", host, port, err)
-		return 1
-	}
-	return 0
 }
 
 // netAddr joins a host and a port for the listener.

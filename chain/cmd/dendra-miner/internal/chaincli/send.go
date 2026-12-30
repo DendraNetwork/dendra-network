@@ -8,17 +8,10 @@ import (
 	"strings"
 )
 
-// sendAddress is the form of a recipient of SendBalance: a lowercase dendra1 address of the 20 bytes of a key or
-// the 32 of a derived account. The checksum and the module accounts are the caller's
-// (config.go::PayoutAddressWhy), read before the plan is shown.
+// Check the address shape locally. The chain checks the checksum and module accounts.
 var sendAddress = regexp.MustCompile(`^dendra1[02-9ac-hj-np-z]{38,90}$`)
 
-// SendBalance is the one transfer of funds the kit signs: `dendra-miner sweep`, run by the owner, moves what this
-// machine's key holds beyond the stake to the wallet of the settings file (R278). It is not a message of Messages
-// and Tx never sends it: no task of the daemon moves funds (sweep_cli_test.go::TestSendBalanceIsTheSweepsOnly).
-// It signs `tx bank send` from this identity's key to one address, of amount udndr, paying its fee at GasPrice from
-// the first attempt; a recipient that is not an address, an amount of zero, or a chain without the price it
-// requires is refused before the CLI runs.
+// SendBalance validates the destination, amount and fee before signing the owner's sweep.
 func (c *Chain) SendBalance(from, to string, amount uint64) (string, error) {
 	if !sendAddress.MatchString(to) || to == from {
 		return "", fmt.Errorf("%w: the recipient %q is not another dendra1 address", ErrMessageRefused, to)
@@ -33,10 +26,7 @@ func (c *Chain) SendBalance(from, to string, amount uint64) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: a transfer pays a fee: %w", ErrMessageRefused, err)
 	}
-	args := []string{"tx", "bank", "send"}
-	if price != "" {
-		args = append(args, "--gas-prices", price)
-	}
+	args := []string{"tx", "bank", "send", "--gas-prices", price}
 	args = append(args, c.KeyFlags()...)
 	args = append(args, "--chain-id", c.ChainID, "--gas", "auto", "--gas-adjustment", "1.6", "--yes", "--output", "json")
 	if c.Home != "" {

@@ -29,7 +29,6 @@ const tuneDirDefault = "/data/tuning"
 // tuneOffEnv turns the use of a profile off for the miner: its value 1 leaves the engine's defaults.
 const tuneOffEnv = "DENDRA_TUNING_OFF"
 
-// tuneDeps are what the tuning reads the machine and the engine through; a test fabricates them.
 type tuneDeps struct {
 	run            hw.Run
 	do             tune.Request
@@ -52,7 +51,6 @@ func realTuneDeps() tuneDeps {
 		root: "/", stdout: os.Stdout, stderr: os.Stderr}
 }
 
-// meminfoTotalMB is the physical memory of the machine, from /proc/meminfo.
 func meminfoTotalMB() (uint64, bool) {
 	b, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
@@ -74,16 +72,7 @@ func tuneDir(env map[string]string) string {
 	return tuneDirDefault
 }
 
-// tuneCLI is the fine tuning of G140 on this machine. Without a flag it says whether the profile of the work model is
-// applied (and why not), with the speed the miner observes against the speed the profile was measured at. `--measure`
-// runs the bench on this machine: the engine's own defaults first, then the threads (and the layers
-// on the card when the operator gives them), each setting kept only if its answers to the bench prompts are the
-// defaults' and its loaded model stays under the memory the card offered, and only if it is faster than the best so
-// far by the margin; the best is stored as the profile the miner applies at its next start. Run it with the miner and
-// its engine stopped, so the card is free: the memory the card offers before the first load is the ceiling. It signs
-// nothing and sends nothing. Exit 0: a profile that applies, or one measured and stored; 1: no profile applies, or the
-// measurement could not be trusted (nothing is stored); 2: refused (a flag, a setting); 3: not decided (the cards, the
-// engine or the store could not be read).
+// tuneCLI stores a profile only after a successful measurement for this model and machine.
 func tuneCLI(args []string) int { return tuneMain(realTuneDeps(), args) }
 
 func tuneMain(d tuneDeps, args []string) int {
@@ -100,6 +89,13 @@ func tuneMain(d tuneDeps, args []string) int {
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(d.stderr, "tune takes optionally --measure, --model <id>, --context <tokens>, --dir <path>, --prompts <file>, --layers <n,n>, --budget <minutes> and --json")
 		return exitRefused
+	}
+	if _, kit := d.env["DENDRA_TUNING_APPLY"]; kit {
+		if *measure {
+			fmt.Fprintln(d.stderr, "Received --measure inside the kit. Measurement requires an idle startup. Let the kit check at the next start and read the result with tune.")
+			return exitRefused
+		}
+		return kitTuneStatus(d, *asJSON)
 	}
 	if *model == "" {
 		*model = strings.TrimSpace(d.env["OLLAMA_MODEL"])
@@ -255,14 +251,9 @@ func readTuneMachine(d tuneDeps, endpoint, model string, numCtx int) (tune.Machi
 	if !ok || d.cores <= 0 {
 		return tune.Machine{}, nil, "the memory or the cores of the machine could not be read"
 	}
-	raw, status, err := d.do("GET", strings.TrimRight(endpoint, "/")+"/api/version", nil, nil, 15*time.Second)
-	if err != nil || status < 200 || status >= 300 {
-		return tune.Machine{}, nil, "the engine does not answer at " + endpoint
-	}
-	v, err := wire.Parse(raw)
-	version, _ := v["version"].(string)
-	if err != nil || version == "" {
-		return tune.Machine{}, nil, "the engine reports no version"
+	version, why := tuneVersion(d.do, endpoint)
+	if why != "" {
+		return tune.Machine{}, nil, why
 	}
 	m := tune.Machine{Cores: d.cores, RAMMB: ram, Engine: version, Model: model, ContextTokens: numCtx}
 	for _, c := range cards {
@@ -271,11 +262,25 @@ func readTuneMachine(d tuneDeps, endpoint, model string, numCtx int) (tune.Machi
 	return m, cards, ""
 }
 
-// applyTuningAtStart installs the stored profile of the work model on the engine client when it is valid for this
-// machine, so that every request of the work model carries it from now on, and says on stderr what it did. A machine
-// with no profile reads nothing and changes nothing; whatever is wrong with a profile leaves the engine's defaults.
+func tuneVersion(do tune.Request, endpoint string) (string, string) {
+	raw, status, err := do("GET", strings.TrimRight(endpoint, "/")+"/api/version", nil, nil, 15*time.Second)
+	if err != nil || status < 200 || status >= 300 {
+		return "", "the engine does not answer at " + endpoint
+	}
+	v, err := wire.Parse(raw)
+	version, _ := v["version"].(string)
+	if err != nil || version == "" {
+		return "", "the engine reports no version"
+	}
+	return version, ""
+}
+
+// Apply a stored profile only when it still matches the work model.
 func applyTuningAtStart(d tuneDeps, model string) {
 	enginepkg.SetTuning(nil)
+	if _, kit := d.env["DENDRA_TUNING_APPLY"]; kit {
+		return // runCLI checks the registry and the live card before reading a kit profile.
+	}
 	if strings.TrimSpace(d.env[tuneOffEnv]) == "1" || strings.TrimSpace(model) == "" {
 		return
 	}
@@ -310,9 +315,7 @@ func applyTuningAtStart(d tuneDeps, model string) {
 	fmt.Fprintf(d.stderr, "tuning installed for a context of %d tokens: %s (dropped at the first pass if the registry pins another)\n", p.ContextTokens, s)
 }
 
-// confirmTuningContext is the check of the installed tuning against the context the serve gate imposes on the work
-// engine (numCtx, 0 when there is no gate): a tuning measured at another context would never apply, so it is dropped
-// and said. The first reading of the context, which is after the start, is the one that can tell.
+// Confirm the engine context before relying on measured settings.
 func confirmTuningContext(stderr io.Writer, numCtx int) {
 	if numCtx <= 0 {
 		return
@@ -323,9 +326,7 @@ func confirmTuningContext(stderr io.Writer, numCtx int) {
 	}
 }
 
-// workContextOptions are the options of a request of the judge's reference engine, which is the work model on the work
-// engine: its context and the tuning of the work model when one is installed, as every request the miner sends to that
-// model carries them, so that the engine keeps one runner of it (engine.Tuning).
+// Use the work model's settings for reference generation to avoid an engine reload.
 func workContextOptions(model string, numCtx int) object {
 	options := object{"num_ctx": numCtx}
 	enginepkg.ApplyTuning(options, model, numCtx)

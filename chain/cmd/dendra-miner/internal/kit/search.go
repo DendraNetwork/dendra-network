@@ -14,7 +14,6 @@ const (
 	searchOffKey  = "WEB_SEARCH_OFF"  // open sources to leave out: "none", or their names
 )
 
-// SearchInfo is what those lines say to this kit.
 type SearchInfo struct {
 	Engines []netinfo.Engine
 	Site    string
@@ -25,9 +24,7 @@ type SearchInfo struct {
 	OffWhole bool
 }
 
-// ParseSearch reads the text of a network file. known names the engines that this kit can ask, sources its open ones, and mine is its number, nil
-// when it is not known: an entry that asks for a kit stays closed then. It is false for a text that names no kit, such as a
-// page of maintenance: it is not the file, and says nothing.
+// ParseSearch keeps versioned sources disabled when the installed version is unknown.
 func ParseSearch(text string, known, sources []string, mine *uint64) (SearchInfo, bool) {
 	lines := netinfo.Parse(text, "KIT_VERSION", netinfo.WebSearchKey, searchSiteKey, searchOffKey)
 	if lines["KIT_VERSION"] == "" {

@@ -693,11 +693,11 @@ func TestModelInitRefusesAnUnpinnedIDOnTheMainnet(t *testing.T) {
 	}
 }
 
-// On another network, an id without a pin is its engine tag (the testnet's registry names its models so): pulled as it
+// On another network, an id without a pin is its engine tag: pulled as it
 // is, never copied, the miner's serve gate checking it against that registry.
 func TestModelInitPullsAnUnpinnedIDElsewhere(t *testing.T) {
-	c := newModelInitCase(t, "testnet", "llama3.1:8b-instruct-q4_K_M")
-	h, src := c.w.blob("a testnet model")
+	c := newModelInitCase(t, "other", "llama3.1:8b-instruct-q4_K_M")
+	h, src := c.w.blob("an unpinned model")
 	c.w.lib("llama3.1:8b-instruct-q4_K_M", h, src)
 	c.run()
 	if c.code != 0 || !c.w.called("pull llama3.1:8b-instruct-q4_K_M") || c.w.calledVerb("cp") || !c.w.called("pull "+c.embed) {
@@ -820,8 +820,8 @@ func TestModelInitAnotherEmbedder(t *testing.T) {
 	if c.w.calledVerb("pull") {
 		t.Fatalf("pulled with another embedder on the mainnet: %q", c.w.calls())
 	}
-	c = newModelInitCase(t, "testnet", "llama3.1:8b-instruct-q4_K_M")
-	h, src := c.w.blob("a testnet model")
+	c = newModelInitCase(t, "other", "llama3.1:8b-instruct-q4_K_M")
+	h, src := c.w.blob("an unpinned model")
 	c.w.lib("llama3.1:8b-instruct-q4_K_M", h, src)
 	oh, osrc := c.w.blob("another embedder")
 	c.w.lib("other-embed", oh, osrc)
@@ -1104,7 +1104,7 @@ func TestJudgeModelInitOtherModel(t *testing.T) {
 	if c.w.calledVerb("pull") {
 		t.Fatalf("pulled a judge without a pin on the mainnet: %q", c.w.calls())
 	}
-	c = newJudgeInitCase(t, "testnet", judgeInitRoomyKB)
+	c = newJudgeInitCase(t, "other", judgeInitRoomyKB)
 	c.env[judgerole.ModelEnv] = "mistral-nemo"
 	h, src := c.w.blob("mistral-nemo")
 	c.w.lib("mistral-nemo", h, src)
@@ -1305,5 +1305,22 @@ func TestModelInitRefusesAmbiguousIndexPins(t *testing.T) {
 	c.mustStop("DENDRA_MODEL_INDEX_PINS")
 	if c.w.calledVerb("pull") {
 		t.Fatal("an ambiguous index pin reached the fetcher")
+	}
+}
+
+func TestModelInitPreparesSuccessor(t *testing.T) {
+	c := newModelInitCase(t, "mainnet", "text-b")
+	c.env["DENDRA_PREPARE_MODEL"] = "text-a"
+	c.w.lib(c.tagA, c.hexA, c.srcA)
+	c.run()
+	if c.code != 0 || c.w.engineModel("text-a") != c.hexA || c.w.called("cp "+c.tagA+" text-b") {
+		t.Fatal(c.out)
+	}
+	bad := newModelInitCase(t, "mainnet", "text-a")
+	bad.env["DENDRA_PREPARE_MODEL"] = "not-pinned"
+	bad.run()
+	bad.mustStop("not-pinned")
+	if bad.w.calledVerb("pull") {
+		t.Fatal(bad.w.calls())
 	}
 }

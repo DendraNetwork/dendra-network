@@ -84,7 +84,7 @@ func TestBuildBodyRewritesAddedFieldsInOrder(t *testing.T) {
 func deps(t *testing.T, posted *int) Deps {
 	return Deps{
 		Registry: func(id, node string) Answer {
-			return Answer{Out: `{"miner":{"operator":"dendra1me"}}`, Ran: true}
+			return Answer{Out: `{"miner":{"miner_id":"` + id + `","operator":"dendra1me"}}`, Ran: true}
 		},
 		Selftest: func(flag string) Answer {
 			return Answer{Out: "DENDRA_JUDGE_ROLE off\nDENDRA_JUDGE_MODE none\n", Ran: true}
@@ -129,8 +129,8 @@ func TestOneRoundPostsOnlyForItsOwnOperator(t *testing.T) {
 		a       Answer
 		outcome string
 	}{
-		{Answer{Out: `{"miner":{"operator":"dendra1other"}}`, Ran: true}, Other},
-		{Answer{Out: `{"miner":{}}`, Ran: true}, Other},
+		{Answer{Out: `{"miner":{"miner_id":"dm1x","operator":"dendra1other"}}`, Ran: true}, Other},
+		{Answer{Out: `{"miner":{}}`, Ran: true}, Unread},
 		{Answer{Err: "Error: rpc error: code = NotFound desc = x", Code: 1, Ran: true}, Absent},
 		{Answer{Err: "Error: rpc error: code = NotFound desc = x", Code: 2, Ran: true}, Unread},
 		{Answer{Out: "not JSON", Ran: true}, Unread},
@@ -186,7 +186,7 @@ func TestPostNeverFollowsARedirect(t *testing.T) {
 	}
 }
 
-// TestSenderCadence is capacity_sender.py::run_forever on a simulated clock: the retry pause doubles up to an
+// TestSenderCadence uses a simulated clock. The retry pause doubles up to an
 // hour, a sent report resets it to the hour, and the status keeps the last sent report and its proof.
 func TestSenderCadence(t *testing.T) {
 	dir := writeInventory(t, `{"node_id":"n","gpu_count":1}`)

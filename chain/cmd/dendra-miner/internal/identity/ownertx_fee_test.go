@@ -41,7 +41,7 @@ func TestOwnerTransactionCarriesTheGasPrice(t *testing.T) {
 	}
 }
 
-// Outside the running testnet an owner transaction without a declared price is not prepared, and the CLI
+// An owner transaction without a declared price is not prepared, and the CLI
 // does not run.
 func TestOwnerTransactionRefusedWithoutAPrice(t *testing.T) {
 	t.Setenv(chaincli.GasPriceEnv, "")
@@ -57,18 +57,5 @@ func TestOwnerTransactionRefusedWithoutAPrice(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(keydir, OwnerTxFile["update-miner"])); !os.IsNotExist(err) {
 		t.Fatal("an unsigned transaction was written")
-	}
-}
-
-// On the running testnet the owner transaction is what it was: no fee.
-func TestOwnerTransactionOnTheTestnetPaysNothing(t *testing.T) {
-	t.Setenv(chaincli.GasPriceEnv, "")
-	dir := fake(t, ownerChain)
-	c := &chaincli.Chain{ChainID: "dendra-testnet", ID: "dm1x", Backend: "test"}
-	if ok, text := OwnerPrepare(c, t.TempDir(), "update-miner", []string{"dm1x", address, "eu", "0"}, address, "dm1x", nil); !ok {
-		t.Fatal(text)
-	}
-	if strings.Contains(calls(t, dir), "--gas-prices") {
-		t.Fatalf("a fee on the testnet: %q", calls(t, dir))
 	}
 }

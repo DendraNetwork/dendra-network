@@ -9,11 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 type kit struct {
-	Dir  string // $KIT: deploy/testnet-miner of the clone, or DENDRA_MINER_KIT
+	Dir  string // $KIT: the installed kit directory, or DENDRA_MINER_KIT
 	Repo string // the clone: $KIT/../..
 }
 
@@ -55,21 +56,8 @@ func (k *kit) project() string {
 // val is kit_update.sh::kitval: the value of the first line KEY=, carriage returns dropped; "" when
 // the file or the key is absent.
 func (k *kit) val(key string) string {
-	return firstValue(k.env(), key)
-}
-
-func firstValue(path, key string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	p := key + "="
-	for _, l := range strings.Split(strings.ReplaceAll(string(b), "\r", ""), "\n") {
-		if strings.HasPrefix(l, p) {
-			return l[len(p):]
-		}
-	}
-	return ""
+	values, _ := readMarker(k.env())
+	return values[key]
 }
 
 // set is kit_update.sh::kitset: one line KEY=value of the .env, in place (the file is rewritten whole
@@ -175,15 +163,20 @@ func readMarker(path string) (marker, bool) {
 	if err != nil {
 		return nil, false
 	}
-	m := marker{}
-	for _, l := range strings.Split(strings.ReplaceAll(string(b), "\r", ""), "\n") {
-		if k, v, ok := strings.Cut(l, "="); ok {
-			if _, dup := m[k]; !dup {
-				m[k] = v
+	return recordValues(strings.ReplaceAll(string(b), "\r", "")), true
+}
+
+// The first entry wins. In signed files, only a line ending may lose a carriage return.
+func recordValues(text string) map[string]string {
+	values := map[string]string{}
+	for line := range strings.SplitSeq(text, "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			if _, seen := values[key]; !seen {
+				values[key] = strings.TrimSuffix(value, "\r")
 			}
 		}
 	}
-	return m, true
+	return values
 }
 
 // writeMarker writes the marker as kit_update.sh does, field for field and in that order.
@@ -195,13 +188,12 @@ func writeMarker(path string, m [][2]string) error {
 	return os.WriteFile(path, []byte(b.String()), 0o666)
 }
 
-// gate is kit_update.sh::gate: the digits of the first line of a text, or "".
+// The first line holds the gate. Later lines may contain comments.
 func gate(text string) string {
 	line, _, _ := strings.Cut(text, "\n")
-	return strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, line)
+	line = strings.Trim(strings.TrimSuffix(line, "\r"), " \t")
+	if _, err := strconv.ParseUint(line, 10, 63); err != nil {
+		return ""
+	}
+	return line
 }

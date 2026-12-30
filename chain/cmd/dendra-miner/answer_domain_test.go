@@ -67,7 +67,7 @@ func TestAnswerDomain(t *testing.T) {
 		if err != nil || question != "a local question" {
 			t.Fatalf("v1.0.5 opened prompt %q, %v", question, err)
 		}
-		want, _, _, err := m.engine.Answer(question, 1, 0)
+		want, _, _, err := m.engine.AnswerLive(question, 1, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +80,7 @@ func TestAnswerDomain(t *testing.T) {
 		answer := serve(t, prompt)
 		// v1.0.5 pendingResult retains the job and key. Its openResult uses only the job as AAD.
 		got, err := a.Open(nil, answer.Nonce, answer.CT, []byte(job))
-		want, _, _, engineErr := m.engine.Answer("a local question", 1, 0)
+		want, _, _, engineErr := m.engine.AnswerLive("a local question", 1, 0, nil)
 		if engineErr != nil || err != nil || string(got) != want {
 			t.Fatalf("gateway rollback opened %q, want %q (open %v, engine %v)", got, want, err, engineErr)
 		}
@@ -99,10 +99,10 @@ func TestAnswerDomain(t *testing.T) {
 		answer := serve(t, prompt)
 		_, versionedErr := a.Open(nil, answer.Nonce, answer.CT, data)
 		_, legacyErr := a.Open(nil, answer.Nonce, answer.CT, []byte(job))
-		if (versionedErr == nil) != writeAnswerV1 || (legacyErr == nil) == writeAnswerV1 {
-			t.Fatalf("v1 writes %t: versioned open: %v, legacy open: %v", writeAnswerV1, versionedErr, legacyErr)
+		if versionedErr == nil || legacyErr != nil {
+			t.Fatalf("versioned open: %v, legacy open: %v", versionedErr, legacyErr)
 		}
-		want, _, _, err := m.engine.Answer("a local question", 1, 0)
+		want, _, _, err := m.engine.AnswerLive("a local question", 1, 0, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

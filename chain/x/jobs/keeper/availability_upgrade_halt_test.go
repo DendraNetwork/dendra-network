@@ -56,7 +56,7 @@ func TestAvailabilityProofInABoundaryBlockDatesTheEpochItCloses(t *testing.T) {
 // The halt before the upgrade height U when U-1 is a boundary (availability.go::availChallengeEpoch):
 // the epoch 14 binary rolled the challenge at U-1 and stored no roll height. On that committed state the
 // query and CheckTx count the challenge one epoch lower, and they agree. The miner daemon compares the
-// reported epoch with the height (services/miner.py, avail_window), reads the answer as
+// reported epoch with the height in internal/presence/window.go, reads the answer as
 // stale and asks again; a query that alone reported U-1's own epoch would send it into a CheckTx that
 // refuses the proof as too late. Here U-1 = 200 with windows of 100 blocks and a deadline of 2.
 func TestAvailabilityHaltAfterABoundaryQueryAgreesWithCheckTx(t *testing.T) {

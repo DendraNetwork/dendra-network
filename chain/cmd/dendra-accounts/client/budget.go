@@ -43,6 +43,8 @@ type modelRotation struct {
 }
 
 type state struct {
+	/*
+	*/
 	jobSlot              // The selected worker. Version 2 and 3 kept this slot at the top level.
 	detachedLoad         map[string]int
 	openFees             map[string]int64
@@ -149,84 +151,31 @@ func decodeWorker(raw []byte, worker int) (state, error) {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return s, err
 	}
+	/*
+	*/
 	if _, exists := fields["question_secret"]; exists && len(s.QuestionSecret) != questionSecretSize {
 		return s, errors.New("invalid private question secret")
 	}
 	if s.PendingOccurrence != "" && s.Pending != "unresolved" {
 		return s, errors.New("budget occurrence has no unresolved reservation")
 	}
-	if _, err := time.Parse(time.DateOnly, s.Day); err != nil || (s.Version < 2 || s.Version > 5) || s.Address == "" || s.Spent < 0 || s.DaySpent < 0 || s.DaySpent > s.Spent || s.Questions < 0 || s.Questions > hardQuestionsPerDay || s.Next < 0 {
+	if _, err := time.Parse(time.DateOnly, s.Day); err != nil ||
+		s.Version < 2 || s.Version > 5 || s.Address == "" ||
+		s.Spent < 0 || s.DaySpent < 0 || s.DaySpent > s.Spent ||
+		s.Questions < 0 || s.Questions > hardQuestionsPerDay || s.Next < 0 {
 		return s, errors.New("invalid budget checkpoint")
 	}
 	if s.Version == 5 {
-		if s.Gross < s.Spent || s.DayGross < s.DaySpent || s.DayGross > s.Gross {
-			return s, errors.New("invalid gross debit checkpoint")
-		}
-		for id, j := range s.Detached {
-			if j == nil || id != j.JobID || j.Fee <= 0 || j.Fee > workloadbudget.LifetimeLimit || j.Stages["open"].Height < 1 {
-				return s, errors.New("invalid unserved job checkpoint")
-			}
-		}
-		if s.DetachedHeight < 0 || s.DetachedHeight > math.MaxInt64-workloadbudget.DeclarationWindow ||
-			s.DetachedGas < 0 || s.DetachedGas > workloadbudget.LifetimeLimit || s.DetachedGas > 0 && s.DetachedHeight == 0 {
-			return s, errors.New("invalid unserved declaration reservation")
-		}
-		if s.LateCutoff < 0 {
-			return s, errors.New("invalid late settlement cutoff")
-		}
-		for id, attempt := range s.Late {
-			if s.Detached[id] == nil || attempt.Until < 1 || attempt.Next <= attempt.Until ||
-				attempt.Attempts < 1 || attempt.Attempts > maxLateReads || attempt.Gas < 1 || attempt.Gas > workloadbudget.LifetimeLimit {
-				return s, errors.New("invalid late settlement reservation")
-			}
-		}
-		for id, attempt := range s.DetachedDeclarations {
-			if s.Detached[id] == nil || attempt.Height < 1 || attempt.Height > math.MaxInt64-workloadbudget.DeclarationWindow ||
-				attempt.Attempts < 0 || attempt.Attempts > workloadbudget.MaxDeclarationAttempts {
-				return s, errors.New("invalid unserved declaration checkpoint")
-			}
+		if err := s.validateDebits(); err != nil {
+			return s, err
 		}
 	}
 	if s.Version >= 3 {
 		if _, ok := fields["usage"]; !ok {
 			return s, errors.New("missing class usage")
 		}
-		valid := func(slot jobSlot) bool {
-			if slot.Declaration != nil {
-				a := slot.Declaration
-				if slot.Active == nil || a.Height <= 0 || a.Height > math.MaxInt64-workloadbudget.DeclarationWindow ||
-					a.Attempts < 0 || a.Attempts > workloadbudget.MaxDeclarationAttempts ||
-					slot.DeclarationGas < 0 || a.Final && slot.DeclarationGas == 0 || slot.DeclarationGas > 0 && a.Attempts == 0 {
-					return false
-				}
-			} else if slot.DeclarationGas != 0 {
-				return false
-			}
-			if slot.SettlementGas < 0 || slot.SettlementGas > 0 && (slot.Active == nil || slot.SettlementGas > slot.Reservation-slot.Active.Fee) {
-				return false
-			}
-			return (slot.Active == nil && slot.Pending == "" && slot.Reservation == 0 && !slot.QuotaHeld) ||
-				(slot.Active != nil && slot.Pending != "" && slot.Active.JobID == slot.Pending && slot.Active.Stages != nil && slot.Reservation >= slot.Active.Fee && slot.Active.Fee > 0 && slot.Reservation <= workloadbudget.LifetimeLimit)
-		}
-		if !valid(s.jobSlot) {
-			return s, errors.New("incomplete workload reservation")
-		}
-		if s.Version >= 4 {
-			if s.Slots == nil || s.jobSlot != (jobSlot{}) {
-				return s, errors.New("missing or ambiguous worker reservations")
-			}
-			seen := map[string]bool{}
-			for i, slot := range s.Slots {
-				if i < 0 || i >= workloadbudget.MaxConcurrency || !valid(slot) || slot.PendingOccurrence != "" || slot.Pending == "" && slot.Ack == "" && slot.Unarchived == nil || (slot.Pending != "" && seen[slot.Pending]) {
-					return s, errors.New("invalid worker reservation")
-				}
-				seen[slot.Pending] = true
-			}
-		}
-		for _, u := range s.Use {
-			if u.Reserved < 0 || u.Turns < 0 || u.Turns > hardQuestionsPerDay || u.Refused < 0 || u.Refused > hardQuestionsPerDay {
-				return s, errors.New("invalid class reservation")
-			}
+		if err := s.validateReservations(); err != nil {
+			return s, err
 		}
 	}
 	if s.PaidDay != "" || len(s.Paid) > 0 {
@@ -252,6 +201,86 @@ func decodeWorker(raw []byte, worker int) (state, error) {
 	s.jobSlot = s.Slots[worker]
 	delete(s.Slots, worker)
 	return s, nil
+}
+
+func (s *state) validateDebits() error {
+	if s.Gross < s.Spent || s.DayGross < s.DaySpent || s.DayGross > s.Gross {
+		return errors.New("invalid gross debit checkpoint")
+	}
+	for id, j := range s.Detached {
+		if j == nil || id != j.JobID || j.Fee <= 0 || j.Fee > workloadbudget.LifetimeLimit || j.Stages["open"].Height < 1 {
+			return errors.New("invalid unserved job checkpoint")
+		}
+	}
+	if s.DetachedHeight < 0 || s.DetachedHeight > math.MaxInt64-workloadbudget.DeclarationWindow ||
+		s.DetachedGas < 0 || s.DetachedGas > workloadbudget.LifetimeLimit || s.DetachedGas > 0 && s.DetachedHeight == 0 {
+		return errors.New("invalid unserved declaration reservation")
+	}
+	if s.LateCutoff < 0 {
+		return errors.New("invalid late settlement cutoff")
+	}
+	for id, attempt := range s.Late {
+		if s.Detached[id] == nil || attempt.Until < 1 || attempt.Next <= attempt.Until ||
+			attempt.Attempts < 1 || attempt.Attempts > maxLateReads || attempt.Gas < 1 || attempt.Gas > workloadbudget.LifetimeLimit {
+			return errors.New("invalid late settlement reservation")
+		}
+	}
+	for id, attempt := range s.DetachedDeclarations {
+		if s.Detached[id] == nil || attempt.Height < 1 || attempt.Height > math.MaxInt64-workloadbudget.DeclarationWindow ||
+			attempt.Attempts < 0 || attempt.Attempts > workloadbudget.MaxDeclarationAttempts {
+			return errors.New("invalid unserved declaration checkpoint")
+		}
+	}
+
+	return nil
+}
+
+func (slot jobSlot) validReservation() bool {
+	if slot.Declaration != nil {
+		a := slot.Declaration
+		if slot.Active == nil || a.Height <= 0 || a.Height > math.MaxInt64-workloadbudget.DeclarationWindow ||
+			a.Attempts < 0 || a.Attempts > workloadbudget.MaxDeclarationAttempts ||
+			slot.DeclarationGas < 0 || a.Final && slot.DeclarationGas == 0 || slot.DeclarationGas > 0 && a.Attempts == 0 {
+			return false
+		}
+	} else if slot.DeclarationGas != 0 {
+		return false
+	}
+	if slot.SettlementGas < 0 || slot.SettlementGas > 0 && (slot.Active == nil || slot.SettlementGas > slot.Reservation-slot.Active.Fee) {
+		return false
+	}
+	if slot.Active == nil {
+		return slot.Pending == "" && slot.Reservation == 0 && !slot.QuotaHeld
+	}
+	return slot.Pending != "" && slot.Active.JobID == slot.Pending && slot.Active.Stages != nil &&
+		slot.Reservation >= slot.Active.Fee && slot.Active.Fee > 0 && slot.Reservation <= workloadbudget.LifetimeLimit
+}
+
+func (s *state) validateReservations() error {
+	if !s.jobSlot.validReservation() {
+		return errors.New("incomplete workload reservation")
+	}
+	if s.Version >= 4 {
+		if s.Slots == nil || s.jobSlot != (jobSlot{}) {
+			return errors.New("missing or ambiguous worker reservations")
+		}
+		seen := map[string]bool{}
+		for i, slot := range s.Slots {
+			if i < 0 || i >= workloadbudget.MaxConcurrency || !slot.validReservation() ||
+				slot.PendingOccurrence != "" || slot.Pending == "" && slot.Ack == "" && slot.Unarchived == nil ||
+				slot.Pending != "" && seen[slot.Pending] {
+				return errors.New("invalid worker reservation")
+			}
+			seen[slot.Pending] = true
+		}
+	}
+	for _, u := range s.Use {
+		if u.Reserved < 0 || u.Turns < 0 || u.Turns > hardQuestionsPerDay || u.Refused < 0 || u.Refused > hardQuestionsPerDay {
+			return errors.New("invalid class reservation")
+		}
+	}
+
+	return nil
 }
 
 func saveState(path string, s state) error {
@@ -547,7 +576,20 @@ func (s *state) retrySilentQuestions() {
 
 func (w *workload) decide(s *state, bal, maximum int64) string {
 	if s.Pending != "" {
-		return "alert: the previous workload payment needs reconciliation"
+		if s.SettlementHold != "" || s.Active == nil {
+			age := "unknown"
+			if s.Active != nil && !s.Active.Time.IsZero() {
+				if elapsed := w.now().Sub(s.Active.Time); elapsed >= 0 {
+					age = elapsed.Truncate(time.Second).String()
+				}
+			}
+			cause := s.SettlementHold
+			if cause == "" {
+				cause = "missing active job in the checkpoint"
+			}
+			return fmt.Sprintf("alert: job %s, age %s, payment on hold: %s; check the worker checkpoint against the gateway receipt and indexed debits before retrying", s.Pending, age, cause)
+		}
+		return fmt.Sprintf("job %s is waiting for the gateway or indexed payment", s.Pending)
 	}
 	if why := w.fundsAvailable(s, bal, maximum); why != "" {
 		return why

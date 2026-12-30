@@ -1,7 +1,5 @@
 #!/bin/sh
-# Joins a public Dendra testnet as a full node (syncs from the seeds and the public genesis). Idempotent:
-# init once, then dendrad start. To become a validator, see deploy/testnet-node/README.md (the manual
-# create-validator step, a stake bond: a deliberate operator action, never automatic).
+# Join the network as a full node. Only the operator can bond it with deploy/bond_validator.sh.
 set -e
 HOME_DIR="${DENDRA_HOME:-/root/.dendra}"
 # The chain id is read, never defaulted. A default such as `dendra`, the name of a
@@ -9,22 +7,11 @@ HOME_DIR="${DENDRA_HOME:-/root/.dendra}"
 # the kit .env from the network file.
 CHAIN_ID="${CHAIN_ID:-}"
 [ -n "$CHAIN_ID" ] || { echo "[node] FATAL: CHAIN_ID is not set in the kit .env (join.sh writes it from network-info.txt)."; exit 1; }
-# Minimum gas price this node starts with (G51, owner decision R116: the mainnet genesis starts with a
-# non-zero one). Read from DENDRA_MIN_GAS_PRICES; prints the price on stdout, or a fatal error line on stderr and
-# returns 1. On the chain id the binary pins for the running testnet (chain/app/epoch_guard.go,
-# epoch14GenesisChainID) an unset or empty value keeps `0udndr`: that kit sends no fees. On any other chain id
-# the value is required and never defaulted, and it must be a positive decimal followed by udndr, nothing
-# else: zero in any spelling, a sign, another denom, a blank, a list, an exponent are all refused. A value
-# that is set on the testnet is read as strictly (zero allowed there), so a typo is never swallowed into the
-# default. POSIX sh on purpose: the same text runs in docker/node-join.sh. The decision is extracted and
-# executed by dendra/onchain-staging/dendra_min_gas_price_entrypoint_test.sh.
+# Require the network price on every boot, including when reusing an existing volume.
 dendra_min_gas_prices() {
   _g_raw="${DENDRA_MIN_GAS_PRICES:-}"
-  _g_testnet=0
-  if [ "$CHAIN_ID" = "dendra-testnet" ]; then _g_testnet=1; fi
   if [ -z "$_g_raw" ]; then
-    if [ "$_g_testnet" = 1 ]; then printf '%s\n' "0udndr"; return 0; fi
-    echo "[node] FATAL: DENDRA_MIN_GAS_PRICES is not set for chain '$CHAIN_ID'. Outside the running testnet the minimum gas price is required and never defaulted: a node that accepts zero-fee transactions lets anyone fill the blocks for free. Set it to the network's price, a positive decimal followed by udndr (for example 0.0025udndr)." >&2
+    echo "[node] FATAL: DENDRA_MIN_GAS_PRICES is not set for chain '$CHAIN_ID'. Set it to the network's price, a positive decimal followed by udndr (for example 0.0025udndr)." >&2
     return 1
   fi
   _g_why=""
@@ -40,8 +27,8 @@ dendra_min_gas_prices() {
     case "$_g_amt" in *.*) _g_frac="${_g_amt#*.}" ;; esac
     if [ "${#_g_frac}" -gt 18 ]; then _g_why="has more than 18 decimals, which the SDK refuses"; fi
   fi
-  if [ -z "$_g_why" ] && [ "$_g_testnet" != 1 ]; then
-    case "$_g_amt" in *[1-9]*) ;; *) _g_why="must be positive, zero in any spelling is refused outside the running testnet" ;; esac
+  if [ -z "$_g_why" ]; then
+    case "$_g_amt" in *[1-9]*) ;; *) _g_why="must be positive" ;; esac
   fi
   if [ -n "$_g_why" ]; then
     echo "[node] FATAL: DENDRA_MIN_GAS_PRICES $_g_why. Expected a positive decimal followed by udndr (for example 0.0025udndr). Got: [$_g_raw]" >&2
@@ -51,15 +38,7 @@ dendra_min_gas_prices() {
 }
 MIN_GAS_PRICES="$(dendra_min_gas_prices)" || exit 1
 echo "[node] minimum gas price: $MIN_GAS_PRICES"
-# The testnet exception above is read from CHAIN_ID, a line of the kit .env. It is only as true as the genesis
-# the node runs: a kit left at the testnet id and started on another network's genesis would run that network
-# at 0udndr. So CHAIN_ID must be exactly the chain_id of the genesis, on every start (called below, like the
-# fork check). Prints nothing, or a fatal error line on stderr and returns 1. The genesis is parsed as JSON (jq,
-# which docker/Dockerfile.node installs, or python3 where jq is missing), never grepped: a decoy inside a
-# string value must not count, and anything that is not one JSON object whose chain_id is exactly CHAIN_ID
-# (unreadable, empty, truncated, two documents, a number, a nested id) is a refusal. No reader on PATH is a
-# refusal too. Same text in docker/entrypoint-chain.sh; both are extracted and executed by
-# dendra/onchain-staging/dendra_min_gas_price_entrypoint_test.sh.
+# Check the top-level chain id before trusting an existing or downloaded genesis.
 dendra_genesis_chain_id_matches() {
   _c_file="$1"
   _c_rc=0
@@ -76,7 +55,7 @@ dendra_genesis_chain_id_matches() {
     return 1
   fi
   if [ "$_c_rc" != 0 ]; then
-    echo "[node] FATAL: the genesis '$_c_file' is not one JSON object whose chain_id is exactly '$CHAIN_ID' (CHAIN_ID in the kit .env). The node would run another network under this one's name, and the zero minimum gas price kept for the running testnet would apply to it. Point CHAIN_ID at the network GENESIS_URL belongs to, or start from a fresh volume; nothing is overwritten." >&2
+    echo "[node] FATAL: the genesis '$_c_file' is not one JSON object whose chain_id is exactly '$CHAIN_ID' (CHAIN_ID in the kit .env). The node would run another network under this one's name. Point CHAIN_ID at the network GENESIS_URL belongs to, or start from a fresh volume; nothing is overwritten." >&2
     return 1
   fi
   return 0
@@ -142,12 +121,11 @@ if [ -f "$CFG/genesis.json" ] && [ -n "$GENESIS_SHA256" ]; then
         || rm -rf "$HOME_DIR/data"
       rm -f "$CFG/genesis.json"
     else
-      echo "[node] aborting. To start fresh on the current network:" >&2
-      echo "[node]   docker compose -f deploy/testnet-node/docker-compose.yml down -v" >&2
+      echo "[node] Stopping. Check the genesis and the network in deploy/node-kit/.env before restarting." >&2
+      echo "[node] Keep this node volume and its keys. Use a separate project for another network." >&2
       # The keys cannot be re-created for a bonded validator: this volume holds keyring-test/, the operator
       # key of this identity, and an undelegation is a transaction signed by that key, so a bonded stake
       # whose key is gone cannot be recovered by anyone.
-      echo "[node]   then run deploy/join.sh again." >&2
       echo "[node]   -v deletes the volume, which holds priv_validator_key.json, vrf_key and keyring-test/." >&2
       echo "[node]     If this node has bonded stake, that keyring is the only thing that can undelegate it:" >&2
       echo "[node]     copy the keys out before using -v. They cannot be re-created, only restored." >&2
@@ -217,8 +195,7 @@ if [ ! -f "$CFG/genesis.json" ]; then
 
   # State sync is a correction here, not a convenience.
   # The binary of a consensus epoch does not replay the history before the governed upgrade that led to
-  # it: its consensus epoch guard refuses a state from before the plan, the genesis dendra-testnet
-  # started from included (chain/app/epoch_guard.go), and x/upgrade stops it while the plan is
+  # it: its consensus epoch guard refuses a state from before the plan (chain/app/epoch_guard.go), and x/upgrade stops it while the plan is
   # pending. State-syncing at a height after the upgrade means the joiner never replays those blocks.
   # Off by default (empty STATESYNC_RPC) so that a fresh network without snapshots still works.
   # A trust point belongs to one genesis. STATESYNC_GENESIS_SHA256 names the genesis it was derived under
@@ -374,6 +351,6 @@ echo "[node] starting (syncing from seeds)..."
 # The REST API is on because the desktop application reads the chain through it (127.0.0.1:1317 on the
 # host). Without these flags the SDK leaves it disabled. It listens on every interface inside the
 # container only: what reaches the host is decided by the port mapping in
-# deploy/testnet-node/docker-compose.yml, which publishes it on loopback. It answers queries and relays
+# deploy/node-kit/docker-compose.yml, which publishes it on loopback. It answers queries and relays
 # transactions that are already signed; it holds no key.
 exec dendrad start --home "$HOME_DIR" --minimum-gas-prices "$MIN_GAS_PRICES" --api.enable --api.address tcp://0.0.0.0:1317

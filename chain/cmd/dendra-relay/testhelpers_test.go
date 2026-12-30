@@ -1,7 +1,6 @@
 package main
 
-// Shared helpers of the translated suites. Every fake here stands where a chain stood in the
-// Python benches: a registry read from a fixed document, a job list, a clock the tests advance.
+// Use a fixed registry, job list and controllable clock.
 // Nothing here talks to the network beyond a test server on the loopback address.
 
 import (

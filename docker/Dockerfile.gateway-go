@@ -2,8 +2,7 @@
 # empty base: no shell, no Python, no package manager. The gateway signs and queries by running dendrad (tx.go,
 # chainread.go, signing.go), so the client binary is part of the image; the node's own image is never reused, it carries
 # a shell and a package manager. Built off the host and pinned by digest (`dendra_host.sh image gateway`), it runs on the
-# mainnet host under dendra/ops/hote/mainnet-host/compose/gateway.yml. The testnet stack keeps its Python gateway
-# (docker/Dockerfile.services) until its own switch; nothing that image reads changes here.
+# mainnet host under dendra/ops/hote/mainnet-host/compose/gateway.yml.
 # Build context = repository root:
 #   docker build -f docker/Dockerfile.gateway-go -t <registry>/dendra-gateway:<version> .
 #   (optionally --build-arg VERSION="$(git describe --tags --match 'v[0-9]*' --always)" --build-arg COMMIT="$(git rev-parse HEAD)")

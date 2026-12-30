@@ -26,10 +26,16 @@ func TestVersionFirstLine(t *testing.T) {
 	}
 }
 
-func TestParseNetworkInfo(t *testing.T) {
-	got := ParseNetworkInfo("# kit\n  KIT_VERSION = 16 \nKIT_VERSION=18\rKIT_MIN=18;x\nOTHER=1\nKIT_DEADLINE=\nnoise")
-	if len(got) != 1 || got["KIT_VERSION"] != "18" {
-		t.Fatal(got)
+func TestDormantPublishedPolicy(t *testing.T) {
+	now := time.Unix(1780000000, 0)
+	v := uint64(18)
+	fetch := func(string) (string, error) { return "# kit\n  KIT_VERSION = 16 \nKIT_VERSION=18\rOTHER=1\nnoise", nil }
+	st := StatusOf(&v, "https://n.example/info", fetch, now)
+	if st.Latest == nil || *st.Latest != "18" || st.Behind == nil || *st.Behind {
+		t.Fatal(st)
+	}
+	if f := Floor(st, now); f.Below == nil || *f.Below || f.Error != "" {
+		t.Fatal(f)
 	}
 }
 
@@ -97,6 +103,33 @@ func TestFloorOfThePublishedPolicy(t *testing.T) {
 		if (f.Error != "") != c.err || (c.inForce == 0) != (f.InForce == nil) || (f.InForce != nil && *f.InForce != c.inForce) ||
 			(!c.err && (f.Below == nil || *f.Below != c.below)) || (c.err && f.Below != nil) {
 			t.Fatalf("%+v: %+v", c, f)
+		}
+	}
+}
+
+func TestBannerRequiresBothVersions(t *testing.T) {
+	behind, latest, version := true, "20", uint64(19)
+	st := Status{Behind: &behind, Latest: &latest}
+	if got := Banner(st, "update"); got != "" {
+		t.Fatal(got)
+	}
+	st.Version = &version
+	if got := Banner(st, "update"); got != "[daemon] Update available: kit 20 is published, this machine runs kit 19.\n[daemon] Update: update" {
+		t.Fatal(got)
+	}
+	st.Latest = nil
+	if got := Banner(st, "update"); got != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestUnreadPolicyCannotDisableTheFloor(t *testing.T) {
+	now := time.Unix(1780000000, 0)
+	v := uint64(17)
+	for _, file := range []string{"", "maintenance", "KIT_VERSION=19\nKIT_MIN=!\nKIT_DEADLINE=bad value", "KIT_VERSION=19\nKIT_DEADLINE="} {
+		st := StatusOf(&v, "https://n.example/info", func(string) (string, error) { return file, nil }, now)
+		if f := Floor(st, now); f.Below != nil || f.Error == "" || st.Latest != nil {
+			t.Errorf("invalid policy %q was readable: %+v", file, f)
 		}
 	}
 }

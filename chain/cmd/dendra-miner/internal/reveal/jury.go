@@ -1,15 +1,10 @@
-// Package reveal is the primary's side of an audit: when a job it served is disputed, it reseals the
-// question and its answer to each juror the chain anchored for the job, and to nobody else, and it anchors
-// one marker per epoch of the jobs it revealed (G73 step 1).
-//
-// It is the port of reveal_worker.py, reveal_helpers.py and reveal_marker.py. Every rule below names the
-// Python function it follows; the equivalence bench (miner_equivalence/reveal_bench.py) runs both on copies
-// of one world.
+// Package reveal delivers evidence from the primary miner to its jurors.
 package reveal
 
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -21,13 +16,12 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// jobIDPattern is a flat identifier: it ends up in argv and in a relay key (reveal_helpers.py::_JOB_ID_RE).
+// jobIDPattern is a flat identifier: it ends up in argv and in a relay key.
 var jobIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
-// SafeJobID follows reveal_helpers.py::safe_job_id.
 func SafeJobID(s string) bool { return jobIDPattern.MatchString(s) }
 
-// The three states of a jury read, never two (reveal_helpers.py::JURY_READ, JURY_ABSENT, JURY_UNKNOWN).
+// The three states of a jury read, never two.
 const (
 	JuryRead    = "read"
 	JuryAbsent  = "absent"
@@ -54,14 +48,13 @@ func clip(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-// ReadJury reads the jury anchored on job (redo: the re-adjudication jury), following
-// reveal_helpers.py::read_jury: the JSON from stdout alone, the status from stderr alone.
+// ReadJury reads the assigned jury for the original dispute or its re-adjudication.
 func ReadJury(c *chaincli.Chain, job string, redo bool) Jury {
 	var seated uint64
 	return readJury(c, job, redo, &seated)
 }
 
-// readJury is ReadJury, and the seating height of a jury read into seated (G127: the window is dated from it).
+// The seating height determines the reveal window.
 func readJury(c *chaincli.Chain, job string, redo bool, seated *uint64) Jury {
 	args := []string{"query", "jobs", "audit-committee", "--output", "json"}
 	if redo {
@@ -131,23 +124,23 @@ func readJury(c *chaincli.Chain, job string, redo bool, seated *uint64) Jury {
 			members = append(members, s)
 		}
 	}
-	*seated = seatedAt(d)
+	// A committee may predate the seating height field.
+	key := "anchored_height"
+	if _, set := d["anchoredHeight"]; set {
+		if _, both := d[key]; both {
+			return Jury{JuryUnknown, nil, "ambiguous jury height"}
+		}
+		key = "anchoredHeight"
+	}
+	h, ok := wire.ZeroUint(d, key)
+	if !ok || h > math.MaxInt64 {
+		return Jury{JuryUnknown, nil, "invalid jury height"}
+	}
+	*seated = h
 	return Jury{JuryRead, members, ""}
 }
 
-// seatedAt is the seating height a jury answer carries, 0 when it carries none (an anchor older than its twin,
-// x/jobs/keeper/query_assigned_committee.go::AuditCommittee answers it as 0) or a malformed one: the window is
-// then unknown, and the members still count.
-func seatedAt(d wire.Object) uint64 {
-	for _, k := range []string{"anchored_height", "anchoredHeight"} {
-		if n, ok := wire.UintValue(d[k]); ok {
-			return n
-		}
-	}
-	return 0
-}
-
-// The decisions of a reveal plan; only Seal deposits anything (reveal_helpers.py::`SEAL` and the others).
+// The decisions of a reveal plan; only Seal deposits anything.
 const (
 	Seal                 = "seal"
 	NoRevealEmptyJury    = "no-reveal-empty-jury"
@@ -163,7 +156,7 @@ type Plan struct {
 	Reason  string
 }
 
-// Decide follows reveal_helpers.py::decide_reveal; redo is nil when it was not read.
+// Decide treats a nil redo as an unread jury.
 func Decide(audit Jury, redo *Jury, me string) Plan {
 	switch audit.State {
 	case JuryRead:
@@ -196,14 +189,7 @@ func Decide(audit Jury, redo *Jury, me string) Plan {
 	return Plan{WaitUnreadable, nil, fmt.Sprintf("unknown jury state %q", clip(audit.State, 40))}
 }
 
-// PlanFor reads the audit anchor, and the re-adjudication anchor only when the first answers NotFound
-// (reveal_helpers.py::plan_reveal).
-func PlanFor(c *chaincli.Chain, job, me string) Plan {
-	p, _ := planFor(c, job, me)
-	return p
-}
-
-// planFor is PlanFor and the seating height of the audit jury it read (0: not read, or not carried).
+// planFor reads the jury and its seating height, checking the second jury only if the audit jury is absent.
 func planFor(c *chaincli.Chain, job, me string) (Plan, uint64) {
 	var seated uint64
 	audit := readJury(c, job, false, &seated)
@@ -215,20 +201,17 @@ func planFor(c *chaincli.Chain, job, me string) (Plan, uint64) {
 	return Decide(audit, redo, me), seated
 }
 
-// RecheckCap bounds the back-off before a jury is read again (reveal_helpers.py::RECHECK_CAP_S).
+// RecheckCap bounds the back-off before a jury is read again.
 const RecheckCap = 60.0
 
-// RecheckDelay follows reveal_helpers.py::recheck_delay, in seconds.
+// RecheckDelay returns the capped retry interval in seconds.
 func RecheckDelay(attempt int, poll float64) float64 {
 	base := max(poll, 0.5)
 	return min(RecheckCap, base*float64(uint64(1)<<max(0, min(attempt, 16))))
 }
 
-// queryAll reads every page of `query jobs <sub>`, or an error when a page stays unreadable
-// (reveal_helpers.py::query_all): not knowing is not knowing there is nothing. Two named differences with the
-// Python: a failed page is asked for again (jobwalk.Attempts) and the error names dendrad's answer, where the
-// Python returns None on the first failure; a pagination or a key that is not what the chain writes is an unread
-// listing, where the Python ends the listing there. shared, when set, is the walk of the judge of the same process.
+// queryAll retries failed pages. Invalid pagination or an unreadable page must never look like an
+// empty list. A shared walk lets the judge and reveal worker use the same result.
 func queryAll(c *chaincli.Chain, sub, field string, shared *jobwalk.Shared) ([]any, error) {
 	walk := func() ([]wire.Object, error) {
 		run := func(args ...string) (string, string, error) { return chaincli.Command("", args...) }
@@ -243,29 +226,20 @@ func queryAll(c *chaincli.Chain, sub, field string, shared *jobwalk.Shared) ([]a
 	}
 	out := []any{}
 	for _, d := range pages {
-		rows := d[field]
-		if rows == nil || isEmpty(rows) {
+		rows, present := d[field]
+		if !present {
 			rows = d[strings.ToUpper(field[:1])+field[1:]]
 		}
-		list, _ := rows.([]any)
+		list, ok := rows.([]any)
+		if rows != nil && !ok {
+			return nil, fmt.Errorf("%s returned an invalid %s list", sub, field)
+		}
 		out = append(out, list...)
 	}
 	return out, nil
 }
 
-func isEmpty(v any) bool {
-	switch x := v.(type) {
-	case []any:
-		return len(x) == 0
-	case string:
-		return x == ""
-	case bool:
-		return !x
-	}
-	return false
-}
-
-// snake adds the snake_case aliases of camelCase keys (reveal_worker.py::_norm_keys).
+// snake adds the snake_case aliases of camelCase keys.
 func snake(d wire.Object) wire.Object {
 	out := wire.Object{}
 	for k, v := range d {
@@ -309,7 +283,7 @@ func ListJobs(c *chaincli.Chain, shared *jobwalk.Shared) ([]Job, error) {
 // Miner is one registry record: its id and the reveal key it anchored.
 type Miner struct{ ID, EncPubkey string }
 
-// ListMiners is the registry, or nil when it is unreadable (reveal_worker.py::list_miners).
+// ListMiners returns the registry, or nil when it is unreadable.
 func ListMiners(c *chaincli.Chain) []Miner {
 	rows, err := queryAll(c, "list-miner", "miner", nil)
 	if err != nil {
@@ -325,7 +299,6 @@ func ListMiners(c *chaincli.Chain) []Miner {
 	return out
 }
 
-// Disputed follows reveal_worker.py::is_disputed.
 func Disputed(state string) bool {
 	var disputed, resolved bool
 	for _, m := range strings.Split(state, "+") {
@@ -345,12 +318,16 @@ func PayeeMiners(c *chaincli.Chain, id string) int {
 	paid, mine := map[string]int{}, ""
 	for _, r := range rows {
 		m := snake(wire.Obj(r))
-		account := wire.Text(m["payout_address"])
+		raw, present := m["payout_address"]
+		account, ok := raw.(string)
+		if present && !ok {
+			return 0
+		}
 		if account == "" {
 			account = wire.Text(m["operator"])
 		}
-		if account == "" {
-			continue
+		if account == "" || strings.TrimSpace(account) != account {
+			return 0
 		}
 		paid[account]++
 		if wire.Text(m["miner_id"]) == id {

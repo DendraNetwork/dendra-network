@@ -31,11 +31,14 @@ func (w *workload) waitWorker(ctx context.Context, slot int, nextQuestion, block
 			if j.MinerID != "" {
 				key += "__" + j.MinerID
 			}
-			if head <= checked || jobs != nil && !jobs[key] {
+			if head <= checked {
 				continue
 			}
 			checked = head
-			if jobs == nil && !w.commitAtPollHead(ctx, j.JobID, j.MinerID, head) {
+			// An empty search may precede indexing, or another worker may have
+			// advanced the shared poll past this commit. Check the pinned store
+			// once per new head before leaving the job until the next turn.
+			if !jobs[key] && !w.commitAtPollHead(ctx, j.JobID, j.MinerID, head) {
 				continue
 			}
 			if _, err := w.stepTurn(ctx, slot, true); err != nil {
@@ -60,8 +63,7 @@ func (w *workload) commitAtPollHead(ctx context.Context, job, miner string, head
 	return ok && first == key
 }
 
-// Workers share one poll. A nil job map at a new head triggers a pinned commit
-// lookup per job. Regular turns also recover late index entries.
+// Workers share one poll. Only positive matches can save a pinned lookup.
 func (w *workload) recentCommits(ctx context.Context, tick time.Time) (int64, map[string]bool) {
 	w.commitMu.Lock()
 	defer w.commitMu.Unlock()

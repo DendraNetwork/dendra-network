@@ -7,11 +7,9 @@ import (
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/hostcmd"
-	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
 )
 
-// Options are what the socle hands the identity resolution: the keys directory, the name given, the owner
-// setting, and the chain the registry is read on.
+// Options supplies the identity, key directories, owner and chain settings.
 type Options struct {
 	KeyDir     string // the identity keys directory (/data/keys)
 	KeyringDir string // the Cosmos keyring directory; "" is DefaultDir
@@ -22,9 +20,7 @@ type Options struct {
 	Log        io.Writer
 }
 
-// Refusal is a startup refusal of the identity: Kind is keyring (the key or a key file cannot be opened,
-// miner.py::_stop_on_keyring), owner (miner.py::_stop_on_owner) or vrf (the VRF key is
-// neither opened nor created, miner.py::vrf_identity).
+// Refusal distinguishes a locked keyring or file, an invalid owner setup and an unavailable VRF key.
 type Refusal struct {
 	Kind string
 	Err  error
@@ -34,12 +30,10 @@ func (r *Refusal) Error() string { return r.Kind + ": " + r.Err.Error() }
 func (r *Refusal) Unwrap() error { return r.Err }
 
 // DefaultKeyDir is the identity keys directory of the kit, where the miner-keys volume is mounted (run_verb.go,
-// the `keydir` flag; deploy/testnet-miner/docker-compose.yml).
+// the `keydir` flag; deploy/mainnet-miner/docker-compose.yml).
 const DefaultKeyDir = "/data/keys"
 
-// Opened is the identity this process runs as, resolved once: what the socle hands every task, who the
-// miner is and its signers. No task reads resolved-identity again or names a key (G73 section 1.1). The
-// observer mode builds none (G73 section 3.3). It replaces the Identity of step 0, which nothing read.
+// Opened holds the identity and keys shared by all tasks in this process.
 type Opened struct {
 	ID, Address, Owner string
 	KeyDir             string
@@ -49,12 +43,6 @@ type Opened struct {
 	VRF                *VRFKey
 	// Resumed is true when the identity came from resolved-identity; Persisted when this start wrote it.
 	Resumed, Persisted bool
-}
-
-// Signer is the relay signer of this identity: its chain, its address and its keys directory, as the
-// tasks of step 0 build it (relay.go, reveal_cli.go).
-func (o *Opened) Signer() *relay.Signer {
-	return &relay.Signer{Chain: o.Chain, Address: o.Address, Dir: o.KeyDir}
 }
 
 // Clear wipes the secret keys.
@@ -67,15 +55,7 @@ func (o *Opened) Clear() {
 	}
 }
 
-// Open resolves the identity, in the order of miner.py::main before its loop: the memory of the
-// identity, the keyring from the disk, the key (three states, ObtainKey), the owner mode decided before the
-// alignment (DecideOwner), the alignment (Align), the memory written only after it (PersistIdentity), then
-// the encryption and VRF keys under the aligned name. Nothing is registered here: Registrar and OwnerWait
-// do that, in the loop. On a refusal the returned Opened holds what was resolved before it (the Python
-// records the aligned identity in its state before it opens the key files). Every refusal of ObtainKey is a
-// keyring refusal: among them a key absent under an identity that existed before this start
-// (CauseKeyLost), and a key created whose recovery phrase could not be kept (CausePhraseNotKept), which
-// stops this start before the identity is aligned, registered or written.
+// Open resolves saved identity and ownership before opening the miner's keys.
 func Open(o Options) (*Opened, error) {
 	op := &Opened{KeyDir: o.KeyDir}
 	refuse := func(kind string, err error) (*Opened, error) { return op, &Refusal{kind, err} }
@@ -143,8 +123,7 @@ func Open(o Options) (*Opened, error) {
 		}
 		logf(o.Log, "[daemon] WARNING: the encryption key %s/%s.sk is stored unencrypted (mode 0600): %s", o.KeyDir, id, why)
 	}
-	// The two readings of the address must agree (miner.py::main, "the keyring address changed under
-	// us"): the aligned name reads back as the key the identity was resolved with.
+	// Read back the aligned name to catch a keyring change since the first address lookup.
 	if st, again := kr.ReadKey(id); st != KeyPresent || again != addr {
 		clear(enc.SK)
 		return refuse("keyring", Unreadable(fmt.Sprintf("the saved key does not read back as the original signer (state %s). Check for a changed key volume with "+hostcmd.Docker("volume ls")+" and restore the matching backup.", st)))

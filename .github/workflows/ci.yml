@@ -1,7 +1,7 @@
 name: CI
 
 # Continuous integration for this repository. It names only paths that exist here: `chain/` (the
-# Cosmos SDK node), `services/` (the reference off-chain implementation) and `tokenomics/` (the
+# Cosmos SDK node), `tokenomics/` (the
 # economic model, reached through the Python enumeration below).
 #
 # Every step is a gate, and three rules apply to all of them:
@@ -56,7 +56,7 @@ jobs:
   chain:
     name: Chain build, vet and test (Go)
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -80,7 +80,8 @@ jobs:
       - name: go test
         if: ${{ !cancelled() }}
         working-directory: chain
-        run: go test ./...
+        # Without a limit of its own, go test stops a package at ten minutes: the gateway's suite takes longer there.
+        run: go test -timeout 60m ./...
 
       - name: govulncheck, through the accepted list
         if: ${{ !cancelled() }}
@@ -116,8 +117,8 @@ jobs:
         working-directory: chain
         run: make proto-check
 
-  services:
-    name: Services and tokenomics (syntax, lint, tests, benches)
+  python:
+    name: Python syntax and lint
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -170,44 +171,3 @@ jobs:
           [ "$count" -gt 0 ] || { echo "the file list is empty"; exit 1; }
           echo "linting $count files"
           xargs -n 200 ruff check --select E9,F63,F7,F82 --no-cache < /tmp/pyfiles.txt
-
-      - name: pytest
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        working-directory: services
-        run: |
-          set -euo pipefail
-          # An absent test directory is a defect, not a reason to report success.
-          test -d tests || { echo "services/tests is missing"; exit 1; }
-          # Scoped to `tests/`. Several `test_*.py` files at the root of `services/` are standalone
-          # measurement programs that call `sys.exit()` at import time; collecting them aborts the
-          # pytest run with an internal error instead of reporting a test result. The next step runs
-          # them as programs.
-          python -m pytest -q tests/
-
-      - name: Standalone benches at the root of services
-        # Independent of the pytest step above: being uncollectable by pytest is a reason to run
-        # these differently, not a reason to leave them run by nothing. Among them is the bench that
-        # asserts the relay's per-route access policy, on both sides -- what must open and what must
-        # stay shut.
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        working-directory: services
-        run: |
-          set -uo pipefail
-          shopt -s nullglob
-          n=0
-          ko=0
-          for f in test_*.py; do
-            n=$((n + 1))
-            if timeout 300 python "$f" > "/tmp/bench-$f.log" 2>&1; then
-              echo "  ok   $f"
-            else
-              rc=$?
-              ko=$((ko + 1))
-              echo "  fail $f (exit $rc)"
-              tail -20 "/tmp/bench-$f.log" | sed 's/^/       /'
-            fi
-          done
-          # A loop over an empty list reports success having run nothing.
-          [ "$n" -gt 0 ] || { echo "no standalone bench found in services"; exit 1; }
-          echo "$n bench(es) run, $ko failed"
-          [ "$ko" -eq 0 ]

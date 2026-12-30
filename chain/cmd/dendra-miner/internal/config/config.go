@@ -1,10 +1,4 @@
-// Package config reads the miner's settings file and the kit's network file.
-//
-// One line per setting, `key=value`, `#` starts a comment line. An unknown key, a key given twice, a line
-// without `=`, or a value that does not parse is a refusal that names the key and the line: the class of
-// defect the kit audit names (a variable the compose file forgot to pass, an empty default that breaks a
-// conversion, docker-compose.yml:263-269 and :298-309) becomes a startup refusal instead of a silent default.
-// A key that is absent takes its default from Defaults, the only place a default is written.
+// Package config validates miner settings and signed network files. Malformed settings must fail.
 package config
 
 import (
@@ -28,35 +22,26 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netsig"
 )
 
-// MaxFileBytes bounds a settings or network file.
 const MaxFileBytes = 64 << 10
 
 // DefaultPath is where the image mounts the settings file, read-only.
 const DefaultPath = "/data/config/dendra-miner.conf"
 
-// Settings are the fourteen operator settings of the miner.
 type Settings struct {
 	Network string
 	Node    string // "" is the node of the network file
-	// LocalNode is the full node of this machine (local_node, written by install.sh when the node runs here): the
-	// miner uses it while it is synced and the node above otherwise (chaincli.NodeChoice). A loopback address
-	// only: g0 reaches it in the same namespace and other cards reach it through their loopback relay. "" is none.
+	// LocalNode is the optional local RPC endpoint.
 	LocalNode   string
 	Engine      string
 	Models      []string // nil is "auto"
 	Judge       string   // off, on or auto
 	JudgeEngine string
 	Owner       string
-	// Wallet is the address the chain pays this miner's income to: the payout_address its registration carries
-	// (create-miner --payout-address) and update-miner writes when the record holds another one. "" writes none.
+	// Wallet names the payout address.
 	Wallet string
-	// StakeMax caps the stake read on the chain (B3: 0 < amt <= `CAP`), in udndr. StakeAuto is the setting's default,
-	// auto: the cap is the minimum of the miner's role read on the chain (R275), so that the kit stakes what the chain
-	// asks and never more; StakeMax is then 0. An owner's registration reads auto as no cap below min_stake.
-	StakeMax  uint64
-	StakeAuto bool
-	// AutoStake is the setting auto_stake (on by default, install.sh --no-auto-stake writes off): the kit stakes the
-	// stake the chain requires each day out of this machine's income, up to the role's minimum (R273, R275).
+	// StakeMax is in udndr. In auto mode the chain determines the required stake.
+	StakeMax   uint64
+	StakeAuto  bool
 	AutoStake  bool
 	Slot       int
 	AlertURL   string
@@ -66,8 +51,7 @@ type Settings struct {
 	SourcePath string
 }
 
-// Nodes resolves the public chain address and the optional local RPC. Older settings
-// used node= for a local RPC before local_node= was introduced.
+// Nodes resolves the public and local RPC endpoints, including older installations.
 var witnessURL = regexp.MustCompile(`^https://(?:\[[A-Fa-f0-9:]+\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?/[a-zA-Z0-9_./-]+$`)
 
 func (s *Settings) Nodes(n *Network) (remote, local string) {
@@ -132,7 +116,6 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("%s: %s", where, e.Why)
 }
 
-// pairs reads key=value lines, refusing malformed lines and repeated keys.
 func pairs(path string, data []byte, known map[string]bool) (map[string]string, map[string]int, error) {
 	if len(data) > MaxFileBytes {
 		return nil, nil, &Error{File: path, Why: "file exceeds " + strconv.Itoa(MaxFileBytes) + " bytes"}
@@ -176,8 +159,7 @@ func httpURL(v string) error {
 	return nil
 }
 
-// httpsURL is httpURL held to https, the scheme written in lowercase as the installer and
-// deploy/networks/declaration.sh match it (url.Parse would lowercase HTTPS:// and accept it alone).
+// httpsURL requires a lowercase HTTPS scheme.
 func httpsURL(v string) error {
 	if !strings.HasPrefix(v, "https://") || httpURL(v) != nil {
 		return errors.New("not an https URL: the network-info file is read over TLS only")
@@ -193,9 +175,7 @@ func nodeURL(v string) error {
 	return wire.CheckTransport(v)
 }
 
-// localNodeURL is the address of this machine's node: tcp:// or http:// to a loopback host (wire.LocalHost) with a
-// port, and nothing after it. https is refused: no certificate names 127.0.0.1, and the node's RPC never leaves the
-// shared namespace.
+// localNodeURL restricts the local RPC to the kit's trusted addresses.
 func localNodeURL(v string) error {
 	u, err := url.Parse(v)
 	if err != nil || (u.Scheme != "tcp" && u.Scheme != "http") || u.User != nil || u.Opaque != "" ||
@@ -208,8 +188,7 @@ func localNodeURL(v string) error {
 	return nil
 }
 
-// networkURL is httpURL held to the transport rule (wire.CheckTransport, G76): an address of the network in
-// clear names this machine or a service of the kit's own network, never a remote host.
+// networkURL applies the transport policy to an HTTP endpoint.
 func networkURL(v string) error {
 	if err := httpURL(v); err != nil {
 		return err
@@ -217,8 +196,7 @@ func networkURL(v string) error {
 	return wire.CheckTransport(v)
 }
 
-// Load reads the settings file at path. An absent file is a refusal: the network decides what is signed,
-// and a default network chosen in silence is the wrong-chain mistake the chain id rule exists to prevent.
+// Load requires a settings file, even when every setting uses its default.
 func Load(path string) (*Settings, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -238,122 +216,128 @@ func Parse(path string, data []byte) (*Settings, error) {
 		return nil, err
 	}
 	s := &Settings{sources: map[string]string{}, effective: map[string]string{}, SourcePath: path}
-	for k, d := range Defaults {
-		v, ok := given[k]
+	for k, v := range Defaults {
 		s.sources[k] = "default"
-		if ok {
+		if supplied, ok := given[k]; ok {
+			v = supplied
 			s.sources[k] = "file"
-		} else {
-			v = d
 		}
 		s.effective[k] = v
-		fail := func(why string) error { return &Error{File: path, Line: lines[k], Key: k, Why: why} }
-		switch k {
-		case "network":
-			if !networkName.MatchString(v) {
-				return nil, fail("not a network name")
-			}
-			s.Network = v
-		case "node":
-			if v != "" {
-				if e := nodeURL(v); e != nil {
-					return nil, &Error{File: path, Line: lines[k], Key: k, Why: e.Error(), Err: e}
-				}
-			}
-			s.Node = v
-		case "local_node":
-			if v != "" {
-				if e := localNodeURL(v); e != nil {
-					return nil, fail(e.Error())
-				}
-			}
-			s.LocalNode = v
-		case "engine", "judge_engine":
-			if e := httpURL(v); e != nil {
-				return nil, fail(e.Error())
-			}
-			if k == "engine" {
-				s.Engine = v
-			} else {
-				s.JudgeEngine = v
-			}
-		case "models":
-			if v == "auto" {
-				break
-			}
-			seen := map[string]bool{}
-			for _, id := range strings.Split(v, ",") {
-				id = strings.TrimSpace(id)
-				if !modelID.MatchString(id) || id == "auto" || seen[id] {
-					return nil, fail("not auto or a list of distinct model ids")
-				}
-				seen[id] = true
-				s.Models = append(s.Models, id)
-			}
-		case "judge":
-			if v != "off" && v != "on" && v != "auto" {
-				return nil, fail("not off, on or auto")
-			}
-			s.Judge = v
-		case "owner":
-			if v != "" {
-				if why := OwnerAddressWhy(v); why != "" {
-					return nil, fail(why)
-				}
-			}
-			s.Owner = v
-		case "wallet":
-			if v != "" {
-				if why := PayoutAddressWhy(v); why != "" {
-					return nil, fail(why)
-				}
-			}
-			s.Wallet = v
-		case "stake_max":
-			if v == "auto" {
-				s.StakeAuto = true
-				break
-			}
-			n, e := strconv.ParseUint(v, 10, 64)
-			if e != nil || !digitsOnly(v) {
-				return nil, fail("not auto or a whole number of udndr")
-			}
-			s.StakeMax = n
-		case "auto_stake":
-			if v != "on" && v != "off" {
-				return nil, fail("not on or off")
-			}
-			s.AutoStake = v == "on"
-		case "slot":
-			n, e := strconv.Atoi(v)
-			if e != nil || !digitsOnly(v) || n > 63 {
-				return nil, fail("not a card number from 0 to 63")
-			}
-			s.Slot = n
-		case "alert_url":
-			if v != "" {
-				if e := httpURL(v); e != nil {
-					return nil, fail(e.Error())
-				}
-			}
-			s.AlertURL = v
-		case "app_listen":
-			host, port, e := net.SplitHostPort(v)
-			p, pe := strconv.Atoi(port)
-			if e != nil || pe != nil || p < 1 || p > 65535 || (host != "" && net.ParseIP(host) == nil && host != "localhost") {
-				return nil, fail("not host:port")
-			}
-			s.AppListen = v
+		if err := s.set(k, v, lines[k]); err != nil {
+			return nil, err
 		}
 	}
-	// The installed CPU judge has one engine and never takes work jobs.
-	if s.Network == "mainnet" && os.Getenv("DENDRA_CPU_JUDGE") == "1" && s.Judge == "on" && s.Engine == "http://ollama-cpu:11434" && s.Engine == s.JudgeEngine {
+	if s.Network == "mainnet" && os.Getenv("DENDRA_CPU_JUDGE") == "1" && s.Judge == "on" &&
+		s.Engine == "http://ollama-cpu:11434" && s.Engine == s.JudgeEngine {
 		s.Models = []string{judgerole.DefaultModel}
 	}
 	if s.Engine == s.JudgeEngine && !s.CPUJudgeOnly() {
-		return nil, &Error{File: path, Key: "judge_engine", Line: lines["judge_engine"], Why: "the judge needs its own engine, not the miner's"}
+		return nil, &Error{File: path, Key: "judge_engine", Line: lines["judge_engine"],
+			Why: "the judge needs its own engine, not the miner's"}
 	}
 	return s, nil
+}
+
+func (s *Settings) set(k, v string, line int) error {
+	fail := func(why string) *Error { return &Error{File: s.SourcePath, Line: line, Key: k, Why: why} }
+	switch k {
+	case "network":
+		if !networkName.MatchString(v) {
+			return fail("not a network name")
+		}
+		s.Network = v
+	case "node":
+		if v != "" {
+			if e := nodeURL(v); e != nil {
+				err := fail(e.Error())
+				err.Err = e
+				return err
+			}
+		}
+		s.Node = v
+	case "local_node":
+		if v != "" {
+			if e := localNodeURL(v); e != nil {
+				return fail(e.Error())
+			}
+		}
+		s.LocalNode = v
+	case "engine", "judge_engine":
+		if e := httpURL(v); e != nil {
+			return fail(e.Error())
+		}
+		if k == "engine" {
+			s.Engine = v
+		} else {
+			s.JudgeEngine = v
+		}
+	case "models":
+		if v == "auto" {
+			break
+		}
+		seen := map[string]bool{}
+		for _, id := range strings.Split(v, ",") {
+			id = strings.TrimSpace(id)
+			if !modelID.MatchString(id) || id == "auto" || seen[id] {
+				return fail("not auto or a list of distinct model ids")
+			}
+			seen[id] = true
+			s.Models = append(s.Models, id)
+		}
+	case "judge":
+		if v != "off" && v != "on" && v != "auto" {
+			return fail("not off, on or auto")
+		}
+		s.Judge = v
+	case "owner", "wallet":
+		field, validate := &s.Owner, OwnerAddressWhy
+		if k == "wallet" {
+			field, validate = &s.Wallet, PayoutAddressWhy
+		}
+		if v != "" {
+			if why := validate(v); why != "" {
+				return fail(why)
+			}
+		}
+		*field = v
+	case "stake_max":
+		if v == "auto" {
+			s.StakeAuto = true
+			break
+		}
+		n, e := strconv.ParseUint(v, 10, 64)
+		if e != nil || !digitsOnly(v) {
+			return fail("not auto or a whole number of udndr")
+		}
+		s.StakeMax = n
+	case "auto_stake":
+		if v != "on" && v != "off" {
+			return fail("not on or off")
+		}
+		s.AutoStake = v == "on"
+	case "slot":
+		n, e := strconv.Atoi(v)
+		if e != nil || !digitsOnly(v) || n > 63 {
+			return fail("not a card number from 0 to 63")
+		}
+		s.Slot = n
+	case "alert_url":
+		if v != "" {
+			if e := httpURL(v); e != nil {
+				return fail(e.Error())
+			}
+		}
+		s.AlertURL = v
+	case "app_listen":
+		host, port, e := net.SplitHostPort(v)
+		p, pe := strconv.Atoi(port)
+		if e != nil || pe != nil || p < 1 || p > 65535 ||
+			(host != "" && net.ParseIP(host) == nil && host != "localhost") {
+			return fail("not host:port")
+		}
+		s.AppListen = v
+	}
+	return nil
 }
 
 // CPUJudgeOnly shares the judge engine for verification and presence on a machine without a mining card.
@@ -378,27 +362,26 @@ type Setting struct {
 	Key, Value, Source string
 }
 
+// HideAlertURL keeps the destination in the sender and out of shared reports.
+func (s *Setting) HideAlertURL() {
+	if s.Key == "alert_url" && s.Value != "" {
+		s.Value = "configured"
+	}
+}
+
 // Effective lists every setting, sorted by key.
 func (s *Settings) Effective() []Setting {
 	out := make([]Setting, 0, len(s.effective))
 	for k, v := range s.effective {
-		out = append(out, Setting{k, v, s.sources[k]})
+		entry := Setting{k, v, s.sources[k]}
+		entry.HideAlertURL()
+		out = append(out, entry)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
 }
 
-// Network is the kit's description of one network: the chain id it signs for and where it is served.
-// HWReportURL is the hardware registry the private hardware report goes to (hw_report_url, R194: read from the
-// signed network file, never compiled into the binary); "" sends none. MinGasPrice is the minimum gas price the
-// kit pays at (min_gas_price, G51), with the node's grammar (chaincli.GasPrice); "" declares none, which
-// chaincli.GasPrice refuses outside the running testnet. StateSyncRPC lists the https RPC servers a node of this kit
-// takes its state sync trust point from (statesync_rpc, comma-separated, R274: never from the network-info file);
-// AccountURL is the account service that opens a new key's account (account_url, R273 e); "" names none.
-// GenesisURL and GenesisSHA256 are the genesis a node of this kit starts from (genesis_url, https only, and
-// genesis_sha256, the digest of its bytes): the digest travels in this signed file, never beside the genesis on the
-// host that serves it. Seeds are the peers such a node dials first (seeds, <node id>@<host>:<port>, comma-separated).
-// None of the three is required to read the file; node_init.go::prepareNodeHome refuses a node without them.
+// Network pins the signing domain, service endpoints and node bootstrap data.
 type Network struct {
 	Name, ChainID, Node, Relay, CapacityURL, ConfigURL, HWReportURL, MinGasPrice string
 	StateSyncRPC                                                                 []string
@@ -407,13 +390,11 @@ type Network struct {
 	Seeds, PersistentPeers, Witnesses                                            []string
 }
 
-// MaxSeeds bounds the seeds line of a network file.
 const MaxSeeds = 16
 
 var (
 	sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	// seedPeer is a CometBFT peer address: the node id (40 lowercase hex digits), a DNS name or an IPv4 address,
-	// and a port.
+	// seedPeer matches a CometBFT node ID and address.
 	seedPeer = regexp.MustCompile(`^[0-9a-f]{40}@([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[a-fA-F0-9:]+\]):([0-9]{1,5})$`)
 )
 
@@ -449,9 +430,7 @@ func seedList(v string) ([]string, error) {
 // NetworkDir is where the image keeps one file per network, inside the tree the kit updater verifies.
 const NetworkDir = "/app/networks"
 
-// SignersFile is the signers file the network files of dir are verified with: beside dir, not inside it
-// (/app/RELEASE_SIGNERS for NetworkDir), so that a directory mounted over the network directory cannot bring
-// the key its files are verified with.
+// Keep trusted signers outside the directory containing the files they authenticate.
 func SignersFile(dir string) string {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
@@ -476,13 +455,7 @@ func readBounded(path string, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-// LoadNetwork reads <dir>/<name>.conf. chain_id, node and relay are required; the chain id read here is the
-// one transactions are signed for, and the node only confirms it (chaincli.PinChainID).
-//
-// The file must carry the release key's signature (G102): <dir>/<name>.conf.sig, an SSH signature under the
-// namespace dendra-network by a key SignersFile(dir) allows under it, of the file's bytes framed with its
-// network's name (netsig.Payload). The form is read first, so that a file not filled in yet is refused by the
-// key it lacks, as deploy/mainnet-miner/install.sh refuses it; no value is answered before the signature holds.
+// LoadNetwork verifies the signature over the network name and file contents before trusting the chain id.
 func LoadNetwork(dir, name string) (*Network, error) {
 	n, content, err := parseNetwork(dir, name)
 	if err != nil {
@@ -508,7 +481,6 @@ func LoadNetwork(dir, name string) (*Network, error) {
 	return n, nil
 }
 
-// parseNetwork reads the form of <dir>/<name>.conf and answers it with the bytes read.
 func parseNetwork(dir, name string) (*Network, []byte, error) {
 	if !networkName.MatchString(name) {
 		return nil, nil, &Error{File: name, Key: "network", Why: "not a network name"}
@@ -530,8 +502,7 @@ func parseNetwork(dir, name string) (*Network, []byte, error) {
 	if !chainID.MatchString(n.ChainID) || strings.Contains(n.ChainID, "/") {
 		return nil, nil, &Error{File: path, Line: lines["chain_id"], Key: "chain_id", Why: "not a chain id"}
 	}
-	// A declared price is judged as the kit will use it, and as a price above zero whatever the chain: a
-	// network that runs at zero declares nothing (the running testnet), it never writes a zero.
+	// Validate the declared price before any transaction uses it.
 	if n.MinGasPrice != "" {
 		if _, e := chaincli.GasPrice("", n.MinGasPrice); e != nil {
 			return nil, nil, &Error{File: path, Line: lines["min_gas_price"], Key: "min_gas_price", Why: e.Error()}
@@ -540,8 +511,6 @@ func parseNetwork(dir, name string) (*Network, []byte, error) {
 	if e := nodeURL(n.Node); e != nil {
 		return nil, nil, &Error{File: path, Line: lines["node"], Key: "node", Why: e.Error(), Err: e}
 	}
-	// config_url names the network-info file the kit floor and the consensus epoch are read from (G33): https only.
-	// The relay and the registries are network addresses: https, or clear to a local host only (G76).
 	for _, f := range []struct {
 		key, v   string
 		required bool
@@ -555,8 +524,6 @@ func parseNetwork(dir, name string) (*Network, []byte, error) {
 			return nil, nil, &Error{File: path, Line: lines[f.key], Key: f.key, Why: e.Error(), Err: e}
 		}
 	}
-	// The trust point of a state sync is a block hash read over TLS from servers the signed file names: https only,
-	// one to four of them, as deploy/join.sh::statesync_rpc_list reads them.
 	if v := given["statesync_rpc"]; v != "" {
 		for _, u := range strings.Split(v, ",") {
 			u = strings.TrimRight(strings.TrimSpace(u), "/")
@@ -569,8 +536,6 @@ func parseNetwork(dir, name string) (*Network, []byte, error) {
 			return nil, nil, &Error{File: path, Line: lines["statesync_rpc"], Key: "statesync_rpc", Why: "more than four servers"}
 		}
 	}
-	// The genesis is read over TLS, and its digest is written in lowercase, as deploy/networks/genesis_pin.sh
-	// answers it: the two come together or not at all, since a genesis without its digest cannot be checked.
 	if v := given["genesis_url"]; v != "" {
 		if e := httpsURL(v); e != nil {
 			return nil, nil, &Error{File: path, Line: lines["genesis_url"], Key: "genesis_url", Why: "not an https URL: the genesis is read over TLS only"}

@@ -32,6 +32,11 @@ def main():
         idle = sorted(str(package) for package in finished - {package for package, _ in runs})
         for package in idle:
             print(f"no test ran: {package}")
+        if result.returncode:
+            said = [line for row in events for line in row.get("Output", "").splitlines() if line.strip()]
+            said += Path(str(args.output)+".stderr").read_text(encoding="utf-8", errors="replace").splitlines()
+            first = next((n for n, line in enumerate(said) if line.startswith("panic: ") or "--- FAIL" in line), len(said)-8)
+            print("\n".join(said[max(0, first-12):first+20]))
         code = result.returncode or int(bool(skips) or bool(idle) or not runs or passed+failed == 0)
         print(f"GO_TEST_SUMMARY run={len(runs)} passed={passed} failed={failed} skipped={len(skips)} process_exit={result.returncode} exit={code}")
         return code

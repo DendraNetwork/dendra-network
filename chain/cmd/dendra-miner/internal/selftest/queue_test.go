@@ -42,6 +42,18 @@ func TestQueueCheckRequestsOnlyTheMinerSuffix(t *testing.T) {
 			switch req.URL.Query().Get("suffix") {
 			case "":
 				body = strings.Repeat("x", 5<<20)
+			case "__empty":
+				body = `{}`
+			case "__one":
+				body = `{"req":[]}`
+			case "__proxy":
+				body = `{"req":{}}`
+			case "__wrong":
+				body = `{"req":{},"res":[]}`
+			case "__extra":
+				body = `{"req":[],"res":[],"other":null}`
+			case "__valid":
+				body = `{"req":[],"res":[]}`
 			case "__legacy":
 				status, body = "400 Bad Request", "{}"
 			case "__dropped":
@@ -52,9 +64,15 @@ func TestQueueCheckRequestsOnlyTheMinerSuffix(t *testing.T) {
 		}()
 		return client, nil
 	}
-	for _, tc := range []struct{ id, state string }{{"m", OK}, {"legacy", Unmeasured}, {"dropped", Unmeasured}} {
+	for _, tc := range []struct{ id, state string }{{"m", OK}, {"valid", OK}, {"empty", KO}, {"one", KO}, {"proxy", KO}, {"wrong", KO}, {"extra", KO}, {"legacy", Unmeasured}, {"dropped", Unmeasured}} {
 		t.Run(tc.id, func(t *testing.T) {
 			got := c5Queue(context.Background(), &Ctx{MID: tc.id, Env: Env{"DENDRA_RELAY": "http://localhost:80"}})
+			if tc.id == "m" && !strings.Contains(got.Measured, "1 request(s)") {
+				t.Errorf("wrong queue count: %+v", got)
+			}
+			if tc.state == KO && (!strings.Contains(got.Measured, "HTTP 200") || !strings.Contains(got.Reason, "req") || !strings.Contains(got.Reason, "res") || !strings.Contains(got.Fix, "operator")) {
+				t.Errorf("missing queue guidance: %+v", got)
+			}
 			if got.State != tc.state {
 				t.Errorf("C5 = %+v, want %s", got, tc.state)
 			}

@@ -18,7 +18,6 @@ var httpSurface = regexp.MustCompile(`http\.Client\{|\.CheckRedirect\s*=|http\.D
 // more turns it red too: it would let the next exchange of that file in unread.
 var clientsAllowed = map[string]string{
 	"internal/kit/netinfo.go":       "config_url: https only by its declaration (G33), a redirect followed only to https",
-	"internal/status/daemon.go":     "the engine's /api/version: an engine is not a network address",
 	"internal/selftest/guard.go":    "the engine's /api/generate and /api/ps: an engine is not a network address",
 	"internal/selftest/readers.go":  "httpGet reads the engines; the relay read that carries the token goes through NetworkClient (checks_relay.go::c5Queue)",
 	"internal/capacity/round.go":    "Post's tlsConfig is a parameter its only caller passes as nil (capacity_cli.go): the system roots",
@@ -34,6 +33,7 @@ var clientsAllowed = map[string]string{
 	"internal/searcher/web_tool.go": "the search tool's Unix socket on this machine: dial takes a socket and nothing else, no redirect followed",
 	"internal/minerapp/alerts.go":   "the miner app's HTTPS health webhook uses NetworkClient with a direct transport that checks each resolved address before connecting",
 	"judge_engine.go":               "a JSON request to the judge's engine, cut at the seat's deadline: an engine is not a network address",
+	"tune_kit.go":                   "a JSON request to the work engine, ended with the startup comparison: an engine is not a network address",
 	"hourly_health.go":              "alert_url is an operator webhook that can be on the LAN; its payload is the alert and check counts",
 	"upnp_cli.go":                   "the UPnP gateway of this machine's own network, plain HTTP as UPnP has it, held to the address that answered the search, no proxy, no redirect, no secret carried",
 }

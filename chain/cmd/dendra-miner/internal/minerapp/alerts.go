@@ -21,8 +21,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
 const alertSetting = "DENDRA_MINER_ALERT_URL"
@@ -37,8 +39,10 @@ const (
 )
 
 const relayQueueCheck = "relay_queue"
+const memoryCheck = "card_memory"
 
 const kitUpdateCheck = "kit_updates"
+const voteCheck = "kit_vote"
 
 type alertEvent struct {
 	ID    string `json:"id"`
@@ -208,10 +212,13 @@ func relayQueueReading(d map[string]any, now time.Time) alertEvent {
 	return reading
 }
 
-func (i *installation) healthReadings(ctx context.Context, t target, now time.Time) [2]alertEvent {
-	readings := [2]alertEvent{{}, {Check: relayQueueCheck}}
+func (i *installation) healthReadings(ctx context.Context, t target, now time.Time) [4]alertEvent {
+	readings := [4]alertEvent{{}, {Check: relayQueueCheck}, {Check: voteCheck}, {Check: memoryCheck}}
 	switch t.State {
 	case "exited", "dead":
+		if i.pause(t, now) != "" {
+			return readings
+		}
 		readings[0] = alertEvent{State: "failed", At: now.Unix()}
 		return readings
 	case "running":
@@ -225,6 +232,23 @@ func (i *installation) healthReadings(ctx context.Context, t target, now time.Ti
 		return readings
 	}
 	readings[1] = relayQueueReading(d, now)
+	// Only the memory reader can confirm two failures or a successful retry.
+	// The local message can include a card fingerprint. Keep it off the webhook.
+	if at, err := strconv.ParseInt(value(d, "blocks", memoryCheck, "tested_at"), 10, 64); err == nil && at > 0 && at <= now.Unix() {
+		switch value(d, "blocks", memoryCheck, "state") {
+		case "failed":
+			readings[3].State, readings[3].At = "failed", at
+		case "passed":
+			readings[3].State, readings[3].At = "healthy", at
+		}
+	}
+	if text, needs, ok := kit.VoteNotice(wire.Obj(item(d, "blocks", "kit")), now); ok {
+		state := "healthy"
+		if needs {
+			state = "failed"
+		}
+		readings[2] = alertEvent{Check: voteCheck, State: state, At: now.Unix(), Cause: text}
+	}
 	h := i.doc(ctx, t.CID, minerBin, "status", "--hourly")
 	if h["miner_id"] != id || !recent(value(h, "generated_epoch"), now, 2*time.Hour) {
 		return readings
@@ -239,28 +263,76 @@ func (i *installation) healthReadings(ctx context.Context, t target, now time.Ti
 	return readings
 }
 
-// updateReading says whether the kit still updates by itself. A computer that has just started makes its late visit within
-// minutes, so a visit that is missing counts only after an hour.
+// A visit can be on time without proving recovery. Only a dated result of a
+// completed visit may advance the alert journal (recordAlert).
 func (i *installation) updateReading(now time.Time, up time.Duration) alertEvent {
-	reading := alertEvent{Check: kitUpdateCheck}
+	_, reading := i.updateVerdict(now, up, i.updateFacts(now))
+	return reading
+}
+
+type updateFacts struct {
+	visits   telemetry.UpdateVisits
+	recorded bool
+	result   map[string]string
+}
+
+func (i *installation) updateFacts(now time.Time) updateFacts {
 	v, ok := i.visits(now)
-	if !ok {
-		return reading
+	return updateFacts{v, ok, settings(filepath.Join(i.root, "kit-update.result"))}
+}
+
+func (i *installation) updateVerdict(now time.Time, up time.Duration, facts updateFacts) (string, alertEvent) {
+	reading := alertEvent{Check: kitUpdateCheck}
+	v := facts.visits
+	if !facts.recorded {
+		path := filepath.Join(i.root, "kit-update.result")
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return "none", reading
+		}
+		switch result := facts.result["result"]; result {
+		case "current", "updated":
+			return "legacy", reading
+		case "failed", "waiting", "skipped", "unmeasured", "refused":
+			return result, reading
+		}
+		return "", reading
 	}
-	reading.State, reading.At = "failed", now.Unix()
+	result := v.Result
 	switch {
 	case v.Overdue(now) && up < time.Hour:
-		return alertEvent{Check: kitUpdateCheck}
+		return "", reading
 	case v.Overdue(now):
-		reading.Cause = "overdue"
+		result = "overdue"
 	case v.Failed():
-		reading.Cause = "failed"
+		result = "failed"
+		if _, err := os.Stat(filepath.Join(i.root, ".kit-update.app")); err == nil {
+			result = "app"
+		}
 	case v.Stuck():
-		reading.Cause = "stuck"
+		result = "stuck"
+	case result == "current" || result == "updated" || result == "available":
+		at, err := time.Parse(time.RFC3339, facts.result["at"])
+		if err != nil || at.Unix() != v.At || facts.result["result"] != result || v.Target == "" || facts.result["candidate"] != v.Target ||
+			v.Visit <= 0 || v.At < v.Visit || v.Misses != 0 || v.Schedule == "none" || v.Schedule == "other" ||
+			!(v.Proof == "ok" || v.Schedule == "package" && v.Proof == "package") {
+			if v.Visit > v.At && v.At > 0 {
+				reading.State = "healthy"
+			}
+			return "unmeasured", reading
+		}
+		reading.State, reading.At = "healthy", v.At
+		if v.Schedule == "package" {
+			reading.Cause = "package"
+		}
+		return result, reading
 	default:
-		reading.State = "healthy"
+		if result == "refused" {
+			reading.State = "healthy"
+		}
+		return result, reading
 	}
-	return reading
+	reading.State, reading.Cause, reading.At = "failed", result, now.Unix()
+	return result, reading
 }
 
 // uptime is how long this computer has been on, 0 when it cannot be read.
@@ -322,6 +394,11 @@ func (s *server) recordAlert(ctx context.Context, dest string, t target, reading
 	path := filepath.Join(s.access, "alert-state.json")
 	maxPending := maxPendingAlerts
 	switch reading.Check {
+	case memoryCheck:
+		path = filepath.Join(s.access, "memory-alert-state.json")
+	case voteCheck:
+		path = filepath.Join(s.access, "vote-alert-state.json")
+		maxPending = 2
 	case relayQueueCheck:
 		path = filepath.Join(s.access, "relay-alert-state.json")
 		maxPending = maxPendingRelayAlerts
@@ -375,6 +452,12 @@ func (s *server) recordAlert(ctx context.Context, dest string, t target, reading
 		}
 		return nil
 	}
+	if reading.Check == memoryCheck && reading.State != "" && reading.State == rec.Last && reading.At > rec.LastAt {
+		rec.LastAt = reading.At
+		if err := save(); err != nil {
+			return err
+		}
+	}
 	if reading.State == "" || reading.State == rec.Last || reading.At <= rec.LastAt {
 		return flush()
 	}
@@ -394,20 +477,15 @@ func (s *server) recordAlert(ctx context.Context, dest string, t target, reading
 	return flush()
 }
 
-// updateWarning is the sentence of the page and of the alert.
-func updateWarning(cause string) string {
-	switch cause {
-	case "overdue":
-		return "No update visit has come for two days, so this kit does not update itself. Open Updates in the miner app to see what to do."
-	case "failed":
-		return "The last update did not install. The miner works on its previous release and the kit tries again later. Open Updates in the miner app to see what to do."
-	}
-	return "The update visits come, but something on this machine stops them. Open Updates in the miner app to see what to do."
-}
-
 func (event alertEvent) message() string {
-	if event.Check == "project_notice" {
+	if event.Check == "project_notice" || event.Check == voteCheck {
 		return event.Cause
+	}
+	if event.Check == memoryCheck {
+		if event.State == "healthy" {
+			return "The card memory check passed on retry."
+		}
+		return "Card memory failed both checks. The bytes read back must match the bytes written. Check cooling, remove any overclock and open the miner app for details."
 	}
 	if event.Check == relayQueueCheck {
 		if event.State == "healthy" {
@@ -417,9 +495,15 @@ func (event alertEvent) message() string {
 	}
 	if event.Check == kitUpdateCheck {
 		if event.State == "healthy" {
+			if event.At == 0 {
+				return updateCard("unmeasured").Text
+			}
+			if event.Cause == "package" {
+				return "The package can check for releases again."
+			}
 			return "The kit updates itself again."
 		}
-		return updateWarning(event.Cause)
+		return updateCard(event.Cause).Text
 	}
 	if event.State == "healthy" {
 		return "The miner health check passed again."

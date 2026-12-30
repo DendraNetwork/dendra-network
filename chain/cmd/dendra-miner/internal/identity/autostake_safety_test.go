@@ -2,7 +2,6 @@ package identity
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,15 +9,6 @@ import (
 	"testing"
 	"testing/synctest"
 )
-
-func TestAutoStakeOverflowReadsZero(t *testing.T) {
-	const overflow = "99999999999999999999"
-	for _, v := range []any{overflow, json.Number(overflow), "-" + overflow, json.Number("-" + overflow)} {
-		if got, ok := pyInt(v); got != 0 || ok {
-			t.Errorf("pyInt(%T(%s)) = %d, %v; want 0, false", v, v, got, ok)
-		}
-	}
-}
 
 func TestAutoStakeAmbiguousReadsNeverSend(t *testing.T) {
 	overCap := fmt.Sprint(uint64(AutoStakeTargetCap) + 1)

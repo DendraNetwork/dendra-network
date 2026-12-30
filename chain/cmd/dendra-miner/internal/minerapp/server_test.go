@@ -101,7 +101,7 @@ case "$1" in
 esac
 case "$id" in a*) ;; b*) d="$RIG/gpu/1";; *) exit 1;; esac
 case "$1" in
- inspect) printf '%s|%s' "$(cat "$d/mounts")" "$(cat "$d/state")" ;;
+ inspect) printf '%s|%s' "$(cat "$d/mounts")" "$(cat "$d/state")"; case "$*" in *StartedAt*) printf '|2000-01-01T00:00:00Z' ;; esac ;;
  start|stop) echo "$1 $id" >> "$RIG/actions"; if [ "$1" = start ];then echo running > "$d/state";else echo exited > "$d/state";fi ;;
  logs) [[ "$*" == *"--tail 40"* ]] || exit 1
  printf '2026-01-01T10:00:00Z [daemon] secret words never sent\n' ;;

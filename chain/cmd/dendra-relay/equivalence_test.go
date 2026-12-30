@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestEquivalenceUnixStoreErrorNames(t *testing.T) {
+func TestUnixStoreErrorNames(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		want string
@@ -24,7 +24,7 @@ func TestEquivalenceUnixStoreErrorNames(t *testing.T) {
 	}
 }
 
-func TestEquivalenceHeaderHeights(t *testing.T) {
+func TestHeaderHeights(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string
 		code int
@@ -51,7 +51,7 @@ func TestEquivalenceHeaderHeights(t *testing.T) {
 	}
 }
 
-func TestEquivalenceMissingMinerTail(t *testing.T) {
+func TestMissingMinerTail(t *testing.T) {
 	k := newTestKey(t)
 	r := newTestRelay(t, func(c *config) { c.signMode = "enforce" })
 	srv := testServer(t, r)
@@ -63,7 +63,7 @@ func TestEquivalenceMissingMinerTail(t *testing.T) {
 	}
 }
 
-func TestEquivalenceQueryDecoding(t *testing.T) {
+func TestQueryDecoding(t *testing.T) {
 	r := newTestRelay(t, nil)
 	srv := testServer(t, r)
 	code, data, headers := getBody(t, srv.URL, "list?%73uffix=__m1", nil)
@@ -76,14 +76,14 @@ func TestEquivalenceQueryDecoding(t *testing.T) {
 	}
 }
 
-func TestEquivalenceEmptyJobName(t *testing.T) {
+func TestEmptyJobName(t *testing.T) {
 	_, err := jobFromKey("__m1", "m1")
 	if err == nil || err.Error() != "key '__m1': empty jobId" {
 		t.Fatalf("%v", err)
 	}
 }
 
-func TestEquivalenceNullJobState(t *testing.T) {
+func TestNullJobState(t *testing.T) {
 	if state, ok := jobStateFromDoc([]byte(`{"job":{"job_id":"j","state":null}}`), "j"); ok {
 		t.Fatalf("null state read as %q", state)
 	}
@@ -92,7 +92,7 @@ func TestEquivalenceNullJobState(t *testing.T) {
 	}
 }
 
-func TestEquivalenceEmptyBindRefuses(t *testing.T) {
+func TestEmptyBindRefuses(t *testing.T) {
 	env := mapGetter{"DENDRA_RELAY_HOST": "", "DENDRA_RELAY_STORE": t.TempDir()}
 	lookup := func(key string) (string, bool) { value, ok := env[key]; return value, ok }
 	var stdout, stderr bytes.Buffer
@@ -101,7 +101,7 @@ func TestEquivalenceEmptyBindRefuses(t *testing.T) {
 	}
 }
 
-func TestEquivalenceExactAmounts(t *testing.T) {
+func TestExactAmounts(t *testing.T) {
 	large := "1208925819614629174706176"
 	cfg := loadConfig(mapGetter{requestPriceVar: large}.Get, ".")
 	if cfg.requestPriceValue().String() != large {
@@ -127,7 +127,7 @@ func TestEquivalenceExactAmounts(t *testing.T) {
 	}
 }
 
-func TestEquivalenceKitIntegerTypes(t *testing.T) {
+func TestKitIntegerTypes(t *testing.T) {
 	for _, raw := range []string{"3.0", "3e0", "true", `"3"`, "null", "-1"} {
 		if _, ok := declaredKitVersion([]byte(`{"kit_version":` + raw + `}`)); ok {
 			t.Errorf("accepted %s", raw)
@@ -141,7 +141,7 @@ func TestEquivalenceKitIntegerTypes(t *testing.T) {
 	}
 }
 
-func TestEquivalenceCacheLRU(t *testing.T) {
+func TestCacheLRU(t *testing.T) {
 	r := newTestRelay(t, nil)
 	c := r.listCache
 	c.maxEntries = 3

@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/modelname"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/workloadbudget"
 	"github.com/DendraNetwork/dendra-network/chain/internal/revealmark"
 	"github.com/DendraNetwork/dendra-network/chain/internal/workloadobs"
@@ -54,6 +56,54 @@ func (textAdapter) send(ctx context.Context, w *workload, j *workloadobs.Job) *i
 	return w.decodeReply(j, resp)
 }
 
+func waitingStatus(status string) string {
+	switch status {
+	case "signer active", "job active", "opening receipt unavailable", "waiting for primary answer":
+		return "HTTP 202: " + status
+	default:
+		return "HTTP 202: missing or unknown waiting status; check the gateway receipt"
+	}
+}
+
+type gatewayReply struct {
+	Status  string
+	Model   string
+	Choices []struct{ Message struct{ Content *string } }
+	Code    string
+	Error   json.RawMessage
+	Dendra  *struct {
+		RequestedModel string   `json:"requested_model"`
+		JobID          string   `json:"job_id"`
+		Cost           *int64   `json:"cost_udndr"`
+		TPS            *float64 `json:"tokens_per_second"`
+		Miner          *string  `json:"miner_id"`
+	}
+	Workload *struct {
+		Model      string                            `json:"model"`
+		Reopenings []workloadobs.SettlementReopening `json:"settlement_reopenings"`
+
+		FirstTokenAt     *time.Time `json:"first_token_at"`
+		InputTokens      *int64     `json:"input_tokens"`
+		OutputTokens     *int64     `json:"output_tokens"`
+		DebitUntil       int64      `json:"debit_until_height"`
+		OpenUntil        int64      `json:"open_until_height"`
+		OpeningUnknown   bool       `json:"opening_unknown"`
+		Interrupted      bool       `json:"interrupted"`
+		Hashes           []string   `json:"debit_hashes"`
+		UnknownBroadcast bool       `json:"unidentified_broadcast"`
+		JobID            string     `json:"job_id"`
+		Refused          bool       `json:"opening_refused"`
+		ChainCode        *uint32    `json:"chain_code"`
+		TPS              *float64   `json:"tokens_per_second"`
+		NoDebit          bool       `json:"no_debit"`
+		Unsent           bool       `json:"not_broadcast"`
+		Message          string
+		DrawTime         *time.Time `json:"draw_observed_at"`
+		Miner            string     `json:"miner_id"`
+		Retries          *int       `json:"settlement_retries"`
+	}
+}
+
 // The gateway's reported price belongs in the reply archive. The budget reads indexed debits.
 func (w *workload) decodeReply(j *workloadobs.Job, resp *http.Response) *int64 {
 	j.HTTPStatus = resp.StatusCode
@@ -62,110 +112,34 @@ func (w *workload) decodeReply(j *workloadobs.Job, resp *http.Response) *int64 {
 		j.Error = "incomplete gateway response"
 		return nil
 	}
-	var doc struct {
-		Model   string
-		Choices []struct{ Message struct{ Content *string } }
-		Code    string
-		Error   json.RawMessage
-		Dendra  *struct {
-			JobID string   `json:"job_id"`
-			Cost  *int64   `json:"cost_udndr"`
-			TPS   *float64 `json:"tokens_per_second"`
-			Miner *string  `json:"miner_id"`
-		}
-		Workload *struct {
-			Reopenings []workloadobs.SettlementReopening `json:"settlement_reopenings"`
 
-			FirstTokenAt     *time.Time `json:"first_token_at"`
-			InputTokens      *int64     `json:"input_tokens"`
-			OutputTokens     *int64     `json:"output_tokens"`
-			DebitUntil       int64      `json:"debit_until_height"`
-			OpenUntil        int64      `json:"open_until_height"`
-			OpeningUnknown   bool       `json:"opening_unknown"`
-			Interrupted      bool       `json:"interrupted"`
-			Hashes           []string   `json:"debit_hashes"`
-			UnknownBroadcast bool       `json:"unidentified_broadcast"`
-			JobID            string     `json:"job_id"`
-			Refused          bool       `json:"opening_refused"`
-			ChainCode        *uint32    `json:"chain_code"`
-			TPS              *float64   `json:"tokens_per_second"`
-			NoDebit          bool       `json:"no_debit"`
-			Unsent           bool       `json:"not_broadcast"`
-			Message          string
-			DrawTime         *time.Time `json:"draw_observed_at"`
-			Miner            string     `json:"miner_id"`
-			Retries          *int       `json:"settlement_retries"`
-		}
-	}
+	var doc gatewayReply
 	if err = json.Unmarshal(raw, &doc); err != nil {
 		j.Error = fmt.Sprintf("HTTP %d: invalid gateway JSON", resp.StatusCode)
 		return nil
 	}
+	if resp.StatusCode == http.StatusAccepted && doc.Workload == nil && len(doc.Error) == 0 {
+		j.GatewayReceipt = false
+		j.Error = waitingStatus(doc.Status)
+		return nil
+	}
 	if doc.Workload != nil {
-		r := doc.Workload
-		if r.JobID != j.JobID {
+		if doc.Workload.JobID != j.JobID {
 			j.Error = "private receipt has a different job ID"
 			return nil
 		}
-		j.DebitUntil, j.OpenUntil, j.OpeningUnknown = max(j.DebitUntil, r.DebitUntil), r.OpenUntil, r.OpeningUnknown
-		j.ChainCode = r.ChainCode
-		j.FirstTokenAt, j.InputTokens, j.OutputTokens = r.FirstTokenAt, r.InputTokens, r.OutputTokens
-		if j.FinishedAt == nil && resp.StatusCode != 202 {
-			end := w.now().UTC()
-			j.FinishedAt = &end
-		}
-		if r.TPS != nil && *r.TPS >= 0 {
-			j.TokensPerSecond = r.TPS
-		}
-		var lastProof int64
-		if n := len(j.Reopenings); n > 0 {
-			lastProof = j.Reopenings[n-1].Head
-		}
-		for _, event := range r.Reopenings {
-			if event.Head <= lastProof {
-				continue
-			}
-			w.logf("job %s settlement reopened at height %d after timeout %d (hash %s)", j.JobID, event.Head, event.Until, event.Hash)
-		}
-		j.Reopenings = r.Reopenings
-		j.Hashes = r.Hashes
-		j.UnknownBroadcast = r.UnknownBroadcast
-		j.Interrupted = r.Interrupted
-		j.GatewayReceipt = resp.StatusCode != http.StatusAccepted
-		j.MinerID, j.Retries = r.Miner, r.Retries
-		if r.Refused || resp.StatusCode == 200 {
-			j.OpeningRefused = &r.Refused
-		}
-		j.NoDebit = r.Refused && r.NoDebit && resp.StatusCode == 409
-		j.NotBroadcast = r.Refused && r.Unsent && resp.StatusCode == 409
-		if r.DrawTime != nil {
-			j.Stages["draw_observed"] = workloadobs.Stage{Time: r.DrawTime}
-		}
-		j.Error = strings.ReplaceAll(r.Message, w.cfg.apiKey, "<key>")
+		w.applyGatewayReceipt(j, &doc)
 	}
-	if resp.StatusCode != 200 {
-		var detail struct{ Code, Message string }
-		_ = json.Unmarshal(doc.Error, &detail)
-		j.ErrorCode = detail.Code
-		if j.ErrorCode == "" {
-			j.ErrorCode = doc.Code
-		}
-		if detail.Message == "" {
-			_ = json.Unmarshal(doc.Error, &detail.Message)
-		}
-		if j.Error == "" {
-			j.Error = strings.ReplaceAll(detail.Message, w.cfg.apiKey, "<key>")
-		}
-		j.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, j.Error)
-		if match := chainCode.FindStringSubmatch(j.Error); j.ChainCode == nil && len(match) == 2 {
-			if n, err := strconv.ParseUint(match[1], 10, 32); err == nil {
-				code := uint32(n)
-				j.ChainCode = &code
-			}
-		}
+	if resp.StatusCode != http.StatusOK {
+		w.recordGatewayError(j, &doc)
 		return nil
 	}
-	if doc.Workload == nil || doc.Model != j.Model || doc.Dendra == nil || doc.Dendra.JobID != j.JobID || len(doc.Choices) == 0 || doc.Choices[0].Message.Content == nil {
+	// The reservation stays under the ID that held it. A replacement must
+	// identify that request and agree with the opening receipt on the served ID.
+	replaced := doc.Dendra != nil && j.Model != "" && doc.Dendra.RequestedModel == j.Model &&
+		doc.Workload != nil && doc.Workload.Model == doc.Model && modelname.ValidID(doc.Model)
+	if doc.Workload == nil || (doc.Model != j.Model && !replaced) || doc.Dendra == nil ||
+		doc.Dendra.JobID != j.JobID || len(doc.Choices) == 0 || doc.Choices[0].Message.Content == nil {
 		j.Error = "incomplete or mismatched workload answer"
 		return nil
 	}
@@ -181,6 +155,67 @@ func (w *workload) decodeReply(j *workloadobs.Job, resp *http.Response) *int64 {
 	match := answerGiven(*j.Answer)
 	j.Match = &match
 	return doc.Dendra.Cost
+}
+
+func (w *workload) applyGatewayReceipt(j *workloadobs.Job, doc *gatewayReply) {
+	r := doc.Workload
+	j.DebitUntil, j.OpenUntil, j.OpeningUnknown = max(j.DebitUntil, r.DebitUntil), r.OpenUntil, r.OpeningUnknown
+	j.ChainCode = r.ChainCode
+	j.FirstTokenAt, j.InputTokens, j.OutputTokens = r.FirstTokenAt, r.InputTokens, r.OutputTokens
+	if j.FinishedAt == nil && j.HTTPStatus != 202 {
+		end := w.now().UTC()
+		j.FinishedAt = &end
+	}
+	if r.TPS != nil && *r.TPS >= 0 {
+		j.TokensPerSecond = r.TPS
+	}
+	var lastProof int64
+	if n := len(j.Reopenings); n > 0 {
+		lastProof = j.Reopenings[n-1].Head
+	}
+	for _, event := range r.Reopenings {
+		if event.Head <= lastProof {
+			continue
+		}
+		w.logf("job %s settlement reopened at height %d after timeout %d (hash %s)", j.JobID, event.Head, event.Until, event.Hash)
+	}
+	j.Reopenings = r.Reopenings
+	j.Hashes = r.Hashes
+	j.UnknownBroadcast = r.UnknownBroadcast
+	j.Interrupted = r.Interrupted
+	j.GatewayReceipt = j.HTTPStatus != http.StatusAccepted
+	j.MinerID, j.Retries = r.Miner, r.Retries
+	if r.Refused || j.HTTPStatus == 200 {
+		j.OpeningRefused = &r.Refused
+	}
+	j.NoDebit = r.Refused && r.NoDebit && j.HTTPStatus == 409
+	j.NotBroadcast = r.Refused && r.Unsent && j.HTTPStatus == 409
+	if r.DrawTime != nil {
+		j.Stages["draw_observed"] = workloadobs.Stage{Time: r.DrawTime}
+	}
+	j.Error = strings.ReplaceAll(r.Message, w.cfg.apiKey, "<key>")
+}
+
+func (w *workload) recordGatewayError(j *workloadobs.Job, doc *gatewayReply) {
+	var detail struct{ Code, Message string }
+	_ = json.Unmarshal(doc.Error, &detail)
+	j.ErrorCode = detail.Code
+	if j.ErrorCode == "" {
+		j.ErrorCode = doc.Code
+	}
+	if detail.Message == "" {
+		_ = json.Unmarshal(doc.Error, &detail.Message)
+	}
+	if j.Error == "" {
+		j.Error = strings.ReplaceAll(detail.Message, w.cfg.apiKey, "<key>")
+	}
+	j.Error = fmt.Sprintf("HTTP %d: %s", j.HTTPStatus, j.Error)
+	if match := chainCode.FindStringSubmatch(j.Error); j.ChainCode == nil && len(match) == 2 {
+		if n, err := strconv.ParseUint(match[1], 10, 32); err == nil {
+			code := uint32(n)
+			j.ChainCode = &code
+		}
+	}
 }
 
 func hasAnswer(j *workloadobs.Job) bool {
@@ -366,41 +401,60 @@ func (w *workload) confirmedUnpaidOpening(ctx context.Context, address string, j
 	return true
 }
 
+// A pending answer can take a whole settlement to return. Leave the slot
+// reserved on disk while other workers use the checkpoint. Read their changes
+// before taking the next budget snapshot, and discard a reply for a changed slot.
+func (w *workload) pendingReceipt(ctx context.Context, s *state, path string) (*http.Response, error) {
+	j := s.Active
+	if j == nil || j.GatewayReceipt || j.HTTPStatus != http.StatusAccepted || s.Unarchived != nil || s.SettlementHold != "" {
+		return nil, nil
+	}
+	if err := saveState(path, *s); err != nil {
+		return nil, err
+	}
+	w.mu.Unlock()
+	resp, err := w.receiptRequest(ctx, "reconcile", j.JobID, s.Journal)
+	if err == nil {
+		var raw []byte
+		raw, err = io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes+1))
+		resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+	}
+	w.mu.Lock()
+	if err != nil {
+		return nil, fmt.Errorf("job %s has no complete gateway receipt: %w; retry reconciliation", j.JobID, err)
+	}
+	current, err := loadWorker(path, s.worker)
+	if err != nil {
+		return nil, err
+	}
+	if current.Address != s.Address || !reflect.DeepEqual(current.jobSlot, s.jobSlot) {
+		return nil, fmt.Errorf("worker %d now holds job %q with %d udndr, expected unchanged job %q with %d udndr; reload the checkpoint", s.worker, current.Pending, current.Reservation, s.Pending, s.Reservation)
+	}
+	*s = current
+	return resp, nil
+}
+
 func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 	j := s.Active
-	hadAnswer := hasAnswer(j) || j.Stages["settle"].Height > 0
-	var reportedCost *int64
-	waiting := false
 	expiredSettlement := j.HTTPStatus == http.StatusOK && h.head > j.DebitUntil && (j.Interrupted || workloadbudget.SettlementRefusedAtCheckTx(j.Error) || workloadbudget.SettlementBroadcast(j.Error) || j.Error == workloadbudget.LegacySettlementLimit)
 	if !j.GatewayReceipt || expiredSettlement {
 		resp, err := w.receiptRequest(ctx, "reconcile", j.JobID, s.Journal)
 		if err == nil {
 			defer resp.Body.Close()
-			j.RecoveryReads++
-			if resp.StatusCode == 412 {
-				s.SettlementHold = "private journal generation differs from checkpoint"
-			}
-			if resp.StatusCode == 202 {
-				var doc struct{ Status string }
-				waiting = json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&doc) == nil && doc.Status == "waiting for primary answer"
-			}
-			if resp.StatusCode != 202 && resp.StatusCode != 404 && resp.StatusCode != 412 && resp.StatusCode != 503 {
-				if j.TransportError == "" {
-					j.TransportError = j.Error
-				}
-				reportedCost = w.decodeReply(j, resp)
-				if s.SettlementHold == workloadbudget.LegacySettlementLimit && strings.HasPrefix(j.Error, workloadbudget.DeferredSettlement) {
-					s.SettlementHold = ""
-				}
-			}
+			return w.applyReconciliation(ctx, s, h, resp)
 		}
 	}
-	if s.AwaitingReply && j.GatewayReceipt {
-		s.Unarchived = archivedJob(j, j.Time, reportedCost)
-		s.AwaitingReply = false
-	}
-	if j.Error == workloadbudget.SettlementLimitReached {
-		s.SettlementHold = j.Error
+	return w.applyReconciliation(ctx, s, h, nil)
+}
+
+func (w *workload) applyReconciliation(ctx context.Context, s *state, h history, resp *http.Response) error {
+	j := s.Active
+	hadAnswer := hasAnswer(j) || j.Stages["settle"].Height > 0
+
+	waiting, err := w.readRecoveryReply(s, resp)
+	if err != nil {
+		return err
 	}
 	// A terminal payment must also account for every earlier included failure.
 	if len(j.Reopenings) > 0 {
@@ -415,6 +469,116 @@ func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 	refunded := opening.Hash != "" && s.Refunds[opening.Hash] > 0
 	paidElsewhere := opening.Paid()
 	closedAfterDeadline := j.GatewayReceipt && (h.settled || refunded || paidElsewhere) && j.OpenUntil > 1 && j.DebitUntil >= j.OpenUntil && h.head > j.DebitUntil
+
+	if err := applyIndexedDebits(s, h, closedAfterDeadline); err != nil {
+		return err
+	}
+	// An indexed opening proves escrow even if the gateway lost the delivery acknowledgement.
+	if j.GatewayReceipt && j.HTTPStatus == http.StatusGone && j.Interrupted && j.ErrorCode == "dispatch_interrupted" &&
+		opening.Hash != "" && !h.settled && !paidElsewhere {
+		j.ErrorCode = "opened_delivery_unknown"
+		w.logf("job %s recorded as %s after the gateway interrupted dispatch", j.JobID, j.ErrorCode)
+	}
+
+	terminal, refusedHash := w.canReleaseJob(ctx, s, h, refunded, closedAfterDeadline)
+	if terminal {
+		if refunded {
+			h.cost -= opening.Fee
+			j.Stages["refund_observed"] = workloadobs.Stage{Height: s.Refunds[opening.Hash]}
+		}
+		if paidElsewhere {
+			s.rememberPayment(j, opening, h)
+		}
+		j.Cost = &h.cost
+		if j.FinishedAt == nil {
+			end := w.now().UTC()
+			j.FinishedAt = &end
+		}
+	}
+	if start := j.Stages["open"].Height; start > 0 {
+		stop := h.head
+		if settle := j.Stages["settle"].Height; settle > stop {
+			stop = settle
+		}
+		if err := w.readStages(ctx, j, start, stop); err != nil {
+			j.ScanError = err.Error()
+		} else {
+			j.ScanError = ""
+		}
+	}
+	w.seeAge(&s.jobSlot, opening.Height, h.head)
+	detached := !terminal && !refusedHash && opening.State == "open" && opening.Height > 0 &&
+		opening.Height == j.Stages["open"].Height && w.cfg.unservedBlocks > 0 &&
+		!s.jobSlot.declarationInFlight(h.head) && w.unservedAt(ctx, j, h.head, s.SeenBlocks, waiting)
+
+	if detached {
+		w.detachJob(s, h)
+	}
+	if err := w.put(ctx, j); err != nil {
+		return err
+	}
+	answered := hasAnswer(j) || h.settled || paidElsewhere
+	refused := j.OpeningRefused != nil && *j.OpeningRefused
+	if !hadAnswer {
+		if answered {
+			s.clearSilentQuestion(j)
+		} else if !refused && (detached || terminal && refunded) {
+			s.recordSilentQuestion(j)
+		}
+	}
+	if terminal || detached {
+		s.finishSlot(h.cost, refused)
+		if detached {
+			s.Ack = ""
+		}
+	}
+	return nil
+}
+
+func (w *workload) readRecoveryReply(s *state, resp *http.Response) (bool, error) {
+	j := s.Active
+	var reportedCost *int64
+	waiting := false
+	if resp != nil {
+		j.RecoveryReads++
+		switch resp.StatusCode {
+		case http.StatusPreconditionFailed:
+			s.SettlementHold = "private journal generation differs from checkpoint"
+		case http.StatusAccepted:
+			var doc struct{ Status string }
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 1025))
+			if err != nil || len(raw) > 1024 || len(raw) != 0 && json.Unmarshal(raw, &doc) != nil {
+				return false, fmt.Errorf("job %s received an invalid HTTP 202 reply, expected a waiting status in at most 1024 bytes; retry reconciliation", j.JobID)
+			}
+			waiting = doc.Status == "waiting for primary answer"
+			if j.HTTPStatus == http.StatusAccepted {
+				j.Error = waitingStatus(doc.Status)
+			}
+		case http.StatusNotFound, http.StatusServiceUnavailable:
+			// Neither status supplies a receipt.
+		default:
+			if j.TransportError == "" {
+				j.TransportError = j.Error
+			}
+			reportedCost = w.decodeReply(j, resp)
+			if s.SettlementHold == workloadbudget.LegacySettlementLimit && strings.HasPrefix(j.Error, workloadbudget.DeferredSettlement) {
+				s.SettlementHold = ""
+			}
+		}
+	}
+	if s.AwaitingReply && j.GatewayReceipt {
+		s.Unarchived = archivedJob(j, j.Time, reportedCost)
+		s.AwaitingReply = false
+	}
+	if j.Error == workloadbudget.SettlementLimitReached {
+		s.SettlementHold = j.Error
+	}
+
+	return waiting, nil
+}
+
+func applyIndexedDebits(s *state, h history, closedAfterDeadline bool) error {
+	j := s.Active
 	j.Debits = nil
 	for _, r := range h.receipts {
 		for _, m := range r.Tx.Body.Messages {
@@ -453,14 +617,13 @@ func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 			}
 		}
 	}
-	// An interrupted dispatch can precede inclusion or follow a relay write whose
-	// acknowledgement was lost. Record the indexed opening and unconfirmed delivery.
-	if j.GatewayReceipt && j.HTTPStatus == http.StatusGone && j.Interrupted && j.ErrorCode == "dispatch_interrupted" &&
-		opening.Hash != "" && !h.settled && !paidElsewhere {
-		j.ErrorCode = "opened_delivery_unknown"
-		w.logf("job %s recorded as %s after the gateway interrupted dispatch", j.JobID, j.ErrorCode)
-	}
-	terminal := h.settled || ((j.NotBroadcast || j.NoDebit) && len(h.receipts) == 0)
+	return nil
+}
+
+func (w *workload) canReleaseJob(ctx context.Context, s *state, h history, refunded, closedAfterDeadline bool) (terminal, refusedHash bool) {
+	j := s.Active
+	opening := h.indexed.Openings[j.JobID]
+	terminal = h.settled || ((j.NotBroadcast || j.NoDebit) && len(h.receipts) == 0)
 	seen := map[string]bool{}
 	for _, d := range j.Debits {
 		seen[strings.ToUpper(d.Hash)] = true
@@ -473,11 +636,12 @@ func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 	terminal = terminal && j.GatewayReceipt && !j.UnknownBroadcast
 	// A refused opening with a reported hash needs affirmative chain evidence.
 	// Confirm either the indexed gas charge or an inclusion without a debit.
-	refusedHash := j.OpeningRefused != nil && *j.OpeningRefused && len(j.Hashes) > 0
+	refusedHash = j.OpeningRefused != nil && *j.OpeningRefused && len(j.Hashes) > 0
 	if refusedHash {
 		terminal = opening.Hash == "" && j.Stages["open"].Height == 0 &&
 			(confirmedGasOnlyOpening(j, h) || len(h.receipts) == 0 && w.confirmedUnpaidOpening(ctx, s.Address, j, h.head))
-	} else if j.GatewayReceipt && (j.OpeningUnknown || j.Interrupted) && j.OpenUntil > 1 && h.head > j.OpenUntil && len(h.receipts) == 0 && j.Stages["open"].Height == 0 {
+	} else if j.GatewayReceipt && (j.OpeningUnknown || j.Interrupted) && j.OpenUntil > 1 &&
+		h.head > j.OpenUntil && len(h.receipts) == 0 && j.Stages["open"].Height == 0 {
 		// No transaction bearing this signed timeout can still open the job. The complete
 		// signer sequence has no debit for it. Settlement requires a successful opening.
 		terminal = true
@@ -503,71 +667,28 @@ func (w *workload) reconcile(ctx context.Context, s *state, h history) error {
 		})
 		terminal = terminal && included
 	}
-	if terminal {
-		if refunded {
-			h.cost -= opening.Fee
-			j.Stages["refund_observed"] = workloadobs.Stage{Height: s.Refunds[opening.Hash]}
-		}
-		if paidElsewhere {
-			s.rememberPayment(j, opening, h)
-		}
-		j.Cost = &h.cost
-		if j.FinishedAt == nil {
-			end := w.now().UTC()
-			j.FinishedAt = &end
-		}
+
+	return terminal, refusedHash
+}
+
+func (w *workload) detachJob(s *state, h history) {
+	j := s.Active
+	opening := h.indexed.Openings[j.JobID]
+	j.Stages["unserved_observed"] = workloadobs.Stage{Height: h.head, Time: &h.indexed.Time}
+	if s.Detached == nil {
+		s.Detached = map[string]*workloadobs.Job{}
 	}
-	if start := j.Stages["open"].Height; start > 0 {
-		stop := h.head
-		if settle := j.Stages["settle"].Height; settle > stop {
-			stop = settle
-		}
-		if err := w.readStages(ctx, j, start, stop); err != nil {
-			j.ScanError = err.Error()
-		} else {
-			j.ScanError = ""
-		}
+	if j.Journal == "" {
+		j.Journal = s.Journal
 	}
-	w.seeAge(&s.jobSlot, opening.Height, h.head)
-	detached := !terminal && !refusedHash && opening.State == "open" && opening.Height > 0 &&
-		opening.Height == j.Stages["open"].Height && w.cfg.unservedBlocks > 0 &&
-		!s.jobSlot.declarationInFlight(h.head) && w.unservedAt(ctx, j, h.head, s.SeenBlocks, waiting)
-	if detached {
-		j.Stages["unserved_observed"] = workloadobs.Stage{Height: h.head, Time: &h.indexed.Time}
-		if s.Detached == nil {
-			s.Detached = map[string]*workloadobs.Job{}
+	s.Detached[j.JobID] = j
+	if s.Declaration != nil {
+		if s.DetachedDeclarations == nil {
+			s.DetachedDeclarations = map[string]workloadbudget.DeclarationAttempt{}
 		}
-		if j.Journal == "" {
-			j.Journal = s.Journal
-		}
-		s.Detached[j.JobID] = j
-		if s.Declaration != nil {
-			if s.DetachedDeclarations == nil {
-				s.DetachedDeclarations = map[string]workloadbudget.DeclarationAttempt{}
-			}
-			s.DetachedDeclarations[j.JobID] = *s.Declaration
-		}
-		w.logf("job %s left its worker at height %d: no primary commit after %d blocks", j.JobID, h.head, h.head-opening.Height)
+		s.DetachedDeclarations[j.JobID] = *s.Declaration
 	}
-	if err := w.put(ctx, j); err != nil {
-		return err
-	}
-	answered := hasAnswer(j) || h.settled || paidElsewhere
-	refused := j.OpeningRefused != nil && *j.OpeningRefused
-	if !hadAnswer {
-		if answered {
-			s.clearSilentQuestion(j)
-		} else if !refused && (detached || terminal && refunded) {
-			s.recordSilentQuestion(j)
-		}
-	}
-	if terminal || detached {
-		s.finishSlot(h.cost, refused)
-		if detached {
-			s.Ack = ""
-		}
-	}
-	return nil
+	w.logf("job %s left its worker at height %d: no primary commit after %d blocks", j.JobID, h.head, h.head-opening.Height)
 }
 
 // seeAge adds the blocks since the last turn to the age of the open job. One turn adds at most its
@@ -914,6 +1035,7 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 	case h.head > math.MaxInt64-workloadbudget.LateSettlementBlocks:
 		return wait("head", "head %d leaves no room for a late window of %d blocks", h.head, workloadbudget.LateSettlementBlocks)
 	}
+
 	if j.OpeningRefused == nil || *j.OpeningRefused {
 		s.SettlementHold = "checkpoint opening refusal must be explicitly false"
 		return false, nil
@@ -968,22 +1090,35 @@ func (w *workload) retryPrimary(ctx context.Context, s *state, h history, bal in
 	if err = w.cfg.checkApproval(); err != nil {
 		return false, err
 	}
+
+	if err := w.reserveRetry(s, h.cost, fresh.head, path); err != nil {
+		return false, err
+	}
+	return w.sendRetry(ctx, s, path)
+}
+
+func (w *workload) reserveRetry(s *state, cost, head int64, path string) error {
+	j := s.Active
 	// Losing the HTTP response now requires a fresh journal read before release.
 	j.GatewayReceipt = false
-	maximum := h.cost + w.cfg.gas
+	maximum := cost + w.cfg.gas
 	if admissionDay(j) == s.Day {
 		u := s.Use[j.Model]
 		if u.Reserved < s.Reservation {
-			return false, errors.New("incomplete model reservation for late settlement")
+			return errors.New("incomplete model reservation for late settlement")
 		}
 		u.Reserved += maximum - s.Reservation
 		s.Use[j.Model] = u
 	}
 	s.SettlementGas, s.Reservation = w.cfg.gas, maximum
-	j.DebitUntil = fresh.head + workloadbudget.LateSettlementBlocks
-	if err = saveState(path, *s); err != nil {
-		return false, err
-	}
+	j.DebitUntil = head + workloadbudget.LateSettlementBlocks
+
+	return saveState(path, *s)
+}
+
+// The caller holds the checkpoint lock. Release it only while awaiting the gateway.
+func (w *workload) sendRetry(ctx context.Context, s *state, path string) (bool, error) {
+	j := s.Active
 	retryCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	req, err := w.newReceiptRequest(retryCtx, "settle", j.JobID, s.Journal)

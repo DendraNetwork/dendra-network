@@ -24,10 +24,7 @@ type Terminal interface {
 	Hidden(prompt string) (string, error)
 }
 
-// RentedHostEnv and RentedHostFile are the flag of a host that is not the miner's own machine (decision 4): the pod
-// image and the HiveOS package set it, and the kit, which cannot tell a rented host by itself, then refuses to show or
-// read a word of the wallet. Either one sets it; a file that cannot be read sets it too (a security criterion has no
-// default).
+// A rented host must never handle the owner's recovery words.
 const RentedHostEnv = "DENDRA_RENTED_HOST"
 
 // RentedHostFile is the file form of the flag (docker/Dockerfile.cloud writes it); a variable for the tests.
@@ -49,13 +46,11 @@ func RentedHost(getenv func(string) string) string {
 // ErrNoTerminal is the refusal outside an interactive terminal: the words would reach a pipe, a file or a log.
 var ErrNoTerminal = errors.New("this is not an interactive terminal: the 24 words are shown and typed on the miner's own terminal only, never through a pipe, a file or a log (run it from a terminal, as in " + hostcmd.Miner("wallet sign") + ")")
 
-// IsTerminal is the check of the standard input and output; a variable so that a test can run the flows on a
-// fabricated terminal, and the real check is held by TestWalletRefusesAPipe.
+// IsTerminal checks both input and output.
 var IsTerminal = func(in, out *os.File) bool {
 	return term.IsTerminal(int(in.Fd())) && term.IsTerminal(int(out.Fd()))
 }
 
-// tty is the process's own terminal: standard input and output, both terminals.
 type tty struct {
 	in  *os.File
 	out io.Writer
@@ -100,9 +95,7 @@ func (t *tty) Line(prompt string) (string, error) {
 	return strings.TrimSpace(s), nil
 }
 
-// Hidden turns the echo off before it writes the prompt: a terminal echoes a key when it arrives, so a word typed
-// right after the prompt, or pasted, would be shown if the echo went off only when term.ReadPassword starts to read.
-// A terminal whose echo cannot be turned off reads no word.
+// Hidden disables echo before the prompt to protect words pasted immediately.
 func (t *tty) Hidden(prompt string) (string, error) {
 	fd := int(t.in.Fd())
 	restore, err := echoOff(fd)

@@ -19,7 +19,7 @@ model is conservative.
 import json, os, sys
 
 # --- genesis parameters of the rewarded network (docker/entrypoint-chain.sh) ---
-FEE        = int(os.environ.get("FEE", "4500"))          # udndr per job (cli.py default)
+FEE        = int(os.environ.get("FEE", "4500"))          # udndr per job (dendra_cli.py default)
 CUT_BPS    = int(os.environ.get("CUT_BPS", "1500"))      # protocol_fee_bps (15%) -> pay = 85% of the fee
 MIN_STAKE  = int(os.environ.get("MIN_STAKE", "1000000")) # min_stake as measured on the live chain
 # The default is the value docker/entrypoint-chain.sh sets and the chain answers, never a figure copied
@@ -95,7 +95,7 @@ def main():
     print("  - Revealed cheating is dominated by silent cheating (MoE judge with P_escape near 0, plus the risk")
     print("    of a client dispute), so the same bound applies.")
 
-    art_dir = os.path.join(os.path.dirname(__file__), "..", "services", "bench-results")
+    art_dir = os.path.join(os.path.dirname(__file__), "..", "mode-a", "bench-results")
     os.makedirs(art_dir, exist_ok=True)
     art = os.path.join(art_dir, "audit-ev-calibration.json")
     out = {"fee": FEE, "pay_optimistic": PAY, "min_stake": MIN_STAKE, "slash_leak_bps": SLASH_BPS,

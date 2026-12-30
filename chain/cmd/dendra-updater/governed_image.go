@@ -62,7 +62,7 @@ func governedImage(repo, recorded, plan, tag, base string, rt http.RoundTripper)
 			continue
 		}
 		obj, err := parseTagObject(raw.Out)
-		if err != nil || obj.one("tag") != t.Name || obj.one("type") != "commit" || !hex40RE.MatchString(obj.one("object")) {
+		if err != nil || !obj.namesItself(t.Name) || !hex40RE.MatchString(obj.one("object")) {
 			continue
 		}
 		signer, refused := tagSignature(obj, t.Name, set)

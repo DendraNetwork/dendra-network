@@ -14,41 +14,6 @@ import (
 
 const relayTimeout = 15 * time.Second
 
-// iterate is what Python's `for k in v` walks for a decoded JSON value that is truthy: a list's items, an
-// object's keys, a string's characters. A number or a boolean is not iterable: the check crashes, as the
-// Python one does.
-func iterate(v any) []string {
-	switch x := v.(type) {
-	case []any:
-		out := make([]string, len(x))
-		for i, e := range x {
-			out[i] = pyRepr(e)
-		}
-		return out
-	case map[string]any:
-		out := make([]string, 0, len(x))
-		for k := range x {
-			out = append(out, k)
-		}
-		return out
-	case string:
-		out := []string{}
-		for _, r := range x {
-			out = append(out, string(r))
-		}
-		return out
-	}
-	panic(crash{fmt.Sprintf("TypeError: %T object is not iterable", v)})
-}
-
-// pyRepr is str(v) for the values a queue key can be.
-func pyRepr(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
-}
-
 // c5Queue checks the relay's work queue for this miner.
 func c5Queue(ctx context.Context, c *Ctx) Result {
 	id, name := "C5", Names["C5"]
@@ -57,12 +22,12 @@ func c5Queue(ctx context.Context, c *Ctx) Result {
 		return result(id, name, KO, "DENDRA_RELAY is empty", "a miner without a relay is never handed a job",
 			"check relay in the network's signed declaration")
 	}
-	// The read carries the relay token: held to the transport rule before anything is sent (G76).
+	// Check the transport before sending the relay token.
 	if err := wire.CheckTransport(relay); err != nil {
 		return result(id, name, KO, "the relay address is refused: "+clip(err.Error(), 240),
 			"the relay token and the work queue would cross the network unencrypted", "declare the relay over https")
 	}
-	body, code, fallback, err := relayclient.ProbeListing(ctx, relay, c.MID, 3*relayTimeout, maxAnswer)
+	body, code, fallback, err := relayclient.ProbeListing(ctx, relay, c.MID, 3*relayTimeout, wire.MaxHTTPBody)
 	if relayclient.ListingSuffixRefused(code) {
 		reason := fmt.Sprintf("GET /list with a miner suffix returned HTTP %d", code)
 		if err != nil {
@@ -88,25 +53,16 @@ func c5Queue(ctx context.Context, c *Ctx) Result {
 	if code != 200 {
 		return result(id, name, KO, fmt.Sprintf("GET /list -> HTTP %d", code), "the queue was not served", "")
 	}
-	v, err := decodeBody(body)
-	d := wire.Obj(v)
-	if err != nil || d == nil {
-		return result(id, name, KO, "GET /list answered something that is not a work queue", "", "")
-	}
-	mine := 0
-	if req := d["req"]; truthy(req) {
-		for _, k := range iterate(req) {
-			if c.MID != "" && strings.HasSuffix(k, "__"+c.MID) {
-				mine++
-			}
-		}
+	mine, err := relayclient.CountRequests(body, c.MID)
+	if err != nil {
+		return result(id, name, KO, "GET /list returned HTTP 200: "+err.Error(),
+			"the miner needs req and res arrays, and every queue must be an array",
+			"ask the relay operator to check the queue format and retry the check")
 	}
 	return result(id, name, OK, fmt.Sprintf("the work queue is readable (HTTP 200); %d request(s) for this miner in it", mine), "", "")
 }
 
-// c6Write is miner_selftest.py::c6_write, its reading part: the relay's copy of this miner's encryption key
-// does not differ from the chain's. The signed re-deposit of --write is not ported yet: where the Python
-// would write, this check answers unmeasured, never ok.
+// c6Write compares the relay's encryption key with the chain's. A comparison alone cannot prove a write.
 func c6Write(ctx context.Context, c *Ctx) Result {
 	id, name := "C6", Names["C6"]
 	if c.MID == "" {

@@ -68,6 +68,9 @@ func judgeCheckCLI(args []string) int {
 }
 
 func checkJudgeSwitch(ram *int64, get func(string) string, node bool, network, endpoint string, ready func(string, string) (bool, string)) error {
+	if err := judgerole.CheckRAMFloor(get); err != nil {
+		return err
+	}
 	if gate, why := judgerole.ReadGate(ram, get); gate != judgerole.GateTrue {
 		return fmt.Errorf("%s", why)
 	}

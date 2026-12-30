@@ -29,7 +29,7 @@ var (
 type stageInfo struct {
 	State, Why                                  string // absent | ok | incomplete | removed | failed
 	Tag, Commit, Kit, Epoch                     string
-	Image, ImageKind, BuiltFor                  string
+	Image, ImageKind, ImageWhy, BuiltFor        string
 	Rotation, SignersNew, Key                   string
 	Plans                                       plansRead
 	TreeWhy                                     string
@@ -41,20 +41,6 @@ type stageInfo struct {
 
 func (r *runner) stageRec() string  { return filepath.Join(r.k.stageDir(), "stage.env") }
 func (r *runner) stageTree() string { return filepath.Join(r.k.stageDir(), "tree") }
-
-func (r *runner) stageVal(key string) string {
-	b, err := os.ReadFile(r.stageRec())
-	if err != nil {
-		return ""
-	}
-	p := key + "="
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, p) {
-			return strings.ReplaceAll(l[len(p):], "\r", "")
-		}
-	}
-	return ""
-}
 
 func dropZeros(s string) string {
 	n, err := strconv.ParseInt(s, 10, 64)
@@ -79,117 +65,23 @@ func (r *runner) stageCheck() {
 	if _, err := os.Lstat(r.k.stageDir()); err != nil {
 		return
 	}
-	s := &r.stg
-	s.Tag, s.Commit = r.stageVal("tag"), r.stageVal("commit")
-	s.Kit, s.Epoch = gate(r.stageVal("kit_version")), gate(r.stageVal("consensus_epoch"))
-	s.Image, s.ImageKind = r.stageVal("node_image"), r.stageVal("node_image_kind")
-	s.Rotation, s.SignersNew = r.stageVal("rotation"), r.stageVal("signers_new")
-	s.MinerImage, s.MinerKind, s.MinerWhy = r.stageVal("miner_image"), r.stageVal("miner_image_kind"), r.stageVal("miner_image_why")
-	s.Disk, s.DiskFloor, s.DiskWhy = r.stageVal("disk"), gate(r.stageVal("disk_floor_mib")), r.stageVal("disk_why")
-	switch s.Disk {
-	case "ok", "low", "unmeasured", "":
-	default:
-		s.Disk, s.DiskWhy = "unmeasured", "its record names a disk answer this file does not read"
-	}
-	if !releaseTagRE.MatchString(s.Tag) || !hex40RE.MatchString(s.Commit) || s.Kit == "" || s.Epoch == "" {
-		r.stageDrop(fmt.Sprintf("its record (%s) is unreadable or incomplete", r.stageRec()))
-		return
-	}
-	switch s.Rotation {
-	case "", "addition", "removal":
-	default:
-		r.stageDrop("its record names a rotation this file does not follow")
-		return
-	}
-	switch {
-	case s.ImageKind == "pin":
-		if !nodePinRE.MatchString(s.Image) {
-			r.stageDrop("its record names a node image that is not a pin of the official namespace")
-			return
-		}
-	case s.ImageKind == "build":
-		if !imageIDRE.MatchString(s.Image) {
-			r.stageDrop("its record names a built node image that is not an image ID")
-			return
-		}
-	case (s.ImageKind == "none" || s.ImageKind == "") && s.Image == "":
-		s.Image = ""
-	default:
-		r.stageDrop("its record names a node image of an unknown kind")
-		return
-	}
-	switch {
-	case s.MinerKind == "pin":
-		if !minerPinRE.MatchString(s.MinerImage) {
-			r.stageDrop("its record names a miner image that is not a pin of the official namespace")
-			return
-		}
-	case s.MinerKind == "build":
-		if !imageIDRE.MatchString(s.MinerImage) {
-			r.stageDrop("its record names a built miner image that is not an image ID")
-			return
-		}
-	case (s.MinerKind == "none" || s.MinerKind == "") && s.MinerImage == "":
-		s.MinerImage, s.MinerKind = "", "none"
-	default:
-		r.stageDrop("its record names a miner image of an unknown kind")
-		return
-	}
-	s.BuiltFor = fmt.Sprintf("kit_version=%s consensus_epoch=%s", dropZeros(s.Kit), dropZeros(s.Epoch))
-	if ep, err := strconv.ParseInt(s.Epoch, 10, 64); err != nil || ep <= r.epochNow {
-		r.stageDrop(fmt.Sprintf("this clone already runs the network rules of %s: nothing is left to apply", s.Tag))
-		return
-	}
-	if r.stageVal("signers_base") != r.sigSHA {
-		r.stageDrop(fmt.Sprintf("this clone's docker/RELEASE_SIGNERS is not the file %s was staged with; the next daily run stages it again with the file this kit holds now", s.Tag))
+	if why := r.readStageRecord(); why != "" {
+		r.stageDrop(why)
 		return
 	}
 	tree := r.stageTree()
-	if gitIn(tree, "rev-parse", "-q", "--verify", "HEAD").text() != s.Commit {
-		r.stageDrop(fmt.Sprintf("the staged clone is not on the commit of %s", s.Tag))
+	if why := r.verifyStagedTree(tree); why != "" {
+		r.stageDrop(why)
 		return
 	}
-	st := gitIn(tree, "status", "--porcelain", "--untracked-files=no")
-	if !st.ok() {
-		r.stageDrop("the staged clone cannot be read")
-		return
-	}
-	if st.text() != "" {
-		r.stageDrop("the staged clone carries changes to tracked files")
-		return
-	}
-	obj, signer, why := r.stagedTagVerified(tree, s.Tag)
-	if why != "" {
-		r.stageDrop(fmt.Sprintf("the staged tag %s does not verify with this clone's docker/RELEASE_SIGNERS: %s", s.Tag, why))
-		return
-	}
-	s.Key = signer.Fingerprint
-	if gitIn(tree, "rev-parse", "-q", "--verify", "refs/tags/"+s.Tag+"^{commit}").text() != s.Commit {
-		r.stageDrop(fmt.Sprintf("the staged tag %s names another commit than its record", s.Tag))
-		return
-	}
-	kvb, _ := os.ReadFile(filepath.Join(tree, "docker", "KIT_VERSION"))
-	ceb, _ := os.ReadFile(filepath.Join(tree, "docker", "CONSENSUS_EPOCH"))
-	if gate(string(kvb)) != s.Kit || gate(string(ceb)) != s.Epoch {
-		r.stageDrop("the gates of the staged tree are not those of its record")
-		return
-	}
-	kit, _ := strconv.ParseInt(s.Kit, 10, 64)
-	ep, _ := strconv.ParseInt(s.Epoch, 10, 64)
-	if r.signers != nil {
-		if _, ref := trustOf(obj, s.Tag, s.Commit, kit, ep, r.signers, signer, r.st.revocations()); ref != nil {
-			r.stageDrop(fmt.Sprintf("the staged tag %s does not hold under the rules of this tool: %s", s.Tag, ref.Why))
-			return
-		}
-	}
+	s := &r.stg
 	s.Plans = plansOfTree(tree)
 	s.State = "ok"
 	if why := stageTreeFinishes(tree); why != "" {
 		s.State, s.Why, s.TreeWhy = "incomplete", why, why
 		return
 	}
-	// The miner image does not decide the state: without it the join after the upgrade builds it at the halt,
-	// as before (deploy/join.sh::miner_compose_up), and the next pass prepares it again.
+	// The join can build a missing miner image at the halt.
 	if s.MinerImage != "" && have("docker") {
 		if id := runCmd("", nil, time.Minute, "docker", "image", "inspect", "--format", "{{.Id}}", s.MinerImage).text(); imageIDRE.MatchString(id) {
 			s.MinerReady = true
@@ -198,7 +90,7 @@ func (r *runner) stageCheck() {
 		}
 	}
 	if s.Image == "" {
-		s.State, s.Why = "incomplete", fmt.Sprintf("no node image was prepared for %s (%s)", s.Tag, r.stageVal("node_image_why"))
+		s.State, s.Why = "incomplete", fmt.Sprintf("no node image was prepared for %s (%s)", s.Tag, s.ImageWhy)
 		return
 	}
 	if !have("docker") {
@@ -211,6 +103,116 @@ func (r *runner) stageCheck() {
 	}
 }
 
+func (r *runner) readStageRecord() string {
+	s := &r.stg
+	data, err := os.ReadFile(r.stageRec())
+	if err != nil {
+		return fmt.Sprintf("its record (%s) is unreadable or incomplete", r.stageRec())
+	}
+	values := recordValues(string(data))
+	s.ImageWhy = values["node_image_why"]
+	s.Tag, s.Commit = values["tag"], values["commit"]
+	s.Kit, s.Epoch = gate(values["kit_version"]), gate(values["consensus_epoch"])
+	s.Image, s.ImageKind = values["node_image"], values["node_image_kind"]
+	s.Rotation, s.SignersNew = values["rotation"], values["signers_new"]
+	s.MinerImage, s.MinerKind, s.MinerWhy = values["miner_image"], values["miner_image_kind"], values["miner_image_why"]
+	s.Disk, s.DiskFloor, s.DiskWhy = values["disk"], gate(values["disk_floor_mib"]), values["disk_why"]
+	switch s.Disk {
+	case "ok", "low", "unmeasured", "":
+	default:
+		s.Disk, s.DiskWhy = "unmeasured", "its record names a disk answer this file does not read"
+	}
+	if !releaseTagRE.MatchString(s.Tag) || !hex40RE.MatchString(s.Commit) || s.Kit == "" || s.Epoch == "" {
+		return fmt.Sprintf("its record (%s) is unreadable or incomplete", r.stageRec())
+	}
+	switch s.Rotation {
+	case "", "addition", "removal":
+	default:
+		return "its record names a rotation this file does not follow"
+	}
+	if why := stageImageProblem("node", s.ImageKind, s.Image, nodePinRE); why != "" {
+		return why
+	}
+	if why := stageImageProblem("miner", s.MinerKind, s.MinerImage, minerPinRE); why != "" {
+		return why
+	}
+	if s.MinerKind == "" {
+		s.MinerKind = "none"
+	}
+	s.BuiltFor = fmt.Sprintf("kit_version=%s consensus_epoch=%s", dropZeros(s.Kit), dropZeros(s.Epoch))
+	if ep, err := strconv.ParseInt(s.Epoch, 10, 64); err != nil || ep <= r.epochNow {
+		return fmt.Sprintf("this clone already runs the network rules of %s: nothing is left to apply", s.Tag)
+	}
+	if values["signers_base"] != r.sigSHA {
+		return fmt.Sprintf("this clone's docker/RELEASE_SIGNERS is not the file %s was staged with; the next daily run stages it again with the file this kit holds now", s.Tag)
+	}
+	return ""
+}
+
+func stageImageProblem(role, kind, image string, pin *regexp.Regexp) string {
+	switch {
+	case kind == "pin":
+		if !pin.MatchString(image) {
+			return "its record names a " + role + " image that is not a pin of the official namespace"
+		}
+	case kind == "build":
+		if !imageIDRE.MatchString(image) {
+			return "its record names a built " + role + " image that is not an image ID"
+		}
+	case (kind == "none" || kind == "") && image == "":
+	default:
+		return "its record names a " + role + " image of an unknown kind"
+	}
+	return ""
+}
+
+func (r *runner) verifyStagedTree(tree string) string {
+	s := &r.stg
+	if gitIn(tree, "rev-parse", "-q", "--verify", "HEAD").text() != s.Commit {
+		return fmt.Sprintf("the staged clone is not on the commit of %s", s.Tag)
+	}
+	st := gitIn(tree, "status", "--porcelain", "--untracked-files=no")
+	if !st.ok() {
+		return "the staged clone cannot be read"
+	}
+	if st.text() != "" {
+		return "the staged clone carries changes to tracked files"
+	}
+	obj, signer, why := r.stagedTagVerified(tree, s.Tag)
+	if why != "" {
+		return fmt.Sprintf("the staged tag %s does not verify with this clone's docker/RELEASE_SIGNERS: %s", s.Tag, why)
+	}
+	s.Key = signer.Fingerprint
+	if gitIn(tree, "rev-parse", "-q", "--verify", "refs/tags/"+s.Tag+"^{commit}").text() != s.Commit {
+		return fmt.Sprintf("the staged tag %s names another commit than its record", s.Tag)
+	}
+	kvb, _ := os.ReadFile(filepath.Join(tree, "docker", "KIT_VERSION"))
+	ceb, _ := os.ReadFile(filepath.Join(tree, "docker", "CONSENSUS_EPOCH"))
+	if gate(string(kvb)) != s.Kit || gate(string(ceb)) != s.Epoch {
+		return "the gates of the staged tree are not those of its record"
+	}
+	kit, _ := strconv.ParseInt(s.Kit, 10, 64)
+	ep, _ := strconv.ParseInt(s.Epoch, 10, 64)
+	if r.signers != nil {
+		if _, ref := trustOf(obj, s.Tag, s.Commit, kit, ep, r.signers, signer, r.st.revocations()); ref != nil {
+			return fmt.Sprintf("the staged tag %s does not hold under the rules of this tool: %s", s.Tag, ref.Why)
+		}
+	}
+	for _, image := range []struct{ role, kind, ref string }{
+		{"node", s.ImageKind, s.Image},
+		{"miner", s.MinerKind, s.MinerImage},
+	} {
+		if image.kind != "pin" {
+			continue
+		}
+		pin, state, _ := stagePin(tree, s.Commit, s.Tag, image.role)
+		if state != "pinned" || pin != image.ref {
+			return fmt.Sprintf("the recorded %s image does not match the pin of %s", image.role, s.Tag)
+		}
+	}
+	return ""
+}
+
 // stagedTagVerified: an annotated tag there, an SSH block, a signature of a key the running clone's file
 // names (kit_update.sh::stage_tag_verified).
 func (r *runner) stagedTagVerified(gitDir, tag string) (*tagObject, *signerKey, string) {
@@ -220,6 +222,9 @@ func (r *runner) stagedTagVerified(gitDir, tag string) (*tagObject, *signerKey, 
 	obj, err := parseTagObject(gitIn(gitDir, "cat-file", "tag", "refs/tags/"+tag).Out)
 	if err != nil {
 		return nil, nil, err.Error()
+	}
+	if !obj.namesItself(tag) {
+		return nil, nil, tag + " does not name itself as a tag of a commit"
 	}
 	set := r.signers
 	if set == nil {
@@ -237,6 +242,7 @@ func (r *runner) stagedTagVerified(gitDir, tag string) (*tagObject, *signerKey, 
 
 // stageTreeFinishes: the staged tree carries what finishes the upgrade once the clone sits on it.
 func stageTreeFinishes(tree string) string {
+	// Installed kits check this exact path in a signed upgrade tree.
 	if _, err := os.Stat(filepath.Join(tree, "deploy", "testnet-miner", "node_upgrade_watch.sh")); err != nil {
 		return "the staged tree carries no deploy/testnet-miner/node_upgrade_watch.sh, which finishes the upgrade once the clone sits on it"
 	}
@@ -247,16 +253,24 @@ func stageTreeFinishes(tree string) string {
 	return ""
 }
 
-// stagePin is kit_update.sh::stage_pin: (pin, pinned | none | refused, why) for the pin file docker/<name> of
-// the staged tree, whose one value line is <key>=<an image of re>, made for that tree's gates. One reader for
-// the node and the miner pins, as in deploy/join.sh.
-func stagePin(tree, name, key string, re *regexp.Regexp, role string) (string, string, string) {
-	f := "docker/" + name
-	b, err := os.ReadFile(filepath.Join(tree, "docker", name))
-	if err != nil {
+// Read the pin from the verified commit. Untracked files can survive a clean status check.
+func stagePin(tree, commit, tag, role string) (string, string, string) {
+	var name string
+	var re *regexp.Regexp
+	switch role {
+	case "node":
+		name, re = "NODE_IMAGE", nodePinRE
+	case "miner":
+		name, re = "MINER_IMAGE", minerPinRE
+	default:
+		return "", "refused", "unknown image role"
+	}
+	f, key := "docker/"+name, "DENDRA_"+name
+	blob := gitIn(tree, "show", commit+":"+f)
+	if !blob.ok() {
 		return "", "none", f + " is not in the staged tree"
 	}
-	text := strings.ReplaceAll(string(b), "\r", "")
+	text := strings.ReplaceAll(string(blob.Out), "\r\n", "\n")
 	var values []string
 	for _, l := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
 		if t := strings.TrimLeft(l, " \t\v\f"); t == "" || strings.HasPrefix(t, "#") {
@@ -296,20 +310,13 @@ func stagePin(tree, name, key string, re *regexp.Regexp, role string) (string, s
 		return "", "refused", "the gates of the staged tree could not be read"
 	}
 	m := stageBuiltForRE.FindStringSubmatch(bf[0])
+	if m[3] != tag {
+		return "", "refused", fmt.Sprintf("%s pins an image for %s instead of %s", f, m[3], tag)
+	}
 	if dropZeros(m[1]) != dropZeros(kv) || dropZeros(m[2]) != dropZeros(ce) {
 		return "", "refused", fmt.Sprintf("the %s image pinned by the staged tree was built for kit_version=%s consensus_epoch=%s, and that tree is kit_version=%s consensus_epoch=%s", role, m[1], m[2], kv, ce)
 	}
 	return v, "pinned", ""
-}
-
-// stageNodePin is kit_update.sh::stage_node_pin.
-func stageNodePin(tree string) (string, string, string) {
-	return stagePin(tree, "NODE_IMAGE", "DENDRA_NODE_IMAGE", nodePinRE, "node")
-}
-
-// stageMinerPin is kit_update.sh::stage_miner_pin.
-func stageMinerPin(tree string) (string, string, string) {
-	return stagePin(tree, "MINER_IMAGE", "DENDRA_MINER_IMAGE", minerPinRE, "miner")
 }
 
 // stageDiskFloorDefault is kit_update.sh::STAGE_DISK_FLOOR_DEFAULT, in MiB.
@@ -334,11 +341,7 @@ func (r *runner) stageDisk() (state, why string, floor int, place, free string) 
 		if err != nil {
 			return "unmeasured", err.Error(), floor, "", ""
 		}
-		var legacyDrive string
-		if settings.values["DENDRA_NETWORK"] == "testnet" {
-			legacyDrive = os.Getenv("DENDRA_WSL_HOST_MOUNT")
-		}
-		place, err = windowsDrive(settings.values, legacyDrive)
+		place, err = windowsDrive(settings.values, "")
 		if err != nil {
 			return "unmeasured", err.Error(), floor, place, ""
 		}
@@ -377,11 +380,7 @@ func (r *runner) stagePrepare(tree, cand, commit, role string) (string, string, 
 	if !have("docker") {
 		return "", "none", "docker is not on this host"
 	}
-	pinOf := stageNodePin
-	if role == "miner" {
-		pinOf = stageMinerPin
-	}
-	pin, state, why := pinOf(tree)
+	pin, state, why := stagePin(tree, commit, cand, role)
 	if state == "pinned" {
 		if runCmd("", nil, 2*time.Hour, "docker", "pull", "-q", pin).ok() && runCmd("", nil, time.Minute, "docker", "image", "inspect", pin).ok() {
 			img := runCmd("", nil, time.Minute, "docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", pin).text()
@@ -421,11 +420,6 @@ func (r *runner) stagePrepare(tree, cand, commit, role string) (string, string, 
 		return "", "none", fmt.Sprintf("the ID of the %s image built from the staged tree could not be read", role)
 	}
 	return id, "build", ""
-}
-
-// stageImage is kit_update.sh::stage_image: the node image.
-func (r *runner) stageImage(tree, cand, commit string) (string, string, string) {
-	return r.stagePrepare(tree, cand, commit, "node")
 }
 
 // stageMinerImage is kit_update.sh::stage_miner_image: the miner image, for a kit whose recorded join runs a
@@ -536,7 +530,9 @@ func (r *runner) stageCandidate(c *candidate) bool {
 	dir := r.k.stageDir()
 	s := r.stg
 	keep, nodeKept := false, false
-	if s.State == "ok" && s.Tag == c.Tag && s.Commit == c.Commit {
+	same := s.Tag == c.Tag && s.Commit == c.Commit &&
+		gitIn(r.stageTree(), "rev-parse", "--verify", "refs/tags/"+c.Tag).text() == c.Obj
+	if s.State == "ok" && same {
 		if r.role() != "miner" || s.MinerReady {
 			r.say(fmt.Sprintf("[updater] %s is staged already, and verified again by this run.", c.Tag))
 			r.stageSay()
@@ -545,7 +541,7 @@ func (r *runner) stageCandidate(c *candidate) bool {
 		// The node image is there and the miner image is not: only the miner image is prepared again.
 		keep, nodeKept = true, true
 		r.say(fmt.Sprintf("[updater] %s is staged without its miner image (%s): the miner image is prepared again.", c.Tag, orWord(s.MinerWhy != "", s.MinerWhy, "none was prepared")))
-	} else if s.State == "incomplete" && s.Tag == c.Tag && s.Commit == c.Commit {
+	} else if s.State == "incomplete" && same {
 		keep = true
 		r.say(fmt.Sprintf("[updater] %s is staged without its node image (%s): the image is prepared again.", c.Tag, s.Why))
 	} else if s.State == "ok" || s.State == "incomplete" {
@@ -570,6 +566,9 @@ func (r *runner) stageCandidate(c *candidate) bool {
 			gitIn(nw, "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", "refs/tags/"+c.Tag).ok()
 		if !ok {
 			return fail(fmt.Sprintf("the clone of %s under %s could not be made (git init, a fetch from this clone, a checkout)", c.Tag, dir))
+		}
+		if gitIn(nw, "rev-parse", "--verify", "refs/tags/"+c.Tag).text() != c.Obj {
+			return fail(fmt.Sprintf("the staged tag %s differs from the verified object", c.Tag))
 		}
 		_, _, why := r.stagedTagVerified(nw, c.Tag)
 		if gitIn(nw, "rev-parse", "-q", "--verify", "HEAD").text() != c.Commit || why != "" {
@@ -596,7 +595,7 @@ func (r *runner) stageCandidate(c *candidate) bool {
 		case "ok":
 			r.say(fmt.Sprintf("[updater] free space at %s: %s MiB, at or above the floor of %d MiB (DENDRA_STAGE_MIN_FREE_MIB): the images of %s are prepared now, not at the halt.", place, free, im.Floor, c.Tag))
 			if !nodeKept {
-				im.Img, im.Kind, im.Why = r.stageImage(tree, c.Tag, c.Commit)
+				im.Img, im.Kind, im.Why = r.stagePrepare(tree, c.Tag, c.Commit, "node")
 			}
 			im.MImg, im.MKind, im.MWhy = r.stageMinerImage(tree, c.Tag, c.Commit)
 		default:

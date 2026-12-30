@@ -1,41 +1,37 @@
 package hwsend
 
 import (
-	"math"
-	"math/big"
+	"bytes"
+	"encoding/json"
 	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The writer of the engine's speed (G109), modea/engine_speed.py::note in Go: internal/engine notes each
-// generation the engine answers, and ReadSpeeds reads the file back for the hardware report. Nothing here may fail
-// a job: a note that cannot be made or written is dropped, as the Python caller drops it.
+// Record completed generations for ReadSpeeds. A failed measurement or write must never fail a job.
 
-// SpeedSamples is engine_speed.py::`SAMPLES`: the median of the last SpeedSamples generations of a model is kept.
+// Keep the median speed of the last SpeedSamples generations for each model.
 const SpeedSamples = 20
 
-// speedSamples holds the speeds of this process, by model; the miner and the judge share one process here, where
-// the Python reference had one per worker, so one lock orders their writes of the file.
+// The miner and judge share a process. One lock orders their writes to the speed file.
 var speedSamples = struct {
 	sync.Mutex
 	kept map[string][]float64
 }{kept: map[string][]float64{}}
 
-// ResetSpeeds forgets the speeds of this process (engine_speed.py::reset).
+// ResetSpeeds forgets the speeds of this process.
 func ResetSpeeds() {
 	speedSamples.Lock()
 	defer speedSamples.Unlock()
 	speedSamples.kept = map[string][]float64{}
 }
 
-// SpeedFile is the speed file of env: SpeedFileEnv, else SpeedFileDefault (engine_speed.py::_path).
+// SpeedFile is the speed file of env: SpeedFileEnv, else SpeedFileDefault.
 func SpeedFile(env func(string) string) string {
 	if p := env(SpeedFileEnv); p != "" {
 		return p
@@ -43,17 +39,8 @@ func SpeedFile(env func(string) string) string {
 	return SpeedFileDefault
 }
 
-var jsonInt = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
-
-// pyWords is len(str.split()) of Python: the whitespace of str.isspace, which is Go's unicode.IsSpace and the
-// four separators U+001C to U+001F.
-func pyWords(s string) int {
-	return len(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) }))
-}
-
-// pyRound2 is Python's round(x, 2): the double nearest to x rounded to two decimals, ties to even on the exact
-// binary value, as strconv rounds it.
-func pyRound2(x float64) float64 {
+// Round the exact binary value to two decimal places, with ties to even.
+func roundSpeed(x float64) float64 {
 	f, _ := strconv.ParseFloat(strconv.FormatFloat(x, 'f', 2, 64), 64)
 	return f
 }
@@ -68,27 +55,16 @@ func median(v []float64) float64 {
 	return (s[n/2-1] + s[n/2]) / 2
 }
 
-// NoteSpeed is engine_speed.py::note: answer is the engine's /api/generate answer as it came (r.json()), its words
-// those of its response, its time eval_duration (nanoseconds, a JSON integer above zero). The median of the model's
-// last SpeedSamples speeds is written to path with the samples and the second of now, beside what the file already
-// holds; the file is replaced whole (a temporary file in its directory, then a rename), readable by its owner only.
+// Limit speed history separately for each model.
 func NoteSpeed(path, model string, answer []byte, now time.Time) {
-	v, err := Loads(string(answer))
-	doc, isObject := v.(*Object)
-	if err != nil || !isObject || model == "" {
+	doc := object(answer)
+	dur, ok := integer(doc["eval_duration"])
+	if !ok || model == "" {
 		return
 	}
-	words := 0
-	if r := doc.Get("response"); truthy(r) {
-		words = pyWords(PyStr(r))
-	}
-	dur, isInt := doc.Get("eval_duration").(*big.Int)
-	if words <= 0 || !isInt || dur.Sign() <= 0 || !jsonInt.MatchString(dur.String()) {
-		return
-	}
-	// Python's int / float: the integer rounded to a double first; one beyond the doubles raises, and no note is made.
-	d, _ := new(big.Float).SetInt(dur).Float64()
-	if math.IsInf(d, 0) {
+	d, err := strconv.ParseFloat(dur, 64)
+	words := len(strings.FieldsFunc(wire.Text(doc["response"]), space))
+	if words == 0 || err != nil || d <= 0 {
 		return
 	}
 	speedSamples.Lock()
@@ -98,20 +74,59 @@ func NoteSpeed(path, model string, answer []byte, now time.Time) {
 		kept = kept[len(kept)-SpeedSamples:]
 	}
 	speedSamples.kept[model] = kept
-	current, isObject := readJSON(path).(*Object)
-	if !isObject {
-		current = &Object{}
-	}
-	current.set(model, NewObject("words_per_s", pyRound2(median(kept)), "samples", len(kept), "at", now.Unix()))
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".dendra-speed.*.tmp")
+	sample := struct {
+		Speed   json.Number `json:"words_per_s"`
+		Samples int         `json:"samples"`
+		At      int64       `json:"at"`
+	}{decimal(roundSpeed(median(kept))), len(kept), now.Unix()}
+	data, err := json.Marshal(sample)
 	if err != nil {
 		return
 	}
-	tmp := f.Name()
-	_, werr := f.WriteString(Dumps(current, ", ", ": "))
-	cerr := f.Close()
-	if werr != nil || cerr != nil || os.Rename(tmp, path) != nil {
-		_ = os.Remove(tmp)
+	old, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return
 	}
+	if b := updateSpeeds(old, model, data); b != nil {
+		_ = wire.PrivateWrite(path, b)
+	}
+}
+
+// Keep each model in its first position. Only replace its latest sample.
+func updateSpeeds(old []byte, model string, sample json.RawMessage) []byte {
+	var names []string
+	rows := make(map[string]json.RawMessage)
+	dec := json.NewDecoder(bytes.NewReader(old))
+	if validText(old) && json.Valid(old) {
+		if t, _ := dec.Token(); t == json.Delim('{') {
+			for dec.More() {
+				key, err := dec.Token()
+				var row json.RawMessage
+				if err != nil || dec.Decode(&row) != nil {
+					return nil
+				}
+				name := key.(string)
+				if _, ok := rows[name]; !ok {
+					names = append(names, name)
+				}
+				rows[name] = row
+			}
+		}
+	}
+	if _, ok := rows[model]; !ok {
+		names = append(names, model)
+	}
+	rows[model] = sample
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, name := range names {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.Write(encode(name, false))
+		b.WriteByte(':')
+		b.Write(rows[name])
+	}
+	b.WriteByte('}')
+	return encode(json.RawMessage(b.Bytes()), true)
 }

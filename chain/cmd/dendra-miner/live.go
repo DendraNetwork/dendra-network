@@ -1,10 +1,6 @@
 package main
 
-// The words of an answer, sent to the relay while the model writes them (format: cmd/internal/live; the relay's side:
-// cmd/dendra-relay/live.go). Only a request that asks for them gets them.
-//
-// They are a preview. The sealed answer is made, deposited and committed as if nobody listened: the engine never waits
-// for a piece, and a relay that refuses the pieces, or never answers, changes nothing for the paid work.
+// Stream words to the relay while the model generates the answer.
 
 import (
 	"bytes"
@@ -12,10 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	enginepkg "github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/engine"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/contentfloor"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/live"
 )
 
@@ -40,6 +39,7 @@ type liveAnswer struct {
 	off  func()                       // the relay does not know the route
 	note func(why string)
 
+	tail     strings.Builder // unfinished word, owned by the engine callback
 	mu       sync.Mutex
 	status   byte
 	words    []byte  // told, not sealed yet
@@ -93,7 +93,24 @@ func (l *liveAnswer) tell() enginepkg.Tell {
 	if l == nil {
 		return nil
 	}
-	return l.hear
+	return func(stage enginepkg.Stage, words string) {
+		switch stage {
+		case enginepkg.Withdrawn:
+			l.tail.Reset()
+		case enginepkg.Writing:
+			end := contentfloor.WholeWords(words)
+			if end == 0 {
+				l.tail.WriteString(words)
+				words = ""
+			} else {
+				rest := words[end:]
+				words = l.tail.String() + words[:end]
+				l.tail.Reset()
+				l.tail.WriteString(rest)
+			}
+		}
+		l.hear(stage, words)
+	}
 }
 
 func (l *liveAnswer) hear(stage enginepkg.Stage, words string) {
@@ -121,6 +138,10 @@ func (l *liveAnswer) end(answered bool) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// Only a checked, sealed answer can finish the last word.
+	if answered && !l.stopped {
+		l.words = append(l.words, l.tail.String()...)
+	}
 	l.over, l.failed = time.Now(), !answered
 	if l.failed {
 		l.withdraw, l.words = true, nil
@@ -135,22 +156,22 @@ func (l *liveAnswer) signal() {
 	}
 }
 
-// late says that the time of the last words is over.
 func (l *liveAnswer) late() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return !l.over.IsZero() && time.Since(l.over) >= pieceLast
 }
 
-// sending is what the sender knows of its own pieces.
 type sending struct {
-	run    *live.Sealer
-	worded bool // words were sealed in this run
-	phased bool // a step of a search was sealed: the first status would hide it
-	told   byte // the status the reader knows
-	count  int  // the pieces of all the runs
-	last   time.Time
-	ended  bool
+	prefix  string // words already sent in this run
+	blocked bool
+	run     *live.Sealer
+	worded  bool // words were sealed in this run
+	phased  bool // a step of a search was sealed: the first status would hide it
+	told    byte // the status the reader knows
+	count   int  // the pieces of all the runs
+	last    time.Time
+	ended   bool
 }
 
 // next seals the piece that is due, or answers how long to wait for one.
@@ -158,8 +179,12 @@ func (l *liveAnswer) next(s *sending, now time.Time) (frame []byte, wait time.Du
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	over := !l.over.IsZero()
+	if over && s.blocked && !l.withdraw {
+		l.withdraw, l.failed = true, true
+	}
 	if l.withdraw {
 		l.withdraw = false
+		s.prefix, s.blocked = "", false
 		if s.worded {
 			frame, err = s.run.Abandon()
 			s.run, s.worded = nil, false
@@ -180,7 +205,7 @@ func (l *liveAnswer) next(s *sending, now time.Time) (frame []byte, wait time.Du
 		return frame, 0, err
 	}
 	since := now.Sub(s.last)
-	if len(l.words) > 0 {
+	if len(l.words) > 0 && !s.blocked {
 		pace := piecePace
 		switch {
 		case over || !s.worded:
@@ -193,8 +218,22 @@ func (l *liveAnswer) next(s *sending, now time.Time) (frame []byte, wait time.Du
 		if since < pace {
 			return nil, pace - since, nil
 		}
-		frame, rest, err := s.run.Text(string(l.words))
-		l.words, s.worded, s.told = []byte(rest), true, live.StatusWriting
+		// Check exactly what this piece would show, including every earlier word.
+		end := len(l.words)
+		if end > live.MaxPayload {
+			for end = live.MaxPayload; !utf8.RuneStart(l.words[end]); end-- {
+			}
+			end = contentfloor.WholeWords(string(l.words[:end]))
+		}
+		text := s.prefix + string(l.words[:end])
+		if end == 0 || contentfloor.Category(text) != "" {
+			// A word too long for one piece also stops the preview. The sealed answer has its own check.
+			s.blocked = true
+			return nil, 0, nil
+		}
+		frame, _, err = s.run.Text(text[len(s.prefix):])
+		s.prefix = text
+		l.words, s.worded, s.told = l.words[end:], true, live.StatusWriting
 		return frame, 0, err
 	}
 	if over {
@@ -213,9 +252,7 @@ func (l *liveAnswer) next(s *sending, now time.Time) (frame []byte, wait time.Du
 	return nil, pieceIdle - since, nil
 }
 
-// send seals and sends the pieces until the job is over or the relay refuses them. It answers why it stopped early, ""
-// when there is nothing to say. A piece the relay did not take goes again as it is, and the words told meanwhile wait for
-// the next one.
+// Seal each update before streaming it to the relay.
 func (l *liveAnswer) send() string {
 	var s sending
 	var frame []byte

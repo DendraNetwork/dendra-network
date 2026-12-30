@@ -24,7 +24,6 @@ var placesFile []byte
 //go:embed places.LICENSE.txt
 var PlacesLicense string
 
-// Place is a town of the list.
 type Place struct {
 	Name, Region, Country string
 	Lat, Lon              float64
@@ -54,9 +53,7 @@ func PlaceForm(name string) string {
 	return strings.Join(words, " ")
 }
 
-// placeList is the file in memory: the countries by code, then one line for each town, the largest first. A line holds the
-// name, the code of the country, the region, its short code, the latitude, the longitude, and every form of the name, between
-// semicolons.
+// Index places by country code for local lookup.
 type placeList struct {
 	countries map[string]string
 	towns     []string

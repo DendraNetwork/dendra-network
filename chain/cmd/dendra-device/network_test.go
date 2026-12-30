@@ -38,12 +38,12 @@ func TestResolveNetwork(t *testing.T) {
 	}
 	// A file that names them is followed.
 	n, err = resolveNetwork("https://x.example.org/network-info.txt", map[string]string{
-		"CHAIN_ID": "dendra-testnet", "DENDRA_NODE": "https://n.example.org/rpc", "DENDRA_RELAY": "https://r.example.org/relay"})
+		"CHAIN_ID": "dendra", "DENDRA_NODE": "https://n.example.org/rpc", "DENDRA_RELAY": "https://r.example.org/relay"})
 	if err != nil || n.RESTBase != "https://n.example.org/rest" || n.RelayBase != "https://r.example.org/relay" {
 		t.Fatalf("named: %+v %v", n, err)
 	}
 	n, err = resolveNetwork("https://x.example.org/network-info.txt", map[string]string{
-		"CHAIN_ID": "dendra-testnet", "DENDRA_NODE": "tcp://127.0.0.1:26657", "DENDRA_RELAY": "http://127.0.0.1:8645"})
+		"CHAIN_ID": "dendra", "DENDRA_NODE": "tcp://127.0.0.1:26657", "DENDRA_RELAY": "http://127.0.0.1:8645"})
 	if err != nil || n.RESTBase != "http://127.0.0.1:1317" {
 		t.Fatalf("host:port: %+v %v", n, err)
 	}
@@ -84,13 +84,10 @@ func TestResolveNetworkRefusesABadChainIDAndPrice(t *testing.T) {
 }
 
 func TestInfoURLFor(t *testing.T) {
-	for name, want := range networkInfoURLs {
-		if got, err := infoURLFor(name, ""); err != nil || got != want || !strings.HasPrefix(got, "https://") {
+	for _, name := range []string{"", "mainnet"} {
+		if got, err := infoURLFor(name, ""); err != nil || got != "https://api.dendranetwork.com/network-info.txt" {
 			t.Errorf("%s: %q %v", name, got, err)
 		}
-	}
-	if got, _ := infoURLFor("", ""); got != networkInfoURLs["mainnet"] {
-		t.Errorf("default %q", got)
 	}
 	if _, err := infoURLFor("nowhere", ""); err == nil {
 		t.Error("an unknown network name was accepted")

@@ -63,7 +63,7 @@ func TestCardPolicyBothGateEntries(t *testing.T) {
 	if v := paused.CardVerdict(RoleJudge, "judge", "judge"); !v.Serve {
 		t.Fatal(v)
 	}
-	env["DENDRA_CHAIN_ID"] = "dendra-testnet"
+	env["DENDRA_CHAIN_ID"] = "dendra-other"
 	g = GateFromEnv(func(k string) string { return env[k] })
 	if v := g.CheckIn(Registry{}, false, RoleWork, "text-48gb", "text-48gb"); !v.Serve {
 		t.Fatal(v)

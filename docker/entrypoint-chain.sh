@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# entrypoint-chain.sh - persistent Dendra testnet node.
+# entrypoint-chain.sh - persistent Dendra development node.
 #   Runs `dendrad start` natively: no recompilation and no random keys between boots.
 #   First boot : init + stable keys (validator/bob/community/team/reserve/gw/delegation/payout/generator,
 #                the cold ones supplied as addresses) + genesis accounts
@@ -16,24 +16,13 @@ HOME_DIR="${DENDRA_HOME:-/root/.dendra}"
 # network, and every service would then sign for a chain the network no longer runs. The network file
 # carries it.
 CHAIN_ID="${DENDRA_CHAIN_ID:-}"
-[ -n "$CHAIN_ID" ] || { echo "[chain] FATAL: DENDRA_CHAIN_ID is not set. It comes from the network file (deploy/launch/.env.public.example, copied to .env by the launcher) and is never defaulted."; exit 1; }
+[ -n "$CHAIN_ID" ] || { echo "[chain] FATAL: DENDRA_CHAIN_ID is not set. Set it explicitly for this network."; exit 1; }
 DENOM=udndr
-# Minimum gas price this node starts with (G51, owner decision R116: the mainnet genesis starts with a
-# non-zero one). Read from DENDRA_MIN_GAS_PRICES; prints the price on stdout, or a fatal error line on stderr and
-# returns 1. On the chain id the binary pins for the running testnet (chain/app/epoch_guard.go,
-# epoch14GenesisChainID) an unset or empty value keeps `0udndr`: that kit sends no fees. On any other chain id
-# the value is required and never defaulted, and it must be a positive decimal followed by udndr, nothing
-# else: zero in any spelling, a sign, another denom, a blank, a list, an exponent are all refused. A value
-# that is set on the testnet is read as strictly (zero allowed there), so a typo is never swallowed into the
-# default. POSIX sh on purpose: the same text runs in docker/node-join.sh. The decision is extracted and
-# executed by dendra/onchain-staging/dendra_min_gas_price_entrypoint_test.sh.
+# Require the network price on every boot, including when reusing an existing volume.
 dendra_min_gas_prices() {
   _g_raw="${DENDRA_MIN_GAS_PRICES:-}"
-  _g_testnet=0
-  if [ "$CHAIN_ID" = "dendra-testnet" ]; then _g_testnet=1; fi
   if [ -z "$_g_raw" ]; then
-    if [ "$_g_testnet" = 1 ]; then printf '%s\n' "0udndr"; return 0; fi
-    echo "[chain] FATAL: DENDRA_MIN_GAS_PRICES is not set for chain '$CHAIN_ID'. Outside the running testnet the minimum gas price is required and never defaulted: a node that accepts zero-fee transactions lets anyone fill the blocks for free. Set it to the network's price, a positive decimal followed by udndr (for example 0.0025udndr)." >&2
+    echo "[chain] FATAL: DENDRA_MIN_GAS_PRICES is not set for chain '$CHAIN_ID'. Set it to the network's price, a positive decimal followed by udndr (for example 0.0025udndr)." >&2
     return 1
   fi
   _g_why=""
@@ -49,8 +38,8 @@ dendra_min_gas_prices() {
     case "$_g_amt" in *.*) _g_frac="${_g_amt#*.}" ;; esac
     if [ "${#_g_frac}" -gt 18 ]; then _g_why="has more than 18 decimals, which the SDK refuses"; fi
   fi
-  if [ -z "$_g_why" ] && [ "$_g_testnet" != 1 ]; then
-    case "$_g_amt" in *[1-9]*) ;; *) _g_why="must be positive, zero in any spelling is refused outside the running testnet" ;; esac
+  if [ -z "$_g_why" ]; then
+    case "$_g_amt" in *[1-9]*) ;; *) _g_why="must be positive" ;; esac
   fi
   if [ -n "$_g_why" ]; then
     echo "[chain] FATAL: DENDRA_MIN_GAS_PRICES $_g_why. Expected a positive decimal followed by udndr (for example 0.0025udndr). Got: [$_g_raw]" >&2
@@ -60,14 +49,7 @@ dendra_min_gas_prices() {
 }
 MIN_GAS_PRICES="$(dendra_min_gas_prices)" || exit 1
 echo "[chain] minimum gas price: $MIN_GAS_PRICES"
-# The testnet exception above is read from CHAIN_ID (DENDRA_CHAIN_ID, the kit .env). It is only as true as the
-# genesis the node runs: a kit left at the testnet id and pointed at another network's volume would run that
-# network at 0udndr. So CHAIN_ID must be exactly the chain_id of the genesis in the volume, on every start
-# (called below, before anything is written). Prints nothing, or a fatal error line on stderr and returns 1. The
-# genesis is parsed as JSON (jq, or python3 where jq is missing), never grepped: a decoy inside a string value
-# must not count, and anything that is not one JSON object whose chain_id is exactly CHAIN_ID (unreadable,
-# empty, truncated, two documents, a number, a nested id) is a refusal. Same text in docker/node-join.sh; both
-# are extracted and executed by dendra/onchain-staging/dendra_min_gas_price_entrypoint_test.sh.
+# Check the top-level chain id before trusting an existing or downloaded genesis.
 dendra_genesis_chain_id_matches() {
   _c_file="$1"
   _c_rc=0
@@ -84,7 +66,7 @@ dendra_genesis_chain_id_matches() {
     return 1
   fi
   if [ "$_c_rc" != 0 ]; then
-    echo "[chain] FATAL: the genesis '$_c_file' is not one JSON object whose chain_id is exactly '$CHAIN_ID' (DENDRA_CHAIN_ID). The node would run another network under this one's name, and the zero minimum gas price kept for the running testnet would apply to it. Point the kit at the right volume, or relaunch with a fresh volume; nothing is overwritten." >&2
+    echo "[chain] FATAL: the genesis '$_c_file' is not one JSON object whose chain_id is exactly '$CHAIN_ID' (DENDRA_CHAIN_ID). The node would run another network under this one's name. Point the kit at the right volume, or relaunch with a fresh volume; nothing is overwritten." >&2
     return 1
   fi
   return 0
@@ -94,12 +76,12 @@ KB="--keyring-backend test --home $HOME_DIR"
 # exposed to the internet, and mounting this whole home (the validator's key, its consensus key and every
 # hot pocket) to reach the one key each signs with would expose all of it. Their two keys (faucet `bob`, gateway `gw`)
 # are created in a separate keyring, on its own volume, which is all those services mount, so a
-# compromised faucet holds the faucet's float, not the network. The Final Testnet Season `payout` and
+# compromised faucet holds the faucet's float, not the network. The development `payout` and
 # request `generator` keys go to the programme keyring below, for the same reason.
 SVC_HOME="${DENDRA_SERVICE_HOME:-/root/.dendra-svc}"
 SKB="--keyring-backend test --home $SVC_HOME"
 mkdir -p "$SVC_HOME"
-# Programme keys: the Final Testnet Season `payout` and request `generator` accounts sign
+# Programme keys: the development `payout` and request `generator` accounts sign
 # from the programme's generator container, which faces no inbound traffic. Their keyring is a third
 # one, on its own volume: neither the validator's home nor the keyring the faucet and the gateway mount.
 PROG_HOME="${DENDRA_PROGRAMME_HOME:-/root/.dendra-prog}"
@@ -118,9 +100,9 @@ if [ -f "$GEN" ]; then
   dendra_genesis_chain_id_matches "$GEN" || exit 1
 fi
 if [ ! -f "$GEN" ]; then
-  echo "[chain] ===== first boot: building the testnet genesis ($CHAIN_ID) ====="
+  echo "[chain] ===== first boot: building a development genesis ($CHAIN_ID) ====="
   rm -rf "$HOME_DIR/config" "$HOME_DIR/data" 2>/dev/null || true
-  $BIN init "${DENDRA_MONIKER:-dendra-testnet}" --chain-id "$CHAIN_ID" --default-denom "$DENOM" --home "$HOME_DIR" >/dev/null 2>&1
+  $BIN init "${DENDRA_MONIKER:-dendra-local}" --chain-id "$CHAIN_ID" --default-denom "$DENOM" --home "$HOME_DIR" >/dev/null 2>&1
 
   # Cold addresses (optional, but only possible at genesis).
   # By default the keys are created inside the container, in the `test` keyring, i.e. as plaintext
@@ -133,15 +115,12 @@ if [ ! -f "$GEN" ]; then
   # read, that this host holds the reserve.
   #
   # One name only: the team pocket has no former variable name and no fallback to one.
-  # deploy/launch/launch_env_check.sh refuses a public launch unless DENDRA_TEAM_ADDR holds a dendra1
-  # address, so a stack that still names the old variable stops before the first boot instead of minting
-  # 0.5 M onto a key generated in this container. A fallback would have had to live in this file and in
-  # the compose file, for a variable read at a single moment of a chain's life; a pocket minted onto a
+  # Supply the team address before creating the chain. A pocket minted onto a
   # hot key cannot be taken back without a new genesis.
   TEAM_COLD="${DENDRA_TEAM_ADDR:-}"
   # The large pockets are cold. Community (the programme's and the network's money) and the
   # delegation pocket (stake reserved for future validators) join the team: the key that holds them must
-  # not live on the host it would compromise. The payout account (it pays the Final Testnet Season
+  # not live on the host it would compromise. The payout account (it pays the development
   # weekly, funded with PAY_AMT below) may be cold too; left empty it is a service key here, like the
   # faucet's. The generator is always a service key: it opens the programme's requests and pays their
   # fees, so it must sign continuously.
@@ -235,7 +214,7 @@ PYEOF
   # The pockets. The 10 000 000 DNDR supply is unchanged; what moves is who holds the keys.
   # The validator pocket (27 %) is split: the hot validator key keeps its self-bond and a margin, the
   # cold delegation pocket holds the rest for future validators. The community pocket (34 %) funds the
-  # Final Testnet Season payout account and the request generator. The payout account keeps 15 000 DNDR,
+  # Development payout account and the request generator. The payout account keeps 15 000 DNDR,
   # which more than covers the season cap (3 000 DNDR once the rewards doubled; cap_season of the rule set
   # in force is the bound that applies, not this balance).
   # The generator's 3 000 DNDR is an operating assumption, not a decided figure, funded once here. Its fees
@@ -243,7 +222,7 @@ PYEOF
   # requests_per_day requests, requests_per_day being that of the day's rule set
   # (final_season_rules.py::rules_for_day, RULE_HISTORY), over the days of the season (it ends at a fixed
   # time), and each request escrows at most BASE_FEE + PER_TOKEN x (prompt tokens +
-  # OUT_ALLOW) udndr (final_season_generator.py, client.py::quick_metered). Size it from those
+  # OUT_ALLOW) udndr (final_season_generator.py, dendra_client.py::quick_metered). Size it from those
   # constants, and read the account's balance on chain before a new rule set raises requests_per_day.
   VAL_AMT=700000000000;  DEL_AMT=2000000000000; BOB_AMT=100000000000
   PAY_AMT=15000000000;   GENR_AMT=3000000000;   COM_AMT=3382000000000
@@ -317,10 +296,7 @@ PYEOF
   # (the line below and MINSTAKE further down), but they stay two separate settings: whether a given chain
   # holds the equality is a reading, `dendrad query jobs params -o json` -> `dispute_bond` and `min_stake`.
   # The value is an economic parameter and the owner's call: expensive enough that griefing costs
-  # something, accessible enough that an honest user can still contest. It is not sized against a faucet
-  # drip: a drip is the faucet's own setting (DENDRA_FAUCET_AMOUNT, set to `min_stake` in
-  # deploy/launch/.env.public.example and read from the chain by
-  # services/faucet.py::drip_amount), and the faucet's status reports what it grants.
+  # something, accessible enough that an honest user can still contest.
   # It is refunded when a committee was summoned and did not answer, and refunded plus rewarded when the
   # dispute is upheld. Override with DENDRA_DISPUTE_BOND.
   # 1 DNDR, equal to min_stake, so contesting a verdict and registering an identity cost the same.
@@ -429,11 +405,7 @@ PYEOF
   # a slash. `antievasion.go` warns that four identities at `min_stake` could take 80 % of an honest bond,
   # which only holds at a real entry price.
   #
-  # 1 000 000 udndr = 1 DNDR makes thirteen identities cost 13 DNDR. What that costs in faucet requests
-  # depends on the drip, the faucet's own setting. With DENDRA_FAUCET_AMOUNT=min_stake
-  # (deploy/launch/.env.public.example) one grant funds exactly one identity, so a sybil set costs one
-  # request per identity, each under the faucet's per-address and per-IP quotas. It stays cheap for a
-  # real miner.
+  # At 1 000 000 udndr per identity, thirteen identities cost 13 DNDR.
   # This is the sybil price, not the draw's ceiling: the work draw weighs each identity's stake up to
   # assignment_stake_cap_multiple x min_stake, set below with the rest of the jobs params.
   MINSTAKE="${DENDRA_MIN_STAKE:-1000000}"
@@ -485,7 +457,7 @@ PYEOF
     # The Reserve releases `reserve_release_bps` of what remains each epoch, so the curve is geometric and
     # the quantity that matters is the half-life, counted in epochs: at 2 bps it is ~6932 epochs on an idle
     # chain and ~3466 with a saturated gate, and those counts depend only on the bps. At 300 blocks per
-    # epoch that was ~2.1 M / ~1.0 M blocks, so the Reserve would have been mostly gone before the testnet
+    # epoch that was ~2.1 M / ~1.0 M blocks, so the Reserve would have been mostly gone before the network
     # ended. Lowering the rate cannot fix it: `reserve_release_bps` is a uint64, the next values below 2
     # are 1 and then 0, and 0 stops emission. So the epoch length is what moves.
     # In time, with the assumption stated: at the x/chaintime target of 5 s per block (aligned at the
@@ -513,7 +485,7 @@ PYEOF
   #  - vote_extensions_enable_height = a consensus param (outside app_state) that enables ABCI++ vote
   #    extensions, through which the decentralised VRF produces the seed. With no VRF keys anchored,
   #    the extensions are empty -> alert plus legacy fallback (non-blocking).
-  #  Each validator anchors its key with deploy/testnet/anchor_vrf_key.sh, then (re)starts with
+  #  Each validator anchors its key with deploy/shared/anchor_vrf_key.sh, then (re)starts with
   #  DENDRA_VRF_KEY_FILE set.
   # One validator at the relaunch, so the floor is 1; a floor of 2 would defer every draw
   # forever. As stated publicly, the operator alone produces the randomness of every draw until
@@ -559,7 +531,7 @@ PYEOF
        else .consensus_params.abci.vote_extensions_enable_height = $h end)
   ' "$GEN" > "$tmp" && mv "$tmp" "$GEN" \
     || { echo "[chain] WARNING: VRF bootstrap patch (min_vrf/vote_extensions) failed -> committee_seed_source=$SEEDSRC will alert (legacy fallback, visible and non-blocking); check the consensus section of the genesis."; rm -f "$tmp"; }
-  echo "[chain] VRF bootstrap: committee_seed_source=$SEEDSRC, committee_min_vrf_contributors=$MINVRF, vote_extensions_enable_height=$VEH (each validator must anchor its VRF key: deploy/testnet/anchor_vrf_key.sh)"
+  echo "[chain] VRF bootstrap: committee_seed_source=$SEEDSRC, committee_min_vrf_contributors=$MINVRF, vote_extensions_enable_height=$VEH (each validator must anchor its VRF key: deploy/shared/anchor_vrf_key.sh)"
 
   # Slashable availability (liveness), sliding-window form.
   # Off by default (DENDRA_AVAIL_SLASH != 1 -> nothing is written, availability slashing is off and the
@@ -813,7 +785,7 @@ PYEOF
   # The last step of the build, and only here: everything above either completed or exited. The next start
   # treats the genesis as existing only with this marker beside it (the check opens the `else` below).
   printf 'complete %s\n' "$CHAIN_ID" > "$GEN_DONE"
-  echo "[chain] ===== testnet genesis ready (frozen in the volume) ====="
+  echo "[chain] ===== development genesis ready (frozen in the volume) ====="
 else
   # A genesis file is not a built genesis. `dendrad init` writes genesis.json at the start of the build,
   # and every fatal error after it (a cold address refused by add-genesis-account, a supply that does not
@@ -885,7 +857,7 @@ if command -v dendra-vrf >/dev/null 2>&1; then
     # `"code":0` in a broadcast response only means the tx entered the mempool, not that it executed: it can
     # still fail at execution (account number unreadable at signing time, funds, state changed meanwhile),
     # and the validator would then silently not contribute to the seed. Only `query tx <hash>` returns the
-    # execution result. (deploy/testnet/anchor_vrf_key.sh does the same.)
+    # execution result. (deploy/shared/anchor_vrf_key.sh does the same.)
     ok=0
     for _ in $(seq 1 10); do
       OUT=$($BIN tx jobs register-validator-vrf-key "$VPK" "$POP" --from validator $KB --chain-id "$CHAIN_ID" --node tcp://127.0.0.1:26657 --yes -o json 2>/dev/null)
@@ -899,7 +871,7 @@ if command -v dendra-vrf >/dev/null 2>&1; then
 # absent, and a textual predicate would read that as "never included", re-broadcast an anchoring that
 # already worked and report it as not confirmed. `txhash` proves an answer arrived; once it is there, an
 # absent `code` is a zero. The answer is read from its first `{`, so a line printed before it (a warning) does
-# not hide it; deploy/testnet/join_validator.sh::tx_code reads it the same way. `python3` is not a new
+# not hide it. `python3` is not a new
 # dependency: this image installs it (`docker/Dockerfile.chain`).
 tx_code() { # reads a `query tx` answer on stdin; prints its code, or nothing
   python3 -c '
@@ -921,13 +893,13 @@ if isinstance(d, dict) and d.get("txhash"): print(d.get("code", 0))
       sleep 30
     done
     if [ "$ok" = 1 ]; then echo "[chain] validator VRF pubkey anchored on-chain (automatic, code:0 verified)"
-    else echo "[chain] ERR: automatic VRF anchoring not confirmed after 10 attempts -> anchor manually with deploy/testnet/anchor_vrf_key.sh (anti-grinding stays red otherwise)"; fi
+    else echo "[chain] ERR: automatic VRF anchoring not confirmed after 10 attempts -> anchor manually with deploy/shared/anchor_vrf_key.sh (anti-grinding stays red otherwise)"; fi
   ) &
 else
   echo "[chain] (info) dendra-vrf missing from the image -> no automatic VRF anchoring (rebuild the chain image to enable it)"
 fi
 
-# CORS: let browser wallets and dApps reach the public RPC and REST (public testnet). Idempotent per boot.
+# CORS: let browser wallets and dApps reach the public RPC and REST. Idempotent per boot.
 CFGTOML="$HOME_DIR/config/config.toml"
 [ -f "$CFGTOML" ] && sed -i 's|^cors_allowed_origins = .*|cors_allowed_origins = ["*"]|' "$CFGTOML"
 
@@ -955,8 +927,7 @@ fi
 
 # Snapshots, required once a governed upgrade has occurred.
 # Without a snapshot, a new node replays the history from genesis, and the binary of a later consensus
-# epoch does not: its consensus epoch guard refuses a state from before the upgrade, the genesis
-# dendra-testnet started from included (chain/app/epoch_guard.go), and x/upgrade stops it while the
+# epoch does not: its consensus epoch guard refuses a state from before the upgrade (chain/app/epoch_guard.go), and x/upgrade stops it while the
 # plan is pending. So the joiner does not replay: snapshots are served, and it state-syncs at a height after
 # the upgrade.
 # Cost: a few MB every 500 blocks.

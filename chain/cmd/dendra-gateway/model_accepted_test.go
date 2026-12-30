@@ -15,8 +15,7 @@ import (
 // Bench of the work models in force (`query modelregistry current-models`, field `work`). Under an
 // enforced registry a model the chain would refuse (not registered, revoked, not active now, a judge
 // or an embedder) is refused by the gateway before any escrow: HTTP 400 model_not_accepted, the
-// quota handed back, no transaction. The Python client holds the same cases
-// (services/tests/test_model_accepted.py).
+// quota handed back, no transaction.
 
 const enforcedParams = `{"params":{"enforce_model_registry":true}}`
 
@@ -196,8 +195,8 @@ func TestModelAcceptedRESTRouteAndAnswer(t *testing.T) {
 	defer srv.Close()
 	cfg := &config{env: envReader(map[string]string{restURLEnv: srv.URL})}
 	chain := newChainClient(cfg, func(string, ...any) {})
-	ids, enforced, err := chain.advertisedModels()
-	if err != nil || !enforced || len(ids) != 1 || ids[0] != "text-a" {
+	models, enforced, err := listedModels(chain)
+	if ids := infoIDs(models); err != nil || !enforced || len(ids) != 1 || ids[0] != "text-a" {
 		t.Fatalf("ids=%v enforced=%v err=%v", ids, enforced, err)
 	}
 	if got := strings.Join(paths, " "); got != "/dendra/jobs/v1/params /dendra/modelregistry/v1/current_models" {
@@ -345,8 +344,7 @@ func TestModelsListUnreadableChainIsA503NeverAnInventedList(t *testing.T) {
 	}
 }
 
-// The messages are the same text in the Python client: test_model_accepted.py holds these literals too.
-func TestModelAcceptedMessagesAreTheOnesThePythonClientWrites(t *testing.T) {
+func TestModelRefusalsListAcceptedModelsOrReportNone(t *testing.T) {
 	f := modelFixtureWith(t, enforcedParams, workDoc("text-a", "text-b"))
 	got := refusedAs(t, f.chain.openJob("job1", 500, "payer", "model-z")).msg
 	want := `the model "model-z" is not accepted on this chain: only a registered text or image model ` +

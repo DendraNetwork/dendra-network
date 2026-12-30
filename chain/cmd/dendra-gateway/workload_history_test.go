@@ -31,14 +31,9 @@ func TestSignerHistoryIsReadOnce(t *testing.T) {
 				fmt.Fprintf(w, `{"info":{"address":%q,"sequence":"%d","pub_key":%s}}`, signerAddress, head()/every, key)
 			case strings.HasSuffix(r.URL.Path, "/txs"):
 				searches.Add(1)
-				var from, to int64
-				query, signer := r.URL.Query().Get("query"), "coin_spent.spender='"+signerAddress+"' AND "
-				if _, err := fmt.Sscanf(query, signer+"tx.height = %d", &from); err == nil {
-					to = from
-				} else if _, err := fmt.Sscanf(query, signer+"tx.height >= %d AND tx.height <= %d", &from, &to); err == nil {
+				from, to := historyRange(t, r, signerAddress)
+				if from != to {
 					wide.Add(1)
-				} else {
-					t.Errorf("unbound history query %q", query)
 				}
 				rows, total := []string{}, 0
 				for block := max(first, (from+every-1)/every*every); block <= to; block += every {

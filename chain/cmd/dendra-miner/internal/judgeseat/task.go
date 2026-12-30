@@ -10,10 +10,8 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
 )
 
-// Task is the seat's share of one daemon pass (miner.py::main): the drain read again
-// (main::_drain_check), the epoch read on its period, then the judge declaration (main::_judge_turn). The
-// epoch reader and the kit's CLI are shared with the presence task, as main shares _epoch and _kit_cli: the
-// integration runs this Pass, then the presence turn, in one goroutine.
+// Task checks the drain signal, epoch and declaration in that order. The presence task
+// shares the epoch reader and kit CLI and runs after this task.
 type Task struct {
 	Seat  *Seat
 	Epoch *presence.Epoch
@@ -25,16 +23,14 @@ type Task struct {
 	retryWithdrawal time.Time
 }
 
-// Start is what main does once before its loop: the drain read before the first registration attempt, then
-// the epoch read at once (EpochProbe.tick(force=True)), before the first proof and the first declaration.
+// Start reads the drain signal before registration and the epoch before any proof or declaration.
 func (t *Task) Start(now time.Time) {
 	t.Drain.Start()
 	t.Epoch.Tick(now, true)
 }
 
-// Pass is one pass of main's loop for the seat: _drain_check wakes the seat on a change of the drain,
-// _judge_turn wakes it on a change of the acting epoch, then JudgeSeat.turn. registered is the daemon's
-// reading: the chain records this miner, with this key as operator.
+// Pass wakes the seat when draining or the acting epoch changes. Registration requires
+// the chain to name this key as the operator.
 func (t *Task) Pass(now time.Time, registered bool) string {
 	if t.Drain.Check() {
 		t.Seat.Wake()

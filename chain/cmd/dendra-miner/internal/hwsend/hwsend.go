@@ -1,21 +1,8 @@
-// Package hwsend is this identity's private hardware report (G67), signed and sent once an hour. It is the port
-// of hw_sender.py: that file, hw_reader.py and modea/engine_speed.py, whose functions the comments of this package
-// name, are the private reference it was written against and are not part of the public repository.
-//
-// A round reads the detail `dendra-miner probe --hw` wrote (internal/hw.Write, hw-detail.json), the models
-// the engines hold on the card (`/api/ps`) with their speed, the chain's network and height, signs the body
-// under the kind hw-detail/<network> at that height, and posts it to the registry the network file names
-// (hw_report_url, ReportURLOf). Nothing is sent until the registry answers its own health marker (HealthOf), and
-// nothing is asked of a machine whose network file names no registry.
-//
-// The hardware guard of G67: what reads the cards holds no key and no network, and this package, which
-// holds both, reads no card. It does not import internal/hw: the only thing it reads of the reader is the
-// file the reader wrote (hwsend_test.go::TestHardwareGuard).
-//
-// The capacity and hardware senders run independently.
+// Package hwsend signs private hardware reports. Only the isolated reader has access to the cards.
 package hwsend
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -24,17 +11,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
+	"github.com/DendraNetwork/dendra-network/chain/internal/telemetry"
 )
 
-// The constants of hw_sender.py.
 const (
 	KindPrefix        = "hw-detail/"
 	Schema            = 1
-	DetailName        = "hw-detail.json" // hw_reader.py::DETAIL_NAME, internal/hw.DetailName (not imported: G67)
+	DetailName        = "hw-detail.json" // Same file as internal/hw.DetailName. Keep the reader separate from the signer.
 	DetailDirEnv      = "DENDRA_HW_DIR"
 	DetailDirDefault  = "/data/hw"
 	StatusFileEnv     = "DENDRA_HW_STATUS_FILE"
@@ -67,8 +55,7 @@ const (
 	Unconfigured = "unconfigured"
 )
 
-// ReportURLEnv carries the registry's address from the kit's signed network file (hw_report_url, R194) to this
-// package: config.NetworkEnv sets it for a verb a host reader execs, run from the network it loads.
+// ReportURLEnv carries the hardware registry address from the signed network declaration.
 const ReportURLEnv = "DENDRA_HW_REPORT_URL"
 
 // ReportURLOf is the registry's address of env, without a trailing slash, or "" when env names none or names
@@ -82,19 +69,8 @@ func ReportURLOf(env map[string]string) string {
 	return v
 }
 
-// HealthOf is the health marker of the registry at report (hw_sender.py::HEALTH_URL, the report's address and
-// /health).
+// HealthOf returns the registry endpoint to check before signing.
 func HealthOf(report string) string { return report + "/health" }
-
-// HostKeys and CardKeys are the fields of the detail the report carries (hw_sender.py::HOST_KEYS, CARD_KEYS).
-var (
-	HostKeys = []string{"cpu_model", "cores_total", "cores_allocated", "ram_total_mb", "ram_allocated_mb", "ram_used_mb",
-		"cpu_used_pct", "disk_free_mb", "kind", "host_kind"}
-	CardKeys = []string{"fingerprint", "name", "pci_device_id", "pci_subsystem_id", "vbios", "driver", "driver_model",
-		"memory_total_mb", "memory_used_mb", "power_limit_w", "power_enforced_w", "power_default_w", "power_max_w",
-		"clock_max_graphics_mhz", "clock_max_memory_mhz", "pcie_gen_current", "pcie_gen_max", "pcie_width_current",
-		"pcie_width_max"}
-)
 
 // Answer is one `dendrad` run: its streams, its exit code, and whether it ran to one.
 type Answer struct {
@@ -109,7 +85,6 @@ type Speeds struct {
 	Why    string
 }
 
-// Deps is what a round reaches outside this process (hw_sender.py::Deps).
 type Deps struct {
 	WorkPolicy func() (string, string)
 	// Get is an HTTP GET that follows no redirect: the code (0 when nothing answered), the answer of a 2xx
@@ -126,13 +101,12 @@ type Deps struct {
 	Now    func() time.Time
 }
 
-// Result is the outcome of one round, the fields hw_sender.py::one_round writes.
+// Result records the outcome of one round.
 type Result map[string]any
 
-// Outcome is the round's outcome word.
 func (r Result) Outcome() string { s, _ := r["outcome"].(string); return s }
 
-// NextDelay is hw_sender.py::next_delay: an hour once sent, and while no registry answers; otherwise sooner,
+// NextDelay is an hour once sent, and while no registry answers; otherwise sooner,
 // growing.
 func NextDelay(outcome string, failures int) time.Duration {
 	if outcome == Sent || outcome == NoRegistry {
@@ -142,10 +116,10 @@ func NextDelay(outcome string, failures int) time.Duration {
 	return min(RetryMax, RetryFirst*time.Duration(1<<n))
 }
 
-// legacyIdentity is the pre-rename name of the resolved identity file (modea/keyring.py::RESOLVED_IDENTITY_BEFORE_2026_10_10).
+// legacyIdentity is the pre-rename name of the resolved identity file.
 const legacyIdentity = "\x69\x64\x65\x6e\x74\x69\x74\x65\x2d\x72\x65\x73\x6f\x6c\x75\x65"
 
-// Identity is hw_sender.py::identity: the dm1 identity the daemon resolved (modea/keyring.py::resolved_identity_file),
+// Identity returns the resolved dm1 identity,
 // else the name asked for.
 func Identity(keydir, asked string) string {
 	path := filepath.Join(keydir, "resolved-identity")
@@ -158,7 +132,7 @@ func Identity(keydir, asked string) string {
 	if err != nil {
 		return asked
 	}
-	v := strings.Join(strings.FieldsFunc(string(b), pySpace), "")
+	v := strings.Join(strings.FieldsFunc(string(b), space), "")
 	if strings.HasPrefix(v, "dm1") {
 		return v
 	}
@@ -170,84 +144,87 @@ type Detail struct {
 	WorkModel, WorkVerdict string
 	memory                 memoryReport
 	NodeEnabled            *bool
+	NodeWhy                string
+	Progress               *telemetry.NodeProgress
 	Machine                string
-	Host                   *Object
+	Host                   *host
 	CardsState             string
 	CardsReason            string
-	Cards                  []any
+	Cards                  []card
 }
 
-// fresh says whether 0 <= now - at <= age, now being time.time() and at an integer, as Python compares them.
-func fresh(at *big.Int, now time.Time, age float64) bool {
-	f, _ := new(big.Float).SetInt(at).Float64()
+// fresh accepts a timestamp within the age limit and rejects future readings.
+func fresh(at any, now time.Time, age float64) bool {
+	text, ok := integer(at)
+	if !ok {
+		return false
+	}
+	f, err := strconv.ParseFloat(text, 64)
 	d := float64(now.UnixNano())/1e9 - f
-	return d >= 0 && d <= age
+	return err == nil && d >= 0 && d <= age
 }
 
-func intValue(v any) (*big.Int, bool) {
-	n, ok := v.(*big.Int)
-	return n, ok
-}
-
-// readJSON is open(path, encoding="utf-8") then json.load: nil when the file is absent, unreadable, not
-// UTF-8 or not JSON.
-func readJSON(path string) any {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	v, err := Loads(string(b))
-	if err != nil {
-		return nil
-	}
-	return v
-}
-
-// ReadDetail is hw_sender.py::read_detail: cards and host are not read when the file is absent or old.
+// ReadDetail leaves cards and host unread when the file is absent or stale.
 func ReadDetail(dir string, now time.Time) Detail {
-	unread := Detail{Host: &Object{}, CardsState: "not_read", Cards: []any{}, memory: readMemory(filepath.Join(dir, "memory"), now)}
-	doc, isObject := readJSON(filepath.Join(dir, DetailName)).(*Object)
-	if !isObject {
-		unread.CardsReason = "no_reader"
-		return unread
-	}
-	if at, isInt := intValue(doc.Get("at")); !isInt || !fresh(at, now, DetailMaxAge) {
-		unread.CardsReason = "stale"
-		return unread
-	}
-	host, _ := doc.Get("host").(*Object)
-	cards, _ := doc.Get("cards").([]any)
-	d := Detail{memory: unread.memory, Host: &Object{}, CardsState: "not_read", Cards: []any{}}
-	for _, k := range HostKeys {
-		d.Host.set(k, host.Get(k))
-	}
-	if s, _ := doc.Get("cards_state").(string); s == "read" || s == "not_read" {
-		d.CardsState = s
-	}
-	if m, isText := doc.Get("machine").(string); isText {
-		d.Machine = m
-	}
-	if d.CardsState == "not_read" {
-		if r := doc.Get("cards_reason"); truthy(r) {
-			d.CardsReason = PyStr(r)
-		}
+	d := Detail{CardsState: "not_read", Cards: []card{}, memory: readMemory(filepath.Join(dir, "memory"), now)}
+	doc := readJSON(filepath.Join(dir, DetailName))
+	if doc == nil {
+		d.CardsReason = "no_reader"
 		return d
 	}
-	for _, c := range cards {
-		card, isCard := c.(*Object)
-		if !isCard {
-			continue
+	if !fresh(doc["at"], now, DetailMaxAge) {
+		d.CardsReason = "stale"
+		return d
+	}
+	d.Machine = wire.Text(doc["machine"])
+	h := wire.Obj(doc["host"])
+	d.Host = &host{
+		CPUModel:       reading(h["cpu_model"]),
+		CoresTotal:     reading(h["cores_total"]),
+		CoresAllocated: reading(h["cores_allocated"]),
+		RAMTotal:       reading(h["ram_total_mb"]),
+		RAMAllocated:   reading(h["ram_allocated_mb"]),
+		RAMUsed:        reading(h["ram_used_mb"]),
+		CPUUsed:        reading(h["cpu_used_pct"]),
+		DiskFree:       reading(h["disk_free_mb"]),
+		Kind:           reading(h["kind"]),
+		HostKind:       reading(h["host_kind"]),
+	}
+	if doc["cards_state"] != "read" {
+		d.CardsReason = wire.Text(doc["cards_reason"])
+		return d
+	}
+	d.CardsState = "read"
+	cards, _ := doc["cards"].([]any)
+	for _, v := range cards {
+		if c := wire.Obj(v); c != nil {
+			d.Cards = append(d.Cards, card{
+				Fingerprint:   reading(c["fingerprint"]),
+				Name:          reading(c["name"]),
+				Device:        reading(c["pci_device_id"]),
+				Subsystem:     reading(c["pci_subsystem_id"]),
+				VBIOS:         reading(c["vbios"]),
+				Driver:        reading(c["driver"]),
+				DriverModel:   reading(c["driver_model"]),
+				MemoryTotal:   reading(c["memory_total_mb"]),
+				MemoryUsed:    reading(c["memory_used_mb"]),
+				PowerLimit:    reading(c["power_limit_w"]),
+				PowerEnforced: reading(c["power_enforced_w"]),
+				PowerDefault:  reading(c["power_default_w"]),
+				PowerMax:      reading(c["power_max_w"]),
+				GraphicsClock: reading(c["clock_max_graphics_mhz"]),
+				MemoryClock:   reading(c["clock_max_memory_mhz"]),
+				Generation:    reading(c["pcie_gen_current"]),
+				MaxGeneration: reading(c["pcie_gen_max"]),
+				Width:         reading(c["pcie_width_current"]),
+				MaxWidth:      reading(c["pcie_width_max"]),
+			})
 		}
-		kept := &Object{}
-		for _, k := range CardKeys {
-			kept.set(k, card.Get(k))
-		}
-		d.Cards = append(d.Cards, kept)
 	}
 	return d
 }
 
-// ModelName is hw_sender.py::model_name: a model's name without the registry host it was pulled from.
+// ModelName returns a model's name without the registry host it was pulled from.
 func ModelName(name string) string {
 	first, rest, sep := strings.Cut(name, "/")
 	if sep && (strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost") {
@@ -258,15 +235,19 @@ func ModelName(name string) string {
 
 const mib = 1048576
 
-func megabytes(v any) any {
-	n, isInt := intValue(v)
-	if !isInt || n.Sign() < 0 {
+func megabytes(v any) *big.Int {
+	text, ok := integer(v)
+	if !ok {
 		return nil
 	}
-	return new(big.Int).Quo(n, big.NewInt(mib))
+	n, ok := new(big.Int).SetString(text, 10)
+	if !ok || n.Sign() < 0 {
+		return nil
+	}
+	return n.Quo(n, big.NewInt(mib))
 }
 
-// EngineModels is hw_sender.py::engine_models: what the engines this miner talks to hold, from their
+// EngineModels returns what the engines this miner talks to hold, from their
 // `/api/ps`, the card's engine first, then the judge's; eight at most.
 func EngineModels(env map[string]string, get func(string, time.Duration) (int, string, int), speeds map[string]float64) []any {
 	var ends []string
@@ -275,7 +256,7 @@ func EngineModels(env map[string]string, get func(string, time.Duration) (int, s
 		first = "http://ollama:11434"
 	}
 	for _, v := range []string{first, env["DENDRA_JUDGE_ENDPOINT"]} {
-		v = strings.TrimRight(pyStrip(v), "/")
+		v = strings.TrimRight(strings.TrimFunc(v, space), "/")
 		known := false
 		for _, e := range ends {
 			known = known || e == v
@@ -287,31 +268,25 @@ func EngineModels(env map[string]string, get func(string, time.Duration) (int, s
 	out := []any{}
 	for _, end := range ends {
 		code, body, _ := get(end+"/api/ps", EngineTimeout)
-		var doc *Object
-		if code == 200 {
-			v, _ := Loads(body)
-			doc, _ = v.(*Object)
+		if code != http.StatusOK {
+			continue
 		}
-		models, _ := doc.Get("models").([]any)
-		for _, m := range models {
-			model, isModel := m.(*Object)
-			if !isModel {
+		models, _ := object([]byte(body))["models"].([]any)
+		for _, v := range models {
+			m := wire.Obj(v)
+			name, ok := m["name"].(string)
+			if !ok {
 				continue
 			}
-			name, isText := model.Get("name").(string)
-			if !isText {
-				continue
+			model := engineModel{Name: ModelName(name), Size: megabytes(m["size"]), VRAM: megabytes(m["size_vram"])}
+			if speed, ok := speeds[name]; ok {
+				model.Speed = decimal(speed)
 			}
-			var wps any
-			if s, ok := speeds[name]; ok {
-				wps = s
+			out = append(out, model)
+			if len(out) == MaxModels {
+				return out
 			}
-			out = append(out, NewObject("name", ModelName(name), "size_mb", megabytes(model.Get("size")),
-				"size_vram_mb", megabytes(model.Get("size_vram")), "words_per_s", wps))
 		}
-	}
-	if len(out) > MaxModels {
-		out = out[:MaxModels]
 	}
 	return out
 }
@@ -321,129 +296,66 @@ var (
 	heightPattern  = regexp.MustCompile(`^[0-9]{1,20}$`)
 )
 
-// firstTruthy is `a or b or {}` over decoded values.
-func firstTruthy(vs ...any) any {
-	for _, v := range vs {
-		if truthy(v) {
-			return v
-		}
+// A missing or empty status section can also appear under its Go field name.
+func section(d wire.Object, name, alternate string) wire.Object {
+	m, ok := d[name].(wire.Object)
+	if d[name] == nil || ok && len(m) == 0 {
+		return wire.Obj(d[alternate])
 	}
-	return &Object{}
+	return m
 }
 
-// ChainStatus is hw_sender.py::chain_status over the answer of `dendrad status`: the network, the height and
+// ChainStatus reads the output of dendrad status for the network, the height and
 // whether the node is catching up (true only for a JSON true); ok false when they are not read.
 func ChainStatus(a Answer) (network string, height *big.Int, catching bool, ok bool) {
 	if !a.Ran || a.Code != 0 {
 		return "", nil, false, false
 	}
-	var doc any
-	parsed := false
-	for _, text := range []string{a.Out, a.Err} {
-		if v, err := Loads(text); err == nil {
-			doc, parsed = v, true
-			break
-		}
+	data := []byte(a.Out)
+	if !json.Valid(data) {
+		data = []byte(a.Err)
 	}
-	d, isObject := doc.(*Object)
-	if !parsed || !isObject {
-		return "", nil, false, false
-	}
-	info, _ := firstTruthy(d.Get("node_info"), d.Get("NodeInfo")).(*Object)
-	sync, _ := firstTruthy(d.Get("sync_info"), d.Get("SyncInfo")).(*Object)
-	network, _ = info.Get("network").(string)
+	d := object(data)
+	info := section(d, "node_info", "NodeInfo")
+	sync := section(d, "sync_info", "SyncInfo")
+	network = wire.Text(info["network"])
 	if !networkPattern.MatchString(network) {
 		return "", nil, false, false
 	}
-	var text string
-	switch h := sync.Get("latest_block_height").(type) {
-	case *big.Int:
-		text = h.String()
-	case string:
-		text = h
-	default:
+	h := sync["latest_block_height"]
+	text, ok := h.(string)
+	if !ok {
+		text, ok = integer(h)
+	}
+	if !ok || !heightPattern.MatchString(text) {
 		return "", nil, false, false
 	}
-	if !heightPattern.MatchString(text) {
+	height, ok = new(big.Int).SetString(text, 10)
+	if !ok || height.Sign() <= 0 {
 		return "", nil, false, false
 	}
-	height, _ = new(big.Int).SetString(text, 10)
-	if height.Sign() <= 0 {
-		return "", nil, false, false
-	}
-	catching, _ = sync.Get("catching_up").(bool)
+	catching, _ = sync["catching_up"].(bool)
 	return network, height, catching, true
 }
 
-// BuildBody is hw_sender.py::build_body: the exact bytes signed and sent, the fields the registry names and no
-// other, the last cards dropped until it fits MaxBody; and how many cards it carries.
-func BuildBody(d Detail, models []any, latency any, kit *uint64) ([]byte, int) {
-	var kitValue any
-	if kit != nil {
-		kitValue = *kit
-	}
-	cards := append([]any{}, d.Cards...)
-	tests := d.memory.rows(cards, kit, d.CardsState == "read")
-	encode := func() []byte {
-		doc := NewObject("schema", Schema, "kit_version", kitValue, "machine", d.Machine, "host", d.Host,
-			"cards_state", d.CardsState, "cards_reason", d.CardsReason, "cards", cards,
-			"engine", NewObject("models", models), "network", NewObject("latency_ms", latency), "memtest", tests)
-		if d.WorkVerdict != "" {
-			doc.set("work_model", d.WorkModel)
-			doc.set("work_model_verdict", d.WorkVerdict)
-		}
-		if d.NodeEnabled != nil {
-			doc.set("node_enabled", *d.NodeEnabled)
-		}
-		return []byte(Dumps(doc, ",", ":"))
-	}
-	body := encode()
-	for len(body) > MaxBody && len(cards) > 0 {
-		cards = cards[:len(cards)-1]
-		if d.CardsState == "read" {
-			tests = d.memory.rows(cards, kit, true)
-		}
-		body = encode()
-	}
-	for len(body) > MaxBody && len(tests) > 0 {
-		tests = tests[:len(tests)-1]
-		body = encode()
-	}
-	return body, len(cards)
-}
-
-func clip(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		r = r[:n]
-	}
-	return string(r)
-}
-
-// pyCode is the code as Python formats it: None when nothing answered.
-func pyCode(code int) string {
+// statusCode reports None when no server answered.
+func statusCode(code int) string {
 	if code == 0 {
 		return "None"
 	}
 	return fmt.Sprint(code)
 }
 
-// healthMark says whether the answer is exactly {"service": "dendra-hwreg", "status": "ok"} (hw_sender.py::HEALTH_MARK).
+// healthMark says whether the answer is exactly {"service": "dendra-hwreg", "status": "ok"}.
 func healthMark(code int, text string) bool {
 	if code != 200 {
 		return false
 	}
-	v, err := Loads(text)
-	o, isObject := v.(*Object)
-	if err != nil || !isObject || o.Len() != 2 {
-		return false
-	}
-	service, _ := o.Get("service").(string)
-	status, _ := o.Get("status").(string)
-	return o.Has("service") && o.Has("status") && service == "dendra-hwreg" && status == "ok"
+	o := object([]byte(text))
+	return len(o) == 2 && o["service"] == "dendra-hwreg" && o["status"] == "ok"
 }
 
-// OneRound is hw_sender.py::one_round. Nothing is signed before the registry answers, the identity is resolved
+// OneRound signs nothing until the registry answers, the identity is resolved
 // and the node gives a network and a height while not catching up; nothing is sent unsigned.
 func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	ident := Identity(keydir, asked)
@@ -468,12 +380,12 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 		return done(NoRegistry, "cannot read hardware registry health: "+text)
 	}
 	if !healthMark(code, text) {
-		return done(NoRegistry, fmt.Sprintf("%s does not answer as the hardware registry (HTTP %s): nothing is sent", HealthOf(report), pyCode(code)))
+		return done(NoRegistry, fmt.Sprintf("%s does not answer as the hardware registry (HTTP %s): nothing is sent", HealthOf(report), statusCode(code)))
 	}
 	if !strings.HasPrefix(ident, "dm1") {
 		return done(NoKey, "the daemon has not resolved this identity yet: nothing is signed")
 	}
-	node := pyStrip(env["DENDRA_NODE"])
+	node := strings.TrimFunc(env["DENDRA_NODE"], space)
 	network, height, catching, ok := ChainStatus(d.Status(node))
 	if !ok {
 		return done(NoChain, "the node's status gave no network and height: nothing is signed")
@@ -496,19 +408,27 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	if value, ok := env["DENDRA_NODE_ENABLED"]; ok && (value == "true" || value == "false") {
 		enabled := value == "true"
 		detail.NodeEnabled = &enabled
+		detail.NodeWhy = env["DENDRA_NODE_WHY"]
+		if enabled {
+			p := telemetry.ReadNodeProgress(env["DENDRA_NODE_PROGRESS"], now)
+			detail.Progress = &p
+		}
 	}
 	speeds := d.Speeds()
 	if speeds.Why != "" {
 		out["engine_speed"] = speeds.Why
 	}
 	body, cards := BuildBody(detail, EngineModels(env, d.Get, speeds.Values), latency, d.Kit())
+	if len(body) == 0 {
+		return done(Unsigned, "cannot encode the hardware report")
+	}
 	if !height.IsUint64() {
-		// relay_canon.py::canonical_message refuses a height out of U64 range, after the account is read.
+		// The signed message encodes the height as an unsigned 64-bit integer.
 		return done(Unsigned, "signing returned nothing (the height is beyond 64 bits): nothing is sent")
 	}
 	headers, err := d.Sign(body, ident, KindPrefix+network, height.Uint64(), node)
 	if err != nil {
-		return done(Unsigned, fmt.Sprintf("signing returned nothing (%s): nothing is sent", clip(err.Error(), 160)))
+		return done(Unsigned, fmt.Sprintf("signing returned nothing (%s): nothing is sent", wire.Clip(err.Error(), 160)))
 	}
 	if len(headers) == 0 {
 		return done(Unsigned, "signing returned nothing: nothing is sent")
@@ -526,14 +446,19 @@ func OneRound(asked, keydir string, env map[string]string, d Deps) Result {
 	return done(Refused, fmt.Sprintf("%s refused the report (HTTP %d)", report, pcode), "http_code", pcode)
 }
 
-// WriteStatus is hw_sender.py::write_status: the outcome only, never a fingerprint, a key or an area, written
-// as json.dump writes it; a file that cannot be written is skipped.
+// WriteStatus omits fingerprints, keys and location. A failed status write leaves the round unchanged.
 func WriteStatus(path string, r Result) {
-	doc := &Object{}
-	for _, k := range []string{"identity", "at", "outcome", "why", "cards", "http_code"} {
-		doc.set(k, r[k])
+	doc := struct {
+		Identity any `json:"identity"`
+		At       any `json:"at"`
+		Outcome  any `json:"outcome"`
+		Why      any `json:"why"`
+		Cards    any `json:"cards"`
+		Code     any `json:"http_code"`
+	}{r["identity"], r["at"], r["outcome"], r["why"], r["cards"], r["http_code"]}
+	if data := encode(doc, true); data != nil {
+		_ = wire.PrivateWrite(path, data)
 	}
-	_ = wire.PrivateWrite(path, []byte(Dumps(doc, ", ", ": ")))
 }
 
 // LineOf formats the log line of one round.
@@ -545,8 +470,6 @@ func LineOf(r Result, next time.Duration) string {
 		max(1, int(math.RoundToEven(next.Seconds()/60))))
 }
 
-// Sender is hw_sender.py::run_forever: a round after FirstDelay, then after NextDelay. Round makes one round,
-// writes the status file and the line, and returns the result and the next wait.
 type Sender struct {
 	Asked, Keydir, Status string
 	Env                   map[string]string
@@ -565,7 +488,10 @@ func (s *Sender) Round() (Result, time.Duration) {
 	func() {
 		defer func() {
 			if p := recover(); p != nil {
-				res = Result{"identity": s.Asked, "at": s.Deps.Now().Unix(), "outcome": Error, "why": clip(fmt.Sprintf("the round raised %v", p), 200)}
+				res = Result{
+					"identity": s.Asked, "at": s.Deps.Now().Unix(), "outcome": Error,
+					"why": wire.Clip(fmt.Sprintf("the round raised %v", p), 200),
+				}
 			}
 		}()
 		res = OneRound(s.Asked, s.Keydir, s.Env, s.Deps)

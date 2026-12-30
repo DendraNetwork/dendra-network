@@ -1,9 +1,4 @@
-// Package confine is the process confinement the miner applies once at startup (modea/confine.py, its process
-// part): no same-user ptrace and no core dump, no privilege gained later, private files by default, and, on
-// request, all memory locked out of swap. Everything is best effort and reported as applied or not; a root
-// operator still reads memory, and the report says so.
-//
-// ExecutableSHA256 supplies the binary measurement signed by the registered operator at bootstrap.
+// Package confine limits tracing, core dumps and privilege gains and makes new files private.
 package confine
 
 import (
@@ -16,16 +11,16 @@ import (
 	"strings"
 )
 
-// Note is the residual risk, always true, and said (modea/confine.py::apply_process_confinement).
+// Note describes the risk that remains after confinement.
 const Note = "best-effort process hardening: raises the bar against same-user, non-root snooping and against core " +
 	"dumps; a root operator is still able to read memory (only Mode B with MPC, or a TEE, closes that hole)."
 
-// Report is what was applied, with the field names of modea/confine.py::apply_process_confinement.
+// Report records which protections took effect.
 type Report struct {
 	Platform    string `json:"platform"`
 	NonDumpable bool   `json:"non_dumpable"`
 	NoNewPrivs  bool   `json:"no_new_privs"`
-	// NoNewPrivsWhy says why the flag is not on every thread; empty when it is (not in the Python report).
+	// NoNewPrivsWhy explains why some threads lack the flag. It is empty on success.
 	NoNewPrivsWhy     string `json:"no_new_privs_why,omitempty"`
 	CoreDumpsDisabled bool   `json:"core_dumps_disabled"`
 	Umask0077         bool   `json:"umask_0077"`
@@ -38,7 +33,6 @@ type Report struct {
 // MlockallRequested is DENDRA_MLOCKALL == "1" (off by default: it is costly on an inference process).
 func MlockallRequested(env func(string) string) bool { return env("DENDRA_MLOCKALL") == "1" }
 
-// platformName is Python's platform.system() for the systems the miner runs on.
 func platformName() string {
 	switch runtime.GOOS {
 	case "linux":
@@ -51,7 +45,7 @@ func platformName() string {
 	return strings.ToUpper(runtime.GOOS[:1]) + runtime.GOOS[1:]
 }
 
-// Apply applies the process confinement and returns what was applied (modea/confine.py::apply_process_confinement).
+// Apply reports which startup protections took effect.
 func Apply(mlockall bool) Report {
 	r := Report{Platform: platformName(), ResidualRootRisk: true, Note: Note, MlockallRequested: mlockall}
 	r.Umask0077 = setUmask()

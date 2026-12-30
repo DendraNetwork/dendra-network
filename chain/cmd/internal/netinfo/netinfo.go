@@ -7,43 +7,37 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/lines"
 )
 
-// infoValue is the character set of a value (miner.py::_NETWORK_INFO_VALUE, deploy/join.sh::_load_config_url).
+// infoValue restricts values to the characters accepted by deploy/join.sh.
 var infoValue = regexp.MustCompile(`^[A-Za-z0-9:/._@,-]+$`)
-
-// splitLines is Python's str.splitlines: every line boundary Python knows, not only "\n".
-func splitLines(s string) []string {
-	return strings.FieldsFunc(s, func(r rune) bool {
-		switch r {
-		case '\n', '\r', '\v', '\f', 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029:
-			return true
-		}
-		return false
-	})
-}
-
-func pyStrip(s string) string {
-	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
-}
 
 // Parse returns the values of the named keys. A line that is not KEY=VALUE, another key, or a value outside the character
 // set is dropped, and a later line wins.
 func Parse(text string, keys ...string) map[string]string {
+	out, _ := Read(text, keys...)
+	return out
+}
+
+// Read also reports requested keys that appeared without a valid assignment.
+func Read(text string, keys ...string) (map[string]string, []string) {
 	out := map[string]string{}
-	for _, line := range splitLines(text) {
-		line = pyStrip(line)
-		if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+	var invalid []string
+	for line := range lines.Nonempty(strings.ReplaceAll(text, "\x1f", " ")) {
+		k, v, ok := strings.Cut(line, "=")
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		if !slices.Contains(keys, k) || strings.HasPrefix(k, "#") {
 			continue
 		}
-		k, v, _ := strings.Cut(line, "=")
-		k, v = pyStrip(k), pyStrip(v)
-		if v != "" && slices.Contains(keys, k) && infoValue.MatchString(v) {
+		if ok && infoValue.MatchString(v) {
 			out[k] = v
+		} else {
+			invalid = append(invalid, k)
 		}
 	}
-	return out
+	return out, invalid
 }
 
 // WebSearchKey is the line that opens the web engines for the miners: "brave:20,bing:20:12", or "none".

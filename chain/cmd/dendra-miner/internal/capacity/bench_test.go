@@ -2,37 +2,43 @@ package capacity
 
 import "testing"
 
-// --post-to reaches 127.0.0.1 itself and nothing else: user information, another host, https, no port.
-func TestBenchTarget(t *testing.T) {
-	for raw, want := range map[string]bool{
-		"http://127.0.0.1:8080/capacity":                 true,
-		"http://127.0.0.1:9/capacity":                    true,
-		"http://127.0.0.1:@elsewhere.example/capacity":   false,
-		"http://127.0.0.1:8080@example.com/":             false,
-		"http://user@127.0.0.1:8080/":                    false,
-		"https://127.0.0.1:8080/":                        false,
-		"http://127.0.0.1/":                              false,
-		"http://127.0.0.1:0/":                            false,
-		"http://127.0.0.10:80/":                          false,
-		"http://localhost:80/":                           false,
-		"http://[::1]:80/":                               false,
-		"http://127.0.0.1:80.elsewhere.example/capacity": false,
-		"": false,
-	} {
-		if got := BenchTarget(raw); got != want {
-			t.Errorf("BenchTarget(%q) = %v, want %v", raw, got, want)
-		}
+func TestSignedCapacityBytes(t *testing.T) {
+	dir := writeInventory(t, `{"node_id":"n", "gpu_count":1, "cpu":"A`+"\x7f"+`<&Ω", "cards":[{"x":1.0e2,"id":"\u0041"}], "kit_version":0}`)
+	env := map[string]string{"DENDRA_CAPACITY_URL": "https://capacity.example/capacity", "DENDRA_SLOT": "1"}
+	const want = `{"node_id":"n","gpu_count":1,"cpu":"A\u007f<&\u03a9","cards":[{"x":1.0e2,"id":"\u0041"}],"miner_ids":["dm1x"],"host_share":"secondary","judge_role":"off","judge_mode":"none"}`
+	var signed, posted string
+	d := deps(t, nil)
+	d.Sign = func(body []byte, _, _, _ string) (map[string]string, error) {
+		signed = string(body)
+		return map[string]string{"signature": "s"}, nil
+	}
+	d.Post = func(_ string, body []byte, _ map[string]string) (int, string, string) {
+		posted = string(body)
+		return 200, "", "{}"
+	}
+	r := OneRound("dm1x", dir, env, d)
+	if signed != want || posted != want || r.Outcome() != Sent {
+		t.Fatalf("signed %s, posted %s, result %v", signed, posted, r)
 	}
 }
 
-// json.dumps with ensure_ascii escapes `DEL` (U+007F), in a string written here and in the inventory copied.
-func TestQuoteAndASCIIEscapeDEL(t *testing.T) {
-	bs := string(rune(92))
-	del := string(rune(0x7f))
-	if got, want := Quote("a"+del+"b~"), `"a`+bs+`u007fb~"`; got != want {
-		t.Fatalf("Quote %q, want %q", got, want)
+func TestRegistryRequiresTextOperator(t *testing.T) {
+	a := Answer{Ran: true, Out: `{"miner":{"miner_id":"dm1x","operator":123}}`}
+	if state, _ := Registration("dm1x", "123", a); state == Registered {
+		t.Fatal("numeric operator authorized signing")
 	}
-	if got, want := string(ASCII([]byte(`{"cpu":"a`+del+`b~"}`))), `{"cpu":"a`+bs+`u007fb~"}`; got != want {
-		t.Fatalf("ASCII %q, want %q", got, want)
+}
+
+func TestCapacityChecksMinerID(t *testing.T) {
+	a := Answer{Ran: true, Out: `{"miner":{"miner_id":"other","operator":"a"}}`}
+	if state, _ := Registration("m", "a", a); state != Unread {
+		t.Errorf("unrelated registration gave %s", state)
+	}
+}
+
+func TestCapacityWithoutOptionalFields(t *testing.T) {
+	a := Answer{Ran: true, Out: `{"miner":{"miner_id":"dm1bench","operator":"dendra1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc599hjs2","creator":"dendra1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc599hjs2","enc_pubkey":"0900000000000000000000000000000000000000000000000000000000000000"}}`}
+	if got, why := Registration("dm1bench", "dendra1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc599hjs2", a); got != Registered {
+		t.Fatal(got, why)
 	}
 }

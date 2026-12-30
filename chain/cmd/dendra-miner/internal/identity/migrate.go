@@ -3,52 +3,34 @@ package identity
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/gofrs/flock"
+
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The armor `keys export` prints opens with five dashes and BEGIN and closes with five dashes and END
-// (modea/keyring.py::ARMOR_BEGIN, ARMOR_END). The markers are composed from parts, as there: the publication's
-// secret scan refuses the opening of a private-key block wherever it appears, source files included.
+// Assemble the armor delimiters so the publication check sees no literal key header.
 var (
 	armorDashes = strings.Repeat("-", 5)
 	armorBegin  = armorDashes + "BEGIN"
 	armorEnd    = armorDashes + "END"
 )
 
-// kvLine prints one key=value line, the value on one line (modea/keyring.py::_kv).
+// kvLine prints one key=value line, the value on one line.
 func kvLine(w io.Writer, k, v string) { fmt.Fprintln(w, k+"="+strings.Join(strings.Fields(v), " ")) }
 
-// pyTruthText is Python's `str(v or "")` for a value decoded from JSON: "" for a false value, the text of
-// a string, True for true, the digits of a number. A list or an object that is not empty has no address
-// shape and is read as "" here; modea/keyring.py would print its repr.
-func pyTruthText(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case bool:
-		if x {
-			return "True"
-		}
-	case json.Number:
-		if f, err := x.Float64(); err == nil && f != 0 {
-			return x.String()
-		}
-	}
-	return ""
-}
-
-// Plan is modea/keyring.py::plan: what deploy/testnet-miner/encrypt-keys.sh needs to decide, as key=value
-// lines, read from the disk and from dendrad; it writes nothing. settings is the application's app.json
-// (`--app-settings -`), nil when none was given.
+// Plan writes the keyring checks used by the encryption script as key=value lines.
 func Plan(keydir string, settings *string, w io.Writer) {
 	d := KeyringDirFor(keydir)
 	state, err := DiskState(d)
@@ -86,9 +68,7 @@ func Plan(keydir string, settings *string, w io.Writer) {
 			kvLine(w, "why", val)
 		}
 	}
-	// An encrypted keyring is "already done" only when it opens: `opens` is yes only on a positive reading,
-	// the identity's key read back under the passphrase, or, with no identity resolved yet, every key the
-	// disk holds read by dendrad.
+	// An encrypted keyring counts as migrated only if it opens.
 	if state == BackendFile {
 		opened := false
 		if mid != "" {
@@ -122,22 +102,14 @@ func Plan(keydir string, settings *string, w io.Writer) {
 		kvLine(w, "recovery", "unread")
 	}
 	kvLine(w, "recovery_address", head.Address)
-	// The application keeps the last address whose words were typed back, and the list of every such
-	// address: this identity's address is confirmed when either names it; otherwise the last one is
-	// reported, and the caller compares it with this identity's address.
+	// Accept either the last confirmed address or a match in the saved list.
 	confirmed := ""
 	if settings != nil && *settings != "" {
-		// One JSON value and nothing after it, as json.loads reads it; numbers kept as their text.
-		var s any
-		dec := json.NewDecoder(strings.NewReader(*settings))
-		dec.UseNumber()
-		if dec.Decode(&s) != nil {
-			s = nil
-		} else if _, err := dec.Token(); err != io.EOF {
-			s = nil
-		}
-		if m, ok := s.(map[string]any); ok {
-			confirmed = pyTruthText(m["recovery_confirmed_address"])
+		if m, err := wire.Parse([]byte(*settings)); err == nil {
+			confirmed = wire.Text(m["recovery_confirmed_address"])
+			if strings.ContainsFunc(confirmed, unicode.IsSpace) {
+				confirmed = ""
+			}
 			mine := ""
 			if asked && st == KeyPresent {
 				mine = val
@@ -155,17 +127,6 @@ func Plan(keydir string, settings *string, w io.Writer) {
 	kvLine(w, "confirmed_address", confirmed)
 }
 
-// pyRepr is Python's repr of a str, for the text of a failed read-back (single quotes unless the text holds
-// one and no double quote; the backslash, the quote and the line breaks escaped).
-func pyRepr(s string) string {
-	q := "'"
-	if strings.Contains(s, "'") && !strings.Contains(s, `"`) {
-		q = `"`
-	}
-	r := strings.NewReplacer(`\`, `\\`, q, `\`+q, "\n", `\n`, "\r", `\r`, "\t", `\t`)
-	return q + r.Replace(s) + q
-}
-
 func orElse(a, b string) string {
 	if a != "" {
 		return a
@@ -173,7 +134,7 @@ func orElse(a, b string) string {
 	return b
 }
 
-// tokenURLSafe is secrets.token_urlsafe(n): n random bytes, base64url without padding.
+// tokenURLSafe encodes n random bytes as unpadded base64url.
 func tokenURLSafe(n int) (string, error) {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -182,17 +143,17 @@ func tokenURLSafe(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// sealedFiles are the key files of mid sealed by a migration, in the order modea/keyring.py::seal_files
-// walks them, with their associated data.
+// sealedFiles lists the keys in migration order with the associated data used to seal each one.
 func sealedFiles(mid string) [][2]string {
-	return [][2]string{{mid + ".sk", AADEncryption}, {mid + ".vrf", AADVRF}, {mid + ".attestkey", AADAttest}, {RecoveryName, AADRecovery}}
+	return [][2]string{
+		{mid + ".sk", AADEncryption},
+		{mid + ".vrf", AADVRF},
+		{mid + ".attestkey", AADAttest},
+		{RecoveryName, AADRecovery},
+	}
 }
 
-// Migrate is modea/keyring.py::migrate: test -> file, in place. Every key is exported from keyring-test and
-// imported into keyring-file under the passphrase; keyring-test is removed only once every key reads back,
-// from keyring-file, with the address it had. On any failure before that, keyring-file is removed and
-// keyring-test is left as it was. Then the key files are sealed. Prints key=value lines; 0 done, 1 failed,
-// 2 refused.
+// Migrate checks every record and index before removing the source. It then seals the identity files.
 func Migrate(keydir string, w io.Writer) int {
 	d := KeyringDirFor(keydir)
 	refused := func(why string) int {
@@ -208,90 +169,65 @@ func Migrate(keydir string, w io.Writer) int {
 	if err != nil {
 		return refused(err.Error())
 	}
-	if state != BackendTest {
+	src := &Keyring{Backend: BackendTest, Dir: d, Source: "none", State: BackendTest}
+	if state != BackendTest && state != "both" {
+		// DiskState ignores files such as a renamed key and broken symbolic links.
+		rows, err := migrationEntries(src)
+		if err != nil {
+			return refused(err.Error())
+		}
+		if len(rows) != 0 {
+			return refused(migrationProblem(src, rows[0].Name()).Error())
+		}
 		return refused(fmt.Sprintf("the keyring state is '%s', not 'test': nothing to migrate", state))
+	}
+	// Serialize migrations without adding a file to either keyring.
+	lock := flock.New(d, flock.SetFlag(os.O_RDONLY))
+	if ok, err := lock.TryLock(); err != nil || !ok {
+		return refused("cannot lock keyring-test. Back up the keyrings and wait for other migrations before retrying")
+	}
+	defer lock.Close()
+	dst := &Keyring{Backend: BackendFile, Dir: d, Pass: pass, Source: "file", State: "none", PassFile: path}
+	if err := checkMigrationTarget(dst); err != nil {
+		return refused(err.Error())
+	}
+	if state == "both" {
+		return refused("the keyring changed. Back up both keyrings and check their contents before retrying")
 	}
 	if source != "file" || pass == "" || utf8.RuneCountInString(pass) < MinPassphrase {
 		return refused("no usable passphrase file at " + path)
 	}
-	src := &Keyring{Backend: BackendTest, Dir: d, Source: "none", State: BackendTest}
-	dst := &Keyring{Backend: BackendFile, Dir: d, Pass: pass, Source: "file", State: "none", PassFile: path}
-	names, _ := KeyNames(d, BackendTest)
-	expected := map[string]string{}
-	for _, n := range names {
-		st, val := src.ReadKey(n)
-		if st != KeyPresent {
-			kvLine(w, "result", "failed")
-			kvLine(w, "why", fmt.Sprintf("%s does not read in the test keyring: %s", n, val))
-			return 1
-		}
-		expected[n] = val
+	names, err := KeyNames(d, BackendTest)
+	if err != nil {
+		return refused(err.Error())
 	}
-	work, err := os.MkdirTemp("", "dendra-migrate-")
+	if len(names) == 0 {
+		return refused("no key records found in keyring-test: nothing was migrated")
+	}
+	before, err := migrationFiles(src)
+	if err != nil {
+		return refused(err.Error())
+	}
+	keys, err := migrationKeys(src, before)
+	if err != nil {
+		return refused(err.Error())
+	}
+	copied, err := migrateKeys(src, dst, keys, before, w)
 	if err != nil {
 		kvLine(w, "result", "failed")
-		kvLine(w, "why", "no private working directory: "+err.Error())
+		kvLine(w, "why", err.Error())
+		if checkUnchanged(src, before) == nil && rollbackMigration(dst, keys, copied) {
+			kvLine(w, "rolled_back", "keyring-file removed, keyring-test left as it was")
+		}
 		return 1
 	}
-	failure := func() error {
-		if err := os.Chmod(work, 0o700); err != nil {
-			return err
-		}
-		for _, n := range names {
-			exp, err := tokenURLSafe(24)
-			if err != nil {
-				return err
-			}
-			rc, out, stderr := src.run(exp+"\n", append([]string{"keys", "export", n}, src.Flags()...)...)
-			armor := out + stderr
-			i, j := strings.Index(armor, armorBegin), strings.LastIndex(armor, armorEnd)
-			if rc != 0 || i < 0 || j < 0 {
-				return fmt.Errorf("export of %s failed: %s", n, LastLine(orElse(stderr, out)))
-			}
-			end := len(armor)
-			if k := strings.Index(armor[j:], "\n"); k > 0 {
-				end = j + k
-			}
-			file := filepath.Join(work, n+".armor")
-			body := strings.TrimRightFunc(armor[i:end], unicode.IsSpace) + "\n"
-			f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-			if err != nil {
-				return err
-			}
-			_, werr := f.WriteString(body)
-			if cerr := f.Close(); werr == nil {
-				werr = cerr
-			}
-			if werr != nil {
-				os.Remove(file)
-				return werr
-			}
-			rc, out, stderr = dst.run(exp+"\n", append([]string{"keys", "import", n, file}, dst.Flags()...)...)
-			os.Remove(file)
-			if rc != 0 {
-				return fmt.Errorf("import of %s failed: %s", n, orElse(Explain(stderr), LastLine(orElse(stderr, out))))
-			}
-		}
-		for _, n := range names {
-			st, val := dst.ReadKey(n)
-			if st != KeyPresent || val != expected[n] {
-				return fmt.Errorf("%s reads back from keyring-file as %s, expected %s", n, pyRepr(val), expected[n])
-			}
-			kvLine(w, "verified", n+" "+val)
-		}
-		return nil
-	}()
-	if failure != nil {
-		kvLine(w, "result", "failed")
-		kvLine(w, "why", failure.Error())
+	if err := checkUnchanged(dst, copied); err != nil {
+		return refused(err.Error())
 	}
-	os.RemoveAll(work)
-	if failure != nil {
-		os.RemoveAll(filepath.Join(d, backendDir(BackendFile)))
-		kvLine(w, "rolled_back", "keyring-file removed, keyring-test left as it was")
-		return 1
+	if err := checkUnchanged(src, before); err != nil {
+		return refused(err.Error())
 	}
-	if err := os.RemoveAll(filepath.Join(d, backendDir(BackendTest))); err != nil {
+	if err := removeMigrationFiles(src, before); err != nil {
 		kvLine(w, "why", "keyring-test could not be removed: "+err.Error())
 		return 1
 	}
@@ -315,14 +251,93 @@ func Migrate(keydir string, w io.Writer) int {
 		}
 	}
 	kvLine(w, "result", "migrated")
-	kvLine(w, "keys", strconv.Itoa(len(names)))
+	kvLine(w, "keys", strconv.Itoa(len(keys)))
 	return 0
+}
+
+// Finish every import before reading back any address.
+func migrateKeys(src, dst *Keyring, keys []migrationKey, before fileDigests, w io.Writer) (fileDigests, error) {
+	work, err := os.MkdirTemp("", "dendra-migrate-")
+	if err != nil {
+		return nil, fmt.Errorf("no private working directory: %w", err)
+	}
+	defer os.RemoveAll(work)
+	if err := os.Chmod(work, 0o700); err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if err := copyKey(src, dst, key.name, work); err != nil {
+			return nil, fmt.Errorf("%v. %w", err, migrationProblem(src, key.name+".info"))
+		}
+	}
+	copied, err := migrationFiles(dst)
+	if err != nil {
+		return nil, err
+	}
+	for _, file := range slices.Sorted(maps.Keys(before)) {
+		if _, ok := copied[file]; !ok {
+			return copied, migrationProblem(dst, file)
+		}
+	}
+	for _, key := range keys {
+		st, val := dst.ReadKey(key.name)
+		if st != KeyPresent || val != key.address {
+			return copied, fmt.Errorf("%s reads back incorrectly. %w", key.name, migrationProblem(dst, key.name+".info"))
+		}
+	}
+	if err := checkIndexes(dst, copied, keys); err != nil {
+		return copied, err
+	}
+	if err := checkUnchanged(dst, copied); err != nil {
+		return copied, err
+	}
+	for _, key := range keys {
+		kvLine(w, "verified", key.name+" "+key.address)
+	}
+	return copied, nil
+}
+
+func copyKey(src, dst *Keyring, n, work string) error {
+	exp, err := tokenURLSafe(24)
+	if err != nil {
+		return err
+	}
+	rc, out, stderr := src.run(exp+"\n", append([]string{"keys", "export", n}, src.Flags()...)...)
+	armor := out + stderr
+	i, j := strings.Index(armor, armorBegin), strings.LastIndex(armor, armorEnd)
+	if rc != 0 || i < 0 || j < 0 {
+		return fmt.Errorf("export of %s failed: %s", n, LastLine(orElse(stderr, out)))
+	}
+	end := len(armor)
+	if k := strings.Index(armor[j:], "\n"); k > 0 {
+		end = j + k
+	}
+	file := filepath.Join(work, n+".armor")
+	body := strings.TrimRightFunc(armor[i:end], unicode.IsSpace) + "\n"
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(body)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(file)
+		return werr
+	}
+	rc, out, stderr = dst.run(exp+"\n", append([]string{"keys", "import", n, file}, dst.Flags()...)...)
+	os.Remove(file)
+	if rc != 0 {
+		return fmt.Errorf("import of %s failed: %s", n, orElse(Explain(stderr), LastLine(orElse(stderr, out))))
+	}
+	return nil
 }
 
 // errNoYes is the refusal of a migration asked without --yes.
 var errNoYes = errors.New("migrate changes the keyring: --yes is required")
 
-// MigrateRefusedWithoutYes prints the refusal of a migration asked without --yes (modea/keyring.py::main).
+// MigrateRefusedWithoutYes prints the refusal of a migration asked without --yes.
 func MigrateRefusedWithoutYes(w io.Writer) int {
 	kvLine(w, "result", "refused")
 	kvLine(w, "why", errNoYes.Error())

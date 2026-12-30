@@ -4,9 +4,7 @@
 #   bash .github/release_notes.sh --title <tag>              # one line: the release title
 #   bash .github/release_notes.sh <tag> <repository-url>     # the notes, Markdown, on stdout
 #
-# Run from the root of the tagged tree. The title uses its release number. The mainnet notes
-# carry the release section of CHANGELOG.md and instructions for the mainnet kit. The testnet
-# notes also give the two internal version fields. Both paths validate VERSION before writing.
+# Validate the version gates before writing the title or the notes.
 set -euo pipefail
 
 die(){ echo "release_notes.sh: $*" >&2; exit 1; }
@@ -31,38 +29,18 @@ field(){
   [[ "$v" =~ ^[0-9]+$ ]] || die "VERSION: '$1' is missing or not a number ('$v')"
   printf '%s' "$((10#$v))"
 }
-KV="$(field kit_version)"
-CE="$(field consensus_epoch)"
+field kit_version >/dev/null
+field consensus_epoch >/dev/null
 
 if [ "$TITLE" = 1 ]; then
   printf 'Dendra %s\n' "$TAG"
   exit 0
 fi
 [ -n "$URL" ] || die "the notes need the repository URL: release_notes.sh <tag> <repository-url>"
-NAME="${URL##*/}"
-# Major 0 is the testnet's line; from major 1 a release is the mainnet's, and its notes give the commands of the
-# mainnet kit (deploy/mainnet-miner/) instead of the testnet kit's (deploy/join.sh).
-MAINNET=0
-[[ "$TAG" == v0.* ]] || MAINNET=1
-
-# The update instruction is the kit's own, read from deploy/join.sh::kit_update_hint in the tagged tree: its git
-# words are never retyped here, since a second copy would drift from the one the kit prints. Unreadable -> an
-# error, like a missing gate: notes that cannot say how to update are not written.
-UPD=""
-if [ "$MAINNET" = 0 ]; then
-[ -r deploy/join.sh ] || die "deploy/join.sh is missing: the update instruction (kit_update_hint) cannot be read"
-UPD="$(sed -n '/^kit_update_hint(){/,/^}/p' deploy/join.sh | tr -d '\r' \
-       | sed -n 's/.*printf .cd %s && \(git fetch origin [^,]*\), then re-run.*/\1/p' | head -1)"
-[[ "$UPD" == "git fetch origin "* ]] || die "deploy/join.sh: the git words of kit_update_hint could not be read"
-# kit_update_hint fills the tag in with printf; the notes name the tag they are written for.
-UPD="${UPD//%s/$TAG}"
-[[ "$UPD" != *%* ]] || die "deploy/join.sh: the git words of kit_update_hint carry a printf field other than the tag: $UPD"
-else
   # The two scripts the mainnet notes name must be in the tagged tree.
   for _f in deploy/mainnet-miner/install.sh deploy/mainnet-miner/kit_update.sh; do
     [ -r "$_f" ] || die "$_f is missing: the notes of a mainnet release cannot name it"
   done
-fi
 
 # The upgrade plans this tree's binary registers, read by the tree's own reader (deploy/shared/upgrade-plans.sh,
 # which moves nothing). A tree that registers one is the release of a governed upgrade: a network on an
@@ -71,9 +49,9 @@ fi
 # are not written.
 [ -r deploy/shared/upgrade-plans.sh ] || die "deploy/shared/upgrade-plans.sh is missing: the upgrade plans of this tree cannot be read"
 PLANS_OUT="$(bash deploy/shared/upgrade-plans.sh . 2>/dev/null || true)"
-PLANS_STATE=""; PLANS=""; PLANS_WHY=""
+PLANS_STATE=""; PLANS_WHY=""
 while IFS= read -r _l; do
-  case "$_l" in plans_state=*) PLANS_STATE="${_l#*=}" ;; plans=*) PLANS="${_l#*=}" ;; plans_why=*) PLANS_WHY="${_l#*=}" ;; esac
+  case "$_l" in plans_state=*) PLANS_STATE="${_l#*=}" ;; plans_why=*) PLANS_WHY="${_l#*=}" ;; esac
 done <<< "$PLANS_OUT"
 case "$PLANS_STATE" in
   read|none) : ;;
@@ -144,32 +122,10 @@ SECTION="$(awk -v t="$TAG" -v base="$URL/blob/$TAG/" -v raw="$URL/raw/$TAG/" '
   || die "the section '## $TAG' of CHANGELOG.md leaves a code block open"
 [[ "$SECTION" =~ [^[:space:]] ]] || die "the section '## $TAG' of CHANGELOG.md is empty"
 
-if [ "$MAINNET" = 0 ]; then printf 'Kit version **%s** · consensus epoch **%s**\n\n' "$KV" "$CE"; fi
 printf '## What changed\n\n%s\n\n' "$SECTION"
 
-if [ "$MAINNET" = 0 ]; then
-cat <<'EOF'
-## Do I need to update?
-
-Two numbers, and they do not mean the same thing. The network publishes both in `network-info.txt` and
-this tree carries both in `VERSION`, so the comparison needs no one's word.
-
-| | If yours differs |
-|---|---|
-| **consensus_epoch** | Your binary takes different state transitions: a **fork**. The node syncs, then halts on an AppHash mismatch, which looks like a network problem and is not one. `deploy/join.sh` **refuses**. |
-| **kit_version** | The scripts and services **you** run are behind on fixes. The node still joins; `deploy/join.sh` **warns**. A defect there is silent by nature, since the code does its job badly rather than failing, so update when convenient. |
-
-EOF
-cat <<'EOF'
-The version number follows these two gates: the minor number moves with `consensus_epoch`, the patch
-number with `kit_version` alone. A change that moves neither is republished without a number, save an
-exceptional release whose section says why (`CHANGELOG.md`).
-
-EOF
-else
-  printf '## Do I need to update?\n\nRun the update command below to check your installation.\n\n'
-fi
-if [ "$PLANS_STATE" = read ] && [ "$MAINNET" = 1 ]; then
+printf '## Do I need to update?\n\nRun the update command below to check your installation.\n\n'
+if [ "$PLANS_STATE" = read ]; then
   cat <<'EOF'
 ## A governed upgrade
 
@@ -177,28 +133,11 @@ A network upgrading to these rules switches at the block height set by the appro
 Check the release announcement for any action your node needs before that height.
 
 EOF
-elif [ "$PLANS_STATE" = read ]; then
-  BT='`'; PLAN_LIST=""
-  for _p in $PLANS; do PLAN_LIST="${PLAN_LIST:+$PLAN_LIST, }$BT$_p$BT"; done
-  printf '## A governed upgrade\n\n'
-  printf 'This tree registers the upgrade plan %s (`upgradePlans` of `chain/app/upgrades.go`). A network\n' "$PLAN_LIST"
-  printf 'on an earlier epoch moves to epoch %s through that plan, at the height its proposal sets, not when this\n' "$CE"
-  cat <<'EOF'
-release is published. Until the network's `network-info.txt` declares that epoch, `deploy/join.sh` refuses
-this tree. Before the chain applies the plan, the refusal names the release of the declared epoch to install
-instead; once the chain has applied it, or the kit's node stands at its halt, it prints the re-run with
-`--after-upgrade <plan>`. A kit whose automatic update is on stages this release at its daily run, or with a
-run of `deploy/testnet-miner/kit_update.sh` by hand where the section of this release in `CHANGELOG.md` asks
-for one, and applies it when its node halts at the plan's height. From that halt until `network-info.txt` declares the new epoch, no new installation
-works. The commands below hold once it does.
-
-EOF
 fi
 cat <<'EOF'
 ## Join the network
 
 EOF
-if [ "$MAINNET" = 1 ]; then
 cat <<'EOF'
 For a new installation, follow the [mainnet miner guide](https://miner.dendranetwork.com/#install).
 It shows how to verify the signed kit and read the install plan before making changes.
@@ -216,29 +155,6 @@ The first command shows the proposed update. The updater selects a signed releas
 network rules and rolls back if installation fails.
 
 EOF
-else
-l '```' \
-  "git clone $URL.git && cd $NAME" \
-  'CONFIG_URL=https://testnet-api.dendranetwork.com/network-info.txt bash deploy/join.sh --judge' \
-  '```'
-cat <<'EOF'
-
-Already have a clone? Each publication of this repository is a new single commit, so `git pull`
-refuses. From the clone, the kit's update instruction (`deploy/join.sh`, `kit_update_hint`):
-
-EOF
-l '```' "$UPD" '```'
-cat <<'EOF'
-
-then run `deploy/join.sh` again with the same options as the first time. The tag is verified with the
-signers file of the tree the clone sits on before anything moves (a clone without `docker/RELEASE_SIGNERS`
-cannot run that step: run `deploy/install.sh` instead, which chooses its trust root and says how).
-`checkout --detach` refuses rather than overwrite a file git does not track, and the tree the clone leaves
-stays on the branch the command names until the next update. `deploy/install.sh` keeps none of the options it was first given, so running
-it again is not the same update.
-
-EOF
-fi
 cat <<'EOF'
 ## Binaries
 
@@ -334,18 +250,3 @@ one with `dendra-updater image-pin` before pinning its reference on the host.
 gate in front of its node, built from `dendra/ops/hote/mainnet-host/rpc-gate/`, and the accounts service,
 built from `dendra/ops/hote/mainnet-host/accounts/Dockerfile` with this release's sources of `chain/`.
 EOF
-if [ "$MAINNET" = 0 ]; then
-cat <<'EOF'
-
-## Prebuilt node image
-
-`node-image.txt` names the node image this release built, by digest: one reference for `linux/amd64` and
-`linux/arm64`. It is attached after the release is published, by a separate job, and only when its gate
-passed: that job copied `dendrad` out of each platform's image and compared its SHA-256 with the matching
-`linux` line of `SHA256SUMS.binaries` (`.github/node_image_gate.sh`), so the image runs the binary this
-release publishes. A release without `node-image.txt` has no prebuilt node image. `deploy/join.sh` reads the image from `docker/NODE_IMAGE`
-in the clone, never from the network, and applies it to a new node only: a node that already holds chain
-state keeps the binary it holds it with. Until the two lines of `node-image.txt` are committed to the tree
-it clones, and on an engine of another platform, it builds the node image from the clone.
-EOF
-fi

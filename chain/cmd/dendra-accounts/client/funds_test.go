@@ -247,7 +247,7 @@ func TestFundsRefusesAnInconsistentIndex(t *testing.T) {
 			n.pageTotal = map[int]int{2: 149}
 			return n
 		}, "the index changed between two pages"},
-		"another network":    {func() *fundsNode { n := funded(); n.chain = "dendra-testnet"; return n }, "another network"},
+		"another network":    {func() *fundsNode { n := funded(); n.chain = "dendra-other"; return n }, "another network"},
 		"unconfirmed height": {func() *fundsNode { n := funded(); n.badHeight = true; return n }, "historical height"},
 		"unreadable balance": {func() *fundsNode { n := funded(); n.balance = "-1"; return n }, "cannot read the workload balance"},
 	}

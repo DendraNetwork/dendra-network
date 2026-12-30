@@ -10,17 +10,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// The record of a model, as the kit reads it from `query modelregistry models --output json`: what it needs to
-// decide whether this machine can serve the model (the serve gate, serve.go) and, later, whether it fits
-// (min_mem_mb, kind). The shapes are the chain's (proto/dendra/modelregistry/v1/model.proto: kind, min_mem_mb 11,
-// artifacts 12, engines 18, compute 23), read through x/modelregistry/types so that a field means one thing on
-// both sides.
-//
-// Rule of zero: a field the record omits is the zero of its type, which proto3 leaves out of the JSON; a record of
-// a chain before G8 has neither compute nor merkle_root, and the gate takes what it cannot check as unknown. A
-// field present and unreadable is never a default: an enum this kit does not know, a compute configuration or a
-// weights artifact that does not read makes the record Unreadable, and the gate serves no Unreadable model. The
-// kind, read first, is kept on an Unreadable record, so that the registry still knows its judge.
+// Retain the model kind even when other fields fail validation so the registry can still identify its judge.
 
 // Artifact is one file of a model.
 type Artifact struct {
@@ -45,8 +35,7 @@ type Fiche struct {
 // HasCompute reports whether the record carries a compute configuration (a record of a chain before G8 has none).
 func (f Fiche) HasCompute() bool { return f.Compute != (modelregistrytypes.ComputeConfig{}) }
 
-// Payload is the weights and adapter artifacts, the files a commit's weights_hash can name
-// (x/modelregistry/types/model.go::Model.WeightsMatch).
+// Payload lists the weights and adapters that determine the model digest.
 func (f Fiche) Payload() []Artifact {
 	var out []Artifact
 	for _, a := range f.Artifacts {
@@ -81,7 +70,6 @@ func enumOf(v any, byName map[string]int32, byNumber map[int32]string) (int32, b
 	return int32(n), true
 }
 
-// textOf reads a string field; absent is "".
 func textOf(d wire.Object, snake, camel string) (string, bool) {
 	v := field(d, snake, camel)
 	if v == nil {
@@ -178,9 +166,7 @@ func ReadFiche(m wire.Object) Fiche {
 	return f
 }
 
-// readArtifact reads one artifact; why is "" when it reads. A weights or adapter artifact needs every field the
-// kit checks a download against: its sha256 as 64 lowercase hex digits, its size above zero, and its merkle root
-// as 64 lowercase hex digits when present (absent on a chain before G8, read as "", which the gate cannot check).
+// Require the digest, size and Merkle root used to verify a download.
 func readArtifact(d wire.Object) (Artifact, string) {
 	var a Artifact
 	if d == nil {

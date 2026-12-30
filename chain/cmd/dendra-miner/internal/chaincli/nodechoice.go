@@ -12,29 +12,18 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
-// NodeCheckEvery is how often the choice between this machine's node and the network's is read again (a chosen
-// bound, not a measured one: a minute moves a miner to its own node soon after the sync ends, and back to the
-// network's soon after its own stops, for one small local request).
+// NodeCheckEvery bounds how long the process relies on a previous sync decision.
 const NodeCheckEvery = time.Minute
 
-// NodeMaxLag is how old the newest block of this machine's node may be for the node to count as synced. CometBFT
-// says catching_up=false once its block sync has ended, and keeps saying it when the node later loses its peers and
-// stops: a node that has not moved for two minutes (24 blocks at 5 s) is behind, whatever the flag says. A clock of
-// this machine ahead of the chain's makes a synced node look behind, and a clock behind it by more than the bound
-// makes its blocks look dated ahead: either way the miner uses the network's node, the direction that costs nothing
-// but a remote request.
+// NodeMaxLag limits clock skew in either direction before falling back to the public node.
 const NodeMaxLag = 2 * time.Minute
 
 // NodeStatusTimeout bounds one status reading of this machine's node; a query sent to it gets Timeout (runner.go).
 const NodeStatusTimeout = 3 * time.Second
 
-// nodeStatusBound bounds the status document of this machine's node.
 const nodeStatusBound = 1 << 20
 
-// NodeChoice is the node every call of this process goes to (R274): this machine's node (Local) while its status
-// says it is synced, the network's (Remote, the declaration's node or the settings' node) otherwise. It is read
-// again every Period at most, so a miner moves to its own node once the sync ends and back when it stops. A call
-// made while a reading runs takes the last answer; before the first one, the network's node.
+// NodeChoice prefers a synced local node and keeps using the last decision during a probe.
 type NodeChoice struct {
 	Local, Remote, ChainID string
 	// Period is the delay between two readings; zero is NodeCheckEvery.
@@ -53,7 +42,6 @@ type NodeChoice struct {
 	said     bool
 }
 
-// Node is the node a call made now goes to.
 func (n *NodeChoice) Node() string {
 	now := n.now()
 	n.mu.Lock()
@@ -112,10 +100,7 @@ func (n *NodeChoice) now() time.Time {
 	return time.Now()
 }
 
-// LocalReady reads the status document of this machine's node (the RPC's /status, inside its JSON-RPC envelope or
-// not) and answers "" when the node may be used now, or why not: another network than chainID, a block sync under
-// way (catching_up true, or not a JSON boolean: an absent flag is never read as synced), no block yet, or a newest
-// block older than maxLag at now, or dated more than maxLag after it.
+// LocalReady checks the chain, sync state and block time reported by the local node.
 func LocalReady(doc []byte, chainID string, now time.Time, maxLag time.Duration) string {
 	d, err := wire.Parse(doc)
 	if err != nil {
@@ -212,9 +197,7 @@ var choice atomic.Pointer[NodeChoice]
 // Choose routes every call of Command that names the network's node (n.Remote) to n.Node(). nil stops the routing.
 func Choose(n *NodeChoice) { choice.Store(n) }
 
-// route is args with every --node that names n.Remote replaced by the node chosen now; args itself is not changed.
-// A call that names another node, or none, is left as it is, and so is every argument after a "--" terminator,
-// which is a positional value, never a flag.
+// Replace only node arguments that name the configured remote node.
 func (n *NodeChoice) route(args []string) []string {
 	if n == nil || n.Remote == "" {
 		return args

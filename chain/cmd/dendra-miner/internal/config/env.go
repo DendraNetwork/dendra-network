@@ -7,9 +7,6 @@ import (
 )
 
 // Env is the value of name, or fallback when it is not set. Set to "" is a value.
-//
-// The environment readers are the Python reference's own, kept while each port step still compares
-// against it; the settings file (Load) replaces them one reader at a time.
 func Env(name, fallback string) string {
 	if v, ok := os.LookupEnv(name); ok {
 		return v

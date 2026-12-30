@@ -12,11 +12,8 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/websearch"
 )
 
-// What stays of a search when the work on a job begins again. A query that left the machine must be told, and one question
-// is one search: neither may depend on an embedding that fails or on a program that is killed.
-//
-// The disk holds which job searched, for which account and when, noted before the query leaves, and never the query. The
-// memory holds the answer and the texts, until the answer is in the journal.
+// Save the job, account and time before sending a query so a restart cannot reset its allowance.
+// Keep the query and returned texts off disk.
 
 const (
 	searchesName = "searches.json"
@@ -70,7 +67,6 @@ func (s *webSearch) recall(dir string) {
 	s.past = append(past, s.past...)
 }
 
-// searched says whether a job searched already.
 func (s *webSearch) searched(job string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,12 +118,6 @@ func (s *webSearch) forget(job string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.kept, job)
-}
-
-func (s *webSearch) keeps() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.kept)
 }
 
 // lost counts an answer that the model could not write from the texts. The search rests after two in a row, or at once when

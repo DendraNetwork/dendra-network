@@ -64,8 +64,8 @@
 # and `secrets/keyring-passphrase`; the digest covers the tar. A wrong passphrase, or a byte altered in the
 # archive, fails that digest, and nothing is written. The plaintext exists only in memory.
 #
-# Needs docker, python3 and openssl (1.1.1 or later, for -pbkdf2). The volume's directory is read and written
-# in place (docker volume inspect: Mountpoint), which needs root where the Docker daemon runs as root (sudo).
+# Needs docker, python3, openssl (1.1.1 or later, for -pbkdf2) and flock for a restore. Reading and writing
+# the volume in place (docker volume inspect: Mountpoint) needs root where the Docker daemon runs as root (sudo).
 #
 # Exit codes -- three answers, never two:
 #   0  done: backup written and read back; archive verified; keys restored and read back, or already there
@@ -78,9 +78,7 @@ set -u
 BK_MIN_PASSPHRASE=12
 BK_KDF_ITER=600000
 
-# A refusal of this script names the section of the site that settles it. site_topic reads what the message names and
-# site_url answers the section of that topic; that every topic is a section of the site is checked by
-# dendra/onchain-staging/dendra_kit_site_links_test.py. This script has one section to point at.
+# Backup and restore errors share the same help section.
 SITE_BASE="https://dendranetwork.com"
 site_url(){
   case "$1" in
@@ -94,6 +92,7 @@ unmeasurable(){ echo "  [?] $*" >&2; refusal_link "$*"; exit 3; }
 
 SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
 VERB="${1:-}"; [ $# -gt 0 ] && shift
+# Older installs can still have keys and settings in the original kit layout.
 ARCHIVE=""; OUTDIR=""; VOLUME=""; SD=""; PFD=""; VIA=""; ACCEPT_OTHER=0; NET=testnet; GDIR=""; CHAIN=""; VOLUME_GIVEN=0
 case "$VERB" in
   backup) : ;;
@@ -226,10 +225,30 @@ for _t in python3 openssl; do
 done
 printf '' | openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -pass pass:probe >/dev/null 2>&1 || unmeasurable "this openssl does not offer -pbkdf2 (1.1.1 or later is needed): nothing was done."
 
+# Lock before the first inspection. Two callers can both succeed at creating the same Docker volume.
+lock_restore(){
+  local root lock
+  root="$(docker info --format '{{.DockerRootDir}}')" || unmeasurable "the Docker daemon does not answer from this account (run this as root, or with sudo)."
+  [[ $root = /* && -d $root ]] || unmeasurable "the Docker data directory is not available on this machine"
+  lock="$root/.dendra-restore-$VOLUME"
+  # Keep the directory so every caller locks the same inode. The descriptor closes on exit.
+  mkdir -m 755 "$lock" 2>/dev/null || [ -d "$lock" ] || unmeasurable "cannot create $lock: run this as root (sudo)."
+  [ ! -L "$lock" ] || unmeasurable "$lock is a symbolic link"
+  exec {restore_fd}<"$lock" || unmeasurable "cannot open $lock"
+  flock -xn "$restore_fd" || {
+    [ "$?" != 1 ] || refuse "another restore is running for $VOLUME"
+    unmeasurable "cannot lock $lock"
+  }
+}
+
 DOCKER=0; MP=""; HAVE_VOL=0
 if [ "$VERB" != verify ] && command -v docker >/dev/null 2>&1; then
   DOCKER=1
-  docker info >/dev/null 2>&1 || unmeasurable "the Docker daemon does not answer from this account (run this as root, or with sudo)."
+  if [ "$VERB" = restore ]; then
+    lock_restore
+  elif ! docker info >/dev/null 2>&1; then
+    unmeasurable "the Docker daemon does not answer from this account (run this as root, or with sudo)."
+  fi
   if docker volume inspect "$VOLUME" >/dev/null 2>&1; then
     HAVE_VOL=1
     # Read through an image (--via-image), the volume's directory is never opened from here.
@@ -251,7 +270,7 @@ fi
 # Everything below runs in one process, so that the passphrase and the plaintext never leave its memory.
 # shellcheck disable=SC2016
 PY='
-import errno, getpass, hashlib, io, os, stat, subprocess, sys, tarfile, time
+import errno, getpass, hashlib, io, os, re, stat, subprocess, sys, tarfile, time
 
 nl = chr(10)
 nlb = bytes([10])
@@ -482,9 +501,9 @@ def members(tb):
     return meta, dirs, files, secret
 
 
-def same_tree(d1, f1, d2, f2):
-    return (set(d1) == set(d2) and set(f1) == set(f2)
-            and all(f1[r][3] == f2[r][3] and f1[r][0] == f2[r][0] for r in f1))
+def same_tree(d1, f1, d2, f2, modes):
+    return (d1.keys() == d2.keys() and f1.keys() == f2.keys()
+            and all(f1[r][3] == f2[r][3] and (not modes or f1[r][0] == f2[r][0]) for r in f1))
 
 
 def open_archive(path, confirm=False):
@@ -602,7 +621,7 @@ def backup():
     if tb is not None:
         try:
             meta, d2, f2, s2 = members(tb)
-            ok = same_tree(dirs, files, d2, f2) and s2 == secret
+            ok = same_tree(dirs, files, d2, f2, modes=True) and s2 == secret
         except (tarfile.TarError, ValueError, UnicodeDecodeError, EOFError):
             ok = False
     if not ok:
@@ -629,6 +648,67 @@ def write_pending(blob, path):
         os.replace(tmp, a["pending"])
     finally:
         os.umask(old)
+
+
+def make_settings_dir(path):
+    # A restore under sudo must leave new chain and card directories writable by the installer.
+    if not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        make_settings_dir(parent)
+        owner = os.stat(parent)
+        os.mkdir(path, 0o700)
+        os.lchown(path, owner.st_uid, owner.st_gid)
+
+
+def protect_miner_file(fd, mode):
+    st = os.fstat(fd)
+    if stat.S_IMODE(st.st_mode) != mode:
+        os.fchmod(fd, mode)
+    if (st.st_uid, st.st_gid) != (65532, 65532):
+        os.fchown(fd, 65532, 65532)
+
+
+def check_miner_secrets(pf):
+    d = os.path.dirname(pf)
+    if not os.path.lexists(d):
+        return
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode):
+        refused(d + " is not a plain directory. Nothing was touched.")
+    # A kill between link and unlink leaves two names for the same file.
+    for name in os.listdir(d):
+        if not re.fullmatch(r"[.]keyring-passphrase[.]restore[.][1-9][0-9]*", name):
+            continue
+        path = os.path.join(d, name)
+        tmp = os.lstat(path)
+        if stat.S_ISREG(tmp.st_mode) and tmp.st_uid == os.geteuid():
+            if tmp.st_nlink == 1 or (tmp.st_nlink == 2 and os.path.lexists(pf)
+                                     and os.path.samestat(tmp, os.lstat(pf))):
+                os.unlink(path)
+    if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (65532, 65532, 0o700):
+        if os.path.basename(d) != "secrets" or set(os.listdir(d)) - {"keyring-passphrase"}:
+            refused("Cannot give " + d + " to the miner. Use a private secrets directory.")
+    if os.path.lexists(pf):
+        st = os.lstat(pf)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            refused(pf + " is not a private regular file. Nothing was touched.")
+
+
+def interrupted_restore(mp, stage, cd, cf, dirs, files):
+    # Only a restore of this archive may complete a partial tree. Never fill gaps in an unrelated volume.
+    if stage not in cd or cd[stage] != (0o700, 0, 0) or stage in dirs or stage in files:
+        return False
+    pending = stage + "/pending"
+    if cd.keys() - {stage} - dirs.keys() or cf.keys() - {pending} - files.keys():
+        return False
+    if any(cf[r][3] != files[r][3] for r in cf if r != pending):
+        return False
+    if pending in cf:
+        mode, uid, _, data = cf[pending]
+        if uid != 0 or mode != 0o600 or not any(f[3].startswith(data) for f in files.values()):
+            return False
+        os.unlink(os.path.join(mp, pending))
+    return True
 
 
 def restore():
@@ -669,6 +749,12 @@ def restore():
         refused("Docker is not on this machine, and the keys live in a Docker volume: nothing was written. The restore is"
                 + " recorded as pending in " + a["pending"] + ", and the HiveOS package installs nothing while that file is there."
                 + " Install Docker Engine, then run this restore again; it removes that file once the keys are back.")
+    # The installer reads the keyring as the miner before it can prepare any files.
+    miner = anet == "mainnet" and os.geteuid() == 0
+    if miner:
+        dirs = {r: (0o700, 65532, 65532) for r in dirs}
+        files = {r: (0o600, 65532, 65532, f[3]) for r, f in files.items()}
+        check_miner_secrets(pf)
     # Every check before the first write: the passphrase file, then the volume.
     keep_pf = False
     if secret is not None and os.path.lexists(pf):
@@ -682,6 +768,8 @@ def restore():
                     + " replaces it. Move it away first if it belongs to nothing you keep. Nothing was touched.")
         keep_pf = True
     mp = a["mp"]
+    stage = ".restore-" + hashlib.sha256(blob).hexdigest()
+    cd, cf = {}, {}
     already = False
     if mp:
         try:
@@ -689,9 +777,9 @@ def restore():
         except OSError as e:
             unmeasurable("the volume directory " + mp + " cannot be read (" + str(e.strerror) + "): run this as root (sudo).")
         if cf or co or len(cd) > 1:
-            if not co and same_tree(cd, cf, dirs, files):
+            if not co and same_tree(cd, cf, dirs, files, modes=not miner):
                 already = True
-            else:
+            elif co or not miner or not interrupted_restore(mp, stage, cd, cf, dirs, files):
                 refused("the volume " + vol + " already holds files: a key, perhaps of another identity. A restore never writes over a"
                         + " key. Back that volume up (bash " + a["self"] + " backup) and remove it yourself if it is to go. Nothing was touched.")
     created_volume = False
@@ -716,47 +804,60 @@ def restore():
             subprocess.run(["docker", "volume", "rm", vol], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             failed("the new volume " + vol + " has no directory on this machine: it was removed. Nothing was written.")
     created = []
-    if not already:
-        try:
-            for rel in sorted(dirs):
+    try:
+        if not already:
+            if miner:
+                work = os.path.join(mp, stage)
+                pending = os.path.join(work, "pending")
+                if stage not in cd:
+                    os.mkdir(work, 0o700)
+            for rel in sorted(dirs.keys() - cd.keys()):
                 if rel:
                     p = os.path.join(mp, rel)
                     os.mkdir(p, 0o700)
                     created.append(p)
-            for rel in sorted(files):
+            for rel in sorted(files.keys() - cf.keys()):
                 p = os.path.join(mp, rel)
-                write_new(p, files[rel][3], 0o600)
+                if miner:
+                    write_new(pending, files[rel][3], 0o600)
+                    os.link(pending, p)
+                    os.unlink(pending)
+                else:
+                    write_new(p, files[rel][3], 0o600)
                 created.append(p)
-            root = os.geteuid() == 0
-            for rel in sorted(files):
-                p = os.path.join(mp, rel)
-                os.chmod(p, files[rel][0])
-                if root:
-                    os.lchown(p, files[rel][1], files[rel][2])
-            for rel in sorted(dirs, reverse=True):
+            if miner:
+                os.rmdir(work)
+        if miner or not already:
+            for rel, entry in sorted({**dirs, **files}.items(), reverse=True):
                 p = os.path.join(mp, rel) if rel else mp
-                os.chmod(p, dirs[rel][0])
-                if root:
-                    os.lchown(p, dirs[rel][1], dirs[rel][2])
-        except OSError as e:
-            for p in reversed(created):
-                try:
-                    os.rmdir(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
-                except OSError:
-                    pass
-            if created_volume:
-                subprocess.run(["docker", "volume", "rm", vol], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            failed("writing the keys into " + mp + " failed (" + str(e.strerror) + "): what was written is removed"
-                   + (", and so is the volume this restore created" if created_volume else "") + ".")
+                st = os.lstat(p)
+                if stat.S_IMODE(st.st_mode) != entry[0]:
+                    os.chmod(p, entry[0])
+                if os.geteuid() == 0 and (st.st_uid, st.st_gid) != entry[1:3]:
+                    os.lchown(p, *entry[1:3])
+    except OSError as e:
+        for p in reversed(created):
+            try:
+                os.rmdir(p) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+            except OSError:
+                pass
+        if created_volume:
+            subprocess.run(["docker", "volume", "rm", vol], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        failed("Cannot prepare the keys in " + mp + " (" + str(e.strerror) + "). Retry the restore.")
     if secret is not None and not keep_pf:
         d = os.path.dirname(pf)
         old = os.umask(0o077)
         tmp = os.path.join(d, ".keyring-passphrase.restore." + str(os.getpid()))
         try:
             if not os.path.isdir(d):
+                if miner:
+                    make_settings_dir(os.path.dirname(d))
                 os.makedirs(d, mode=0o700)
             write_new(tmp, secret, 0o600)
-            os.link(tmp, pf)
+            try:
+                os.link(tmp, pf)
+            finally:
+                os.unlink(tmp)
         except FileExistsError:
             failed(pf + " appeared while this restore ran: the keys are in the volume; run the restore again to compare it.")
         except OSError as e:
@@ -764,16 +865,27 @@ def restore():
                    + "): run the restore again, it finds the keys in place and writes that file.")
         finally:
             os.umask(old)
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
     cd, cf, co = collect(mp)
     pf_ok = True
     if secret is not None:
-        with open(pf, "rb") as f:
-            pf_ok = f.read() == secret
-    if co or not same_tree(cd, cf, dirs, files) or not pf_ok:
+        if miner:
+            try:
+                directory = os.open(os.path.dirname(pf), os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fd = os.open("keyring-passphrase", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                    with os.fdopen(fd, "rb") as f:
+                        pf_ok = f.read() == secret and os.fstat(fd).st_nlink == 1
+                        if pf_ok:
+                            protect_miner_file(fd, 0o400)
+                            protect_miner_file(directory, 0o700)
+                finally:
+                    os.close(directory)
+            except OSError as e:
+                failed("Cannot protect " + pf + " for the miner (" + str(e.strerror) + "). Retry the restore.")
+        else:
+            with open(pf, "rb") as f:
+                pf_ok = f.read() == secret
+    if co or not same_tree(cd, cf, dirs, files, modes=True) or not pf_ok:
         failed("read back: the volume " + vol + " or " + pf + " differs from the archive. Look before starting the miner.")
     try:
         os.unlink(a["pending"])
@@ -781,11 +893,13 @@ def restore():
     except FileNotFoundError:
         pass
     if already:
-        say("  [OK] the volume " + vol + " already holds exactly these keys: nothing was written to it.")
+        say("  The volume " + vol + " already holds exactly these keys.")
     else:
         say("  [OK] keys restored into the volume " + vol + " and read back byte for byte (" + str(len(files)) + " files).")
     if secret is not None:
-        say("  [OK] keyring passphrase: " + pf + (" (already in place, identical)" if keep_pf else " (written, 0600)"))
+        mode = "0400" if miner else "0600"
+        detail = "already in place, identical" if keep_pf else "written, " + mode
+        say("  [OK] keyring passphrase: " + pf + " (" + detail + ")")
     say("  Same key, same address, same identity. Start the miner now (HiveOS: YES=1 in the flight sheet; elsewhere:")
     say("  deploy/join.sh). Before the miner starts, the keyring passphrase directory must be the one its .env names.")
 

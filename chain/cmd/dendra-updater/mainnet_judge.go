@@ -194,85 +194,11 @@ func (k *installedMiner) withdrawRunning(image string) error {
 }
 
 func (k *installedMiner) switchJudge(role string) error {
-	conf := &k.config
 	marker := filepath.Join(k.dir, ".judge-switch.pending")
 	image := k.env.values["DENDRA_MINER_GO_IMAGE"]
-	restore := func(old judgeChange) error {
-		if old.Role != "on" && conf.values["judge"] == "on" {
-			if err := k.withdrawRunning(image); err != nil {
-				return err
-			}
-		}
-		conf.set("judge", old.Role)
-		k.env.set("DENDRA_INSTALL_ARGS", old.Args)
-		k.env.set("COMPOSE_PROFILES", old.Profiles)
-		if old.Limits != nil {
-			k.env.set("DENDRA_JUDGE_CPUS", old.Limits.CPUs)
-			k.env.set("DENDRA_JUDGE_MEMORY", old.Limits.Memory)
-		}
-		if err := conf.save(); err != nil {
-			return err
-		}
-		if err := k.env.save(); err != nil {
-			return err
-		}
-		if old.Limits != nil {
-			if err := k.checkComposeImage("miner", image); err != nil {
-				return err
-			}
-		}
-		if old.EngineRunning {
-			if err := checked(k.compose("--profile", "judge", "up", "-d", "--no-deps", "ollama-cpu")); err != nil {
-				return err
-			}
-		}
-		if err := k.recreateMiner(); err != nil {
-			return err
-		}
-		if !old.EngineRunning {
-			if err := checked(k.compose("--profile", "judge", "stop", "judge-model-init", "ollama-cpu")); err != nil {
-				return err
-			}
-		}
-		return os.Remove(marker)
-	}
-	// Even recovery checks the project and the mount of any container it will replace.
-	id, container, err := k.service("miner", true)
+	id, err := k.recoverJudge(marker, image)
 	if err != nil {
 		return err
-	}
-	receipt, err := os.ReadFile(filepath.Join(k.dir, "miner-image"))
-	if err != nil || string(receipt) != image+"\n" {
-		return errors.New("the miner image differs from the signed installation receipt")
-	}
-	if !minerGoDigest.MatchString(image) || (container != nil && container.Config.Image != image) {
-		return errors.New("the miner image differs from the installed digest")
-	}
-	if err := k.checkComposeImage("miner", image); err != nil {
-		return err
-	}
-	if b, err := os.ReadFile(marker); err == nil {
-		var old judgeChange
-		if json.Unmarshal(b, &old) != nil || (old.Role != "on" && old.Role != "off" && old.Role != "auto") || old.Args == "" {
-			return errors.New("unreadable pending judge switch")
-		}
-		recorded, oldErr := judgeArgs(old.Args, "off")
-		installed, newErr := judgeArgs(k.env.values["DENDRA_INSTALL_ARGS"], "off")
-		if oldErr != nil || newErr != nil || recorded != installed {
-			return errors.New("the pending judge switch belongs to a different installation")
-		}
-		if err := restore(old); err != nil {
-			return fmt.Errorf("restore interrupted judge switch: %w", err)
-		}
-		id, _, err = k.service("miner", true)
-		if err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if id == "" {
-		return errors.New("the installed miner is not running")
 	}
 	if role == "off" && k.env.values["DENDRA_GPU"] != "on" {
 		return errors.New("the judge is the only role on this machine")
@@ -286,7 +212,7 @@ func (k *installedMiner) switchJudge(role string) error {
 		return err
 	}
 	old := judgeChange{
-		Role: conf.values["judge"], Args: k.env.values["DENDRA_INSTALL_ARGS"],
+		Role: k.config.values["judge"], Args: k.env.values["DENDRA_INSTALL_ARGS"],
 		Profiles: k.env.values["COMPOSE_PROFILES"], EngineRunning: cpu != "",
 	}
 	if old.Role != "on" && old.Role != "off" && old.Role != "auto" {
@@ -297,29 +223,9 @@ func (k *installedMiner) switchJudge(role string) error {
 	}
 	var measured judgeLimits
 	if role == "on" {
-		if engine, ok := conf.values["judge_engine"]; ok && engine != "http://ollama-cpu:11434" {
-			return errors.New("the configured judge must use the CPU engine whose weights the kit verifies")
-		}
-		if err := k.judgeResources(); err != nil {
-			// The installer's disk and survey floors govern a first seat. An existing
-			// seat can retain its worker after the daemon and the chain confirm it.
-			if !old.EngineRunning || old.Role == "off" || !k.docker("exec", id, "dendra-miner", "judge-check", "seated").ok() {
-				return err
-			}
-		}
-		saved := judgeLimits{k.env.values["DENDRA_JUDGE_CPUS"], k.env.values["DENDRA_JUDGE_MEMORY"]}
-		if saved.CPUs == "" || saved.Memory == "" {
-			measured, err = k.measureJudgeLimits()
-			if err != nil {
-				return err
-			}
-			old.Limits = &saved
-			if err := k.checkComposeImage("miner", image, "DENDRA_JUDGE_CPUS="+measured.CPUs, "DENDRA_JUDGE_MEMORY="+measured.Memory); err != nil {
-				return err
-			}
-		}
-		if err := checked(k.compose("run", "--rm", "--no-deps", "-T", "miner", "judge-check", "ram", k.env.values["DENDRA_NODE_MODE"])); err != nil {
-			return fmt.Errorf("the judge memory check failed\n%w", err)
+		measured, err = k.prepareJudge(id, image, &old)
+		if err != nil {
+			return err
 		}
 	}
 	if role == "off" {
@@ -335,18 +241,7 @@ func (k *installedMiner) switchJudge(role string) error {
 		return err
 	}
 	if role == "on" {
-		stage := "the judge engine could not start"
-		err = checked(k.compose("--profile", "judge", "up", "-d", "--no-deps", "ollama-cpu"))
-		if err == nil {
-			stage = "the judge model download failed"
-			err = checked(k.compose("--profile", "judge", "run", "--rm", "--no-deps", "-T", "judge-model-init"))
-		}
-		if err == nil {
-			stage = "the judge model verification failed"
-			err = checked(k.compose("run", "--rm", "--no-deps", "-T", "miner", "judge-check", "model"))
-		}
-		if err != nil {
-			err = fmt.Errorf("%s\n%w", stage, err)
+		if err := k.startJudgeEngine(); err != nil {
 			if !old.EngineRunning {
 				if cleanup := checked(k.compose("--profile", "judge", "stop", "ollama-cpu")); cleanup != nil {
 					return errors.Join(err, cleanup)
@@ -359,14 +254,14 @@ func (k *installedMiner) switchJudge(role string) error {
 	if role == "on" {
 		profile = "judge"
 	}
-	conf.set("judge", role)
+	k.config.set("judge", role)
 	k.env.set("COMPOSE_PROFILES", profile)
 	k.env.set("DENDRA_INSTALL_ARGS", args)
 	if old.Limits != nil {
 		k.env.set("DENDRA_JUDGE_CPUS", measured.CPUs)
 		k.env.set("DENDRA_JUDGE_MEMORY", measured.Memory)
 	}
-	if err = conf.save(); err == nil {
+	if err = k.config.save(); err == nil {
 		err = k.env.save()
 	}
 	if err == nil {
@@ -376,7 +271,134 @@ func (k *installedMiner) switchJudge(role string) error {
 		err = checked(k.compose("--profile", "judge", "stop", "judge-model-init", "ollama-cpu"))
 	}
 	if err != nil {
-		return errors.Join(fmt.Errorf("the kit could not apply the judge setting\n%w", err), restore(old))
+		return errors.Join(fmt.Errorf("the kit could not apply the judge setting\n%w", err), k.restoreJudge(marker, image, old))
 	}
 	return os.Remove(marker)
+}
+
+func (k *installedMiner) recoverJudge(marker, image string) (string, error) {
+	// Even recovery checks the project and the mount of any container it will replace.
+	id, container, err := k.service("miner", true)
+	if err != nil {
+		return "", err
+	}
+	receipt, err := os.ReadFile(filepath.Join(k.dir, "miner-image"))
+	if err != nil || string(receipt) != image+"\n" {
+		return "", errors.New("the miner image differs from the signed installation receipt")
+	}
+	if !minerGoDigest.MatchString(image) || (container != nil && container.Config.Image != image) {
+		return "", errors.New("the miner image differs from the installed digest")
+	}
+	if err := k.checkComposeImage("miner", image); err != nil {
+		return "", err
+	}
+	if b, err := os.ReadFile(marker); err == nil {
+		var old judgeChange
+		if json.Unmarshal(b, &old) != nil || (old.Role != "on" && old.Role != "off" && old.Role != "auto") || old.Args == "" {
+			return "", errors.New("unreadable pending judge switch")
+		}
+		recorded, oldErr := judgeArgs(old.Args, "off")
+		installed, newErr := judgeArgs(k.env.values["DENDRA_INSTALL_ARGS"], "off")
+		if oldErr != nil || newErr != nil || recorded != installed {
+			return "", errors.New("the pending judge switch belongs to a different installation")
+		}
+		if err := k.restoreJudge(marker, image, old); err != nil {
+			return "", fmt.Errorf("restore interrupted judge switch: %w", err)
+		}
+		id, _, err = k.service("miner", true)
+		if err != nil {
+			return "", err
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if id == "" {
+		return "", errors.New("the installed miner is not running")
+	}
+	return id, nil
+}
+
+func (k *installedMiner) restoreJudge(marker, image string, old judgeChange) error {
+	if old.Role != "on" && k.config.values["judge"] == "on" {
+		if err := k.withdrawRunning(image); err != nil {
+			return err
+		}
+	}
+	k.config.set("judge", old.Role)
+	k.env.set("DENDRA_INSTALL_ARGS", old.Args)
+	k.env.set("COMPOSE_PROFILES", old.Profiles)
+	if old.Limits != nil {
+		k.env.set("DENDRA_JUDGE_CPUS", old.Limits.CPUs)
+		k.env.set("DENDRA_JUDGE_MEMORY", old.Limits.Memory)
+	}
+	if err := k.config.save(); err != nil {
+		return err
+	}
+	if err := k.env.save(); err != nil {
+		return err
+	}
+	if old.Limits != nil {
+		if err := k.checkComposeImage("miner", image); err != nil {
+			return err
+		}
+	}
+	if old.EngineRunning {
+		if err := checked(k.compose("--profile", "judge", "up", "-d", "--no-deps", "ollama-cpu")); err != nil {
+			return err
+		}
+	}
+	if err := k.recreateMiner(); err != nil {
+		return err
+	}
+	if !old.EngineRunning {
+		if err := checked(k.compose("--profile", "judge", "stop", "judge-model-init", "ollama-cpu")); err != nil {
+			return err
+		}
+	}
+	return os.Remove(marker)
+}
+
+// Save the previous limits in the journal only when replacing them.
+func (k *installedMiner) prepareJudge(id, image string, old *judgeChange) (judgeLimits, error) {
+	var measured judgeLimits
+	var err error
+
+	if engine, ok := k.config.values["judge_engine"]; ok && engine != "http://ollama-cpu:11434" {
+		return judgeLimits{}, errors.New("the configured judge must use the CPU engine whose weights the kit verifies")
+	}
+	if err := k.judgeResources(); err != nil {
+		// The installer's disk and survey floors govern a first seat. An existing
+		// seat can retain its worker after the daemon and the chain confirm it.
+		if !old.EngineRunning || old.Role == "off" || !k.docker("exec", id, "dendra-miner", "judge-check", "seated").ok() {
+			return judgeLimits{}, err
+		}
+	}
+	saved := judgeLimits{k.env.values["DENDRA_JUDGE_CPUS"], k.env.values["DENDRA_JUDGE_MEMORY"]}
+	if saved.CPUs == "" || saved.Memory == "" {
+		measured, err = k.measureJudgeLimits()
+		if err != nil {
+			return judgeLimits{}, err
+		}
+		old.Limits = &saved
+		if err := k.checkComposeImage("miner", image, "DENDRA_JUDGE_CPUS="+measured.CPUs, "DENDRA_JUDGE_MEMORY="+measured.Memory); err != nil {
+			return judgeLimits{}, err
+		}
+	}
+	if err := checked(k.compose("run", "--rm", "--no-deps", "-T", "miner", "judge-check", "ram", k.env.values["DENDRA_NODE_MODE"])); err != nil {
+		return judgeLimits{}, fmt.Errorf("the judge memory check failed\n%w", err)
+	}
+	return measured, nil
+}
+
+func (k *installedMiner) startJudgeEngine() error {
+	if err := checked(k.compose("--profile", "judge", "up", "-d", "--no-deps", "ollama-cpu")); err != nil {
+		return fmt.Errorf("the judge engine could not start\n%w", err)
+	}
+	if err := checked(k.compose("--profile", "judge", "run", "--rm", "--no-deps", "-T", "judge-model-init")); err != nil {
+		return fmt.Errorf("the judge model download failed\n%w", err)
+	}
+	if err := checked(k.compose("run", "--rm", "--no-deps", "-T", "miner", "judge-check", "model")); err != nil {
+		return fmt.Errorf("the judge model verification failed\n%w", err)
+	}
+	return nil
 }

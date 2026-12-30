@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -45,10 +44,12 @@ type checkResult struct {
 
 // checkFigures are set only by the check that reads them, and only when its read succeeded.
 type checkFigures struct {
+	/*
+	*/
 	height          int64 // blocks: latest_block_height
 	catchingUp      bool
 	blockTime       time.Time // blocks: latest_block_time; zero when it did not parse
-	memMiB          int64     // memory: anonymous cgroup memory, or node resident memory plus swap on testnet
+	memMiB          int64     // anonymous memory of the monitored service
 	memThresholdMiB int64     // memory: alert threshold from this reading
 	memRead         bool      // memory: memMiB was measured on a running node
 	interval        string    // interval: the measured block interval beside the assumed one, empty when not measured
@@ -97,6 +98,10 @@ func knownContainerState(s string) bool {
 }
 
 func (a *app) getBody(ctx context.Context, url string) ([]byte, error) {
+	return a.getBodyAt(ctx, url, nil)
+}
+
+func (a *app) getBodyAt(ctx context.Context, url string, height *string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("GET %s: bad request", url)
@@ -108,6 +113,16 @@ func (a *app) getBody(ctx context.Context, url string) ([]byte, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: %w", url, httpStatus(resp.StatusCode))
+	}
+	if height != nil {
+		heights := append(resp.Header.Values("X-Cosmos-Block-Height"), resp.Header.Values("Grpc-Metadata-X-Cosmos-Block-Height")...)
+		for i, value := range heights {
+			if i == 0 {
+				*height = value
+			} else if value != *height {
+				return nil, fmt.Errorf("GET %s: conflicting block heights", url)
+			}
+		}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
@@ -132,11 +147,17 @@ func (a *app) getJSON(ctx context.Context, url string, v any) error {
 
 // ---------------------------------------------------------------------------------------- blocks
 
+// chainID is the chain every source of a watch must name.
+const chainID = "dendra"
+
 // checkBlocks fires when the height read from the node's /status has not changed for stallS seconds.
 // It updates st.Blocks; the caller decides whether to keep it.
 func (a *app) checkBlocks(ctx context.Context, st *alertState) checkResult {
 	var doc struct {
 		Result *struct {
+			NodeInfo struct {
+				Network string `json:"network"`
+			} `json:"node_info"`
 			SyncInfo *struct {
 				Height     *string `json:"latest_block_height"`
 				Time       *string `json:"latest_block_time"`
@@ -151,13 +172,22 @@ func (a *app) checkBlocks(ctx context.Context, st *alertState) checkResult {
 		doc.Result.SyncInfo.Time == nil || doc.Result.SyncInfo.CatchingUp == nil {
 		return checkResult{Err: errors.New("/status lacks result.sync_info.latest_block_height, latest_block_time or catching_up")}
 	}
+	if doc.Result.NodeInfo.Network != chainID {
+		return checkResult{Err: errors.New("/status did not identify the configured chain")}
+	}
 	si := doc.Result.SyncInfo
+	now := a.now().Unix()
+	b := &st.Blocks
+	if *si.Height == "0" && *si.Time == "1970-01-01T00:00:00Z" {
+		if b.Seen && now-b.MovedAt >= int64(a.cfg.stallS) {
+			return checkResult{Err: fmt.Errorf("the node answers height 0 after height %d: it lost its data", b.Height)}
+		}
+		return checkResult{paused: true, Note: "waiting for the first block", fig: checkFigures{catchingUp: *si.CatchingUp}}
+	}
 	h, err := strconv.ParseInt(*si.Height, 10, 64)
 	if err != nil || h < 1 {
 		return checkResult{Err: fmt.Errorf("/status latest_block_height is not a positive whole number (read %q)", clean(*si.Height, 40))}
 	}
-	now := a.now().Unix()
-	b := &st.Blocks
 	if !b.Seen || b.Height != h {
 		b.Seen, b.Height, b.MovedAt = true, h, now
 	}
@@ -791,13 +821,37 @@ func readEnvKeys(path string, keys ...string) (map[string]string, error) {
 	return out, nil
 }
 
-// checkKit reads the floor and the deadline from the host .env, and inside the lead window before the
-// deadline counts the proven live nodes whose declared kit is below the floor.
+// checkKit reads the floor that the project announces, then the one that a vote has set. Both count the miners below it at their
+// latest successful presence proof on mainnet.
 func (a *app) checkKit(ctx context.Context) checkResult {
-	minKey, deadlineKey := "DENDRA_KIT_MIN", "DENDRA_KIT_DEADLINE"
-	if a.cfg.mainnet {
-		minKey, deadlineKey = "KIT_MIN", "KIT_DEADLINE"
+	r := a.checkAnnouncedKit(ctx)
+	if r.Err != nil {
+		return r
 	}
+	p := a.readJobsParams(ctx, a.cfg.restURL)
+	if !p.MinKitVersion.ok {
+		r.Note += ". The voted minimum kit is unknown. Check the jobs parameters and response height."
+		return r
+	}
+	if p.Next == 0 {
+		return r
+	}
+	below, _, unit, err := a.belowKit(ctx, p.Next)
+	if err != nil {
+		r.Err = err
+		return r
+	}
+	r.Note += ". " + p.notice()
+	if below > a.cfg.kitBelow {
+		r.Findings = append(r.Findings, finding{Key: "kit-vote", Fingerprint: fmt.Sprintf("%d-%d", p.Next, p.Start),
+			Text: fmt.Sprintf("%s %d %s report older kits.", p.notice(), below, unit),
+			Read: "Check verified.kit_versions and install a signed release that meets the vote."})
+	}
+	return r
+}
+
+func (a *app) checkAnnouncedKit(ctx context.Context) checkResult {
+	minKey, deadlineKey := "KIT_MIN", "KIT_DEADLINE"
 	env, err := readEnvKeys(a.cfg.envFile, minKey, deadlineKey)
 	if err != nil {
 		return checkResult{Err: err}
@@ -831,152 +885,47 @@ func (a *app) checkKit(ctx context.Context) checkResult {
 	if left > time.Duration(a.cfg.kitLeadH)*time.Hour {
 		return checkResult{Note: fmt.Sprintf("floor %d, deadline %s is %d h away (checks start %d h before)", floor, deadRaw, int(left.Hours()), a.cfg.kitLeadH)}
 	}
-	var doc struct {
-		Verified *struct {
-			Kits  *map[string]int `json:"kit_versions"`
-			Nodes *int            `json:"live_nodes"`
-		} `json:"verified"`
-	}
-	if err := a.getJSON(ctx, a.cfg.capacity, &doc); err != nil {
+	below, total, unit, err := a.belowKit(ctx, int64(floor))
+	if err != nil {
 		return checkResult{Err: err}
 	}
-	if doc.Verified == nil || doc.Verified.Kits == nil || doc.Verified.Nodes == nil {
-		return checkResult{Err: errors.New("the capacity answer lacks verified.kit_versions or verified.live_nodes")}
-	}
-	below := 0
-	for k, n := range *doc.Verified.Kits {
-		v, err := strconv.Atoi(k)
-		if err != nil || v < 0 || n < 0 {
-			return checkResult{Err: fmt.Errorf("verified.kit_versions holds the entry %q: %d", clean(k, 30), n)}
-		}
-		if v < floor {
-			below += n
-		}
-	}
-	note := fmt.Sprintf("floor %d, deadline in %d h: %d of %d proven live nodes below it (tolerated: %d)", floor, int(left.Hours()), below, *doc.Verified.Nodes, a.cfg.kitBelow)
+	note := fmt.Sprintf("floor %d, deadline in %d h: %d of %d %s below it (tolerated: %d)", floor, int(left.Hours()), below, total, unit, a.cfg.kitBelow)
 	if below <= a.cfg.kitBelow {
 		return checkResult{Note: note}
 	}
 	return checkResult{Note: note, Findings: []finding{{
 		Key: "kit-adoption", Fingerprint: fmt.Sprintf("below=%d", below),
-		Text: fmt.Sprintf("%d of %d proven live nodes still declare a kit below %d. The deadline %s is in %d h; from then the faucet and the relay refuse them.",
-			below, *doc.Verified.Nodes, floor, deadRaw, int(left.Hours())),
+		Text: fmt.Sprintf("%d of %d %s report a kit below %d. The deadline %s is in %d h. Check adoption before the deadline.", below, total, unit, floor, deadRaw, int(left.Hours())),
 		Read: fmt.Sprintf("curl -s %s (verified.kit_versions)", a.cfg.capacity),
 	}}}
 }
 
-// -------------------------------------------------------------------------------------- grading
-
-// readUngradedDays returns the ranked days that the public status lists without a grade, sorted and without
-// repeats. A status without the field, or with a day that is not a whole number of at least 0, is an error:
-// an absent list is not an empty one.
-func (a *app) readUngradedDays(ctx context.Context) ([]int, error) {
+// Count each miner identity under its last proven kit version.
+func (a *app) belowKit(ctx context.Context, floor int64) (below, total int, unit string, err error) {
 	var doc struct {
-		Days *[]int `json:"ungraded_ranked_days"`
+		At       int64 `json:"generated_at"`
+		Verified *struct {
+			Kits *map[string]*int `json:"kit_versions"`
+		} `json:"verified"`
 	}
-	if err := a.getJSON(ctx, a.cfg.programme+"/status", &doc); err != nil {
-		return nil, err
+	if err := a.getJSON(ctx, a.cfg.capacity, &doc); err != nil {
+		return 0, 0, "", err
 	}
-	if doc.Days == nil {
-		return nil, errors.New("the status lacks ungraded_ranked_days")
+	if err := a.totalsAge(doc.At); err != nil {
+		return 0, 0, "", err
 	}
-	return normalizeDays(*doc.Days)
-}
-
-// normalizeDays sorts a list of ranked days and drops the repeats. A day below 0 is an error.
-func normalizeDays(list []int) ([]int, error) {
-	seen := map[int]bool{}
-	days := []int{}
-	for _, d := range list {
-		if d < 0 {
-			return nil, fmt.Errorf("ungraded_ranked_days holds %d, which is not a day number", d)
+	if doc.Verified == nil || doc.Verified.Kits == nil {
+		return 0, 0, "", errors.New("the capacity report is incomplete. Check verified.kit_versions and the registry readings")
+	}
+	for k, n := range *doc.Verified.Kits {
+		v, err := strconv.Atoi(k)
+		if err != nil || v < 0 || strconv.Itoa(v) != k || n == nil || *n < 0 || *n > math.MaxInt-total {
+			return 0, 0, "", fmt.Errorf("invalid or overflowing count for kit %q. Check verified.kit_versions for whole nonnegative counts", clean(k, 30))
 		}
-		if !seen[d] {
-			seen[d] = true
-			days = append(days, d)
-		}
-	}
-	sort.Ints(days)
-	return days, nil
-}
-
-// joinDays writes a list of days as the settings file and the messages show it: "0,1,6".
-func joinDays(days []int) string {
-	parts := make([]string, len(days))
-	for i, d := range days {
-		parts[i] = strconv.Itoa(d)
-	}
-	return strings.Join(parts, ",")
-}
-
-// checkGrading fires on a ranked day with sampled answers and no grade that the owner did not accept.
-func (a *app) checkGrading(ctx context.Context) checkResult {
-	days, err := a.readUngradedDays(ctx)
-	if err != nil {
-		return checkResult{Err: err}
-	}
-	var open []int
-	for _, d := range days {
-		if !a.cfg.accepted[d] {
-			open = append(open, d)
+		total += *n
+		if int64(v) < floor {
+			below += *n
 		}
 	}
-	note := fmt.Sprintf("%d ranked day(s) with no grade, %d not accepted", len(days), len(open))
-	if len(open) == 0 {
-		return checkResult{Note: note}
-	}
-	list := joinDays(open)
-	return checkResult{Note: note, Findings: []finding{{
-		Key: "grading-ungraded", Fingerprint: "days=" + list,
-		Text: fmt.Sprintf("Ranked day(s) %s have sampled answers and no grade. A ranked day is final: nothing can be graded there any more.", list),
-		Read: fmt.Sprintf("curl -s %s/status (ungraded_ranked_days); the grading machine runs dendra_grade_daily.sh", a.cfg.programme),
-	}}}
-}
-
-// --------------------------------------------------------------------------------------- payout
-
-var payoutAlertRE = regexp.MustCompile(`^\S+ season payout: exit ([0-9]{1,3}): `)
-
-// checkPayout reads what the season payout cron leaves: its alert file, and the age of its log.
-func (a *app) checkPayout() checkResult {
-	read := "bash " + filepath.Join(a.cfg.home, "dendra/dendra/onchain-staging/dendra_season_payout_cron.sh") + " status"
-	var fs []finding
-	alertPath := filepath.Join(a.cfg.payoutDir, "season-payout.alert")
-	logPath := filepath.Join(a.cfg.payoutDir, "season-payout.log")
-	note := ""
-	b, err := os.ReadFile(alertPath)
-	switch {
-	case err == nil:
-		first, _, _ := strings.Cut(string(b), "\n")
-		fp, shown := "unparsed", "exit status unknown"
-		if m := payoutAlertRE.FindStringSubmatch(strings.TrimRight(first, "\r")); m != nil {
-			shown = "exit " + m[1]
-			fp = shown
-		}
-		fs = append(fs, finding{Key: "payout-alert", Fingerprint: fp,
-			Text: "The season payout cron raised its alert (" + shown + ").", Read: read})
-		note = "alert file present"
-	case errors.Is(err, os.ErrNotExist):
-		note = "no alert file"
-	default:
-		return checkResult{Err: fmt.Errorf("cannot read %s: %v", alertPath, plainErr(err))}
-	}
-	fi, err := os.Stat(logPath)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		fs = append(fs, finding{Key: "payout-silent", Fingerprint: "no log",
-			Text: "The season payout cron has no log: it has not run on this host.", Read: read})
-		note += ", no log"
-	case err != nil:
-		return checkResult{Err: fmt.Errorf("cannot read %s: %v", logPath, plainErr(err))}
-	default:
-		age := a.now().Sub(fi.ModTime())
-		note += fmt.Sprintf(", log %d min old (limit %d h)", int(age.Minutes()), a.cfg.silentH)
-		if age >= time.Duration(a.cfg.silentH)*time.Hour {
-			fs = append(fs, finding{Key: "payout-silent", Fingerprint: "silent",
-				Text: fmt.Sprintf("The season payout cron wrote nothing for %d h (limit %d h): it is not running.", int(age.Hours()), a.cfg.silentH),
-				Read: read})
-		}
-	}
-	return checkResult{Findings: fs, Note: note}
+	return below, total, "miner identities", nil
 }

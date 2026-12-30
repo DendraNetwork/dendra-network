@@ -14,14 +14,15 @@ import (
 
 	"golang.org/x/crypto/hkdf"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/asciijson"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/seal"
 )
 
-// Info is the HKDF domain of a reveal, apart from the client-to-miner channel (reveal_helpers.py::REVEAL_INFO).
+// Info is the HKDF domain of a reveal, apart from the client-to-miner channel.
 const Info = "dendra/reveal/v1"
 
-// SessionKey is modea/crypto.py::derive_session_key: X25519, then HKDF-SHA256 without salt, with info.
+// SessionKey uses X25519, then HKDF-SHA256 without salt, with info.
 func SessionKey(sk, pk []byte, info string) ([]byte, error) {
 	s, err := ecdh.X25519().NewPrivateKey(sk)
 	if err != nil {
@@ -52,7 +53,7 @@ func gcm(key []byte) (cipher.AEAD, error) {
 var pubHex = regexp.MustCompile(`^[0-9A-Fa-f]{64}$`)
 
 // UsablePub says whether a reveal can be sealed to pub: 64 hex digits and a point X25519 accepts, a
-// low-order point included (reveal_helpers.py::usable_pub).
+// low-order point included.
 func UsablePub(pub string) bool {
 	if !pubHex.MatchString(pub) {
 		return false
@@ -67,62 +68,26 @@ func UsablePub(pub string) bool {
 	return err == nil
 }
 
-// pythonJSON is json.dumps(obj) with Python's defaults: ", " and ": " separators, every non-ASCII
-// character escaped, keys in insertion order. The juror parses it, so only its meaning has to agree; the
-// form is kept so the plaintext is the reference's byte for byte.
-func pythonJSON(pairs [][2]string) []byte {
+// revealPlaintext fixes the order and spacing of the fields sealed for each juror.
+func revealPlaintext(prompt, answer, salt, session string) []byte {
 	var b strings.Builder
-	b.WriteByte('{')
-	for i, p := range pairs {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString(pyString(p[0]))
-		b.WriteString(": ")
-		b.WriteString(pyString(p[1]))
+	b.WriteString(`{"prompt": `)
+	b.WriteString(asciijson.Quote(prompt))
+	b.WriteString(`, "answer": `)
+	b.WriteString(asciijson.Quote(answer))
+	if salt != "" {
+		b.WriteString(`, "psalt": `)
+		b.WriteString(asciijson.Quote(salt))
+	}
+	if session != "" {
+		b.WriteString(`, "` + SessionField + `": `)
+		b.WriteString(asciijson.Quote(session))
 	}
 	b.WriteByte('}')
 	return []byte(b.String())
 }
 
-func pyString(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch {
-		case r == '"':
-			b.WriteString(`\"`)
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r == '\n':
-			b.WriteString(`\n`)
-		case r == '\r':
-			b.WriteString(`\r`)
-		case r == '\t':
-			b.WriteString(`\t`)
-		case r == '\b':
-			b.WriteString(`\b`)
-		case r == '\f':
-			b.WriteString(`\f`)
-		case r < 0x20 || (r >= 0x7f && r < 0x10000): // ensure_ascii escapes all but space to tilde
-			b.WriteString(`\u` + hex4(r))
-		case r >= 0x10000:
-			r -= 0x10000
-			b.WriteString(`\u` + hex4(0xd800+(r>>10)) + `\u` + hex4(0xdc00+(r&0x3ff)))
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
-func hex4(r rune) string {
-	const digits = "0123456789abcdef"
-	return string([]byte{digits[(r>>12)&15], digits[(r>>8)&15], digits[(r>>4)&15], digits[r&15]})
-}
-
-// SealTo seals plaintext to an X25519 key with an ephemeral key (reveal_helpers.py::_seal_to).
+// SealTo seals plaintext to an X25519 key with an ephemeral key.
 func SealTo(pub string, plaintext []byte) (wire.Object, error) {
 	raw, err := hex.DecodeString(pub)
 	if err != nil {
@@ -210,7 +175,7 @@ func openEnvelope(blob wire.Object, sk []byte, ephHex, job string, promptNonce [
 	return strings.ToValidUTF8(string(pt), "\uFFFD"), nil
 }
 
-// PromptSalt is modea/crypto.py::prompt_salt, the salt of the prompt commitment the daemon anchored.
+// PromptSalt derives the salt for the prompt commitment the daemon anchored.
 func PromptSalt(sk []byte, job string) string {
 	in := append(append(append([]byte{}, sk...), []byte("dendra-prompt-commit-v1")...), []byte(job)...)
 	defer clear(in)

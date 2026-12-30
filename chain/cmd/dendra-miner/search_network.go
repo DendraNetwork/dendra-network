@@ -67,7 +67,6 @@ func (s *webSearch) allows(model string) bool {
 	return false
 }
 
-// can says whether this miner can search now with a model: its searcher answered not long ago, and the search does not rest.
 func (s *webSearch) can(model string) bool {
 	if !s.allows(model) {
 		return false
@@ -168,12 +167,6 @@ func (s *webSearch) take(job, account string, now time.Time) bool {
 	}
 	s.past = append(s.past, pastSearch{Job: job, Account: account, At: now.Unix()})
 	return true
-}
-
-func (s *webSearch) payees() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.behind
 }
 
 // countPayees counts the miners behind the account of this one, once a day: together they are held to the pace of one. When

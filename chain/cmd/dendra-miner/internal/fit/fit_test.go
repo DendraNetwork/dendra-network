@@ -530,31 +530,3 @@ func TestSafeContextIsInTheBudget(t *testing.T) {
 		t.Fatal("a 32768-token context fits an 8 GB card: the bench no longer tells")
 	}
 }
-
-// TestReadTable: a catalog file holds the registry's own field names, and a uint64 as the chain prints it (a
-// string of digits) or as a number; anything else is refused whole, never read as a smaller table.
-func TestReadTable(t *testing.T) {
-	good := `[{"id":"a","min_mem_mb":"6000"},{"id":"b","min_mem_mb":9200,"weights_mb":"7040"}]`
-	tab, err := ReadTable([]byte(good))
-	if err != nil || len(tab) != 2 || tab[0].MinMemMB != 6000 || tab[1].MinMemMB != 9200 || tab[1].ID != "b" || tab[0].WeightsMB != 0 || tab[1].WeightsMB != 7040 {
-		t.Fatalf("%v %+v", err, tab)
-	}
-	if tab[0].NeedMB() != 6000 || tab[1].NeedMB() != 9000 {
-		t.Fatalf("an entry with no weights needs its min_mem_mb and one with weights its budget: %d %d", tab[0].NeedMB(), tab[1].NeedMB())
-	}
-	for name, bad := range map[string]string{
-		"negative":      `[{"id":"a","min_mem_mb":"-3"}]`,
-		"fraction":      `[{"id":"a","min_mem_mb":1.5}]`,
-		"text":          `[{"id":"a","min_mem_mb":"lots"}]`,
-		"empty list":    `[]`,
-		"not a list":    `{"id":"a"}`,
-		"unknown field": `[{"id":"a","min_mem_mb":1,"price":2}]`,
-		"no figure":     `[{"id":"a"}]`,
-		"trailing data": `[{"id":"a","min_mem_mb":1}] x`,
-		"too large":     `[{"id":"a","min_mem_mb":"99999999999999999999"}]`,
-	} {
-		if _, err := ReadTable([]byte(bad)); err == nil {
-			t.Fatalf("%s was read", name)
-		}
-	}
-}

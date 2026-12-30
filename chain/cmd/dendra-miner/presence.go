@@ -13,27 +13,9 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/chaincli"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/identity"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/presence"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/status"
 	"github.com/DendraNetwork/dendra-network/chain/x/jobs/vrf"
 )
-
-// availabilityWindow is presence.Window on the daemon's unsigned readings.
-func availabilityWindow(epoch, blocks, deadline, height uint64, deadlineKnown, heightKnown bool) (string, *uint64) {
-	var dl, h *int64
-	if deadlineKnown {
-		v := int64(deadline)
-		dl = &v
-	}
-	if heightKnown {
-		v := int64(height)
-		h = &v
-	}
-	state, next := presence.Window(int64(epoch), int64(blocks), dl, h)
-	if next == nil {
-		return state, nil
-	}
-	n := uint64(*next)
-	return state, &n
-}
 
 // presence runs the daemon's proof after the upgrade reading is available.
 func (m *miner) presence() {
@@ -65,6 +47,15 @@ func (m *miner) presence() {
 	m.prover.Pass(time.Now(), false, m.proofFlags)
 }
 
+// Only a successful reading of the same source clears its outage.
+func noteOutage(since *time.Time, err error, now time.Time) {
+	if err == nil {
+		*since = time.Time{}
+	} else if since.IsZero() {
+		*since = now
+	}
+}
+
 func (m *miner) newProver(note func(string, map[string]any)) *presence.Prover {
 	gen := presence.Generator{Endpoint: m.engine.Endpoint, Model: m.engine.Model, Context: func() int { return m.engine.NumCtx }}
 	var generate interface {
@@ -73,14 +64,24 @@ func (m *miner) newProver(note func(string, map[string]any)) *presence.Prover {
 	if m.engine.Name == "mock" {
 		generate = mockGenerator{m}
 	}
-	rec := &presence.Recorder{Probe: presence.Serving(func() presence.Reading {
+	probe := presence.Serving(func() presence.Reading {
 		return presence.ProbeGeneration(generate, presence.Bound(func(s string) { fmt.Println(s) }), time.Now)
-	}, m.engine.Embedding)}
-	return &presence.Prover{ID: m.id, Dir: m.dir, VSK: m.vsk, Chain: cliChain{&m.chain.Chain}, Probe: rec.Run, Prove: vrfProve,
-		Note: note,
+	}, m.engine.Embedding)
+	return &presence.Prover{ID: m.id, Dir: m.dir, VSK: m.vsk, Chain: cliChain{&m.chain.Chain},
+		Probe: probe,
+		Prove: vrfProve,
+		Note:  note,
 		Hold: func() string {
 			if m.drain() {
 				return "draining"
+			}
+			if m.mainnetWork {
+				if !m.queueDown.IsZero() && time.Since(m.queueDown) >= status.RelayOutageDelay {
+					return "The relay queue has been unreadable for at least two minutes. Check the relay connection. Presence resumes after a successful poll."
+				}
+				if !m.journalDown.IsZero() && time.Since(m.journalDown) >= status.RelayOutageDelay {
+					return "The commitment journal has been unreadable for at least two minutes. Check the data volume and file permissions. Presence resumes after a successful read."
+				}
 			}
 			return ""
 		},
@@ -95,10 +96,14 @@ func (g mockGenerator) Generate(prompt string, limit int, bound time.Duration) (
 	return out, err
 }
 
-// vrfProve is x/jobs/vrf.Prove on the raw key bytes the miner holds.
 func vrfProve(sk, alpha []byte) ([]byte, error) { return vrf.Prove(sk, alpha) }
 
 func (m *miner) presenceAllowed() (bool, string) {
+	if m.mainnetWork {
+		if why := m.workPlacement(); why != "" {
+			return false, why
+		}
+	}
 	gate := proofGate(&m.chain.Chain, m.address, m.sk, m.vsk)
 	return gate.Allowed()
 }
@@ -118,7 +123,6 @@ func proofGate(c *chaincli.Chain, operator string, sk, vsk []byte) *presence.Gat
 	return g
 }
 
-// cliChain is presence.Chain over the chain CLI of the identity.
 type cliChain struct{ c *chaincli.Chain }
 
 func (c cliChain) Run(args ...string) presence.Answer { return runAnswer(args...) }
@@ -128,7 +132,7 @@ func (c cliChain) Tx(sub string, pos, flags []string) (string, error) {
 }
 func (c cliChain) Fate(out string) (uint64, bool) { return c.c.Fate(out) }
 
-// runAnswer runs one CLI call and keeps its exit code apart (miner.py::run_rc).
+// runAnswer runs one CLI call and keeps its exit code apart.
 func runAnswer(args ...string) presence.Answer {
 	out, stderr, err := command("", args...)
 	a := presence.Answer{Out: out, Err: stderr, Ran: true}

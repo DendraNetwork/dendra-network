@@ -1,0 +1,761 @@
+== account.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 257<CR>
+Connection: close<CR>
+<CR>
+{"account":{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","pub_key":{"@type":"/cosmos.crypto.secp256k1.PubKey","key":"A62uIkcG1DVODcP/sVusxTdLhIKUwwpm1i6FPoSldtuY"},"account_number":"1","sequence":"4"}}
+== account.request
+/cosmos/auth/v1beta1/accounts/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft
+X-Cosmos-Block-Height: 21
+
+== audit.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 34<CR>
+Connection: close<CR>
+<CR>
+{"job_ids":[],"audits_opened":"0"}
+== audit.request
+/dendra/jobs/v1/audit_deferred
+X-Cosmos-Block-Height: 21
+
+== balance.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 52<CR>
+Connection: close<CR>
+<CR>
+{"balance":{"denom":"udndr","amount":"99984999900"}}
+== balance.request
+/cosmos/bank/v1beta1/balances/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/by_denom?denom=udndr
+X-Cosmos-Block-Height: 21
+
+== block.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+9ab<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"block_id":{"hash":"BB38565E4D82CFE41F507F2708165D1F99E44C9F626873E4C515E90340BBFE00","parts":{"total":1,"hash":"A55376707D7D385BA1F95C1C837A0828A4F9C7DAC33A83C2305AF6748045F23F"}},"block":{"header":{"version":{"block":"11"},"chain_id":"dendra-testnet","height":"21","time":"2026-12-29T07:46:05.003569747Z","last_block_id":{"hash":"A91814A472DC8AB90BFA2D25A1E52D2515A964C397DD7F75A38FC3DE8478BC6F","parts":{"total":1,"hash":"F651C29F7B72F5C545E1ADB07EC3DA40CE25C009E315AAECCCCBF2F78BB2B9A9"}},"last_commit_hash":"1EA154570293B4B92A3D8305BD44FB2A26AAB6359B9F69A423CCA9926016F78C","data_hash":"A3ED55D158CFFA68BE5C79D0C111C032B3B61F745B1537754DFA74F6D25D2768","validators_hash":"B4FA13DB3CAFC81ACEB26D018C75E0C7F016C29B0CE285EAC6415CDECFAC5133","next_validators_hash":"92D312A58BC05606474ED84828497648EFAB85771D20F1150FE6F1D971DB0FB0","consensus_hash":"048091BC7DDC283F77BFBF91D73C44DA58C3DF8A9CBC867405D8B7F3DAADA22F","app_hash":"4EEC8408B21DAF3FC2AFD76641A6ECDADD9B7D7DECCCD45E830594E04CEA51BD","last_results_hash":"75EDAA67D04B7C9F3AD75BB81DCF2109CE303EA447928A79C6A9F316E77019BD","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"9B8AAF4A01168C643B751664107E9C5693B14B37"},"data":{"txs":["Ct0CCtoCCiQvZGVuZHJhLmpvYnMudjEuTXNnUHJvdmVBdmFpbGFiaWxpdHkSsQIKLWRlbmRyYTFtd2gyYTNlbGs1am40MHprbTM4cXo2N2hteGU1eHl1azdmbGtmdBIZZG0xZm5xczQ1c203d2Z6bjRxazZ0dm5zdBpAZWNlOTI1MmI1MTFhNTE1ZWM4ODNmNjhmMDA0MzdlZDVhMGNlNWJjMzEwNTY2OGUzYzg5N2RlNmU3M2ZlNDIwYSKgATQ3ZTlhOTNkMzRmMDZjMjBmMWU4YTgzMTc0NTYyYjlmNzY3NTA0NTAzOTVlY2JkYzE2MDE2M2U1YTUzMTBlZTNhZjI5MTkzZmM1ODQ0OWRmMGEyOTBmY2QwY2MzMDM4YWFlMzJjNWUwZDg5ODEyMjk3YmRlOTIwMzZmYzI2MDRiNjZjZWM1NjAzZDgwMjk3N2UzMGQ5M2E0MDA0Zjc0MDkoBxJlClAKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEDra4iRwbUNU4Nw/+xW6zFN0uEgpTDCmbWLoU+hKV225gSBAoCCAEYAxIRCgsKBXVkbmRyEgIyNRDAzyQaQM6ZajPQcQgAlRuHlI7pqf5oJ8yfkA1LG1MPjLRmA1xRKBseoYoBlkA8aO6Krp7gIitg/doIiLP8tR9vw5huepE="]},"evidence":{"evidence":[]},"last_commit":{"height":"20","round":0,"block_id":{"hash":"A91814A472DC8AB90BFA2D25A1E52D2515A964C397DD7F75A38FC3DE8478BC6F","parts":{"total":1,"hash":"F651C29F7B72F5C545E1ADB07EC3DA40CE25C009E315AAECCCCBF2F78BB2B9A9"}},"signatures":[{"block_id_flag":2,"validator_address":"9B8AAF4A01168C643B751664107E9C5693B14B37","timestamp":"2026-12-29T07:46:05.003569747Z","signature":"hxaqWbgjl8ACiqmb9PGEza3He+E3NDvIfaJt7ATa8br/HxXTvdYpuX9RMmQzsulnD0XxMA3B0QNeGddNP6LOCg=="}]}}}}<CR>
+0<CR>
+<CR>
+
+== block.request
+/block?height=21
+
+== community.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 60<CR>
+Connection: close<CR>
+<CR>
+{"pool":[{"denom":"udndr","amount":"1.500183748465000000"}]}
+== community.request
+/cosmos/distribution/v1beta1/community_pool
+X-Cosmos-Block-Height: 21
+
+== delegations.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 314<CR>
+Connection: close<CR>
+<CR>
+{"delegation_responses":[{"delegation":{"delegator_address":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","validator_address":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","shares":"4000000.000000000000000000"},"balance":{"denom":"udndr","amount":"4000000"}}],"pagination":{"next_key":null,"total":"0"}}
+== delegations.request
+/cosmos/staking/v1beta1/delegations/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft?pagination.limit=1000
+X-Cosmos-Block-Height: 21
+
+== empty-commit.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530474<CR>
+Date: Tue, 29 Dec 2026 07:47:54 GMT<CR>
+Content-Length: 56<CR>
+Connection: close<CR>
+<CR>
+{"commit":[],"pagination":{"next_key":null,"total":"0"}}
+== empty-commit.request
+/dendra/jobs/v1/commit?pagination.limit=500
+X-Cosmos-Block-Height: 21
+
+== empty-delegations.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 1<CR>
+X-Cosmos-Block-Height: 1<CR>
+X-Server-Time: 1798530474<CR>
+Date: Tue, 29 Dec 2026 07:47:54 GMT<CR>
+Content-Length: 70<CR>
+Connection: close<CR>
+<CR>
+{"delegation_responses":[],"pagination":{"next_key":null,"total":"0"}}
+== empty-delegations.request
+/cosmos/staking/v1beta1/delegations/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft?pagination.limit=1000
+X-Cosmos-Block-Height: 1
+
+== empty-results.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530474<CR>
+Date: Tue, 29 Dec 2026 07:47:54 GMT<CR>
+Content-Length: 1779<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"height":"2","txs_results":null,"finalize_block_events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"amount","value":"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"commission","attributes":[{"key":"amount","value":"","index":true},{"key":"validator","value":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"rewards","attributes":[{"key":"amount","value":"","index":true},{"key":"validator","value":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","index":true},{"key":"mode","value":"BeginBlock","index":true}]}],"validator_updates":null,"consensus_param_updates":{"block":{"max_bytes":"22020096","max_gas":"-1"},"evidence":{"max_age_num_blocks":"100000","max_age_duration":"172800000000000","max_bytes":"1048576"},"validator":{"pub_key_types":["ed25519"]},"version":{},"abci":{},"authority":{}},"app_hash":"jgsTMEyAAKAoLBrqnovbGmwX+EVFDaKuj14V4gliM68="}}
+== empty-results.request
+/block_results?height=2
+
+== empty-unbonding.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 1<CR>
+X-Cosmos-Block-Height: 1<CR>
+X-Server-Time: 1798530474<CR>
+Date: Tue, 29 Dec 2026 07:47:54 GMT<CR>
+Content-Length: 69<CR>
+Connection: close<CR>
+<CR>
+{"unbonding_responses":[],"pagination":{"next_key":null,"total":"0"}}
+== empty-unbonding.request
+/cosmos/staking/v1beta1/delegators/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/unbonding_delegations?pagination.limit=1000
+X-Cosmos-Block-Height: 1
+
+== header.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 1074<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"header":{"version":{"block":"11"},"chain_id":"dendra-testnet","height":"21","time":"2026-12-29T07:46:05.003569747Z","last_block_id":{"hash":"A91814A472DC8AB90BFA2D25A1E52D2515A964C397DD7F75A38FC3DE8478BC6F","parts":{"total":1,"hash":"F651C29F7B72F5C545E1ADB07EC3DA40CE25C009E315AAECCCCBF2F78BB2B9A9"}},"last_commit_hash":"1EA154570293B4B92A3D8305BD44FB2A26AAB6359B9F69A423CCA9926016F78C","data_hash":"A3ED55D158CFFA68BE5C79D0C111C032B3B61F745B1537754DFA74F6D25D2768","validators_hash":"B4FA13DB3CAFC81ACEB26D018C75E0C7F016C29B0CE285EAC6415CDECFAC5133","next_validators_hash":"92D312A58BC05606474ED84828497648EFAB85771D20F1150FE6F1D971DB0FB0","consensus_hash":"048091BC7DDC283F77BFBF91D73C44DA58C3DF8A9CBC867405D8B7F3DAADA22F","app_hash":"4EEC8408B21DAF3FC2AFD76641A6ECDADD9B7D7DECCCD45E830594E04CEA51BD","last_results_hash":"75EDAA67D04B7C9F3AD75BB81DCF2109CE303EA447928A79C6A9F316E77019BD","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"9B8AAF4A01168C643B751664107E9C5693B14B37"}}}
+== header.request
+/header?height=21
+
+== held.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 232<CR>
+Connection: close<CR>
+<CR>
+{"held_total":"0","held_count":"0","oldest_age_blocks":"0","oldest_job_id":"","bond_escrowed_total":"0","bond_escrowed_count":"0","jurors_locked_count":"0","oldest_lock_age_blocks":"0","oldest_lock_job_id":"","pockets_measured":"3"}
+== held.request
+/dendra/jobs/v1/held_summary
+X-Cosmos-Block-Height: 21
+
+== held-latest.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 900<CR>
+X-Cosmos-Block-Height: 900<CR>
+X-Server-Time: 1798530696<CR>
+Date: Tue, 29 Dec 2026 07:51:36 GMT<CR>
+Content-Length: 232<CR>
+Connection: close<CR>
+<CR>
+{"held_total":"0","held_count":"0","oldest_age_blocks":"0","oldest_job_id":"","bond_escrowed_total":"0","bond_escrowed_count":"0","jurors_locked_count":"0","oldest_lock_age_blocks":"0","oldest_lock_job_id":"","pockets_measured":"3"}
+== held-latest.request
+/dendra/jobs/v1/held_summary
+
+== initial-block.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 1279<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"block_id":{"hash":"0D08EC8AC5016D152862907B09DC61B2AAECA194616BF0224106D8783413F887","parts":{"total":1,"hash":"30D0273C40629F558B18596B4063EF23FBBBD64B3EF63F0E298D9125FC893BC8"}},"block":{"header":{"version":{"block":"11"},"chain_id":"dendra-testnet","height":"1","time":"2026-12-29T07:45:57Z","last_block_id":{"hash":"","parts":{"total":0,"hash":""}},"last_commit_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","data_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","validators_hash":"9212D4CA276B9362334454240E8790570AE41C8B8634CD4F9A8B0D7BFD45DEE4","next_validators_hash":"9212D4CA276B9362334454240E8790570AE41C8B8634CD4F9A8B0D7BFD45DEE4","consensus_hash":"048091BC7DDC283F77BFBF91D73C44DA58C3DF8A9CBC867405D8B7F3DAADA22F","app_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","last_results_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"9B8AAF4A01168C643B751664107E9C5693B14B37"},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"0","round":0,"block_id":{"hash":"","parts":{"total":0,"hash":""}},"signatures":[]}}}}
+== initial-block.request
+/block?height=1
+
+== initial-results.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 1355<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"height":"1","txs_results":null,"finalize_block_events":[{"type":"cosmos.epochs.v1beta1.EventEpochStart","attributes":[{"key":"epoch_number","value":"\"1\"","index":true},{"key":"epoch_start_time","value":"\"1798530357\"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"cosmos.epochs.v1beta1.EventEpochStart","attributes":[{"key":"epoch_number","value":"\"1\"","index":true},{"key":"epoch_start_time","value":"\"1798530357\"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"cosmos.epochs.v1beta1.EventEpochStart","attributes":[{"key":"epoch_number","value":"\"1\"","index":true},{"key":"epoch_start_time","value":"\"1798530357\"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"cosmos.epochs.v1beta1.EventEpochStart","attributes":[{"key":"epoch_number","value":"\"1\"","index":true},{"key":"epoch_start_time","value":"\"1798530357\"","index":true},{"key":"mode","value":"BeginBlock","index":true}]}],"validator_updates":null,"consensus_param_updates":{"block":{"max_bytes":"22020096","max_gas":"-1"},"evidence":{"max_age_num_blocks":"100000","max_age_duration":"172800000000000","max_bytes":"1048576"},"validator":{"pub_key_types":["ed25519"]},"version":{},"abci":{},"authority":{}},"app_hash":"Yes6zFZtlBvlt8Y23XOk+84Un7PAJSzge5bY4WrM8lw="}}
+== initial-results.request
+/block_results?height=1
+
+== jobs.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 53<CR>
+Connection: close<CR>
+<CR>
+{"job":[],"pagination":{"next_key":null,"total":"0"}}
+== jobs.request
+/dendra/jobs/v1/job?pagination.limit=500
+X-Cosmos-Block-Height: 21
+
+== latest.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 47<CR>
+X-Cosmos-Block-Height: 47<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+b3a<CR>
+{"block_id":{"hash":"O7Iud7MUpbduMky84n8n3vNViHJfTNFz/5xszm4T67s=","part_set_header":{"total":1,"hash":"5hatg2csbToeTBWLm44Kr8luyCRX8YrMXrFe6arkUnM="}},"block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra-testnet","height":"47","time":"2026-12-29T07:46:15.520087947Z","last_block_id":{"hash":"gNmw+32X9hgcTHDzOK6Y2wECaaLPS4rj1X7vPU64Yvo=","part_set_header":{"total":1,"hash":"S9OZI2I9kghbAD3HlTfo40JIA8g9Ymqztn8RzGZ3BZw="}},"last_commit_hash":"YdN9nQxPj8Q2DdAVwQ8NpUJo8ntA7517PEhRR3JYwOQ=","data_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","next_validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"aDIJAhtNNG6clcDLIkmRZz/cuJ6+ZEXNOi4ebtBVdcQ=","last_results_hash":"hvh5avlUQRBQUApBl/PvLeZGo5V6n3QOTxSJtvx+adk=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc="},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"46","round":0,"block_id":{"hash":"gNmw+32X9hgcTHDzOK6Y2wECaaLPS4rj1X7vPU64Yvo=","part_set_header":{"total":1,"hash":"S9OZI2I9kghbAD3HlTfo40JIA8g9Ymqztn8RzGZ3BZw="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc=","timestamp":"2026-12-29T07:46:15.520087947Z","signature":"VwS9os0MK2h3x/UOtpikn6a1D2M0MRVS3pnznHRs9cP/oOc25+l6Y0xoQfiSf7FKuIgZdAfRd5dcU/UevZgzAA=="}]}},"sdk_block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra-testnet","height":"47","time":"2026-12-29T07:46:15.520087947Z","last_block_id":{"hash":"gNmw+32X9hgcTHDzOK6Y2wECaaLPS4rj1X7vPU64Yvo=","part_set_header":{"total":1,"hash":"S9OZI2I9kghbAD3HlTfo40JIA8g9Ymqztn8RzGZ3BZw="}},"last_commit_hash":"YdN9nQxPj8Q2DdAVwQ8NpUJo8ntA7517PEhRR3JYwOQ=","data_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","next_validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"aDIJAhtNNG6clcDLIkmRZz/cuJ6+ZEXNOi4ebtBVdcQ=","last_results_hash":"hvh5avlUQRBQUApBl/PvLeZGo5V6n3QOTxSJtvx+adk=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"dendravalcons1nw927jspz6xxgwm4zejpql5u26fmzjehq5sdqf"},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"46","round":0,"block_id":{"hash":"gNmw+32X9hgcTHDzOK6Y2wECaaLPS4rj1X7vPU64Yvo=","part_set_header":{"total":1,"hash":"S9OZI2I9kghbAD3HlTfo40JIA8g9Ymqztn8RzGZ3BZw="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc=","timestamp":"2026-12-29T07:46:15.520087947Z","signature":"VwS9os0MK2h3x/UOtpikn6a1D2M0MRVS3pnznHRs9cP/oOc25+l6Y0xoQfiSf7FKuIgZdAfRd5dcU/UevZgzAA=="}]}}}<CR>
+0<CR>
+<CR>
+
+== latest.request
+/cosmos/base/tendermint/v1beta1/blocks/latest
+
+== main-after.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 49<CR>
+X-Cosmos-Block-Height: 49<CR>
+X-Server-Time: 1798530807<CR>
+Date: Tue, 29 Dec 2026 07:53:27 GMT<CR>
+Content-Length: 210<CR>
+Connection: close<CR>
+<CR>
+{"earliest_store_height":"1","height":"49","timestamp":"2026-12-29T07:53:27.125047294Z","app_hash":"aKENB8El6oqxxvVyyu0Gy299fRUx8QhkFrwU07iMu/A=","validator_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ="}
+== main-after.request
+/cosmos/base/node/v1beta1/status
+
+== main-before.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 48<CR>
+X-Cosmos-Block-Height: 48<CR>
+X-Server-Time: 1798530807<CR>
+Date: Tue, 29 Dec 2026 07:53:27 GMT<CR>
+Content-Length: 210<CR>
+Connection: close<CR>
+<CR>
+{"earliest_store_height":"1","height":"48","timestamp":"2026-12-29T07:53:26.759283589Z","app_hash":"n97Dihuiw8aZh0VOtFHwr3xHZSWegFkEc9zsf/+bPMw=","validator_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ="}
+== main-before.request
+/cosmos/base/node/v1beta1/status
+
+== main-header.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530865<CR>
+Date: Tue, 29 Dec 2026 07:54:25 GMT<CR>
+Content-Length: 1066<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"header":{"version":{"block":"11"},"chain_id":"dendra","height":"48","time":"2026-12-29T07:53:26.759283589Z","last_block_id":{"hash":"2259722FCD6E0AB37AF6BB4AE35DDD0FA84C5E95FF3FA6E52D90BF0A5AF683D9","parts":{"total":1,"hash":"3656D39384FCA4D53E22EF9F733C459D2E6D042296A0AB97DE54A3101B4FCCD2"}},"last_commit_hash":"D7022C84403A5D623B23F6D0D8729913382D7745C6E14814A0852EC00C6901E2","data_hash":"538F94128E8E6B81F7B7540F647491ABC8FD9EFEEDC6DBCA879D954F90427CCC","validators_hash":"3C11203C72922508EACD2C5AA29223B8813A6275E5134E2859B5BB0351D7D2A4","next_validators_hash":"3C11203C72922508EACD2C5AA29223B8813A6275E5134E2859B5BB0351D7D2A4","consensus_hash":"048091BC7DDC283F77BFBF91D73C44DA58C3DF8A9CBC867405D8B7F3DAADA22F","app_hash":"9FDEC38A1BA2C3C69987454EB451F0AF7C4765259E80590473DCEC7FFF9B3CCC","last_results_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"B73A6C1DB843D87888F41135A56417C7AB2C84CC"}}}
+== main-header.request
+/header?height=48
+
+== main-height.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 49<CR>
+X-Cosmos-Block-Height: 49<CR>
+X-Server-Time: 1798530807<CR>
+Date: Tue, 29 Dec 2026 07:53:27 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+b2a<CR>
+{"block_id":{"hash":"bKZdOYatZUDXh6ht7xT1QW4YdcvUSRm36MOCApayPHM=","part_set_header":{"total":1,"hash":"gtW9d8xFQEWBcE1/qgqdklYWTDq4tjuk8Q4Ed42l4+I="}},"block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra","height":"49","time":"2026-12-29T07:53:27.125047294Z","last_block_id":{"hash":"afsU/KEg6O6OC1x41smZQmVMpIRG+oQznFlQmoncD/c=","part_set_header":{"total":1,"hash":"qSMQs6okUJMYJZzk9xOjjaDPXFDOTBual8DPZ3lx9s4="}},"last_commit_hash":"LyPg7LcXbysFa8R+ZgCt34sQiCG8l0Kk8303K2Hooe4=","data_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","next_validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"aKENB8El6oqxxvVyyu0Gy299fRUx8QhkFrwU07iMu/A=","last_results_hash":"9Na3Rrck/VQWfQdhZJ2Z5JLX5oaLGHgpqsSYanIcTz8=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw="},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"48","round":0,"block_id":{"hash":"afsU/KEg6O6OC1x41smZQmVMpIRG+oQznFlQmoncD/c=","part_set_header":{"total":1,"hash":"qSMQs6okUJMYJZzk9xOjjaDPXFDOTBual8DPZ3lx9s4="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw=","timestamp":"2026-12-29T07:53:27.125047294Z","signature":"vY+LSHjZwI+1NKruw+kekQ/rFxxheqWCmrep3Y2ehQ8kasjCuTbwIEl3oaUFl6iCdccGaaMg2JX4ReaDoqcCBg=="}]}},"sdk_block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra","height":"49","time":"2026-12-29T07:53:27.125047294Z","last_block_id":{"hash":"afsU/KEg6O6OC1x41smZQmVMpIRG+oQznFlQmoncD/c=","part_set_header":{"total":1,"hash":"qSMQs6okUJMYJZzk9xOjjaDPXFDOTBual8DPZ3lx9s4="}},"last_commit_hash":"LyPg7LcXbysFa8R+ZgCt34sQiCG8l0Kk8303K2Hooe4=","data_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","next_validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"aKENB8El6oqxxvVyyu0Gy299fRUx8QhkFrwU07iMu/A=","last_results_hash":"9Na3Rrck/VQWfQdhZJ2Z5JLX5oaLGHgpqsSYanIcTz8=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"dendravalcons1kuaxc8dcg0v83z85zy662eqhc74jepxvep2cxk"},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"48","round":0,"block_id":{"hash":"afsU/KEg6O6OC1x41smZQmVMpIRG+oQznFlQmoncD/c=","part_set_header":{"total":1,"hash":"qSMQs6okUJMYJZzk9xOjjaDPXFDOTBual8DPZ3lx9s4="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw=","timestamp":"2026-12-29T07:53:27.125047294Z","signature":"vY+LSHjZwI+1NKruw+kekQ/rFxxheqWCmrep3Y2ehQ8kasjCuTbwIEl3oaUFl6iCdccGaaMg2JX4ReaDoqcCBg=="}]}}}<CR>
+0<CR>
+<CR>
+
+== main-height.request
+/cosmos/base/tendermint/v1beta1/blocks/49
+
+== main-results.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530807<CR>
+Date: Tue, 29 Dec 2026 07:53:27 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+10c2<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"height":"48","txs_results":[{"code":0,"data":"EiYKJC9jb3Ntb3MuYmFuay52MWJldGExLk1zZ1NlbmRSZXNwb25zZQ==","log":"","info":"","gas_wanted":"600000","gas_used":"78937","events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"sender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true}]},{"type":"tx","attributes":[{"key":"fee","value":"25udndr","index":true},{"key":"fee_payer","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true}]},{"type":"tx","attributes":[{"key":"acc_seq","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak/0","index":true}]},{"type":"tx","attributes":[{"key":"signature","value":"JqgN/AiCVOa9b6sQ30Z/XYB+YcSpbRXXp9uRdQ1eeq8Y0zs6o0urOYaMuztXk6elxPPnefHxFqHb6xSnltkORg==","index":true}]},{"type":"message","attributes":[{"key":"action","value":"/cosmos.bank.v1beta1.MsgSend","index":true},{"key":"sender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true},{"key":"module","value":"bank","index":true},{"key":"msg_index","value":"0","index":true}]},{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true},{"key":"amount","value":"1udndr","index":true},{"key":"msg_index","value":"0","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra1tcaxhpzl5f09vlwuews90jchp7m8tmdql57xmw","index":true},{"key":"amount","value":"1udndr","index":true},{"key":"msg_index","value":"0","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra1tcaxhpzl5f09vlwuews90jchp7m8tmdql57xmw","index":true},{"key":"sender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true},{"key":"amount","value":"1udndr","index":true},{"key":"msg_index","value":"0","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","index":true},{"key":"msg_index","value":"0","index":true}]}],"codespace":""}],"finalize_block_events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"amount","value":"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"commission","attributes":[{"key":"amount","value":"","index":true},{"key":"validator","value":"dendravaloper1tcaxhpzl5f09vlwuews90jchp7m8tmdqw6875z","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"rewards","attributes":[{"key":"amount","value":"","index":true},{"key":"validator","value":"dendravaloper1tcaxhpzl5f09vlwuews90jchp7m8tmdqw6875z","index":true},{"key":"mode","value":"BeginBlock","index":true}]}],"validator_updates":null,"consensus_param_updates":{"block":{"max_bytes":"22020096","max_gas":"-1"},"evidence":{"max_age_num_blocks":"100000","max_age_duration":"172800000000000","max_bytes":"1048576"},"validator":{"pub_key_types":["ed25519"]},"version":{},"abci":{},"authority":{}},"app_hash":"aKENB8El6oqxxvVyyu0Gy299fRUx8QhkFrwU07iMu/A="}}<CR>
+0<CR>
+<CR>
+
+== main-results.request
+/block_results?height=48
+
+== main-status.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530807<CR>
+Date: Tue, 29 Dec 2026 07:53:27 GMT<CR>
+Content-Length: 1073<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"protocol_version":{"p2p":"8","block":"11","app":"0"},"id":"cce168c7597fbc30d1e7811e84550f324225ead5","listen_addr":"tcp://127.0.0.1:27656","network":"dendra","version":"0.39.4","channels":"402021222330386061","moniker":"wire","other":{"tx_index":"on","rpc_address":"tcp://127.0.0.1:27657"}},"sync_info":{"latest_block_hash":"69FB14FCA120E8EE8E0B5C78D6C99942654CA48446FA84339C59509A89DC0FF7","latest_app_hash":"9FDEC38A1BA2C3C69987454EB451F0AF7C4765259E80590473DCEC7FFF9B3CCC","latest_block_height":"48","latest_block_time":"2026-12-29T07:53:26.759283589Z","earliest_block_hash":"9F4CA5AD7B07ED77D9D11BA37C1D9C72A8DCC096BCE900127AC102E0196AD4E2","earliest_app_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","earliest_block_height":"1","earliest_block_time":"2026-12-29T07:53:10Z","catching_up":false},"validator_info":{"address":"B73A6C1DB843D87888F41135A56417C7AB2C84CC","pub_key":{"type":"tendermint/PubKeyEd25519","value":"F+bMhUoTxy5L6Boq6iJGBzU2DyWGUKFfB6FsvaMZwto="},"voting_power":"600000"}}}
+== main-status.request
+/status
+
+== main-txs.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 48<CR>
+X-Cosmos-Block-Height: 48<CR>
+X-Server-Time: 1798530807<CR>
+Date: Tue, 29 Dec 2026 07:53:27 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+aba<CR>
+{"txs":[{"body":{"messages":[{"@type":"/cosmos.bank.v1beta1.MsgSend","from_address":"dendra19qwgaht2lhk4q396xm60t5rm4gq0czkept3wak","to_address":"dendra1tcaxhpzl5f09vlwuews90jchp7m8tmdql57xmw","amount":[{"denom":"udndr","amount":"1"}]}],"memo":"","timeout_height":"0","unordered":false,"timeout_timestamp":null,"extension_options":[],"non_critical_extension_options":[]},"auth_info":{"signer_infos":[{"public_key":{"@type":"/cosmos.crypto.secp256k1.PubKey","key":"A/H7HnkfB++9K9RwY8L5dKmd+hDh7odS2xAN7PeKS9AZ"},"mode_info":{"single":{"mode":"SIGN_MODE_DIRECT"}},"sequence":"0"}],"fee":{"amount":[{"denom":"udndr","amount":"25"}],"gas_limit":"600000","payer":"","granter":""},"tip":null},"signatures":["JqgN/AiCVOa9b6sQ30Z/XYB+YcSpbRXXp9uRdQ1eeq8Y0zs6o0urOYaMuztXk6elxPPnefHxFqHb6xSnltkORg=="]}],"block_id":{"hash":"afsU/KEg6O6OC1x41smZQmVMpIRG+oQznFlQmoncD/c=","part_set_header":{"total":1,"hash":"qSMQs6okUJMYJZzk9xOjjaDPXFDOTBual8DPZ3lx9s4="}},"block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra","height":"48","time":"2026-12-29T07:53:26.759283589Z","last_block_id":{"hash":"IllyL81uCrN69rtK413dD6hMXpX/P6blLZC/Clr2g9k=","part_set_header":{"total":1,"hash":"NlbTk4T8pNU+Iu+fczxFnS5tBCKWoKuX3lSjEBtPzNI="}},"last_commit_hash":"1wIshEA6XWI7I/bQ2HKZEzgtd0XG4UgUoIUuwAxpAeI=","data_hash":"U4+UEo6Oa4H3t1QPZHSRq8j9nv7txtvKh52VT5BCfMw=","validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","next_validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"n97Dihuiw8aZh0VOtFHwr3xHZSWegFkEc9zsf/+bPMw=","last_results_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw="},"data":{"txs":["Co0BCooBChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEmoKLWRlbmRyYTE5cXdnYWh0MmxoazRxMzk2eG02MHQ1cm00Z3EwY3prZXB0M3dhaxItZGVuZHJhMXRjYXhocHpsNWYwOXZsd3Vld3M5MGpjaHA3bTh0bWRxbDU3eG13GgoKBXVkbmRyEgExEmMKTgpGCh8vY29zbW9zLmNyeXB0by5zZWNwMjU2azEuUHViS2V5EiMKIQPx+x55HwfvvSvUcGPC+XSpnfoQ4e6HUtsQDez3ikvQGRIECgIIARIRCgsKBXVkbmRyEgIyNRDAzyQaQCaoDfwIglTmvW+rEN9Gf12AfmHEqW0V16fbkXUNXnqvGNM7OqNLqzmGjLs7V5OnpcTz53nx8Rah2+sUp5bZDkY="]},"evidence":{"evidence":[]},"last_commit":{"height":"47","round":0,"block_id":{"hash":"IllyL81uCrN69rtK413dD6hMXpX/P6blLZC/Clr2g9k=","part_set_header":{"total":1,"hash":"NlbTk4T8pNU+Iu+fczxFnS5tBCKWoKuX3lSjEBtPzNI="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw=","timestamp":"2026-12-29T07:53:26.759283589Z","signature":"r8jDqEh9+KVYMGbaTOuu9kfPfD3JjVmbk9iierZ4Wo4sb92odV0HVcriCXZD3BVTfANCy+wq+df4HJO5jsIWCw=="}]}},"pagination":{"next_key":null,"total":"1"}}<CR>
+0<CR>
+<CR>
+
+== main-txs.request
+/cosmos/tx/v1beta1/txs/block/48?pagination.limit=500
+
+== main2.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 15<CR>
+X-Cosmos-Block-Height: 15<CR>
+X-Server-Time: 1798530795<CR>
+Date: Tue, 29 Dec 2026 07:53:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+b26<CR>
+{"block_id":{"hash":"a8IeCB6TwGxnz9uhD8jJ843Ktwb0b2KRVAkDCD6zOAg=","part_set_header":{"total":1,"hash":"Xwo/QQHqqQnw+0QUBCoBySDOf9PrZ5I7u51I1ZZ5wfA="}},"block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra","height":"2","time":"2026-12-29T07:53:10.035917062Z","last_block_id":{"hash":"n0ylrXsH7XfZ0RujfB2ccqjcwJa86QASesEC4Blq1OI=","part_set_header":{"total":1,"hash":"T3DYYLuZxvVpOZ2T7xfYrE7QKsA8RxuMOzpqQSCgiBg="}},"last_commit_hash":"Q0wcI2NCjE1zWQP5axwqsyVjTgS6oRX8or+XhF+1U6o=","data_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","next_validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"wAlh+ZKrNgVjf1JjdRyE+oe9UqIzuMg8DujdKVg643o=","last_results_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw="},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"1","round":0,"block_id":{"hash":"n0ylrXsH7XfZ0RujfB2ccqjcwJa86QASesEC4Blq1OI=","part_set_header":{"total":1,"hash":"T3DYYLuZxvVpOZ2T7xfYrE7QKsA8RxuMOzpqQSCgiBg="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw=","timestamp":"2026-12-29T07:53:10.035917062Z","signature":"+aM7glNnw5ctLlHCrvZqGpJl8NLfSsy4SPkBMIiNRZcL4xsODz5kZJNAWSXyPWBuPrWCzsGQIHXQobtlGZxHAQ=="}]}},"sdk_block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra","height":"2","time":"2026-12-29T07:53:10.035917062Z","last_block_id":{"hash":"n0ylrXsH7XfZ0RujfB2ccqjcwJa86QASesEC4Blq1OI=","part_set_header":{"total":1,"hash":"T3DYYLuZxvVpOZ2T7xfYrE7QKsA8RxuMOzpqQSCgiBg="}},"last_commit_hash":"Q0wcI2NCjE1zWQP5axwqsyVjTgS6oRX8or+XhF+1U6o=","data_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","next_validators_hash":"PBEgPHKSJQjqzSxaopIjuIE6YnXlE04oWbW7A1HX0qQ=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"wAlh+ZKrNgVjf1JjdRyE+oe9UqIzuMg8DujdKVg643o=","last_results_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"dendravalcons1kuaxc8dcg0v83z85zy662eqhc74jepxvep2cxk"},"data":{"txs":[]},"evidence":{"evidence":[]},"last_commit":{"height":"1","round":0,"block_id":{"hash":"n0ylrXsH7XfZ0RujfB2ccqjcwJa86QASesEC4Blq1OI=","part_set_header":{"total":1,"hash":"T3DYYLuZxvVpOZ2T7xfYrE7QKsA8RxuMOzpqQSCgiBg="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"tzpsHbhD2HiI9BE1pWQXx6sshMw=","timestamp":"2026-12-29T07:53:10.035917062Z","signature":"+aM7glNnw5ctLlHCrvZqGpJl8NLfSsy4SPkBMIiNRZcL4xsODz5kZJNAWSXyPWBuPrWCzsGQIHXQobtlGZxHAQ=="}]}}}<CR>
+0<CR>
+<CR>
+
+== main2.request
+/cosmos/base/tendermint/v1beta1/blocks/2
+
+== miner-judge.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 85<CR>
+Connection: close<CR>
+<CR>
+{"declared":false,"declared_height":"0","last_verdict_height":"0","missed_draws":"0"}
+== miner-judge.request
+/dendra/jobs/v1/miner_judge/dm1fnqs45sm7wfzn4qk6tvnst
+X-Cosmos-Block-Height: 21
+
+== miner_last_commit_height.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 232<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"response":{"code":0,"log":"","info":"","index":"0","key":"bWluZXJfbGFzdF9jb21taXRfaGVpZ2h0L3ZhbHVlL2RtMWZucXM0NXNtN3dmem40cWs2dHZuc3Q=","value":null,"proofOps":null,"height":"21","codespace":""}}}
+== miner_last_commit_height.request
+/abci_query?path=%22%2Fstore%2Fjobs%2Fkey%22&data=0x6d696e65725f6c6173745f636f6d6d69745f6865696768742f76616c75652f646d31666e71733435736d3777667a6e34716b3674766e7374&height=21
+
+== miner_last_present_epoch.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 242<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"response":{"code":0,"log":"","info":"","index":"0","key":"bWluZXJfbGFzdF9wcmVzZW50X2Vwb2NoL3ZhbHVlL2RtMWZucXM0NXNtN3dmem40cWs2dHZuc3Q=","value":"AAAAAAAAAAE=","proofOps":null,"height":"21","codespace":""}}}
+== miner_last_present_epoch.request
+/abci_query?path=%22%2Fstore%2Fjobs%2Fkey%22&data=0x6d696e65725f6c6173745f70726573656e745f65706f63682f76616c75652f646d31666e71733435736d3777667a6e34716b3674766e7374&height=21
+
+== miner_registered_height.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 242<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"response":{"code":0,"log":"","info":"","index":"0","key":"bWluZXJfcmVnaXN0ZXJlZF9oZWlnaHQvdmFsdWUvZG0xZm5xczQ1c203d2Z6bjRxazZ0dm5zdA==","value":"AAAAAAAAAA4=","proofOps":null,"height":"21","codespace":""}}}
+== miner_registered_height.request
+/abci_query?path=%22%2Fstore%2Fjobs%2Fkey%22&data=0x6d696e65725f726567697374657265645f6865696768742f76616c75652f646d31666e71733435736d3777667a6e34716b3674766e7374&height=21
+
+== miners.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 472<CR>
+Connection: close<CR>
+<CR>
+{"miner":[{"miner_id":"dm1fnqs45sm7wfzn4qk6tvnst","operator":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","region":"eu","stake":"10000000","creator":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","demand":"0","subsidy_claimed":"0","enc_pubkey":"fc2e2649ca00528cfa0a0e6a36e57a14965981e0df0e527dda716ee1bb971a51","vrf_pubkey":"cc5c030857565beb1bb0c5830c153aa95e4029f79f1f1fc04113158eef1391d4","payout_address":"","served":[]}],"pagination":{"next_key":null,"total":"0"}}
+== miners.request
+/dendra/jobs/v1/miner?pagination.limit=500
+X-Cosmos-Block-Height: 21
+
+== module.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 219<CR>
+Connection: close<CR>
+<CR>
+{"account":{"@type":"/cosmos.auth.v1beta1.ModuleAccount","base_account":{"address":"dendra1q6tym5h6cd3cxcqua9eflkf5rct8c6rsn92wrf","pub_key":null,"account_number":"2","sequence":"0"},"name":"emission","permissions":[]}}
+== module.request
+/cosmos/auth/v1beta1/module_accounts/emission
+X-Cosmos-Block-Height: 21
+
+== node.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 47<CR>
+X-Cosmos-Block-Height: 47<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 210<CR>
+Connection: close<CR>
+<CR>
+{"earliest_store_height":"1","height":"47","timestamp":"2026-12-29T07:46:15.520087947Z","app_hash":"aDIJAhtNNG6clcDLIkmRZz/cuJ6+ZEXNOi4ebtBVdcQ=","validator_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A="}
+== node.request
+/cosmos/base/node/v1beta1/status
+
+== params.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+83a<CR>
+{"params":{"min_stake":"1000","protocol_fee_bps":"1500","validator_reward_bps":"5000","team_fee_bps":"2000","miner_vest_bps":"3000","slash_leak_bps":"8000","epoch_blocks":"100","work_gate_bps":"15000","fee_burn_bps":"500","enforce_model_registry":false,"committee_reveal_delay":"1","avail_epoch_blocks":"20","avail_payout_bps":"0","avail_require_demand":true,"vrf_beacon_pubkey":"","committee_seed_source":"0","dispute_window":"10","dispute_bond":"1000","verification_mode":"1","audit_sample_bps":"2000","audit_adaptive":"0","audit_probation_jobs":"0","audit_resolve_timeout":"240","silence_slash_bps":"0","appeal_window":"0","audit_min_quorum":"0","hold_bps":"10000","committee_min_vrf_contributors":"0","avail_threshold_bps":"0","avail_deadline_blocks":"0","avail_slash_bps":"0","avail_slash_max":"0","avail_fail_window":"0","avail_fail_k":"0","juror_freshness_blocks":"0","miner_prune_blocks":"0","audit_unwind_blocks":"0","team_address":"","job_expiry_blocks":"0","work_committee_size":"0","assignment_stake_cap_multiple":"0","audit_committee_draw_size":"0","min_kit_version":"0","judge_verdict_window_blocks":"0","judge_missed_draws_max":"0","avail_sample_bps":"0","committee_min_vrf_power_bps":"0","next_min_kit_version":"0","next_min_kit_version_height":"0","min_kit_floor_notice_blocks":"17280","max_served_models":"8","min_model_pool":"0","free_msgs_per_miner_per_block":"8","free_msgs_per_block":"2000","free_tx_max_gas":"2000000","kit_floor_raise_not_before":"0","job_early_expiry_blocks":"0","job_retention_blocks":"0","stake":{"draw_cap_udndr":"200000000","jury_cap_udndr":"200000000","unbonding_seconds":"1209600","max_unbonding_entries":"7","zero_stake_draw_weight_udndr":"5000000","newcomer_seconds":"0","newcomer_max_fee_udndr":"0","newcomer_audit_bps":"0","judge_min_stake_udndr":"0"},"open_phase":null,"registration_cap":null,"card_proof":null,"presence_prorata":null,"sealed_verdicts":false,"verdict_commit_blocks":"0","verdict_reveal_blocks":"0","audit_max_rounds":"0","judge_pay_mode":"JUDGE_PAY_MODE_OFF","judge_share_bps":"0","judge_weights_signer":"","unwound_honest_pay_bps":"0"}}<CR>
+0<CR>
+<CR>
+
+== params.request
+/dendra/jobs/v1/params
+X-Cosmos-Block-Height: 21
+
+== params-latest.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 900<CR>
+X-Cosmos-Block-Height: 900<CR>
+X-Server-Time: 1798530696<CR>
+Date: Tue, 29 Dec 2026 07:51:36 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+83a<CR>
+{"params":{"min_stake":"1000","protocol_fee_bps":"1500","validator_reward_bps":"5000","team_fee_bps":"2000","miner_vest_bps":"3000","slash_leak_bps":"8000","epoch_blocks":"100","work_gate_bps":"15000","fee_burn_bps":"500","enforce_model_registry":false,"committee_reveal_delay":"1","avail_epoch_blocks":"20","avail_payout_bps":"0","avail_require_demand":true,"vrf_beacon_pubkey":"","committee_seed_source":"0","dispute_window":"10","dispute_bond":"1000","verification_mode":"1","audit_sample_bps":"2000","audit_adaptive":"0","audit_probation_jobs":"0","audit_resolve_timeout":"240","silence_slash_bps":"0","appeal_window":"0","audit_min_quorum":"0","hold_bps":"10000","committee_min_vrf_contributors":"0","avail_threshold_bps":"0","avail_deadline_blocks":"0","avail_slash_bps":"0","avail_slash_max":"0","avail_fail_window":"0","avail_fail_k":"0","juror_freshness_blocks":"0","miner_prune_blocks":"0","audit_unwind_blocks":"0","team_address":"","job_expiry_blocks":"0","work_committee_size":"0","assignment_stake_cap_multiple":"0","audit_committee_draw_size":"0","min_kit_version":"0","judge_verdict_window_blocks":"0","judge_missed_draws_max":"0","avail_sample_bps":"0","committee_min_vrf_power_bps":"0","next_min_kit_version":"0","next_min_kit_version_height":"0","min_kit_floor_notice_blocks":"17280","max_served_models":"8","min_model_pool":"0","free_msgs_per_miner_per_block":"8","free_msgs_per_block":"2000","free_tx_max_gas":"2000000","kit_floor_raise_not_before":"0","job_early_expiry_blocks":"0","job_retention_blocks":"0","stake":{"draw_cap_udndr":"200000000","jury_cap_udndr":"200000000","unbonding_seconds":"1209600","max_unbonding_entries":"7","zero_stake_draw_weight_udndr":"5000000","newcomer_seconds":"0","newcomer_max_fee_udndr":"0","newcomer_audit_bps":"0","judge_min_stake_udndr":"0"},"open_phase":null,"registration_cap":null,"card_proof":null,"presence_prorata":null,"sealed_verdicts":false,"verdict_commit_blocks":"0","verdict_reveal_blocks":"0","audit_max_rounds":"0","judge_pay_mode":"JUDGE_PAY_MODE_OFF","judge_share_bps":"0","judge_weights_signer":"","unwound_honest_pay_bps":"0"}}<CR>
+0<CR>
+<CR>
+
+== params-latest.request
+/dendra/jobs/v1/params
+
+== pools.http
+HTTP/1.1 404 Not Found<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 45<CR>
+Connection: close<CR>
+<CR>
+{"code":5,"message":"not found","details":[]}
+== pools.request
+/dendra/jobs/v1/pools
+X-Cosmos-Block-Height: 21
+
+== pools-latest.http
+HTTP/1.1 404 Not Found<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 900<CR>
+X-Server-Time: 1798530696<CR>
+Date: Tue, 29 Dec 2026 07:51:36 GMT<CR>
+Content-Length: 45<CR>
+Connection: close<CR>
+<CR>
+{"code":5,"message":"not found","details":[]}
+== pools-latest.request
+/dendra/jobs/v1/pools
+
+== ready.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 1080<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"protocol_version":{"p2p":"8","block":"11","app":"0"},"id":"4d3e0ad48ba2778d4612298740994f64c32703fc","listen_addr":"tcp://127.0.0.1:27656","network":"dendra-testnet","version":"0.39.4","channels":"402021222330386061","moniker":"wire","other":{"tx_index":"on","rpc_address":"tcp://127.0.0.1:27657"}},"sync_info":{"latest_block_hash":"648BBB875DBF63D28DCA6968EF81FAF81D137032935E79A1574EA01013402F40","latest_app_hash":"61EB3ACC566D941BE5B7C636DD73A4FBCE149FB3C0252CE07B96D8E16ACCF25C","latest_block_height":"2","latest_block_time":"2026-12-29T07:45:57.086593994Z","earliest_block_hash":"0D08EC8AC5016D152862907B09DC61B2AAECA194616BF0224106D8783413F887","earliest_app_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","earliest_block_height":"1","earliest_block_time":"2026-12-29T07:45:57Z","catching_up":false},"validator_info":{"address":"9B8AAF4A01168C643B751664107E9C5693B14B37","pub_key":{"type":"tendermint/PubKeyEd25519","value":"xWvjQbaolVdBjPJP6PkrnjEKP4nXbZdx7f3tSS9sjko="},"voting_power":"600000"}}}
+== ready.request
+/status
+
+== reserve.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 138<CR>
+Connection: close<CR>
+<CR>
+{"reserve":"3300000000000","work_pool":"0","avail_pool":"0","security_distributed_total":"0","work_paid_total":"0","avail_paid_total":"0"}
+== reserve.request
+/dendra/emission/v1/pools
+X-Cosmos-Block-Height: 21
+
+== results.http
+HTTP/1.1 200 OK<CR>
+Cache-Control: public, max-age=86400<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+d93<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"height":"21","txs_results":[{"code":0,"data":"Ei4KLC9kZW5kcmEuam9icy52MS5Nc2dQcm92ZUF2YWlsYWJpbGl0eVJlc3BvbnNl","log":"","info":"","gas_wanted":"600000","gas_used":"70152","events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"sender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true},{"key":"amount","value":"25udndr","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true}]},{"type":"tx","attributes":[{"key":"fee","value":"25udndr","index":true},{"key":"fee_payer","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true}]},{"type":"tx","attributes":[{"key":"acc_seq","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/3","index":true}]},{"type":"tx","attributes":[{"key":"signature","value":"zplqM9BxCACVG4eUjump/mgnzJ+QDUsbUw+MtGYDXFEoGx6higGWQDxo7oqunuAiK2D92giIs/y1H2/DmG56kQ==","index":true}]},{"type":"message","attributes":[{"key":"action","value":"/dendra.jobs.v1.MsgProveAvailability","index":true},{"key":"sender","value":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","index":true},{"key":"module","value":"jobs","index":true},{"key":"msg_index","value":"0","index":true}]}],"codespace":""}],"finalize_block_events":[{"type":"coin_spent","attributes":[{"key":"spender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"coin_received","attributes":[{"key":"receiver","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"amount","value":"25udndr","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"transfer","attributes":[{"key":"recipient","value":"dendra1jv65s3grqf6v6jl3dp4t6c9t9rk99cd8aclslf","index":true},{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"amount","value":"25udndr","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"message","attributes":[{"key":"sender","value":"dendra17xpfvakm2amg962yls6f84z3kell8c5l27cvat","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"commission","attributes":[{"key":"amount","value":"2.450000000000000000udndr","index":true},{"key":"validator","value":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","index":true},{"key":"mode","value":"BeginBlock","index":true}]},{"type":"rewards","attributes":[{"key":"amount","value":"24.500000000000000000udndr","index":true},{"key":"validator","value":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","index":true},{"key":"mode","value":"BeginBlock","index":true}]}],"validator_updates":null,"consensus_param_updates":{"block":{"max_bytes":"22020096","max_gas":"-1"},"evidence":{"max_age_num_blocks":"100000","max_age_duration":"172800000000000","max_bytes":"1048576"},"validator":{"pub_key_types":["ed25519"]},"version":{},"abci":{},"authority":{}},"app_hash":"RR+ykixGq8Te/1IlGGBH+ddro+T2+/4dZyUP4+Kxzrs="}}<CR>
+0<CR>
+<CR>
+
+== results.request
+/block_results?height=21
+
+== sdk-block.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 47<CR>
+X-Cosmos-Block-Height: 47<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+10ae<CR>
+{"block_id":{"hash":"uzhWXk2Cz+QfUH8nCBZdH5nkTJ9iaHPkxRXpA0C7/gA=","part_set_header":{"total":1,"hash":"pVN2cH19OFuh+Vwcg3oIKKT5x9rDOoPCMFr2dIBF8j8="}},"block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra-testnet","height":"21","time":"2026-12-29T07:46:05.003569747Z","last_block_id":{"hash":"qRgUpHLcirkL+i0loeUtJRWpZMOX3X91o4/D3oR4vG8=","part_set_header":{"total":1,"hash":"9lHCn3ty9cVF4a2wfsPaQM4lwAnjFarszMvy94uyuak="}},"last_commit_hash":"HqFUVwKTtLkqPYMFvUT7KiaqtjWbn2mkI8ypkmAW94w=","data_hash":"o+1V0VjP+mi+XHnQwRHAMrO2H3RbFTd1Tfp09tJdJ2g=","validators_hash":"tPoT2zyvyBrOsm0BjHXgx/AWwpsM4oXqxkFc3s+sUTM=","next_validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"TuyECLIdrz/Cr9dmQabs2t2bfX3szNRegwWU4EzqUb0=","last_results_hash":"de2qZ9BLfJ8611u4Hc8hCc4wPqRHkop5xqnzFudwGb0=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc="},"data":{"txs":["Ct0CCtoCCiQvZGVuZHJhLmpvYnMudjEuTXNnUHJvdmVBdmFpbGFiaWxpdHkSsQIKLWRlbmRyYTFtd2gyYTNlbGs1am40MHprbTM4cXo2N2hteGU1eHl1azdmbGtmdBIZZG0xZm5xczQ1c203d2Z6bjRxazZ0dm5zdBpAZWNlOTI1MmI1MTFhNTE1ZWM4ODNmNjhmMDA0MzdlZDVhMGNlNWJjMzEwNTY2OGUzYzg5N2RlNmU3M2ZlNDIwYSKgATQ3ZTlhOTNkMzRmMDZjMjBmMWU4YTgzMTc0NTYyYjlmNzY3NTA0NTAzOTVlY2JkYzE2MDE2M2U1YTUzMTBlZTNhZjI5MTkzZmM1ODQ0OWRmMGEyOTBmY2QwY2MzMDM4YWFlMzJjNWUwZDg5ODEyMjk3YmRlOTIwMzZmYzI2MDRiNjZjZWM1NjAzZDgwMjk3N2UzMGQ5M2E0MDA0Zjc0MDkoBxJlClAKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEDra4iRwbUNU4Nw/+xW6zFN0uEgpTDCmbWLoU+hKV225gSBAoCCAEYAxIRCgsKBXVkbmRyEgIyNRDAzyQaQM6ZajPQcQgAlRuHlI7pqf5oJ8yfkA1LG1MPjLRmA1xRKBseoYoBlkA8aO6Krp7gIitg/doIiLP8tR9vw5huepE="]},"evidence":{"evidence":[]},"last_commit":{"height":"20","round":0,"block_id":{"hash":"qRgUpHLcirkL+i0loeUtJRWpZMOX3X91o4/D3oR4vG8=","part_set_header":{"total":1,"hash":"9lHCn3ty9cVF4a2wfsPaQM4lwAnjFarszMvy94uyuak="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc=","timestamp":"2026-12-29T07:46:05.003569747Z","signature":"hxaqWbgjl8ACiqmb9PGEza3He+E3NDvIfaJt7ATa8br/HxXTvdYpuX9RMmQzsulnD0XxMA3B0QNeGddNP6LOCg=="}]}},"sdk_block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra-testnet","height":"21","time":"2026-12-29T07:46:05.003569747Z","last_block_id":{"hash":"qRgUpHLcirkL+i0loeUtJRWpZMOX3X91o4/D3oR4vG8=","part_set_header":{"total":1,"hash":"9lHCn3ty9cVF4a2wfsPaQM4lwAnjFarszMvy94uyuak="}},"last_commit_hash":"HqFUVwKTtLkqPYMFvUT7KiaqtjWbn2mkI8ypkmAW94w=","data_hash":"o+1V0VjP+mi+XHnQwRHAMrO2H3RbFTd1Tfp09tJdJ2g=","validators_hash":"tPoT2zyvyBrOsm0BjHXgx/AWwpsM4oXqxkFc3s+sUTM=","next_validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"TuyECLIdrz/Cr9dmQabs2t2bfX3szNRegwWU4EzqUb0=","last_results_hash":"de2qZ9BLfJ8611u4Hc8hCc4wPqRHkop5xqnzFudwGb0=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"dendravalcons1nw927jspz6xxgwm4zejpql5u26fmzjehq5sdqf"},"data":{"txs":["Ct0CCtoCCiQvZGVuZHJhLmpvYnMudjEuTXNnUHJvdmVBdmFpbGFiaWxpdHkSsQIKLWRlbmRyYTFtd2gyYTNlbGs1am40MHprbTM4cXo2N2hteGU1eHl1azdmbGtmdBIZZG0xZm5xczQ1c203d2Z6bjRxazZ0dm5zdBpAZWNlOTI1MmI1MTFhNTE1ZWM4ODNmNjhmMDA0MzdlZDVhMGNlNWJjMzEwNTY2OGUzYzg5N2RlNmU3M2ZlNDIwYSKgATQ3ZTlhOTNkMzRmMDZjMjBmMWU4YTgzMTc0NTYyYjlmNzY3NTA0NTAzOTVlY2JkYzE2MDE2M2U1YTUzMTBlZTNhZjI5MTkzZmM1ODQ0OWRmMGEyOTBmY2QwY2MzMDM4YWFlMzJjNWUwZDg5ODEyMjk3YmRlOTIwMzZmYzI2MDRiNjZjZWM1NjAzZDgwMjk3N2UzMGQ5M2E0MDA0Zjc0MDkoBxJlClAKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEDra4iRwbUNU4Nw/+xW6zFN0uEgpTDCmbWLoU+hKV225gSBAoCCAEYAxIRCgsKBXVkbmRyEgIyNRDAzyQaQM6ZajPQcQgAlRuHlI7pqf5oJ8yfkA1LG1MPjLRmA1xRKBseoYoBlkA8aO6Krp7gIitg/doIiLP8tR9vw5huepE="]},"evidence":{"evidence":[]},"last_commit":{"height":"20","round":0,"block_id":{"hash":"qRgUpHLcirkL+i0loeUtJRWpZMOX3X91o4/D3oR4vG8=","part_set_header":{"total":1,"hash":"9lHCn3ty9cVF4a2wfsPaQM4lwAnjFarszMvy94uyuak="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc=","timestamp":"2026-12-29T07:46:05.003569747Z","signature":"hxaqWbgjl8ACiqmb9PGEza3He+E3NDvIfaJt7ATa8br/HxXTvdYpuX9RMmQzsulnD0XxMA3B0QNeGddNP6LOCg=="}]}}}<CR>
+0<CR>
+<CR>
+
+== sdk-block.request
+/cosmos/base/tendermint/v1beta1/blocks/21
+
+== sdk-txs.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 47<CR>
+X-Cosmos-Block-Height: 47<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+cad<CR>
+{"txs":[{"body":{"messages":[{"@type":"/dendra.jobs.v1.MsgProveAvailability","creator":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","miner_id":"dm1fnqs45sm7wfzn4qk6tvnst","challenge":"ece9252b511a515ec883f68f00437ed5a0ce5bc3105668e3c897de6e73fe420a","vrf_proof":"47e9a93d34f06c20f1e8a83174562b9f76750450395ecbdc160163e5a5310ee3af29193fc58449df0a290fcd0cc3038aae32c5e0d89812297bde92036fc2604b66cec5603d802977e30d93a4004f7409","kit_version":"7"}],"memo":"","timeout_height":"0","unordered":false,"timeout_timestamp":null,"extension_options":[],"non_critical_extension_options":[]},"auth_info":{"signer_infos":[{"public_key":{"@type":"/cosmos.crypto.secp256k1.PubKey","key":"A62uIkcG1DVODcP/sVusxTdLhIKUwwpm1i6FPoSldtuY"},"mode_info":{"single":{"mode":"SIGN_MODE_DIRECT"}},"sequence":"3"}],"fee":{"amount":[{"denom":"udndr","amount":"25"}],"gas_limit":"600000","payer":"","granter":""},"tip":null},"signatures":["zplqM9BxCACVG4eUjump/mgnzJ+QDUsbUw+MtGYDXFEoGx6higGWQDxo7oqunuAiK2D92giIs/y1H2/DmG56kQ=="]}],"block_id":{"hash":"uzhWXk2Cz+QfUH8nCBZdH5nkTJ9iaHPkxRXpA0C7/gA=","part_set_header":{"total":1,"hash":"pVN2cH19OFuh+Vwcg3oIKKT5x9rDOoPCMFr2dIBF8j8="}},"block":{"header":{"version":{"block":"11","app":"0"},"chain_id":"dendra-testnet","height":"21","time":"2026-12-29T07:46:05.003569747Z","last_block_id":{"hash":"qRgUpHLcirkL+i0loeUtJRWpZMOX3X91o4/D3oR4vG8=","part_set_header":{"total":1,"hash":"9lHCn3ty9cVF4a2wfsPaQM4lwAnjFarszMvy94uyuak="}},"last_commit_hash":"HqFUVwKTtLkqPYMFvUT7KiaqtjWbn2mkI8ypkmAW94w=","data_hash":"o+1V0VjP+mi+XHnQwRHAMrO2H3RbFTd1Tfp09tJdJ2g=","validators_hash":"tPoT2zyvyBrOsm0BjHXgx/AWwpsM4oXqxkFc3s+sUTM=","next_validators_hash":"ktMSpYvAVgZHTthIKEl2SO+rhXcdIPEVD+bx2XHbD7A=","consensus_hash":"BICRvH3cKD93v7+R1zxE2ljD34qcvIZ0Bdi389qtoi8=","app_hash":"TuyECLIdrz/Cr9dmQabs2t2bfX3szNRegwWU4EzqUb0=","last_results_hash":"de2qZ9BLfJ8611u4Hc8hCc4wPqRHkop5xqnzFudwGb0=","evidence_hash":"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","proposer_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc="},"data":{"txs":["Ct0CCtoCCiQvZGVuZHJhLmpvYnMudjEuTXNnUHJvdmVBdmFpbGFiaWxpdHkSsQIKLWRlbmRyYTFtd2gyYTNlbGs1am40MHprbTM4cXo2N2hteGU1eHl1azdmbGtmdBIZZG0xZm5xczQ1c203d2Z6bjRxazZ0dm5zdBpAZWNlOTI1MmI1MTFhNTE1ZWM4ODNmNjhmMDA0MzdlZDVhMGNlNWJjMzEwNTY2OGUzYzg5N2RlNmU3M2ZlNDIwYSKgATQ3ZTlhOTNkMzRmMDZjMjBmMWU4YTgzMTc0NTYyYjlmNzY3NTA0NTAzOTVlY2JkYzE2MDE2M2U1YTUzMTBlZTNhZjI5MTkzZmM1ODQ0OWRmMGEyOTBmY2QwY2MzMDM4YWFlMzJjNWUwZDg5ODEyMjk3YmRlOTIwMzZmYzI2MDRiNjZjZWM1NjAzZDgwMjk3N2UzMGQ5M2E0MDA0Zjc0MDkoBxJlClAKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEDra4iRwbUNU4Nw/+xW6zFN0uEgpTDCmbWLoU+hKV225gSBAoCCAEYAxIRCgsKBXVkbmRyEgIyNRDAzyQaQM6ZajPQcQgAlRuHlI7pqf5oJ8yfkA1LG1MPjLRmA1xRKBseoYoBlkA8aO6Krp7gIitg/doIiLP8tR9vw5huepE="]},"evidence":{"evidence":[]},"last_commit":{"height":"20","round":0,"block_id":{"hash":"qRgUpHLcirkL+i0loeUtJRWpZMOX3X91o4/D3oR4vG8=","part_set_header":{"total":1,"hash":"9lHCn3ty9cVF4a2wfsPaQM4lwAnjFarszMvy94uyuak="}},"signatures":[{"block_id_flag":"BLOCK_ID_FLAG_COMMIT","validator_address":"m4qvSgEWjGQ7dRZkEH6cVpOxSzc=","timestamp":"2026-12-29T07:46:05.003569747Z","signature":"hxaqWbgjl8ACiqmb9PGEza3He+E3NDvIfaJt7ATa8br/HxXTvdYpuX9RMmQzsulnD0XxMA3B0QNeGddNP6LOCg=="}]}},"pagination":{"next_key":null,"total":"1"}}<CR>
+0<CR>
+<CR>
+
+== sdk-txs.request
+/cosmos/tx/v1beta1/txs/block/21?pagination.limit=500
+
+== search-empty.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 66<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"blocks":[],"total_count":"0"}}
+== search-empty.request
+/block_search?page=1&per_page=1&query=%22audit_retention_unwound.job_id+EXISTS+AND+block.height+%3C%3D+21%22
+
+== search-tip.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Connection: close<CR>
+Transfer-Encoding: chunked<CR>
+<CR>
+9ca<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"blocks":[{"block_id":{"hash":"BB38565E4D82CFE41F507F2708165D1F99E44C9F626873E4C515E90340BBFE00","parts":{"total":1,"hash":"A55376707D7D385BA1F95C1C837A0828A4F9C7DAC33A83C2305AF6748045F23F"}},"block":{"header":{"version":{"block":"11"},"chain_id":"dendra-testnet","height":"21","time":"2026-12-29T07:46:05.003569747Z","last_block_id":{"hash":"A91814A472DC8AB90BFA2D25A1E52D2515A964C397DD7F75A38FC3DE8478BC6F","parts":{"total":1,"hash":"F651C29F7B72F5C545E1ADB07EC3DA40CE25C009E315AAECCCCBF2F78BB2B9A9"}},"last_commit_hash":"1EA154570293B4B92A3D8305BD44FB2A26AAB6359B9F69A423CCA9926016F78C","data_hash":"A3ED55D158CFFA68BE5C79D0C111C032B3B61F745B1537754DFA74F6D25D2768","validators_hash":"B4FA13DB3CAFC81ACEB26D018C75E0C7F016C29B0CE285EAC6415CDECFAC5133","next_validators_hash":"92D312A58BC05606474ED84828497648EFAB85771D20F1150FE6F1D971DB0FB0","consensus_hash":"048091BC7DDC283F77BFBF91D73C44DA58C3DF8A9CBC867405D8B7F3DAADA22F","app_hash":"4EEC8408B21DAF3FC2AFD76641A6ECDADD9B7D7DECCCD45E830594E04CEA51BD","last_results_hash":"75EDAA67D04B7C9F3AD75BB81DCF2109CE303EA447928A79C6A9F316E77019BD","evidence_hash":"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855","proposer_address":"9B8AAF4A01168C643B751664107E9C5693B14B37"},"data":{"txs":["Ct0CCtoCCiQvZGVuZHJhLmpvYnMudjEuTXNnUHJvdmVBdmFpbGFiaWxpdHkSsQIKLWRlbmRyYTFtd2gyYTNlbGs1am40MHprbTM4cXo2N2hteGU1eHl1azdmbGtmdBIZZG0xZm5xczQ1c203d2Z6bjRxazZ0dm5zdBpAZWNlOTI1MmI1MTFhNTE1ZWM4ODNmNjhmMDA0MzdlZDVhMGNlNWJjMzEwNTY2OGUzYzg5N2RlNmU3M2ZlNDIwYSKgATQ3ZTlhOTNkMzRmMDZjMjBmMWU4YTgzMTc0NTYyYjlmNzY3NTA0NTAzOTVlY2JkYzE2MDE2M2U1YTUzMTBlZTNhZjI5MTkzZmM1ODQ0OWRmMGEyOTBmY2QwY2MzMDM4YWFlMzJjNWUwZDg5ODEyMjk3YmRlOTIwMzZmYzI2MDRiNjZjZWM1NjAzZDgwMjk3N2UzMGQ5M2E0MDA0Zjc0MDkoBxJlClAKRgofL2Nvc21vcy5jcnlwdG8uc2VjcDI1NmsxLlB1YktleRIjCiEDra4iRwbUNU4Nw/+xW6zFN0uEgpTDCmbWLoU+hKV225gSBAoCCAEYAxIRCgsKBXVkbmRyEgIyNRDAzyQaQM6ZajPQcQgAlRuHlI7pqf5oJ8yfkA1LG1MPjLRmA1xRKBseoYoBlkA8aO6Krp7gIitg/doIiLP8tR9vw5huepE="]},"evidence":{"evidence":[]},"last_commit":{"height":"20","round":0,"block_id":{"hash":"A91814A472DC8AB90BFA2D25A1E52D2515A964C397DD7F75A38FC3DE8478BC6F","parts":{"total":1,"hash":"F651C29F7B72F5C545E1ADB07EC3DA40CE25C009E315AAECCCCBF2F78BB2B9A9"}},"signatures":[{"block_id_flag":2,"validator_address":"9B8AAF4A01168C643B751664107E9C5693B14B37","timestamp":"2026-12-29T07:46:05.003569747Z","signature":"hxaqWbgjl8ACiqmb9PGEza3He+E3NDvIfaJt7ATa8br/HxXTvdYpuX9RMmQzsulnD0XxMA3B0QNeGddNP6LOCg=="}]}}}],"total_count":"1"}}<CR>
+0<CR>
+<CR>
+
+== search-tip.request
+/block_search?page=1&per_page=1&query=%22block.height+%3D+21%22
+
+== seed.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530375<CR>
+Date: Tue, 29 Dec 2026 07:46:15 GMT<CR>
+Content-Length: 228<CR>
+Connection: close<CR>
+<CR>
+{"committee_seed_source":"0","committee_min_vrf_contributors":"0","latest_seed_height":"0","latest_contributors":"0","has_recent_seed":false,"current_height":"21","contributor_power_bps":"0","committee_min_vrf_power_bps":"6667"}
+== seed.request
+/dendra/jobs/v1/committee_seed_health
+X-Cosmos-Block-Height: 21
+
+== seed-latest.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 900<CR>
+X-Cosmos-Block-Height: 900<CR>
+X-Server-Time: 1798530696<CR>
+Date: Tue, 29 Dec 2026 07:51:36 GMT<CR>
+Content-Length: 229<CR>
+Connection: close<CR>
+<CR>
+{"committee_seed_source":"0","committee_min_vrf_contributors":"0","latest_seed_height":"0","latest_contributors":"0","has_recent_seed":false,"current_height":"900","contributor_power_bps":"0","committee_min_vrf_power_bps":"6667"}
+== seed-latest.request
+/dendra/jobs/v1/committee_seed_health
+
+== spendable.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 52<CR>
+Connection: close<CR>
+<CR>
+{"balance":{"denom":"udndr","amount":"99984999900"}}
+== spendable.request
+/cosmos/bank/v1beta1/spendable_balances/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/by_denom?denom=udndr
+X-Cosmos-Block-Height: 21
+
+== starting.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+X-Server-Time: 1798530357<CR>
+Date: Tue, 29 Dec 2026 07:45:57 GMT<CR>
+Content-Length: 814<CR>
+Connection: close<CR>
+<CR>
+{"jsonrpc":"2.0","id":-1,"result":{"node_info":{"protocol_version":{"p2p":"8","block":"11","app":"0"},"id":"4d3e0ad48ba2778d4612298740994f64c32703fc","listen_addr":"tcp://127.0.0.1:27656","network":"dendra-testnet","version":"0.39.4","channels":"402021222330386061","moniker":"wire","other":{"tx_index":"on","rpc_address":"tcp://127.0.0.1:27657"}},"sync_info":{"latest_block_hash":"","latest_app_hash":"","latest_block_height":"0","latest_block_time":"1970-01-01T00:00:00Z","earliest_block_hash":"","earliest_app_hash":"","earliest_block_height":"0","earliest_block_time":"1970-01-01T00:00:00Z","catching_up":false},"validator_info":{"address":"9B8AAF4A01168C643B751664107E9C5693B14B37","pub_key":{"type":"tendermint/PubKeyEd25519","value":"xWvjQbaolVdBjPJP6PkrnjEKP4nXbZdx7f3tSS9sjko="},"voting_power":"600000"}}}
+== starting.request
+/status
+
+== supply.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 54<CR>
+Connection: close<CR>
+<CR>
+{"amount":{"denom":"udndr","amount":"10000000000000"}}
+== supply.request
+/cosmos/bank/v1beta1/supply/by_denom?denom=udndr
+X-Cosmos-Block-Height: 21
+
+== unbonding.http
+HTTP/1.1 200 OK<CR>
+Content-Type: application/json<CR>
+Grpc-Metadata-Content-Type: application/grpc+cosmos-sdk-grpc-codec<CR>
+Grpc-Metadata-X-Cosmos-Block-Height: 21<CR>
+X-Cosmos-Block-Height: 21<CR>
+X-Server-Time: 1798530376<CR>
+Date: Tue, 29 Dec 2026 07:46:16 GMT<CR>
+Content-Length: 402<CR>
+Connection: close<CR>
+<CR>
+{"unbonding_responses":[{"delegator_address":"dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft","validator_address":"dendravaloper1fx7cmfwa7e0gye6fayd9c5y4ss7mallch9xh26","entries":[{"creation_height":"20","completion_time":"2027-01-19T07:46:04.634222957Z","initial_balance":"1000000","balance":"1000000","unbonding_id":"1","unbonding_on_hold_ref_count":"0"}]}],"pagination":{"next_key":null,"total":"0"}}
+== unbonding.request
+/cosmos/staking/v1beta1/delegators/dendra1mwh2a3elk5jn40zkm38qz67hmxe5xyuk7flkft/unbonding_delegations?pagination.limit=1000
+X-Cosmos-Block-Height: 21
+

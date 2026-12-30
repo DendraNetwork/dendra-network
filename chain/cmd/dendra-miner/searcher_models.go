@@ -7,8 +7,6 @@ import (
 	"strings"
 )
 
-// modelSearches says whether this image lets a model search the web: the miner's own list says so, in search_models.json. The
-// server that asks opens the search or closes it, model by model.
 var modelSearches = func(model string) bool { return listed(searchModelsFile, model) }
 
 // listed says whether a list names a model. A list that cannot be read allows nothing, here as in the miner.

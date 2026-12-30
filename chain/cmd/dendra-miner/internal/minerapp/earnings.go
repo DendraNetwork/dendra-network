@@ -3,6 +3,7 @@
 package minerapp
 
 import (
+	"cmp"
 	"context"
 	"math/big"
 	"path/filepath"
@@ -37,7 +38,8 @@ func amount(raw string) string {
 
 type chainRead func(...string) map[string]any
 
-func (i *installation) earnings(ctx context.Context, t target, b map[string]any, role, requested, jobID string) ([]group, group) {
+func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
+	role, requested, jobID string) ([]group, group) {
 	g := group{Title: "On-chain account"}
 	ledger := group{Title: "Payments and adjustments in this block"}
 	node := endpoint(value(b, "identity", "active_node"))
@@ -51,10 +53,9 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 	h, stamp := chainTip(read("status"))
 	latest, _ := strconv.ParseInt(h, 10, 64)
 	if requested != "" && h != "" {
-		n, e := strconv.ParseInt(requested, 10, 64)
-		if e != nil || n < 1 || n > latest {
-			h = ""
-		} else {
+		n, err := strconv.ParseInt(requested, 10, 64)
+		h = ""
+		if err == nil && n >= 1 && n <= latest {
 			h = strconv.FormatInt(n, 10)
 		}
 	}
@@ -87,69 +88,13 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 	g.add("Registration mode", mode)
 	if requested == "" {
 		g.add("Payment destination", pay)
+		if pay != "" && mode != "" {
+			i.paymentInstructions(&g, t, mode, owner)
+		}
 	} else {
 		g.add("Payment destination at this block", pay)
 	}
-	if requested == "" && pay != "" && mode != "" {
-		on, review := i.commands(t), "This prints the installer's plan and changes nothing. Add --yes to apply it to the rig's installed slots."
-		kit := on.Kit
-		if kit == "" {
-			kit = "deploy/mainnet-miner"
-			review = "Run it from the signed kit clone. " + review
-		}
-		if on.Distro != "" {
-			review = "Open the Linux shell with wsl.exe -d " + on.Distro + " and run it there. " + review
-		}
-		command := `read -r -p 'New payout address: ' payout && [[ "$payout" == dendra1* ]] && bash ` + shellQuote(kit+"/install.sh") + ` --network mainnet --dir ` + shellQuote(filepath.Dir(i.root))
-		if mode == "Owner wallet" {
-			command += " --owner-signs --owner " + owner
-		}
-		g.add("Change payment destination", command+` --wallet "$payout"`)
-		g.add("Review before applying", review)
-		if mode == "Owner wallet" {
-			g.add("Owner signature", "The owner must sign the change on chain.")
-		}
-	}
-	label := func(s, a string) string {
-		if a == "" {
-			a = unknown
-		}
-		return s + " · " + a
-	}
-	stake := value(rec, "stake")
-	if _, ok := rec["stake"]; !ok && owner != "" && op != "" {
-		stake = "0"
-	}
-	g.add(label("Bonded stake", owner), amount(stake))
-	var req map[string]any
-	if role != "" {
-		req = q("jobs", "required-stake", role)
-	}
-	required := value(req, "required_stake_udndr")
-	if at, e := strconv.ParseInt(value(req, "at_time"), 10, 64); e != nil || at < 1 {
-		required = ""
-	} else if _, ok := req["required_stake_udndr"]; !ok {
-		required = "0"
-	}
-	stakeAccount := owner
-	if stakeAccount == "" {
-		stakeAccount = account(t.Conf["owner"])
-		if stakeAccount == "" {
-			stakeAccount = account(value(b, "identity", "address"))
-		}
-	}
-	g.add(label("Required stake", stakeAccount), amount(required))
-	for _, a := range distinctAccounts(pay, op, owner, account(value(b, "identity", "address")), account(t.Conf["wallet"]), account(t.Conf["owner"])) {
-		bal, _ := q("bank", "balance", a, "udndr")["balance"].(map[string]any)
-		n := ""
-		if value(bal, "denom") == "udndr" {
-			n = amount(value(bal, "amount"))
-		}
-		g.add(label("Balance", a), n)
-	}
-	if pay == "" {
-		g.add(label("Balance", ""), "")
-	}
+	accountBalances(&g, q, t, b, rec, role, owner, op, pay)
 	var block map[string]any
 	if h != "" {
 		block = read("query", "block-results", h, "--output", "json")
@@ -187,14 +132,74 @@ func (i *installation) earnings(ctx context.Context, t target, b map[string]any,
 					if value(slash, "miner_id") != id {
 						continue
 					}
-					hold.add(label("Stake penalty recorded at settlement", owner), amount(value(slash, "amount")))
-					hold.add(label("Held pay forfeited at settlement (miner owner)", owner), amount(value(slash, "held_pay_forfeited")))
+					hold.add(accountLabel("Stake penalty recorded at settlement", owner), amount(value(slash, "amount")))
+					hold.add(accountLabel("Held pay forfeited at settlement (miner owner)", owner),
+						amount(value(slash, "held_pay_forfeited")))
 				}
 			}
 		}
 	}
-	hold.add(label("Held at this block", pay), held)
+	hold.add(accountLabel("Held at this block", pay), held)
 	return []group{g, ledger, hold}, summary
+}
+
+func accountBalances(g *group, q chainRead, t target, b, rec map[string]any, role, owner, op, pay string) {
+	accountID := account(value(b, "identity", "address"))
+	stakeAccount := cmp.Or(owner, account(t.Conf["owner"]), accountID)
+	stake := value(rec, "stake")
+	if _, ok := rec["stake"]; !ok && owner != "" && op != "" {
+		stake = "0"
+	}
+	g.add(accountLabel("Bonded stake", owner), amount(stake))
+	var req map[string]any
+	if role != "" {
+		req = q("jobs", "required-stake", role)
+	}
+	required := value(req, "required_stake_udndr")
+	if at, e := strconv.ParseInt(value(req, "at_time"), 10, 64); e != nil || at < 1 {
+		required = ""
+	} else if _, ok := req["required_stake_udndr"]; !ok {
+		required = "0"
+	}
+
+	g.add(accountLabel("Required stake", stakeAccount), amount(required))
+	addresses := distinctAccounts(pay, op, owner, accountID, account(t.Conf["wallet"]), account(t.Conf["owner"]))
+	for _, a := range addresses {
+		bal, _ := q("bank", "balance", a, "udndr")["balance"].(map[string]any)
+		n := ""
+		if value(bal, "denom") == "udndr" {
+			n = amount(value(bal, "amount"))
+		}
+		g.add(accountLabel("Balance", a), n)
+	}
+	if pay == "" {
+		g.add(accountLabel("Balance", ""), "")
+	}
+}
+
+func accountLabel(label, address string) string { return label + " · " + cmp.Or(address, unknown) }
+
+func (i *installation) paymentInstructions(g *group, t target, mode, owner string) {
+	on := i.commands(t)
+	review := "This prints the installer's plan and changes nothing. Add --yes to apply it to the rig's installed slots."
+	kit := on.Kit
+	if kit == "" {
+		kit = "deploy/mainnet-miner"
+		review = "Run it from the signed kit clone. " + review
+	}
+	if on.Distro != "" {
+		review = "Open the Linux shell with wsl.exe -d " + on.Distro + " and run it there. " + review
+	}
+	command := `read -r -p 'New payout address: ' payout && [[ "$payout" == dendra1* ]] && bash ` +
+		shellQuote(kit+"/install.sh") + ` --network mainnet --dir ` + shellQuote(filepath.Dir(i.root))
+	if mode == "Owner wallet" {
+		command += " --owner-signs --owner " + owner
+	}
+	g.add("Change payment destination", command+` --wallet "$payout"`)
+	g.add("Review before applying", review)
+	if mode == "Owner wallet" {
+		g.add("Owner signature", "The owner must sign the change on chain.")
+	}
 }
 
 var jobStateRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.+ -]{0,100}$`)
@@ -290,58 +295,61 @@ func paymentEvents(d map[string]any) ([]payEvent, bool) {
 	ok := add(d["finalize_block_events"])
 	return out, ok
 }
+
+type paymentTotal struct {
+	amounts   map[string]*big.Int
+	addresses []string
+	total     big.Int
+	unknown   bool
+}
+
+func (p *paymentTotal) add(addr, n string) {
+	v, err := strconv.ParseUint(n, 10, 64)
+	if err != nil || addr == "" {
+		p.unknown = true
+		return
+	}
+	if p.amounts == nil {
+		p.amounts = make(map[string]*big.Int)
+	}
+	if p.amounts[addr] == nil {
+		p.addresses = append(p.addresses, addr)
+		p.amounts[addr] = new(big.Int)
+	}
+	part := new(big.Int).SetUint64(v)
+	p.amounts[addr].Add(p.amounts[addr], part)
+	p.total.Add(&p.total, part)
+}
+
 func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q chainRead) group {
-	var summary group
+	const (
+		transfers = iota
+		queued
+		refunded
+		forfeited
+		slashed
+		paidOut
+		staked
+	)
+	labels := []string{"All jobs transfers to this address", "Pay queued for this miner (payment address at block end)",
+		"Returned to client", "Held pay forfeited (miner owner at block end)", "Stake slashed by audit",
+		"Held pay paid to recipient", "Held pay credited to stake"}
 	var due []string
-	// Each debit and credit keeps its own address. The payee can change between blocks.
-	labels := []string{"All jobs transfers to this address", "Pay queued for this miner (payment address at block end)", "Returned to client", "Held pay forfeited (miner owner at block end)", "Stake slashed by audit", "Held pay paid to recipient", "Held pay credited to stake"}
-	type line struct {
-		kind int
-		addr string
-	}
-	sums := map[line]*big.Int{}
-	var order []line
-	unknownKind := map[int]bool{}
-	add := func(kind int, addr, n string) {
-		if _, err := strconv.ParseUint(n, 10, 64); err != nil || addr == "" {
-			unknownKind[kind] = true
-			return
-		}
-		k := line{kind, addr}
-		if sums[k] == nil {
-			sums[k] = new(big.Int)
-			order = append(order, k)
-		}
-		v, _ := new(big.Int).SetString(n, 10)
-		sums[k].Add(sums[k], v)
-	}
-	jobsRead := map[string]map[string]any{}
-	job := func(key string) map[string]any {
-		if r, has := jobsRead[key]; has {
-			return r
-		}
-		if !nameRE.MatchString(key) || len(jobsRead) >= 12 {
-			return nil
-		}
-		r, _ := q("jobs", "get-job", key)["job"].(map[string]any)
-		if value(r, "job_id") != key {
-			r = nil
-		}
-		jobsRead[key] = r
-		return r
-	}
+	var totals [staked + 1]paymentTotal
+	job := paymentJobs(q)
 	for _, e := range events {
 		a := e.a
-		if e.kind == "transfer" && a["sender"] == jobsModule && a["recipient"] == pay && strings.HasSuffix(a["amount"], "udndr") {
-			add(0, pay, strings.TrimSuffix(a["amount"], "udndr"))
+		if e.kind == "transfer" && a["sender"] == jobsModule && a["recipient"] == pay &&
+			strings.HasSuffix(a["amount"], "udndr") {
+			totals[transfers].add(pay, strings.TrimSuffix(a["amount"], "udndr"))
 			continue
 		}
 		if e.kind == "audit_retention_unwound" {
 			j := job(a["job_id"])
 			if j == nil {
-				unknownKind[2] = true
+				totals[refunded].unknown = true
 			} else if value(j, "miner_id") == id {
-				add(2, account(value(j, "client")), a["refunded"])
+				totals[refunded].add(account(value(j, "client")), a["refunded"])
 			}
 			continue
 		}
@@ -356,11 +364,11 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 		}
 		switch e.kind {
 		case "held_pay_paid":
-			add(5, account(a["recipient"]), a["amount_udndr"])
+			totals[paidOut].add(account(a["recipient"]), a["amount_udndr"])
 		case "held_pay_staked":
-			add(6, owner, a["amount_udndr"])
+			totals[staked].add(owner, a["amount_udndr"])
 		case "held_pay_queued":
-			add(1, pay, a["amount_udndr"])
+			totals[queued].add(pay, a["amount_udndr"])
 			at, err := strconv.ParseInt(a["completion_time"], 10, 64)
 			when := "Not read"
 			if err == nil && at > 0 && at <= 253402300799 {
@@ -368,62 +376,69 @@ func addPayments(g *group, events []payEvent, ok bool, id, owner, pay string, q 
 			}
 			due = append(due, when)
 		case "held_pay_forfeited":
-			add(3, owner, a["amount_udndr"])
+			totals[forfeited].add(owner, a["amount_udndr"])
 		case "audit_clawback":
-			add(4, owner, a["slashed"])
-			add(2, account(value(job(a["job_id"]), "client")), a["refunded"])
+			totals[slashed].add(owner, a["slashed"])
+			totals[refunded].add(account(value(job(a["job_id"]), "client")), a["refunded"])
 		}
 	}
-	for n, l := range labels {
-		seen := false
-		for _, k := range order {
-			if k.kind == n {
-				val := ""
-				if ok && !unknownKind[n] {
-					val = amount(sums[k].String())
-				}
-				g.add(l+" · "+k.addr, val)
-				seen = true
-			}
-		}
-		if !seen {
-			a := pay
-			if n == 2 {
-				a = "clients of " + id
-			} else if n == 3 || n == 4 || n == 6 {
-				a = owner
-			}
-			if a == "" {
-				a = unknown
-			}
+
+	known := ok && id != "" && owner != "" && pay != ""
+	fallback := []string{pay, pay, "clients of " + id, owner, owner, pay, owner}
+	for n, label := range labels {
+		p := &totals[n]
+		for _, addr := range p.addresses {
 			v := ""
-			if ok && id != "" && owner != "" && pay != "" && !unknownKind[n] {
-				if n == 2 {
+			if ok && !p.unknown {
+				v = amount(p.amounts[addr].String())
+			}
+			g.add(label+" · "+addr, v)
+		}
+		if len(p.addresses) == 0 {
+			v := ""
+			if known && !p.unknown {
+				v = amount("0")
+				if n == refunded {
 					v = "No refund recorded"
-				} else {
-					v = amount("0")
 				}
 			}
-			g.add(l+" · "+a, v)
+			g.add(accountLabel(label, fallback[n]), v)
 		}
 	}
-	for _, k := range []int{5, 1, 6, 2, 3, 4} {
-		var total big.Int
-		for key, n := range sums {
-			if key.kind == k {
-				total.Add(&total, n)
-			}
-		}
+	var summary group
+	names := []string{
+		"", "Queued", "Returned to clients", "Pay forfeited", "Stake slashed", "Received", "Credited to stake"}
+	for _, k := range []int{paidOut, queued, staked, refunded, forfeited, slashed} {
 		display := ""
-		if ok && id != "" && owner != "" && pay != "" && !unknownKind[k] {
-			display = amount(total.String())
+		if known && !totals[k].unknown {
+			display = amount(totals[k].total.String())
 		}
-		summary.add([]string{"", "Queued", "Returned to clients", "Pay forfeited", "Stake slashed", "Received", "Credited to stake"}[k], display)
-		if k == 1 && display != "" && len(due) > 0 {
+		summary.add(names[k], display)
+		if k == queued && display != "" && len(due) > 0 {
 			summary.add("Due when queued", strings.Join(due, ", "))
 		}
 	}
 	return summary
+}
+
+// Cache misses too. A malformed block must not trigger unbounded queries.
+func paymentJobs(q chainRead) func(string) map[string]any {
+	jobsRead := map[string]map[string]any{}
+	return func(key string) map[string]any {
+		if r, has := jobsRead[key]; has {
+			return r
+		}
+		if !nameRE.MatchString(key) || len(jobsRead) >= 12 {
+			return nil
+		}
+		r, _ := q("jobs", "get-job", key)["job"].(map[string]any)
+		if value(r, "job_id") != key {
+			r = nil
+		}
+		jobsRead[key] = r
+		return r
+	}
+
 }
 
 func shellQuote(s string) string {

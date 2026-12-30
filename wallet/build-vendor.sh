@@ -144,7 +144,10 @@ echo "## 1) dependencies (isolated in $WORK, nothing is installed into the repos
 cd "$WORK" || exit 2
 if [ -f "$LOCK/package-lock.json" ] && [ -f "$LOCK/package.json" ]; then
   cp "$LOCK/package.json" "$LOCK/package-lock.json" . || exit 2
-  npm ci --silent --no-audit --no-fund >/dev/null || { echo "[X] dependency install failed"; exit 2; }
+  # The lockfile names the digest of every package: a copy this machine already holds is the same package, and a
+  # connection that drops once is asked again. The words of npm are shown when it fails.
+  dependencies() { npm ci --prefer-offline --no-audit --no-fund > "$WORK/npm.log" 2>&1; }
+  dependencies || { sleep 5; dependencies; } || { echo "[X] dependency install failed"; tail -4 "$WORK/npm.log" | cut -c1-200; exit 2; }
   echo "   [OK] dependency tree frozen (npm ci on the committed lockfile)"
 else
   [ "$CHECK" = 0 ] || { echo "[X] committed lockfile inputs missing"; exit 2; }

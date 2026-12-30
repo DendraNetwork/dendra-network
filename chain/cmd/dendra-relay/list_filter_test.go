@@ -1,10 +1,9 @@
 package main
 
-// Translated from test_relay_list_filter.py, the relay half: the filtered work queue returns every
+// The filtered work queue returns every
 // kind, each reduced to the keys ending with the suffix, says which suffix it applied, and answers
 // 304 while that slice is unchanged. A parameter the route does not read is refused, never
-// ignored. The byte budget answers 507 over HTTP. The client half of the suite reads a Python
-// client that is outside this command; it is recorded in EQUIVALENCE.md as not translated.
+// ignored. Exceeding the byte budget returns HTTP 507.
 
 import (
 	"encoding/json"
@@ -15,7 +14,7 @@ import (
 )
 
 func TestListFilterServesTheSlice(t *testing.T) {
-	// test_relay_list_filter.py part 1: the slice, its echo header, its validator.
+	// The slice, its echo header, its validator.
 	r := newTestRelay(t, nil)
 	srv := testServer(t, r)
 	A, B := "__dm1alpha", "__dm1bravo"
@@ -85,12 +84,13 @@ func TestListFilterServesTheSlice(t *testing.T) {
 	}
 	// The unfiltered queue is unchanged, and revalidable too.
 	code, body, hdr = getBody(t, srv.URL, "list", nil)
-	json.Unmarshal(body, &doc)
-	var reqs []string
-	for _, k := range doc["req"] {
-		reqs = append(reqs, k)
+	if code != http.StatusOK {
+		t.Fatalf("GET /list: %d", code)
 	}
-	if strings.Join(reqs, ",") != "job1"+A+",job2"+A+",job3"+B+",job4"+B+",job5"+A {
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(doc["req"], ",") != "job1"+A+",job2"+A+",job3"+B+",job4"+B+",job5"+A {
 		t.Fatalf("the full queue: %v", doc["req"])
 	}
 	if hdr.Get(listSuffixHeader) != "" {
@@ -102,7 +102,7 @@ func TestListFilterServesTheSlice(t *testing.T) {
 }
 
 func TestListFilterRefusesUnknownParameters(t *testing.T) {
-	// test_relay_list_filter.py: a parameter the route does not read is refused, never ignored.
+	// A parameter the route does not read is refused, never ignored.
 	r := newTestRelay(t, nil)
 	srv := testServer(t, r)
 	A := "__dm1alpha"
@@ -130,7 +130,7 @@ func TestListFilterRefusesUnknownParameters(t *testing.T) {
 }
 
 func TestListFilterByteBudgetOverHTTP(t *testing.T) {
-	// test_relay_list_filter.py: the byte budget answers 507 over HTTP, and /stats names the full
+	// The byte budget answers 507 over HTTP, and /stats names the full
 	// kind in alarm, with no key anywhere in the document.
 	r := newTestRelay(t, nil)
 	srv := testServer(t, r)

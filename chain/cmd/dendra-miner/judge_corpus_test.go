@@ -8,14 +8,14 @@ import (
 	"os"
 	"testing"
 
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 	jobstypes "github.com/DendraNetwork/dendra-network/chain/x/jobs/types"
 )
 
 // TestJudgeCorpusBridge runs the whole Go judge on one revealed audit, as the worker runs it: the switches read
 // from the environment (judgeConfigFromEnv), the engine built from the environment (newJudgeEngine) and its
 // real model calls (judgeEngine.calls) to the endpoint the bench names. Only the two chain reads are given by
-// the case, since the bench has no chain. It is the Go side of miner_equivalence/judge_corpus_bench.py and a
-// test entry point only.
+// the case. The epoch 16 jury rehearsal reads the resulting vote.
 func TestJudgeCorpusBridge(t *testing.T) {
 	in := os.Getenv("JUDGE_CORPUS_IN")
 	if in == "" {
@@ -106,7 +106,7 @@ func TestJudgeCorpusBridge(t *testing.T) {
 	f.root = func(string) (string, error) { return root, nil }
 	var limit *int
 	if v, ok := d["max_out"]; ok && v != nil {
-		n, err := pythonInt(v)
+		n, err := wire.Count(d, "max_out")
 		if err != nil {
 			t.Fatal(err)
 		}

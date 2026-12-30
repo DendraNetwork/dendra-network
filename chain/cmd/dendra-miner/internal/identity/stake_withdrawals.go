@@ -89,9 +89,7 @@ func StakeWithdrawalPending(dir string, now int64) bool {
 	return false
 }
 
-// WithdrawalMarker is the content of the pause an unconfirmed withdrawal leaves: what was asked, the stake read before
-// it, when (block time), and the hash of the broadcast once the node returned one. The hash is what lets a later pass
-// read the chain and decide.
+// WithdrawalMarker keeps automatic staking paused while a withdrawal remains uncertain.
 type WithdrawalMarker struct {
 	Amount     uint64 `json:"amount_udndr"`
 	Before     uint64 `json:"stake_before_udndr,omitempty"`
@@ -167,10 +165,7 @@ const (
 	WithdrawalUnproven    = "unproven"     // nothing proved either way: the marker stays
 )
 
-// ResolveStakeWithdrawal lifts the marker only on a proof read from the chain: the transaction of the marker, found by
-// its hash, executed (it is journaled with the completion time the chain gave, then the marker goes) or failed (the
-// marker goes). A marker with no hash, an unreadable marker or journal, a query that fails or an answer that is not well
-// formed lifts nothing. The caller holds LockStake.
+// ResolveStakeWithdrawal requires chain evidence before clearing an uncertain withdrawal.
 func ResolveStakeWithdrawal(c *chaincli.Chain, dir string) string {
 	m, exists, readable := ReadWithdrawalMarker(dir)
 	if !exists {

@@ -8,10 +8,7 @@ import (
 	"io"
 )
 
-// The models that may search are data, in search_models.json: every text model that the kit serves, under the name that the
-// engine knows, with what its measure found. The machines are all ready, and the server opens the search or closes it, model by
-// model: the measure decides what the server opens, not what this image holds. No setting of the miner adds a model, and one
-// that is not in the list never searches and says nothing of it.
+// The embedded list controls which models may search.
 
 //go:embed search_models.json
 var searchModelsFile []byte

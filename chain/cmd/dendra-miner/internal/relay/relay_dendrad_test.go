@@ -1,6 +1,6 @@
 package relay
 
-// The relay signature, replayed with the real `dendrad` instead of a Python double (G101, idea i3 of the
+// The relay signature, replayed with the real `dendrad` (G101, idea i3 of the
 // closed G73 sheet). The unit tests of relay_test.go sign with a key held in the test; here the signature
 // comes out of `dendrad tx sign --sign-mode amino-json`, so a divergence between what the CLI signs and
 // SignBytes (a field order, a space, an escape) turns the test red.
@@ -26,12 +26,8 @@ import (
 // realDendradEnv names the `dendrad` binary built from this tree; without it the test is skipped.
 const realDendradEnv = "DENDRA_REAL_DENDRAD"
 
-// realDendradOutEnv optionally names a file where the cases and the headers they produced are written, for the
-// Python verifier of the relay (miner_equivalence/dendrad_real_bench.py).
-const realDendradOutEnv = "DENDRA_REAL_DENDRAD_OUT"
-
 // independentVerify checks a 64-byte compact signature over the SHA-256 of msg with the dcrd secp256k1
-// library, not with relay.Verify nor the SDK key type: the second opinion of the equivalence rule.
+// library, independently of relay.Verify and the SDK key type.
 func independentVerify(pub, sig, msg []byte) (bool, error) {
 	if len(sig) != 64 {
 		return false, fmt.Errorf("signature of %d bytes", len(sig))
@@ -69,17 +65,10 @@ func independentAddress(t *testing.T, pub []byte, like string) string {
 	return address
 }
 
-// realCase is one write the real `dendrad` signs, and the headers it came back with.
+// realCase is one write the real dendrad signs.
 type realCase struct {
-	Kind     string            `json:"kind"`
-	Key      string            `json:"key"`
-	ID       string            `json:"id"`
-	Body     string            `json:"body"`
-	Height   uint64            `json:"height"`
-	Account  uint64            `json:"account"`
-	Sequence uint64            `json:"sequence"`
-	Address  string            `json:"address"`
-	Headers  map[string]string `json:"headers"`
+	Kind, Key, ID, Body       string
+	Height, Account, Sequence uint64
 }
 
 // TestRealDendradSignsSignBytes: `dendrad` signs exactly relay.SignBytes, at height 0 (Sign) and at a non-zero
@@ -145,7 +134,6 @@ func TestRealDendradSignsSignBytes(t *testing.T) {
 				// SignAt verifies with Verify before returning: a refusal here is the divergence itself.
 				t.Fatal("signature by the real dendrad refused:", err)
 			}
-			c.Address, c.Headers = added.Address, headers
 			if headers["X-Dendra-Height"] != strconv.FormatUint(c.Height, 10) || headers["X-Dendra-Miner"] != chain.ID ||
 				headers["X-Dendra-Acct"] != strconv.FormatUint(c.Account, 10) || headers["X-Dendra-Seq"] != strconv.FormatUint(c.Sequence, 10) {
 				t.Fatalf("headers do not carry the signed values: %v", headers)
@@ -197,18 +185,6 @@ func TestRealDendradSignsSignBytes(t *testing.T) {
 				t.Fatalf("the returned key is not the one keys add created: %s vs %s", want, added.Pubkey)
 			}
 		})
-	}
-	if t.Failed() {
-		return
-	}
-	if path := os.Getenv(realDendradOutEnv); path != "" {
-		b, err := json.MarshalIndent(cases, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, b, 0600); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 

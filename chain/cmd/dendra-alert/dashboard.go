@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// The dashboard command serves the state of the public testnet to the owner's own browser. It is started by
+// The dashboard command serves the state of the mainnet to the owner's own browser. It is started by
 // hand, listens on a loopback address only, reads the same public endpoints as the network command through the
 // same code (readNetwork), and writes nothing: no state directory, no file, no cookie, no storage. One reading
 // is kept for at most dashCacheMax, so that several open tabs make one set of calls to the public endpoints.
@@ -220,27 +220,21 @@ type dashProposals struct {
 	Voting []dashProposal `json:"voting"`
 }
 
-type dashSeason struct {
-	Day      dashFig  `json:"day"`
-	Ended    *bool    `json:"ended"` // null while unknown
-	EndsAt   dashTime `json:"ends_at"`
-	Ungraded *[]int   `json:"ungraded_ranked_days"` // null while unknown; [] when none
-}
-
 // dashNetwork is the body of /api/network.
 type dashNetwork struct {
-	ReadAt       string        `json:"read_at"`
-	Complete     bool          `json:"complete"` // every source was read in full
-	WindowBlocks int64         `json:"window_blocks"`
-	Lines        []dashLine    `json:"lines"`
-	Chain        dashChain     `json:"chain"`
-	Info         dashInfo      `json:"info"`
-	MinKit       dashFig       `json:"min_kit_version"` // the on-chain floor of x/jobs; value 0: no floor
-	Capacity     dashCapacity  `json:"capacity"`
-	Proposals    dashProposals `json:"proposals"`
-	Season       dashSeason    `json:"season"`
-	Unreadable   []dashFailure `json:"unreadable"`
-	Defects      []dashFailure `json:"defects"` // lines that read a wrong figure; source is the name of the line
+	ReadAt        string        `json:"read_at"`
+	Complete      bool          `json:"complete"` // every source was read in full
+	WindowBlocks  int64         `json:"window_blocks"`
+	Lines         []dashLine    `json:"lines"`
+	Chain         dashChain     `json:"chain"`
+	Info          dashInfo      `json:"info"`
+	MinKit        dashFig       `json:"min_kit_version"` // the on-chain floor of x/jobs; value 0: no floor
+	NextKit       int64         `json:"next_min_kit_version,omitempty"`
+	NextKitHeight int64         `json:"next_min_kit_version_height,omitempty"`
+	Capacity      dashCapacity  `json:"capacity"`
+	Proposals     dashProposals `json:"proposals"`
+	Unreadable    []dashFailure `json:"unreadable"`
+	Defects       []dashFailure `json:"defects"` // lines that read a wrong figure; source is the name of the line
 }
 
 func dashView(n networkState) dashNetwork {
@@ -278,6 +272,9 @@ func dashView(n networkState) dashNetwork {
 	out.Info = dashInfo{Epoch: figView(i.Epoch), KitVersion: figView(i.KitVersion), KitMin: figView(i.KitMin),
 		KitDeadline: timeView(i.KitDeadline, i.KitDeadlineBad)}
 	out.MinKit = figView(n.Params.MinKitVersion)
+	if n.Params.Next > 0 {
+		out.NextKit, out.NextKitHeight = n.Params.Next, n.Params.Start
+	}
 
 	k := n.Capacity
 	out.Capacity = dashCapacity{LiveNodes: figView(k.LiveNodes), ProvenNodes: figView(k.ProvenNodes),
@@ -296,16 +293,6 @@ func dashView(n networkState) dashNetwork {
 			EndsAt: timeView(p.EndsAt, p.EndsAt.IsZero()), Expedited: p.Expedited})
 	}
 
-	s := n.Season
-	out.Season = dashSeason{Day: figView(s.Day), EndsAt: timeView(s.EndsAt, s.EndsAt.IsZero())}
-	if !s.Ended.null {
-		ended := s.Ended.v
-		out.Season.Ended = &ended
-	}
-	if s.UngradedKnown {
-		days := append([]int{}, s.Ungraded...)
-		out.Season.Ungraded = &days
-	}
 	return out
 }
 

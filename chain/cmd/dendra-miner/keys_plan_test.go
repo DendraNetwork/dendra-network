@@ -38,7 +38,7 @@ func keysWorld(t *testing.T) (string, string, string) {
 
 func lines(b *bytes.Buffer) []string { return strings.Split(strings.TrimRight(b.String(), "\n"), "\n") }
 
-// G106: `keys plan` on a volume with no key (modea/keyring.py::plan): every line encrypt-keys.sh reads, in order,
+// G106: `keys plan` on a volume with no key: every line encrypt-keys.sh reads, in order,
 // and the application's confirmed address passed through; and a keyring that cannot be listed is unread.
 func TestKeysPlanWithoutAKey(t *testing.T) {
 	keys, ring, _ := keysWorld(t)
@@ -61,7 +61,7 @@ func TestKeysPlanWithoutAKey(t *testing.T) {
 }
 
 // G106: `keys migrate` refuses, and changes nothing, unless the keyring is test and a usable passphrase file is
-// there (modea/keyring.py::migrate); and without --yes it refuses before reading anything.
+// there; and without --yes it refuses before reading anything.
 func TestKeysMigrateRefusals(t *testing.T) {
 	keys, ring, pass := keysWorld(t)
 	refused := func(what, why string) {
@@ -95,5 +95,39 @@ func TestKeysMigrateRefusals(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ring, "keyring-test", "m.info")); err != nil {
 		t.Fatalf("a refusal changed the keyring: %v", err)
+	}
+}
+
+func TestForgetRecoveryRequiresConfirmedAddress(t *testing.T) {
+	keys, _, _ := keysWorld(t)
+	path := filepath.Join(keys, "recovery")
+	const data = `{"address":"dendra1fixture"}`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range []map[string]string{{"address": "dendra1fixture"}, {"address": "other", "yes": "true"}} {
+		code := keysRecovery("forget-recovery", path, flags)
+		if got, err := os.ReadFile(path); code != exitRefused || err != nil || string(got) != data {
+			t.Fatalf("flags %v gave exit %d, read error %v, want refusal and intact recovery file", flags, code, err)
+		}
+	}
+	flags := map[string]string{"address": "dendra1fixture", "yes": "true"}
+	if code := keysRecovery("forget-recovery", path, flags); code != exitStopped {
+		t.Fatalf("confirmed removal gave %d, want success", code)
+	}
+	if code := keysRecovery("recovery", path, nil); code != exitUnproven {
+		t.Fatalf("missing file gave %d, want unread", code)
+	}
+}
+
+func TestKeysPlanRequiresOneSettingsDocument(t *testing.T) {
+	keys, _, _ := keysWorld(t)
+	const settings = `{"recovery_confirmed_address":"dendra1fixture"}`
+	for _, input := range []string{settings + " {}", settings + "!", "[]", "broken"} {
+		var out bytes.Buffer
+		identity.Plan(keys, &input, &out)
+		if !strings.HasSuffix(out.String(), "\nconfirmed_address=\n") {
+			t.Errorf("settings %q gave %q, want no confirmation", input, out.String())
+		}
 	}
 }

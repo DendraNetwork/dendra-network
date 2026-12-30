@@ -115,9 +115,6 @@ var gasPricePattern = regexp.MustCompile(`^([0-9]+)(?:\.([0-9]+))?udndr$`)
 
 const (
 	gasMaxDecimals = 18
-	// testnetChainID is the one chain whose nodes start at a zero price: an absent or zero price is
-	// allowed there and nowhere else.
-	testnetChainID = "dendra-testnet"
 	// gasAdjustment widens the simulated gas: a transaction that runs out of gas pays its fee for
 	// nothing. The gateway applies the same factor (1.6) to its public transactions.
 	gasAdjustNum, gasAdjustDen = 8, 5
@@ -125,14 +122,10 @@ const (
 	maxGas = 5_000_000
 )
 
-// validGasPrice returns the price to pay at, "" when none is to be sent (the testnet only).
+// A paid request needs an explicit positive price, including on a custom endpoint.
 func validGasPrice(chainID, raw string) (string, error) {
-	testnet := chainID == testnetChainID
 	if raw == "" {
-		if testnet {
-			return "", nil
-		}
-		return "", fmt.Errorf("the node states no minimum gas price and chain %q is not the testnet: pass --gas-price", chainID)
+		return "", fmt.Errorf("the node states no minimum gas price for chain %q: pass --gas-price", chainID)
 	}
 	m := gasPricePattern.FindStringSubmatch(raw)
 	if m == nil {
@@ -142,19 +135,13 @@ func validGasPrice(chainID, raw string) (string, error) {
 		return "", fmt.Errorf("the gas price %q has more than %d decimals", raw, gasMaxDecimals)
 	}
 	if strings.Trim(m[1]+m[2], "0") == "" {
-		if testnet {
-			return "", nil
-		}
-		return "", fmt.Errorf("the gas price %q is zero, refused outside the testnet", raw)
+		return "", fmt.Errorf("the gas price %q must be positive", raw)
 	}
 	return raw, nil
 }
 
 // gasFee is the fee a transaction of this gas pays at this price, rounded up as the SDK rounds it.
 func gasFee(gas uint64, price string) (uint64, error) {
-	if price == "" {
-		return 0, nil
-	}
 	m := gasPricePattern.FindStringSubmatch(price)
 	if m == nil || gas == 0 {
 		return 0, errors.New("no fee can be computed")

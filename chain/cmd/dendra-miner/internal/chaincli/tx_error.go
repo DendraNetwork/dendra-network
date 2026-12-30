@@ -44,8 +44,7 @@ func txProcessError(err error, stderr string) *TxProcessError {
 	return &TxProcessError{status: status, excerpt: txStderrExcerpt(stderr)}
 }
 
-// Emit only known diagnostic phrases. Stderr can contain credentials, key material, or terminal
-// controls in arbitrary formats, including in otherwise useful messages or JSON.
+// Limit diagnostics to known phrases. Standard error can contain credentials.
 func txStderrExcerpt(stderr string) string {
 	if strings.TrimSpace(stderr) == "" {
 		return ""

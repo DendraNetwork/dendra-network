@@ -1,10 +1,8 @@
 package main
 
-// Translated from tests/test_relay_startup_alarm.py: a relay restarted over a store that already
+// A relay restarted over a store that already
 // holds more than the alarm of a kind's budget says so in its startup banner, and a store under
-// the alarm starts without it. The Python bench starts the process and reads what it printed; the
-// startup function here takes its writers as arguments, so the same lines are read from the same
-// code with the buffers in place of the process pipes. The store is filled through the relay's own
+// the alarm starts without it. The startup function writes to buffers. The test fills the
 // disk store, past the alarm of the compiled floor: the environment can raise the budget and never
 // lower it, so the floor is the smallest budget a real process runs with.
 
@@ -62,8 +60,7 @@ func startupBanner(t *testing.T, env mapGetter, args []string) (out, errOut stri
 }
 
 func TestStartupAlarmBanner(t *testing.T) {
-	// tests/test_relay_startup_alarm.py::test_a_store_reloaded_over_the_alarm_is_named_by_the_
-	// startup_banner: 52 records of one MiB pass 80 percent of the 64 MiB floor.
+	// A reload of 52 one-MiB records exceeds 80 percent of the 64 MiB floor.
 	store := t.TempDir()
 	filler, err := openDiskStore(store, []string{"reveal"})
 	if err != nil {
@@ -92,7 +89,6 @@ func TestStartupAlarmBanner(t *testing.T) {
 }
 
 func TestStartupUnderTheAlarmIsQuiet(t *testing.T) {
-	// tests/test_relay_startup_alarm.py::test_a_store_under_the_alarm_starts_without_it.
 	store := t.TempDir()
 	filler, err := openDiskStore(store, []string{"reveal"})
 	if err != nil {

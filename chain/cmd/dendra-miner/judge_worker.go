@@ -16,6 +16,7 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/judgeseat"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/kit"
 	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/relay"
+	"github.com/DendraNetwork/dendra-network/chain/cmd/dendra-miner/internal/wire"
 )
 
 type judgeOptions struct {
@@ -26,9 +27,7 @@ type judgeOptions struct {
 }
 
 type judgeAudit struct {
-	// seat: the state of the job's seats for the judging loop (judgeSeatsState), from this judge's last answer on
-	// each jury, the audit jury's first (juries); settled: that answer is definite while the job is disputed;
-	// seatsAt: when the answers that are not are read again (judgeWorker.watchSeats).
+	// A job may assign this judge an audit seat and a redo seat.
 	seat                     string
 	juries                   [2]string
 	settled                  [2]bool
@@ -37,7 +36,7 @@ type judgeAudit struct {
 	misses, tries            int
 	done, absentSaid, agreed bool
 	// screened: the audit reached instruction-in-data; no later attempt of this process
-	// turns it into a vote, the rule of judge_worker.py::AGREED_REFS_STAGES.
+	// turns it into a vote.
 	screened bool
 	// split stays set if the readings leave the memo, so this audit cannot draw new references.
 	split bool
@@ -47,10 +46,7 @@ type judgeAudit struct {
 	onAudit, onRedo bool
 	// The anchoring heights of those seats (0: not read), which place each jury's clock.
 	auditAt, redoAt int64
-	// redoSettled: nothing more is owed on this seat of an open redo jury (judge_redo.go); redoVector: its answer
-	// is on the chain (its vector, or since G154 its redo verdict); redoAdjudicated: the adjudication it asked for
-	// was included. redoVotes: the open redo jury votes by verdict (G154: the primary anchored an embedding hash),
-	// with the judgement of the audit, under `<job>__redo__verdict__<juror>`.
+	// A settled redo seat needs no further work, even if another jury is still active.
 	redoSettled, redoVector, redoAdjudicated, redoVotes bool
 	// redoPending: the vote judged for such a seat and not yet on the chain, posted again by a later pass.
 	redoPending judgeTruth
@@ -140,7 +136,6 @@ func judgeSecurityFlag(s string) (bool, error) {
 	}
 }
 
-// judgeBackendRefusal refuses the judge backends this port does not carry (the NLI stack needs a native runtime).
 func judgeBackendRefusal() error {
 	if os.Getenv("DENDRA_JUDGE_BACKEND") == "nli" {
 		return errors.New("the native worker requires the Ollama judge backend")
@@ -148,10 +143,7 @@ func judgeBackendRefusal() error {
 	return nil
 }
 
-// judgeAmbiguityVoteSetting reads DENDRA_JUDGE_ABSTAIN_VOTE (judge_worker.py::ABSTAIN_VOTE): unset, empty or 1 lets the judge
-// vote on a positively detected ambiguity, 0 abstains. Any other value is refused: the mainnet compose transmits the
-// .env as written, and "true" read as not 1 would switch the vote off in silence. openJudge refuses it at startup;
-// Python reads such a value as 0, a difference on a value the kit never writes.
+// Reject unsupported ambiguity settings before voting.
 func judgeAmbiguityVoteSetting() (bool, error) {
 	switch os.Getenv("DENDRA_JUDGE_ABSTAIN_VOTE") {
 	case "", "1":
@@ -162,10 +154,7 @@ func judgeAmbiguityVoteSetting() (bool, error) {
 	return false, judgeUsageError("DENDRA_JUDGE_ABSTAIN_VOTE must be empty, 0 or 1")
 }
 
-// judgeConfigFromEnv reads the decision switches of judge_worker.py from the environment. The divergence guard
-// (A12) is armed only by the exact value 1: absent, empty or any other value holds every invalid vote of this judge,
-// from whatever stage or policy (judgeDivergence, missing, send) and from whatever an earlier release left
-// (sealedBox, sealedStepOne, sealHeldVote, redoFromAuditOnChain).
+// The divergence guard covers every invalid vote, a saved one included.
 func judgeConfigFromEnv() judgeConfig {
 	cfg := defaultJudgeConfig()
 	cfg.twoStage = env("DENDRA_TWOSTAGE", "1") != "0"
@@ -206,9 +195,7 @@ func judgeDuration(seconds float64) time.Duration {
 	return time.Duration(min(max(seconds, 0), float64(math.MaxInt64/time.Second)) * float64(time.Second))
 }
 
-// modelFlags are the model flags of a verdict: the judge model, and the SHA-256 of its weights blob on the
-// engine that judges, the one the serve gate checked (serve_gate.go::serving.weights); without a gate, the one
-// internal/engine::ReadWeights read, again every five minutes while it is not found.
+// Identify the judge model used for the verdict.
 func (w *judgeWorker) modelFlags() []string {
 	if w.weights == "" && (w.weightsAt.IsZero() || time.Since(w.weightsAt) >= 5*time.Minute) {
 		w.weightsAt = time.Now()
@@ -414,8 +401,7 @@ func (w *judgeWorker) holdSeats(jobs []judgeJob) []judgeJob {
 	return w.sealed.jobs
 }
 
-// waitForModel waits for the judge's model on its engine (judgeseat.WaitModel), which can take the time of a download,
-// and answers the judge's seats meanwhile.
+// Keep servicing seats while the model downloads.
 func (w *judgeWorker) waitForModel(endpoint string, alive func() bool, sleep func(time.Duration), log func(string)) {
 	judgeseat.WaitModel(endpoint, w.model, w.chain.ID, alive, func(d time.Duration) {
 		if err := w.passWhile(false); err != nil {
@@ -425,10 +411,7 @@ func (w *judgeWorker) waitForModel(endpoint string, alive func() bool, sleep fun
 	}, log)
 }
 
-// judgeEach judges the observations of a pass, and looks at the abstentions waiting on sealed juries before each
-// judgement and after the last: a judgement can take longer than the late seal's margin (sealedAbstainMargin). The
-// engine calls of a judgement run beside the sealed duties of the pass (whileEngine). It returns the job list as it is
-// known at the end (relist).
+// judgeEach processes the current seats and revisits abstentions while they can still change.
 func (w *judgeWorker) judgeEach(slow []judgeObservation, jobs []judgeJob, judge func(judgeObservation)) []judgeJob {
 	defer w.sealedPass(jobs)()
 	for _, o := range slow {
@@ -457,10 +440,7 @@ func judgeBackoff(base, cap time.Duration, exponent int) time.Duration {
 	return min(cap, base*factor)
 }
 
-// judgeSeatRecheckMax bounds the delay between two reads of a seat that is not definite (judgeSeatRecheck): a tenth
-// of a sealed jury's commit phase at the mainnet (verdict_commit_blocks, 120 blocks at 5 s in
-// dendra/onchain-staging/mainnet-genesis-table.json), so that a seat found late still leaves most of that phase to
-// seal in. It also caps retries after a reference split (judgeWorker.retry).
+// Limit the interval between seat checks so a replacement still has time to vote.
 const judgeSeatRecheckMax = time.Minute
 
 // judgeSeatRecheck is the delay between two reads of a seat that is not definite: the retry pause, not grown, and
@@ -469,16 +449,7 @@ func judgeSeatRecheck(pause time.Duration) time.Duration {
 	return min(max(pause, 0), judgeSeatRecheckMax)
 }
 
-// watchSeats reads this judge's seats on a disputed job's two juries, then, while the job is disputed, reads again
-// every judgeSeatRecheck those whose answer is not definite, whatever the job's own retry delay and even once it is
-// done. A jury may be anchored after the first read (a redo jury by a dispute after the audit lottery, an audit jury
-// by a lottery deferred past a human dispute), and a sealed audit jury may draw this judge in a replacement round
-// until its clock is final (auditGainsSeats). A seat placed then, with its anchoring height, opens the job again and
-// takes at once the verdict the judge fixed on the other jury (sealHeldVote): its seal is due within that jury's
-// commit phase. A placed seat left without a record (no such verdict, the first seat of a job) holds a retried
-// abstention: `ABSTAIN` late in its commit phase, unless a verdict comes first (consensus review R4). Definite: a placed seat (a judge replaced as mute leaves for good, closeCommitPhase excludes the
-// retired from later draws), a redo jury that does not hold the judge (it has no replacement round), an audit jury
-// that does not and cannot.
+// watchSeats rechecks both juries while a dispute can still give this judge a seat.
 func (w *judgeWorker) watchSeats(o judgeObservation, now time.Time) {
 	a := o.audit
 	if (a.settled[0] && a.settled[1]) || now.Before(a.seatsAt) {
@@ -512,9 +483,7 @@ func (w *judgeWorker) watchSeats(o judgeObservation, now time.Time) {
 	}
 	if placed {
 		w.sealHeldVote(o)
-		// A seat still without a record waits for a verdict a later pass may find, and the pass under way may be held
-		// by a long judgement of another job: until then it holds a retried abstention, sealed `ABSTAIN` in the last
-		// share of its commit phase (sealedAbstentions) unless a verdict takes the seat first.
+		// Keep a seat without a record eligible for the next judgement.
 		if w.sealedBare(o) {
 			w.noteAbstention(o, "seat-placed", false)
 		}
@@ -539,12 +508,7 @@ func (w *judgeWorker) already(id string, a *judgeAudit) bool {
 	return true
 }
 
-// redoFromAuditOnChain settles this judge's seat on an open redo jury that votes by verdict (G154) when its open
-// audit verdict on the same job is already on the chain and no vote is held in memory: an audit verdict posted
-// before the redo seat was placed, or before a restart. It posts the vote of that audit verdict, read on the chain,
-// as a sealed redo jury seals the same vote as the audit (judge_sealed.go::sendSealedVote); until the redo verdict
-// is on the chain the job stays open. An audit verdict that reads as neither "0" nor "1" posts nothing. Neither does a
-// "0" while the divergence guard is not armed (an earlier release posted it): the redo seat then gives no verdict.
+// redoFromAuditOnChain reuses a readable audit verdict only when the current guards allow it.
 func (w *judgeWorker) redoFromAuditOnChain(o judgeObservation) {
 	if !o.audit.onRedo || !o.audit.redoVotes || o.audit.redoVector {
 		return
@@ -587,8 +551,7 @@ func (w *judgeWorker) send(o judgeObservation, vote judgeTruth, missing bool) {
 		fmt.Printf("[judge] %s sealed verdict for %s: %v\n", w.chain.ID, o.id, err)
 		return
 	}
-	// G154: the same vote on this judge's seat of an open redo jury that votes by verdict. Until it is on the
-	// chain the job is not done: judge posts it again at a later pass (redoPending).
+	// Retry the same redo verdict until it reaches the chain.
 	if o.audit.onRedo && o.audit.redoVotes && !o.audit.redoVector {
 		o.audit.redoPending = vote
 		w.postRedoVerdict(o, vote)
@@ -645,12 +608,9 @@ func (w *judgeWorker) send(o judgeObservation, vote judgeTruth, missing bool) {
 	}
 }
 
-// judge moves this judge's seats on a disputed job: its open redo jury first (judge_redo.go), then its audit jury.
-// A redo that still waits does not hold the audit seat back, whose seal has its own deadline; the job then stays
-// open until the redo is settled.
+// Advance all the judge's seats on this dispute.
 func (w *judgeWorker) judge(o judgeObservation) {
-	// G154: a redo verdict judged at an earlier pass and not yet on the chain is posted first; the audit seat of
-	// the same job may already be done.
+	// Retry a pending redo first. The audit seat may already be finished.
 	if o.audit.onRedo && o.audit.redoVotes && !o.audit.redoVector && o.audit.redoPending != judgeUnknown {
 		w.postRedoVerdict(o, o.audit.redoPending)
 		if !o.audit.redoVector {
@@ -672,7 +632,7 @@ func (w *judgeWorker) judge(o judgeObservation) {
 		case waits:
 			w.retry(o.audit)
 		case o.audit.redoVotes && !o.audit.redoVector:
-			// G154: a seat on the open redo jury alone judges the answer as an audit seat does, and posts its verdict.
+			// A redo seat without an audit seat still needs a judgement.
 			w.judgeAudit(o)
 		default:
 			w.finishRedoOnly(o)
@@ -733,11 +693,8 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	req := w.relayGet("req", o.id+"__"+o.primary)
 	var limit *int
 	if req != nil {
-		value, found := req["max_out"]
-		if !found || value != nil {
-			if cap, err := pythonInt(value); err == nil {
-				limit = &cap
-			}
+		if cap, err := wire.OutputCap(req); err == nil {
+			limit = &cap
 		}
 	}
 	cfg := w.config
@@ -777,10 +734,7 @@ func (w *judgeWorker) judgeAudit(o judgeObservation) {
 	w.send(o, r.Verdict, false)
 }
 
-// outOfTime ends a judgement cut by its time bound. The abstention waits as a retried one does: it is sealed in the last
-// share of the commit phase, and nothing is written for a seat whose phase is over. The job is done once every seat holds
-// its vote or can hold none. Otherwise the clock ran ahead of the chain, or a seat with a later deadline was placed
-// meanwhile, and a verdict can still come: the job is judged again.
+// A local timeout can precede the on-chain deadline. Retry while a seat can still vote.
 func (w *judgeWorker) outOfTime(o judgeObservation) {
 	end, why := errJudgeOutOfTime, errJudgeOutOfTime.why
 	left, known := w.commitBlocksLeft(o)
@@ -834,10 +788,7 @@ func judgeRetry(s string) bool {
 		"coherence-unreadable", "relevance-unreadable", "context-unreadable":
 		return true
 	}
-	// The stages of the hardening that a later attempt would only repeat are final for this process:
-	// instruction-in-data, coherence-partial, over-cap, sc-split, multiok-unmatched, answer-mismatch, answer-unbound,
-	// answer-hash-unread (the dendrad of this process does not change while it runs). So are the two held invalid
-	// votes, coherence-held (the memo keeps that reading) and divergence-held.
+	// Retry only failures for which a new attempt can change the evidence.
 	return false
 }
 
@@ -949,7 +900,7 @@ func (w *judgeWorker) missing(o judgeObservation, rollout bool, seen, missing ma
 
 func (w *judgeWorker) markerEpochs(o judgeObservation) [2]int {
 	e := o.height / w.options.epoch
-	if o.height < 0 && o.height%w.options.epoch != 0 {
+	if o.height%w.options.epoch < 0 {
 		e--
 	}
 	return [2]int{e, e + 1}

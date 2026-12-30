@@ -43,9 +43,9 @@ var proofMismatches, proofsUnopened atomic.Int64
 
 // openedAnswer is what one member of the committee sealed.
 type openedAnswer struct {
-	miner string
-	bytes []byte // before the envelope is read or a padding is taken off
-	salt  string // "" without a proof that opens
+	miner, model string
+	bytes        []byte // before the envelope is read or a padding is taken off
+	salt         string // "" without a proof that opens
 
 	unopened bool         // there is a proof, and it does not open
 	counted  *atomic.Bool // its mismatch is counted: the reply and the payment both compare
@@ -53,9 +53,9 @@ type openedAnswer struct {
 
 // expectedCommit is what the commit to an answer should hold, for each of the weights that it can name.
 type expectedCommit struct {
-	miner   string
-	hashes  map[string]string // by weights
-	counted *atomic.Bool
+	miner, model string
+	hashes       map[string]string // by weights
+	counted      *atomic.Bool
 }
 
 // keepOpened keeps the bytes of an answer that opened, with its proof.
@@ -73,7 +73,7 @@ func (sub *submission) keepOpened(member string, result sealed, field seal.Proof
 		return
 	}
 	salt, err := field.Open(sub.jid, sub.keys[member], sub.promptNonce[member])
-	sub.opened[member] = openedAnswer{miner: member, bytes: raw, salt: salt, unopened: err != nil && !errors.Is(err, seal.ErrNoProof)}
+	sub.opened[member] = openedAnswer{miner: member, model: sub.servedModel, bytes: raw, salt: salt, unopened: err != nil && !errors.Is(err, seal.ErrNoProof)}
 }
 
 // openedFor is what the member that gave this answer sealed. Several can have given it: a proof is worth more than none.
@@ -92,7 +92,7 @@ func (a *openedAnswer) expect(jid string, weights ...string) *expectedCommit {
 	if a.counted == nil {
 		a.counted = new(atomic.Bool)
 	}
-	e := &expectedCommit{miner: a.miner, hashes: map[string]string{}, counted: a.counted}
+	e := &expectedCommit{miner: a.miner, model: a.model, hashes: map[string]string{}, counted: a.counted}
 	for _, w := range weights {
 		e.hashes[w] = seal.AnswerHash(jid, a.miner, w, a.salt, a.bytes)
 	}
@@ -111,7 +111,7 @@ func commitWeights(commit map[string]any) string {
 // expected for. A mismatch is counted and said once.
 func (c *chainClient) compareCommit(jid string, a *expectedCommit, commit map[string]any) (state, hash, weights string) {
 	// The same rule as sites/app/proof.js::readCommit: a commit says whose it is.
-	if owner, _ := gField(commit, "jobId", "job_id"); owner != jid+"__"+a.miner {
+	if !matchesID(commit, "job_id", "jobId", jid+"__"+a.miner) || !matchesModel(commit, a.model) {
 		return proofPending, "", ""
 	}
 	named, _ := gField(commit, "answerHash", "answer_hash")
@@ -216,7 +216,9 @@ func (g *gateway) proofMeta(r *jobResult, shown string) *proofMeta {
 	}
 	if commit, got := g.payer.commitOf(r.JID+"__"+r.opened.miner, proofReadS); got == readThere {
 		var weights string
-		switch m.State, m.AnswerHash, weights = g.payer.compareCommit(r.JID, r.opened.expect(r.JID, commitWeights(commit)), commit); m.State {
+		expected := r.opened.expect(r.JID, commitWeights(commit))
+		expected.model = r.ServedModel
+		switch m.State, m.AnswerHash, weights = g.payer.compareCommit(r.JID, expected, commit); m.State {
 		case proofUnavailable:
 			return &proofMeta{State: proofUnavailable, Reason: reasonCommit}
 		case proofMatch, proofMismatch:

@@ -70,10 +70,9 @@ services:
     mem_limit: 64m
     restart: unless-stopped
 
-  # The node: node-init prepares its home (the declaration's genesis, checked by its sha256; a trust point TLS servers
-  # on two hosts agree on, or else a replay from the genesis; the declaration's seeds; pruning, retention and snapshots), then becomes `dendrad start` on that
-  # home (node_init.go::nodeInitCLI). It runs in the node's own container, so that a refusal of node-init stops the
-  # node only, never the miner. A governed halt can advance this service to a separate signed miner-go digest.
+  # node_init.go::nodeInitCLI checks the genesis, prepares a verified snapshot,
+  # state sync or replay, then monitors dendrad. A restart affects only this node.
+  # A governed halt can advance this service to a separate signed miner-go digest.
   node:
     image: "${DENDRA_NODE_GO_IMAGE:-${DENDRA_MINER_GO_IMAGE:?set the miner image digest from the installer}}"
     logging: *logging
@@ -92,6 +91,7 @@ services:
       DENDRA_EXTERNAL_ADDRESS: "${DENDRA_EXTERNAL_ADDRESS:-}"
       # nat: Windows forwards the port to WSL, every peer then comes from one address (allow_duplicate_ip).
       DENDRA_WINDOWS_PORT_FORWARD: "${DENDRA_WINDOWS_PORT_FORWARD:-}"
+      DENDRA_NODE_PROGRESS: /run/dendra-observations/node-progress.json
       DENDRA_NODE_DISK_SAMPLE: /run/dendra-observations/node-disk.json
       # The Go runtime's soft bound, under the container's limit, so that the collector works before the kernel kills.
       GOMEMLIMIT: "2700MiB"
@@ -126,6 +126,7 @@ services:
   miner:
     environment:
       DENDRA_MINER_NETWORK: "container:dendra-miner-${DENDRA_NETWORK}-node-net-1"
+      DENDRA_NODE_PROGRESS: /run/dendra-observations/node-progress.json
       DENDRA_NODE_DISK_SAMPLE: /run/dendra-observations/node-disk.json
     volumes:
       - "mesh-status:/data/mesh:ro"
@@ -141,6 +142,7 @@ services:
     command: ["observe-node", "--network", "${DENDRA_NETWORK:?name the network}"]
     environment:
       GOMAXPROCS: "4"
+      DENDRA_NODE_PROGRESS: /run/dendra-observations/node-progress.json
     network_mode: "service:node-net"
     depends_on:
       node-net:

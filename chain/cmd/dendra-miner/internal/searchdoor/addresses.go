@@ -62,8 +62,7 @@ func dial(ctx context.Context, to netip.AddrPort) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, "tcp", to.String())
 }
 
-// near lists the networks that this machine is on. In the kit the door has a bridge of its own, but on a rented machine it
-// shares the network of the host, whose neighbours can have public addresses.
+// Collect local networks so the door can exclude their destinations.
 func near() ([]netip.Prefix, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {

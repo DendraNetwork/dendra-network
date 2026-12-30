@@ -3,8 +3,10 @@ package kit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,21 +16,13 @@ import (
 	"github.com/DendraNetwork/dendra-network/chain/cmd/internal/netinfo"
 )
 
-// CheckEvery is how often the health task reads the kit the network publishes (miner.py::KIT_CHECK_S).
+// CheckEvery is how often the health task reads the kit the network publishes.
 const CheckEvery = time.Hour
 
-// NetworkInfoKeys are the kit keys a network-info text carries (miner.py::NETWORK_INFO_KIT_KEYS):
-// the kit the latest release carries, and the floor and the instant from which the network refuses a kit below it.
+// NetworkInfoKeys lists the version, floor and deadline fields from the network announcement.
 var NetworkInfoKeys = []string{"KIT_VERSION", "KIT_MIN", "KIT_DEADLINE"}
 
-// ParseNetworkInfo is miner.py::parse_network_info: the kit keys of a network-info text, as strings.
-// A line that is not KEY=VALUE, a key outside the three, or a value outside the character set is dropped;
-// nothing is interpreted, and a later line wins.
-func ParseNetworkInfo(text string) map[string]string { return netinfo.Parse(text, NetworkInfoKeys...) }
-
-// Status is the comparison of this kit with the network's (miner.py::kit_status), with the field
-// names the Python heartbeat carries. Behind is nil until both numbers are known, and Why says which one
-// was not: nil is never false, a miner that could not read the network is not a miner that is current.
+// Status compares this installation with the network's minimum version.
 type Status struct {
 	Version  *uint64 `json:"kit_version"`
 	Latest   *string `json:"kit_latest"`
@@ -39,8 +33,7 @@ type Status struct {
 	Why      string  `json:"kit_why"`
 }
 
-// InfoURLPrefixes are the schemes network-info is read under: TLS and nothing else
-// (miner.py::KIT_INFO_URL_PREFIXES).
+// InfoURLPrefixes are the schemes network-info is read under: TLS and nothing else.
 var InfoURLPrefixes = []string{"https://"}
 
 func optional(m map[string]string, k string) *string {
@@ -50,7 +43,7 @@ func optional(m map[string]string, k string) *string {
 	return nil
 }
 
-// StatusOf is miner.py::kit_status: mine against the network-info at url, read by fetch.
+// StatusOf compares mine with the network-info at url, read by fetch.
 func StatusOf(mine *uint64, url string, fetch func(string) (string, error), now time.Time) Status {
 	st := Status{Version: mine}
 	if url == "" {
@@ -70,7 +63,13 @@ func StatusOf(mine *uint64, url string, fetch func(string) (string, error), now 
 		st.Why = "network-info unreadable at " + url + " (" + err.Error() + ")"
 		return st
 	}
-	info := ParseNetworkInfo(text)
+	info, invalid := netinfo.Read(text, NetworkInfoKeys...)
+	for _, key := range invalid {
+		if key != "KIT_VERSION" && info[key] == "" {
+			st.Why = "invalid " + key + " in network-info"
+			return st
+		}
+	}
 	at := now.Unix()
 	st.ReadAt = &at
 	st.Min, st.Deadline = optional(info, "KIT_MIN"), optional(info, "KIT_DEADLINE")
@@ -90,8 +89,7 @@ func StatusOf(mine *uint64, url string, fetch func(string) (string, error), now 
 	return st
 }
 
-// fetchClient follows a redirect only to https (G33): StatusOf reads an https config URL only, and a redirect
-// must not take the read off TLS.
+// Refuse redirects that would leave TLS.
 var fetchClient = &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
 		return errors.New("redirected to a URL that is not https: the network-info file is read over TLS only")
@@ -103,7 +101,7 @@ var fetchClient = &http.Client{CheckRedirect: func(req *http.Request, via []*htt
 }}
 
 // Fetch reads a network-info text over HTTPS: at most 64 KiB, within ten seconds
-// (miner.py::fetch_text), invalid UTF-8 replaced.
+// with invalid UTF-8 replaced.
 func Fetch(url string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -117,7 +115,7 @@ func Fetch(url string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return "", &httpError{resp.StatusCode}
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	b, err := wire.ReadBounded(resp.Body, 65536)
 	if err != nil {
@@ -126,22 +124,15 @@ func Fetch(url string) (string, error) {
 	return strings.ToValidUTF8(string(b), string(utf8.RuneError)), nil
 }
 
-type httpError struct{ code int }
-
-func (e *httpError) Error() string { return "HTTPError " + http.StatusText(e.code) }
-
-// Banner is miner.py::kit_banner: the lines said while the kit is behind, "" otherwise.
+// Banner returns a warning while the kit is behind, "" otherwise.
 func Banner(st Status, hint string) string {
-	if st.Behind == nil || !*st.Behind {
+	if st.Behind == nil || !*st.Behind || st.Version == nil || st.Latest == nil {
 		return ""
 	}
 	if hint == "" {
 		hint = "run " + hostcmd.Update("") + " or check the automatic update log if enabled"
 	}
-	version := "None"
-	if st.Version != nil {
-		version = uintText(*st.Version)
-	}
+	version := strconv.FormatUint(*st.Version, 10)
 	lines := []string{"[daemon] Update available: kit " + *st.Latest + " is published, this machine runs kit " + version + ".",
 		"[daemon] Update: " + hint}
 	if st.Min != nil && *st.Min != "" && st.Deadline != nil && *st.Deadline != "" {
@@ -150,12 +141,8 @@ func Banner(st Status, hint string) string {
 	return strings.Join(lines, "\n")
 }
 
-func uintText(n uint64) string { return new(big.Int).SetUint64(n).String() }
-
-// FloorReading is the floor the published policy holds this kit to at a given instant (R151's hook, G73
-// section 4): the policy read from KIT_MIN and KIT_DEADLINE with modea/kit_floor.py's rules, the floor in
-// force, and whether this kit is below it. Below is nil when it cannot be known (an unread policy, an unread
-// kit); a dormant policy, or one before its deadline, holds no kit below it.
+// FloorReading evaluates KIT_MIN and KIT_DEADLINE together. Below stays unknown if the policy
+// or version cannot be read. A dormant policy or a future deadline excludes no kit.
 type FloorReading struct {
 	Floor    *uint64 `json:"floor"`
 	Deadline *string `json:"deadline"`
@@ -164,9 +151,12 @@ type FloorReading struct {
 	Below    *bool   `json:"below_floor"`
 }
 
-// Floor reads the floor of st at now.
 func Floor(st Status, now time.Time) FloorReading {
 	var r FloorReading
+	if st.Latest == nil && st.Why != "" {
+		r.Error = st.Why
+		return r
+	}
 	text := func(p *string) string {
 		if p == nil {
 			return ""
